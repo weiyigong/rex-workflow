@@ -6,6 +6,7 @@ import {
   PROVIDER_EFFORTS,
   TOOL_ENFORCING_PROVIDERS,
   agentRefName,
+  canRunDone,
   launchSignature,
   resolveAgent,
 } from './agents.ts';
@@ -104,6 +105,10 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): Va
       const ex = e.onExhausted;
       if (ex !== undefined && ex !== 'blocked' && !g.nodes.has(ex)) {
         err('on_exhausted_unknown', `on_exhausted target "${ex}" does not exist`, e.id);
+      } else if (ex !== undefined && g.nodes.get(ex)?.type === 'join') {
+        // A join's expected inputs are its incoming edges; an exhaustion route is an alternative to the
+        // loop source's other deliveries, so a join can neither wait for it nor safely fire without it.
+        err('on_exhausted_join', `on_exhausted cannot target join "${ex}"; route it to the join's successor or to a gate`, e.id);
       }
     } else {
       if (e.maxTraversals !== undefined) err('max_without_loop', 'max_traversals is only valid on loop: true edges', e.id);
@@ -113,6 +118,8 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): Va
   for (const n of wf.nodes) {
     if (n.type === 'end' && g.outEdges(n.id).length) err('end_outgoing', 'end nodes cannot have outgoing edges', n.id);
   }
+  // ---- shell env references (reported with any graph error, so a rename/delete shows at once) ----
+  diags.push(...shellRefDiagnostics(wf));
   if (diags.some((d) => d.level === 'error')) return { ok: false, workflow: wf, agents, diagnostics: diags };
 
   // ---- DAG (forward = non-loop + on_exhausted routes) -------------------------
@@ -159,6 +166,8 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): Va
       }
     }
     if (n.type === 'shell' && n.role === 'land' && n.cwd !== 'repo') err('land_cwd', 'role: "land" shells must run with cwd: "repo"', n.id);
+    // A test result is recorded against the integration HEAD SHA that a land gate then accepts.
+    if (n.type === 'shell' && n.role === 'test' && n.cwd !== 'integration') err('test_cwd', 'role: "test" shells must run with cwd: "integration" (their result qualifies the integration SHA)', n.id);
   }
   // A landing shell must sit behind a gate.
   const gateIds = new Set(wf.nodes.filter((x) => x.type === 'gate').map((x) => x.id));
@@ -169,7 +178,7 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): Va
   }
 
   // ---- shared-session chains ----------------------------------------------------
-  validateSessionChains(wf, g, err);
+  validateSessionChains(wf, g, dom, err);
 
   // ---- templates --------------------------------------------------------------------
   for (const n of wf.nodes) {
@@ -201,6 +210,99 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): Va
 
 type Report = (code: string, message: string, at?: string) => void;
 
+/**
+ * Per-node shell env names the engine generates (SPEC §2.3 shell nodes: `WF_REF_<ID>`, `WF_BRANCH_<ID>`,
+ * `WF_DATA_<ID>_<KEY>`, ids uppercased). Matched as whole identifiers, so `$WF_REF_A` never
+ * matches inside `$WF_REF_A_2`; `$X`, `${X}`, `"$X"` and `${X:-…}` all contain the bare name.
+ */
+export const SHELL_ENV_RE = /(?<![A-Za-z0-9_])WF_(REF|BRANCH|DATA)_([A-Z0-9_]+)(?![A-Za-z0-9_])/g;
+
+/**
+ * `rex-wf ref|refs|branch <node>` (or via `$REX_WF_BIN`) with a literal node-id argument, optionally
+ * quoted and optionally after `--run <id>`. Named groups: head (binary + subcommand + options), run (the
+ * `--run` value before the id, if any), q (quote), id. Use `cliNodeArgIsLocal` to tell whether the
+ * argument names a node of this workflow.
+ */
+export const CLI_NODE_ARG_RE =
+  /(?<head>(?:(?<![A-Za-z0-9_-])rex-wf|"\$REX_WF_BIN"|"\$\{REX_WF_BIN\}"|\$REX_WF_BIN|\$\{REX_WF_BIN\})\s+(?:ref|refs|branch)(?:\s+--run(?:=|\s+)(?<run>[^\s;&|)]+))?\s+)(?<q>["']?)(?<id>[A-Za-z0-9_]+)\k<q>(?![A-Za-z0-9_$-])/g;
+
+/** A `--run` value that is the current run (the engine sets REX_WF_RUN in every command it runs). */
+const THIS_RUN_RE = /^"?\$(?:REX_WF_RUN|\{REX_WF_RUN\})"?$/;
+
+/**
+ * Does a CLI_NODE_ARG_RE match (its `--run` value before the id, and the command text after the match)
+ * address the current run? `--run <other>`, before or after the id, looks the id up in another run, so it
+ * is no reference to this workflow's nodes; `--run "$REX_WF_RUN"` (or none) is.
+ */
+export function cliNodeArgIsLocal(runBefore: string | undefined, after: string): boolean {
+  const run = runBefore ?? /^[^;&|\n)]*?\s--run(?:=|\s+)([^\s;&|)]+)/.exec(after)?.[1];
+  return run === undefined || THIS_RUN_RE.test(run);
+}
+
+/** The part of a workflow the shell-reference checks read (a parsed Workflow or the editor's raw JSON). */
+type ShellRefInput = { nodes: readonly { id: string; type: string; cmd?: unknown; data_schema?: unknown }[] };
+
+/** Data keys a node declares (`data_schema`), i.e. the `<KEY>`s of its `WF_DATA_<ID>_<KEY>` vars. */
+const declaredKeys = (n: ShellRefInput['nodes'][number]): string[] =>
+  typeof n.data_schema === 'object' && n.data_schema !== null && !Array.isArray(n.data_schema) ? Object.keys(n.data_schema) : [];
+
+/**
+ * Shell commands that name a node which does not exist (a node was renamed or deleted, or a typo):
+ * `$WF_REF_X` / `$WF_BRANCH_X` / `$WF_DATA_X_K` with no node `x` (declaring `k`), or
+ * `rex-wf ref|refs|branch x` with no node `x`. These are blocking: the variable would be unset, or
+ * the command would fail, only once the run reaches it. An agent without a data_schema accepts any
+ * data key (`rex-wf done --data`), so every `$WF_DATA_<ID>_<KEY>` of such a node is accepted.
+ *
+ * Also reported: declared data fields whose env names coincide (node `a` key `b_c` and node `a_b` key
+ * `c` are both `WF_DATA_A_B_C`), since the engine sets one and silently drops the other. An error when
+ * a command uses that name, a warning otherwise.
+ */
+export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
+  const ids = new Set(wf.nodes.map((n) => n.id));
+  const ups = new Set(wf.nodes.map((n) => n.id.toUpperCase()));
+  const envOwners = new Map<string, string[]>();
+  for (const n of wf.nodes) {
+    for (const k of declaredKeys(n)) {
+      const name = `${n.id.toUpperCase()}_${k.toUpperCase()}`;
+      envOwners.set(name, [...(envOwners.get(name) ?? []), `${n.id}.${k}`]);
+    }
+  }
+  const anyKey = wf.nodes.filter((n) => n.type === 'agent' && !declaredKeys(n).length).map((n) => `${n.id.toUpperCase()}_`);
+  const out: Diagnostic[] = [];
+  const used = new Set<string>();
+  for (const n of wf.nodes) {
+    if (n.type !== 'shell' || typeof n.cmd !== 'string') continue;
+    const bad = new Set<string>();
+    for (const m of n.cmd.matchAll(SHELL_ENV_RE)) {
+      const [name, kind, rest] = m as unknown as [string, string, string];
+      if (kind === 'DATA') used.add(rest);
+      const known = kind === 'DATA' ? envOwners.has(rest) || anyKey.some((p) => rest.length > p.length && rest.startsWith(p)) : ups.has(rest);
+      if (!known) bad.add(`$${name}`);
+    }
+    for (const m of n.cmd.matchAll(CLI_NODE_ARG_RE)) {
+      const { head, run, id } = m.groups as { head: string; run?: string; id: string };
+      if (!ids.has(id) && cliNodeArgIsLocal(run, n.cmd.slice(m.index + m[0].length))) bad.add(`${head.trim()} ${id}`);
+    }
+    for (const ref of bad)
+      out.push({
+        level: 'error',
+        code: 'shell_ref_unknown',
+        message: `cmd uses ${ref}, but no node ${ref.startsWith('$WF_DATA_') ? 'declares that data field' : 'has that id'} (renamed or deleted?)`,
+        at: n.id,
+      });
+  }
+  for (const [name, owners] of envOwners) {
+    if (owners.length < 2) continue;
+    out.push({
+      level: used.has(name) ? 'error' : 'warning',
+      code: 'data_env_collision',
+      message: `data fields ${owners.join(' and ')} share the shell env name WF_DATA_${name}; only one value reaches shell commands (rename a node or a key)`,
+      at: owners[1]!.split('.')[0],
+    });
+  }
+  return out;
+}
+
 function validateAgentNode(
   n: AgentNode,
   g: Graph,
@@ -230,6 +332,8 @@ function validateAgentNode(
   const restricts = (def.tools?.length ?? 0) > 0 || (def.disallowed_tools?.length ?? 0) > 0;
   if (restricts && !TOOL_ENFORCING_PROVIDERS.includes(def.provider)) {
     err('tools_unenforceable', `provider "${def.provider}" cannot enforce tools/disallowed_tools; move the restriction into a native agent definition`, n.id);
+  } else if (n.target !== 'attach' && !canRunDone(def)) {
+    err('done_unreachable', `agent "${name}" restricts its tools so it cannot run \`rex-wf done\` (keep "Bash" in tools and do not disallow all of Bash)`, n.id);
   }
   if (def.native && opts.nativeAgentExists && !opts.nativeAgentExists(def.provider, def.native)) {
     err('native_not_found', `native agent '${def.native}' not found on this machine`, n.id);
@@ -281,7 +385,7 @@ function validateAgentNode(
       if (tdef && tdef.provider !== def.provider) err('session_provider', `session ${session.kind} requires the same provider (${tdef.provider} vs ${def.provider})`, n.id);
       if (session.kind === 'reuse') {
         if (tdef && launchSignature(tdef) !== launchSignature(def)) {
-          err('reuse_launch_mismatch', 'session reuse requires identical launch settings (provider, model, native, mode, effort)', n.id);
+          err('reuse_launch_mismatch', 'session reuse requires identical launch settings (provider, model, native, mode, effort, tools, disallowed_tools, mcp_config, setting_sources, env, extra_args)', n.id);
         }
         if (agentWorkspace(t) !== ws) err('reuse_workspace', `session reuse requires the same workspace kind (${agentWorkspace(t)} vs ${ws})`, n.id);
       } else {
@@ -366,7 +470,64 @@ function validateJoin(n: Extract<WorkflowNode, { type: 'join' }>, g: Graph, err:
   }
 }
 
-function validateSessionChains(wf: Workflow, g: Graph, err: Report) {
+/**
+ * Can one completion of `nodeId` fire both `p` and `q`? A port always fires all its edges; distinct ports
+ * fire together only on an agent, and only non-exclusive verdicts (never with `error`). A gate fires one
+ * choice, a shell one of ok/fail; other nodes have a single port.
+ */
+function coFire(g: Graph, nodeId: string, p: string, q: string): boolean {
+  if (p === q) return true;
+  const n = g.nodes.get(nodeId);
+  if (n?.type !== 'agent' || p === 'error' || q === 'error') return false;
+  const v = agentVerdicts(n);
+  return !v[p]?.exclusive && !v[q]?.exclusive;
+}
+
+/**
+ * Is there a point where one token wave splits into two live tokens, one heading for `x` and one that
+ * reaches `y` without passing `x`? Splits are a node's distinct forward out-edges (on_exhausted routes
+ * included) to different targets that one completion fires together (see coFire). The `y` side does not
+ * expand through `x`, nor through a join that waits for an input only `x`'s completion can produce (one of
+ * its inputs comes from a node `x` dominates): such a join passes nothing before `x` completed. That holds
+ * for `dispatched` joins too: when the wave carrying `x`'s token fired, the join waits for `x`'s branch.
+ * A split upstream of a join that dominates both `x` and `y` is ignored: its tokens can reach `x` or `y`
+ * only through that join, which turns the wave back into one token (later splits are checked on their own).
+ */
+function concurrentSplit(g: Graph, dom: Map<string, Set<string>>, x: string, y: string): boolean {
+  const gated = new Set<string>([x]);
+  for (const n of g.nodes.values()) {
+    if (n.type === 'join' && g.inEdges(n.id).some((e) => dom.get(e.from)?.has(x))) gated.add(n.id);
+  }
+  // Joins every path to both x and y passes: tokens split upstream of one have reconverged into one there.
+  const syncs = [...g.nodes.values()].filter((j) => j.type === 'join' && dom.get(x)?.has(j.id) && dom.get(y)?.has(j.id)).map((j) => g.forwardReach(j.id));
+  for (const n of g.nodes.values()) {
+    if (syncs.some((below) => !below.has(n.id))) continue;
+    const outs: { port: string; to: string }[] = [];
+    for (const port of new Set(g.outEdges(n.id).map((e) => e.port))) for (const to of g.portDestinations(n.id, port, false)) outs.push({ port, to });
+    for (const a of outs) {
+      if (!g.forwardReach(a.to).has(x)) continue;
+      for (const b of outs) {
+        if (a.to === b.to || !coFire(g, n.id, a.port, b.port)) continue;
+        if (g.forwardReach(b.to, gated).has(y) && b.to !== x) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Nodes sharing a session (a `reuse:` chain) or an attach slot share one pane, so they must form a single
+ * chain (SPEC §2.5): never two live tokens for one pane at once. A pair is fine when
+ * - one dominates the other (every path from start to the later node passes through the earlier one), or
+ * - one reaches the other and no split sends a token to the later node around the earlier one while the
+ *   earlier one has a token of the same wave (with a fan-out `root → {b, c}` plus `b → c`, `c` would
+ *   receive root's direct token while `b` runs: that shortcut is rejected), or
+ * - neither reaches the other and they are mutually exclusive: no split fires tokens towards both (say
+ *   the two choices of a gate, or two exclusive verdicts).
+ * Re-entries through loops are not analysed here: the scheduler serializes a pane group at runtime (one
+ * member active at a time), which covers what no static rule can exclude.
+ */
+function validateSessionChains(wf: Workflow, g: Graph, dom: Map<string, Set<string>>, err: Report) {
   // Group nodes by their session root (reuse targets) and by shared attach slot.
   const rootOf = (id: string, depth = 0): string => {
     const n = g.nodes.get(id);
@@ -386,7 +547,12 @@ function validateSessionChains(wf: Workflow, g: Graph, err: Report) {
       for (let j = i + 1; j < members.length; j++) {
         const a = members[i]!;
         const b = members[j]!;
-        if (!g.fullReach(a).has(b) && !g.fullReach(b).has(a)) {
+        if (dom.get(b)?.has(a) || dom.get(a)?.has(b)) continue;
+        const aFirst = g.forwardReach(a).has(b);
+        const bFirst = !aFirst && g.forwardReach(b).has(a);
+        // Ordered pairs: x before y (the forward graph is a DAG); unordered ones: either way round.
+        const concurrent = bFirst ? concurrentSplit(g, dom, b, a) : concurrentSplit(g, dom, a, b);
+        if (concurrent) {
           err('shared_session_concurrent', `nodes "${a}" and "${b}" share ${key} but can run concurrently (must form a single chain)`, b);
         }
       }

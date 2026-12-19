@@ -199,21 +199,41 @@ export class Graph {
   }
 
   /**
-   * Gate choices from which a `role: "land"` shell is reachable without passing another gate
-   * (engine-enforced 2-step confirm + pinned WF_APPROVED_SHA; SPEC §2.3 gate rule).
+   * Nodes a token fired on `nodeId.port` can be delivered to: ordinary targets of its non-loop edges,
+   * the `on_exhausted` target of each of its loop edges, and (with `loops`) the loop targets themselves.
+   */
+  portDestinations(nodeId: string, port: string, loops: boolean): string[] {
+    const out = new Set<string>();
+    for (const e of this.outEdges(nodeId, port)) {
+      if (!e.loop || loops) out.add(e.to);
+      if (e.loop && e.onExhausted && e.onExhausted !== 'blocked' && this.nodes.has(e.onExhausted)) out.add(e.onExhausted);
+    }
+    return [...out];
+  }
+
+  /**
+   * Can a token fired on `nodeId.port` reach a `role: "land"` shell?
+   * - `loops`: follow loop edges (from the port and downstream); otherwise forward edges + exhaustion routes only.
+   * - `stopAtGates`: do not pass through another gate (a gate decides again before landing).
+   */
+  portReachesLand(nodeId: string, port: string, opts: { loops: boolean; stopAtGates: boolean }): boolean {
+    const gates = new Set(opts.stopAtGates ? [...this.nodes.values()].filter((n) => n.type === 'gate').map((n) => n.id) : []);
+    const seeds = this.portDestinations(nodeId, port, opts.loops);
+    const seen = opts.loops ? this.fullReach(seeds, gates) : this.forwardReach(seeds, gates);
+    return [...seen].some((id) => {
+      const n = this.nodes.get(id);
+      return !gates.has(id) && n?.type === 'shell' && n.role === 'land';
+    });
+  }
+
+  /**
+   * Gate choices from which a `role: "land"` shell is reachable without passing another gate, including
+   * through the choice's own exhausted loop (engine-enforced 2-step confirm + pinned WF_APPROVED_SHA;
+   * SPEC §2.3 gate rule).
    */
   landingChoices(gate: GateNode): string[] {
-    const gates = new Set([...this.nodes.values()].filter((n) => n.type === 'gate').map((n) => n.id));
-    const result: string[] = [];
-    for (const c of gateChoices(gate)) {
-      const targets = this.outEdges(gate.id, c.id).map((e) => e.to);
-      const seen = this.fullReach(targets, gates);
-      const hitsLand = [...seen].some((id) => {
-        const n = this.nodes.get(id);
-        return !gates.has(id) && n?.type === 'shell' && n.role === 'land';
-      });
-      if (hitsLand) result.push(c.id);
-    }
-    return result;
+    return gateChoices(gate)
+      .map((c) => c.id)
+      .filter((c) => this.portReachesLand(gate.id, c, { loops: true, stopAtGates: true }));
   }
 }

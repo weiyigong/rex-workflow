@@ -72,7 +72,7 @@
       "id": "integrate",
       "type": "shell",
       "cwd": "integration",
-      "cmd": "set -e; git reset --hard \"$WF_BASE_SHA\"; for sha in $(\"$REX_WF_BIN\" refs join_coders); do git merge --no-ff --no-edit \"$sha\"; done",
+      "cmd": "set -e; refs=$(\"$REX_WF_BIN\" refs join_coders) || exit 1; git reset --hard \"$WF_BASE_SHA\"; for sha in $refs; do git merge --no-ff --no-edit \"$sha\"; done",
       "ui": { "x": 1020, "y": 140 }
     },
     {

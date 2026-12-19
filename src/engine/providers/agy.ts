@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -79,6 +79,65 @@ export function agyRowUsage(data: Uint8Array): Usage | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Conversation ids an agy process tree holds open (`<data>/conversations/<id>.db`, SQLite), among the
+ * conversations written since `sinceMs`. agy neither pre-assigns ids nor prints them; tool shells see
+ * `ANTIGRAVITY_CONVERSATION_ID` only while the agent runs a command. Asking the live process which
+ * conversation it has open identifies it before `rex-wf done`, without guessing among other agy
+ * sessions of the user. `openFiles` lists the files the pids hold open (default: `lsof`; tests inject
+ * one); returns [] when it is unavailable or fails.
+ */
+export async function findAgyConversations(pids: readonly number[], sinceMs: number, openFiles: (pids: readonly number[]) => Promise<string[]> = lsofOpenFiles): Promise<string[]> {
+  if (!pids.length) return [];
+  let dir: string;
+  try {
+    dir = fs.realpathSync(path.join(agyDataDir(), 'conversations'));
+  } catch {
+    return [];
+  }
+  const recent = new Set<string>();
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith('.db')) continue;
+      try {
+        if (fs.statSync(path.join(dir, f)).mtimeMs >= sinceMs) recent.add(f.slice(0, -3));
+      } catch {
+        /* vanished */
+      }
+    }
+  } catch {
+    return [];
+  }
+  if (!recent.size) return [];
+  const files = await openFiles(pids).catch(() => [] as string[]);
+  const ids = new Set<string>();
+  for (const file of files) {
+    if (path.dirname(file) !== dir) continue;
+    const m = /^(.+)\.db(?:-wal|-shm|-journal)?$/.exec(path.basename(file));
+    if (m && recent.has(m[1]!)) ids.add(m[1]!);
+  }
+  return [...ids];
+}
+
+/** Files the pids hold open, per `lsof` ([] when it is missing or cannot run). */
+export function lsofOpenFiles(pids: readonly number[]): Promise<string[]> {
+  return new Promise((resolve) => {
+    try {
+      // lsof exits 1 when one of the pids has no open files: its output is still what we need.
+      execFile('lsof', ['-n', '-P', '-Fn', '-p', pids.join(',')], { encoding: 'utf8', timeout: 5000, maxBuffer: 16 * 1024 * 1024 }, (_e, stdout) =>
+        resolve(
+          String(stdout ?? '')
+            .split('\n')
+            .filter((l) => l.startsWith('n'))
+            .map((l) => l.slice(1)),
+        ),
+      );
+    } catch {
+      resolve([]); // spawn failed synchronously (EPERM in a sandbox)
+    }
+  });
 }
 
 export const agyAdapter: ProviderAdapter = {

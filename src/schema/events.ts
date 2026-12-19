@@ -43,6 +43,7 @@ export type HoldReason =
   | 'wrong_branch'
   | 'bare_resumed'
   | 'missing_attach'
+  | 'pane_not_ready'
   | 'workspace_failed'
   | 'snapshot_failed'
   | 'fork_parent_edited'

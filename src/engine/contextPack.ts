@@ -27,11 +27,50 @@ export interface PackOptions {
   briefPath: string;
   arrivalsText: string | null;
   contextDir: string;
+  /** Checkout-relative paths whose content is local, never repository content (`workspace_setup.copy_untracked`). */
+  excludePaths?: readonly string[];
 }
 
-/** Instruction bridging (SPEC §2.5.4): files the provider does not load natively, deduped. */
-export async function instructionBridge(checkout: string, nativeFiles: readonly string[]): Promise<{ text: string; files: string[] } | null> {
-  const tracked = new Set((await gitOut(checkout, ['ls-files', '-z'], { allowFail: true })).split('\0').filter(Boolean));
+const toPosix = (p: string) => p.split(path.sep).join('/');
+const underAny = (rel: string, prefixes: readonly string[]) =>
+  prefixes.some((x) => {
+    const p = toPosix(path.normalize(x)).replace(/^\.\//, '').replace(/\/+$/, '');
+    return !!p && (rel === p || rel.startsWith(`${p}/`));
+  });
+
+/**
+ * Read a checkout file for a context pack only if it is tracked repository content: the path itself and
+ * the file it finally resolves to (symlinks followed) must both be tracked, the target must stay inside
+ * the checkout and be a regular file, and neither may be a `copy_untracked` path. Anything else — a
+ * symlink into the user's home, an untracked local note, a FIFO — is never read, so it can never be sent
+ * to another provider.
+ */
+function readTracked(checkout: string, rel: string, tracked: ReadonlySet<string>, exclude: readonly string[]): { real: string; body: string } | null {
+  if (!tracked.has(rel) || underAny(rel, exclude)) return null;
+  try {
+    const root = fs.realpathSync(checkout);
+    const real = fs.realpathSync(path.join(checkout, rel));
+    const inside = path.relative(root, real);
+    if (!inside || inside.startsWith('..') || path.isAbsolute(inside)) return null;
+    const relReal = toPosix(inside);
+    if (!tracked.has(relReal) || underAny(relReal, exclude)) return null;
+    if (!fs.statSync(real).isFile()) return null;
+    return { real, body: fs.readFileSync(real, 'utf8') };
+  } catch {
+    return null;
+  }
+}
+
+async function trackedFiles(checkout: string): Promise<string[]> {
+  return (await gitOut(checkout, ['ls-files', '-z'], { allowFail: true })).split('\0').filter(Boolean);
+}
+
+/**
+ * Instruction bridging (SPEC §2.5.4): files the provider does not load natively, deduped. Only tracked
+ * repository content is embedded (see `readTracked`); `exclude` lists `copy_untracked` paths.
+ */
+export async function instructionBridge(checkout: string, nativeFiles: readonly string[], exclude: readonly string[] = []): Promise<{ text: string; files: string[] } | null> {
+  const tracked = new Set(await trackedFiles(checkout));
   const realOf = (rel: string) => {
     try {
       return fs.realpathSync(path.join(checkout, rel));
@@ -46,9 +85,11 @@ export async function instructionBridge(checkout: string, nativeFiles: readonly 
   const files: string[] = [];
   for (const rel of INSTRUCTION_FILES) {
     if (!tracked.has(rel) || nativeFiles.includes(rel)) continue;
-    const real = realOf(rel);
-    if (!real || nativeReal.has(real) || included.has(real)) continue; // symlink to a native/included file
-    let body = fs.readFileSync(path.join(checkout, rel), 'utf8');
+    const file = readTracked(checkout, rel, tracked, exclude);
+    if (!file) continue;
+    const real = file.real;
+    if (nativeReal.has(real) || included.has(real)) continue; // symlink to a native/included file
+    let body = file.body;
     // `@AGENTS.md`-style import lines: drop imports of files already loaded natively or included.
     const imports = [...body.matchAll(/^@([\w./-]+)\s*$/gm)].map((m) => m[1]!);
     body = body.replace(/^@([\w./-]+)\s*$/gm, (line, f: string) => (nativeNames.has(path.basename(f)) || included.has(realOf(f) ?? '') ? '' : line)).trim();
@@ -67,8 +108,8 @@ export async function instructionBridge(checkout: string, nativeFiles: readonly 
 }
 
 /** Depth-limited tracked file tree with counts, manifests and build/test commands. */
-export async function repoMap(checkout: string, maxDepth = 2): Promise<string> {
-  const files = (await gitOut(checkout, ['ls-files', '-z'], { allowFail: true })).split('\0').filter(Boolean);
+export async function repoMap(checkout: string, maxDepth = 2, exclude: readonly string[] = []): Promise<string> {
+  const files = await trackedFiles(checkout);
   const counts = new Map<string, number>();
   for (const f of files) {
     const parts = f.split('/');
@@ -85,7 +126,9 @@ export async function repoMap(checkout: string, maxDepth = 2): Promise<string> {
   const manifests = files.filter((f) => MANIFESTS.includes(path.basename(f)) && f.split('/').length <= 2);
   if (manifests.length) lines.push('', 'Manifests: ' + manifests.map((m) => `\`${m}\``).join(', '));
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(checkout, 'package.json'), 'utf8')) as { scripts?: Record<string, string> };
+    const raw = readTracked(checkout, 'package.json', new Set(files), exclude);
+    if (!raw) throw new Error('no tracked package.json');
+    const pkg = JSON.parse(raw.body) as { scripts?: Record<string, string> };
     const scripts = Object.entries(pkg.scripts ?? {}).filter(([k]) => /^(build|test|lint|check|typecheck|dev)/.test(k));
     if (scripts.length) lines.push('', 'Scripts: ' + scripts.map(([k, v]) => `\`${k}\`: \`${v}\``).join('; '));
   } catch {
@@ -99,7 +142,7 @@ export async function buildPack(o: PackOptions): Promise<PackItem[]> {
   const items: PackItem[] = [];
   const want = new Set(o.items);
   if (want.has('instruction_bridge') && o.checkout) {
-    const b = await instructionBridge(o.checkout, o.nativeFiles);
+    const b = await instructionBridge(o.checkout, o.nativeFiles, o.excludePaths ?? []);
     if (b) {
       // The whole bridge (every bridged file + the nested-instructions list) lives in one file, so the
       // over-budget fallback pointer loses nothing (SPEC §2.5.4: bridging is never cut).
@@ -112,7 +155,7 @@ export async function buildPack(o: PackOptions): Promise<PackItem[]> {
     }
   }
   if (want.has('repo_map') && o.checkout) {
-    const text = await repoMap(o.checkout);
+    const text = await repoMap(o.checkout, 2, o.excludePaths ?? []);
     const file = path.join(o.contextDir, 'repo-map.md');
     fs.mkdirSync(o.contextDir, { recursive: true });
     fs.writeFileSync(file, text + '\n');

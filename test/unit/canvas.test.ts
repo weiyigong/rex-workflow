@@ -331,6 +331,21 @@ describe('CanvasApp', () => {
     expect(a.mode.title).toBe('Recover w');
   });
 
+  it('offers Retry on a finished node whose routing stopped, even with its hold cleared', async () => {
+    const { a } = app();
+    const items = (n: Partial<NodeView>) => {
+      a.mode = { kind: 'normal' };
+      a.update(snap([{ id: 'w', status: 'error', holds: [], ...n }]));
+      a.view.selected = 'w';
+      a.recoverMenu();
+      return (a.mode.items ?? []).map((i: { label: string }) => i.label) as string[];
+    };
+    expect(items({ type: 'shell', rerunnable: true })).toContain('Retry the command');
+    expect(items({ type: 'shell', rerunnable: false })).not.toContain('Retry the command');
+    expect(items({ type: 'agent', rerunnable: true })).toEqual(expect.arrayContaining(['Retry (same task)', 'Restart fresh from disk (new session)']));
+    expect(items({ type: 'agent', slot: 's', rerunnable: true })).toContain('Retry (run the same task again in the bound pane)');
+  });
+
   it('pins the gate iteration shown when the note prompt opened; a new iteration cancels it', async () => {
     const { a, calls } = app();
     a.update(snap([{ id: 'g', type: 'gate', status: 'waiting on you', iter: 1, choices: GATE_CHOICES }]));

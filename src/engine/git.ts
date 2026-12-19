@@ -72,17 +72,73 @@ export async function isIgnored(repo: string, rel: string): Promise<boolean> {
   return r.code === 0;
 }
 
-async function worktreeRegistered(repo: string, dir: string): Promise<boolean> {
+interface WorktreeEntry {
+  dir: string;
+  /** `refs/heads/<name>`, or null when detached. */
+  branch: string | null;
+}
+
+/** This repo's registered worktree at `dir`, if any (a deleted folder's stale registration is pruned first). */
+async function registeredWorktree(repo: string, dir: string): Promise<WorktreeEntry | null> {
   // A registered worktree whose folder was deleted is "prunable": prune it so it can be re-created.
   if (!fs.existsSync(dir)) await git(repo, ['worktree', 'prune'], { allowFail: true });
   const list = await gitOut(repo, ['worktree', 'list', '--porcelain']);
   const real = fs.existsSync(dir) ? fs.realpathSync(dir) : dir;
-  return list.split('\n').some((l) => l.startsWith('worktree ') && (l.slice(9) === dir || l.slice(9) === real));
+  for (const block of list.split(/\n\n+/)) {
+    const lines = block.split('\n');
+    const wt = lines.find((l) => l.startsWith('worktree '))?.slice(9);
+    if (wt === undefined || (wt !== dir && wt !== real)) continue;
+    return { dir: wt, branch: lines.find((l) => l.startsWith('branch '))?.slice(7) ?? null };
+  }
+  return null;
+}
+
+/** Absolute common git dir of `repo` (`.git` of the main checkout). */
+async function commonGitDir(repo: string): Promise<string> {
+  const d = await gitOut(repo, ['rev-parse', '--git-common-dir']);
+  return fs.realpathSync(path.resolve(repo, d));
+}
+
+/**
+ * True if the existing, unregistered `dir` is provably ours to delete: empty (an interrupted
+ * `git worktree add`), or a linked checkout of THIS repo whose registration was lost (its `.git`
+ * file points into this repo's `worktrees/` admin dir). Anything else (another repo's worktree, a
+ * user folder that happens to sit at the computed path) is never removed.
+ */
+async function ownedOrphanCheckout(repo: string, dir: string): Promise<boolean> {
+  const entries = fs.readdirSync(dir);
+  if (!entries.length) return true;
+  let gitdir: string;
+  try {
+    const st = fs.lstatSync(path.join(dir, '.git'));
+    if (!st.isFile()) return false; // a real repository, not a linked worktree
+    gitdir = fs.readFileSync(path.join(dir, '.git'), 'utf8').trim().replace(/^gitdir:\s*/, '');
+  } catch {
+    return false;
+  }
+  // `<common git dir>/worktrees/<name>`; the admin dir itself is normally gone (that is why the
+  // checkout is unregistered), so compare the common dir it names.
+  const admin = path.resolve(dir, gitdir);
+  if (path.basename(path.dirname(admin)) !== 'worktrees') return false;
+  try {
+    return fs.realpathSync(path.dirname(path.dirname(admin))) === (await commonGitDir(repo));
+  } catch {
+    return false;
+  }
 }
 
 /** Create (or reuse) a worktree on `branch` starting at `startSha`. Idempotent for crash replay. */
 export async function ensureBranchWorktree(repo: string, dir: string, branch: string, startSha: string): Promise<void> {
-  if (await worktreeRegistered(repo, dir)) return;
+  const wt = await registeredWorktree(repo, dir);
+  if (wt) {
+    // Someone switched the checkout to another branch: workflow commands (e.g. the templates'
+    // `git reset --hard "$WF_BASE_SHA"`) would rewrite THAT branch. Refuse; the engine holds the node.
+    if (wt.branch !== `refs/heads/${branch}`) {
+      const now = wt.branch ? wt.branch.replace(/^refs\/heads\//, '') : 'a detached HEAD';
+      throw new Error(`checkout ${dir} is on ${now}, not ${branch}: switch it back (git -C '${dir}' switch ${branch}), then Retry`);
+    }
+    return;
+  }
   fs.mkdirSync(path.dirname(dir), { recursive: true });
   const exists = (await git(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { allowFail: true })).code === 0;
   if (exists) await git(repo, ['worktree', 'add', dir, branch]);
@@ -91,9 +147,15 @@ export async function ensureBranchWorktree(repo: string, dir: string, branch: st
 
 /** Create (or re-point) a detached scratch checkout at `sha`, discarding uncommitted edits. */
 export async function ensureScratch(repo: string, dir: string, sha: string): Promise<void> {
-  if (!(await worktreeRegistered(repo, dir))) {
+  if (!(await registeredWorktree(repo, dir))) {
     fs.mkdirSync(path.dirname(dir), { recursive: true });
-    if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
+    if (fs.existsSync(dir)) {
+      if (!(await ownedOrphanCheckout(repo, dir))) {
+        throw new Error(`refusing to replace ${dir}: it exists but is not a checkout of ${repo} (move it away, or use another run id)`);
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+      await git(repo, ['worktree', 'prune'], { allowFail: true });
+    }
     await git(repo, ['worktree', 'add', '--detach', dir, sha]);
     return;
   }

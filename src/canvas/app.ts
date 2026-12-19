@@ -715,11 +715,13 @@ export class CanvasApp {
     const n = this.selected();
     if (!n) return;
     const items: MenuItem[] = [];
-    const call = (action: 'resume' | 'restart' | 'retry' | 'complete' | 'clear' | 'reintegrate' | 'rebind', port?: string) => async () => {
-      const r = await this.ipc.call('recover', { run_id: this.runId, node: n.id, action, port });
+    const call = (action: 'resume' | 'restart' | 'retry' | 'complete' | 'clear' | 'reintegrate' | 'rebind', port?: string, hold?: string) => async () => {
+      const r = await this.ipc.call('recover', { run_id: this.runId, node: n.id, action, port, ...(hold ? { hold } : {}) });
       this.flash(r.detail ?? action);
     };
     const running = ['working', 'needs you', 'quiet', 'idle'].includes(n.status) || !!n.holds?.length;
+    // Finished, but routing stopped (nothing went downstream): it may run again, even after its hold was cleared.
+    const stopped = !!n.rerunnable;
     if (n.type === 'agent' && n.slot) {
       items.push({
         label: `Rebind slot "${n.slot}" to another pane…`,
@@ -735,6 +737,10 @@ export class CanvasApp {
           };
         },
       });
+      if (stopped) items.push({ label: 'Retry (run the same task again in the bound pane)', run: call('retry') });
+    } else if (n.type === 'agent' && stopped && !running) {
+      items.push({ label: 'Retry (same task)', run: call('retry') });
+      items.push({ label: 'Restart fresh from disk (new session)', run: call('restart') });
     } else if (n.type === 'agent' && running) {
       // Resume only when the agent process is gone (its pane died or it never started) and there is a
       // session to resume: resuming a live agent runs two processes on one session; resuming without
@@ -749,17 +755,34 @@ export class CanvasApp {
       else items.push({ label: 'Resume session (same session, full launch flags)', run: call('resume') });
       items.push({ label: 'Restart fresh from disk (new session)', run: call('restart') });
     }
-    if (n.type === 'shell' && running) items.push({ label: 'Retry the command', run: call('retry') });
+    if (n.type === 'shell' && (running || stopped)) items.push({ label: 'Retry the command', run: call('retry') });
     if (n.type !== 'gate') for (const port of n.manual_ports ?? []) items.push({ label: `Complete manually → fire "${port}" (logged as an override)`, run: call('complete', port) });
     if (n.holds?.some((h) => h.reason === 'base_moved')) {
       items.push({ label: 'Re-integrate on the new base', run: call('reintegrate') });
       items.push({ label: 'Stop the run', run: async () => void (this.mode = { kind: 'stop' }) });
     }
-    if (n.holds?.length) items.push({ label: 'Clear the hold (I fixed it)', run: call('clear') });
+    // Clearing an attach delivery-safety hold is consent to type the task into exactly that process.
+    const holds = n.holds ?? [];
+    for (const h of holds) {
+      const pid = unconfirmedPid(h.id);
+      if (pid !== null) items.push({ label: `Deliver anyway into this process (pid ${pid})`, run: call('clear', undefined, h.id) });
+    }
+    const other = holds.filter((h) => unconfirmedPid(h.id) === null);
+    // Next to such a hold, a plain Clear names its hold so it never doubles as that consent. A plain
+    // Clear never clears a delivery-safety hold that replaced the one shown meanwhile (the daemon skips
+    // those without their id), so consent is only ever given by the item naming its pid.
+    if (other.length === holds.length && other.length) items.push({ label: 'Clear the hold (I fixed it)', run: call('clear') });
+    else for (const h of other) items.push({ label: `Clear the ${h.reason} hold (I fixed it)`, run: call('clear', undefined, h.id) });
     if (!items.length) return this.flash(n.type === 'gate' ? 'gates are decided, not recovered (Enter)' : 'nothing to recover here', true);
     this.mode = { kind: 'menu', title: `Recover ${n.label}`, items };
     this.render();
   }
+}
+
+/** The pid an attach delivery-safety hold is about (`<node>:<iter>:<reason>:unconfirmed@<block>/<pid>`), else null. */
+export function unconfirmedPid(holdId: string): number | null {
+  const m = /:unconfirmed@[^/]*\/(\d+)$/.exec(holdId);
+  return m ? Number(m[1]) : null;
 }
 
 /** Remove the last grapheme (one Backspace). */

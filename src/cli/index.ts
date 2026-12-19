@@ -6,11 +6,10 @@ import { type AgentDefinition, AgentDefinitionSchema } from '../schema/agents.ts
 import { RUN_ID_RE } from '../schema/io.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { formatDiagnostic, validateWorkflow } from '../schema/validate.ts';
-import { agentWorkspace } from '../schema/workflow.ts';
 import { replay } from '../engine/core.ts';
 import { readEvents } from '../engine/eventLog.ts';
 import { readJson } from '../engine/fsutil.ts';
-import { repoRoot, revParse } from '../engine/git.ts';
+import { repoRoot } from '../engine/git.ts';
 import { binPath, connectDaemon } from '../engine/ipcClient.ts';
 import { RunPaths, defaultWorktreesRoot } from '../engine/paths.ts';
 import { FORK_PROVIDERS, adapterFor } from '../engine/providers/index.ts';
@@ -22,7 +21,8 @@ import { DoneError, runDone } from './done.ts';
 import { runNew } from './new.ts';
 import { runInitLua } from './initLua.ts';
 import { WorkflowSchema } from '../schema/workflow.ts';
-import { flattenArrivals } from '../engine/render.ts';
+import { cleanTargets, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
+import { abandonRun } from './runStart.ts';
 
 const USAGE = `rex-wf — visual multi-agent workflows in Rex
 
@@ -220,8 +220,19 @@ async function main(argv: string[]): Promise<number> {
       await checkBindings(wf, bindings);
       await ensureRunsExcluded(repo);
       await createRun({ repo, runId, workflow: wf, agents: r.agents, source: file, input, params, bindings, worktreesRoot: defaultWorktreesRoot(repo) });
-      const c = await connectDaemon();
-      await c.call('start_run', { repo, run_id: runId }, 120_000);
+      let c: Awaited<ReturnType<typeof connectDaemon>> | null = null;
+      try {
+        c = await connectDaemon();
+        await c.call('start_run', { repo, run_id: runId }, 120_000);
+      } catch (e) {
+        c?.close();
+        // Never leave a run registered as active that the user was told did not start: it would start
+        // later on its own (and a re-run of this command would start a second one).
+        const how = await abandonRun(repo, runId);
+        const suffix = `; run ${runId} was stopped`;
+        const why = (e as Error).message.endsWith(suffix) ? (e as Error).message.slice(0, -suffix.length) : (e as Error).message;
+        throw new CliError(`could not start run ${runId}: ${why}\n${how}`);
+      }
       const st = await c.call('status', { run_id: runId });
       c.close();
       const snap = st.runs[0];
@@ -356,10 +367,7 @@ async function main(argv: string[]): Promise<number> {
       const { runId, repo } = await pickRun(values.run);
       const core = loadCore(repo, runId);
       const paths = new RunPaths(repo, runId);
-      const isWorktree = (nid: string) => {
-        const d = core.def(core.sessionRootId(nid)); // reuse nodes work in their chain root's checkout
-        return core.def(nid).type === 'agent' && d.type === 'agent' && agentWorkspace(d) === 'worktree';
-      };
+      const isWorktree = (nid: string) => worksInWorktree(core, nid);
       if (!core.state.nodes.has(id)) throw new CliError(`unknown node "${id}"`);
       if (cmd === 'branch') {
         if (!isWorktree(id)) throw new CliError(`${id} has no worktree branch`);
@@ -372,30 +380,18 @@ async function main(argv: string[]): Promise<number> {
         process.stdout.write(sha + '\n');
         return 0;
       }
-      const jdef = core.def(id);
-      if (jdef.type !== 'join') throw new CliError(`${id} is not a join`);
-      // mode "all": every current input, including siblings cached from an earlier round (a
-      // single-coder revise must not drop the other coder's work). "dispatched": this round's inputs.
-      const held = core.state.joins.get(id);
-      const inputs = jdef.mode === 'all' ? core.graph.inEdges(id).flatMap((e) => (held?.get(e.id) ? [held.get(e.id)!.arrival] : [])) : core.node(id).arrivals;
-      const out: string[] = [];
-      for (const a of flattenArrivals(inputs)) {
-        if (!isWorktree(a.from)) continue;
-        // The snapshot of the very iteration the join holds, not the input's latest completion.
-        const sha = await revParse(paths.repo, paths.snapRef(a.from, a.iter)).catch(() => null);
-        if (sha) out.push(sha);
-      }
-      process.stdout.write(out.map((s) => s + '\n').join(''));
+      if (core.def(id).type !== 'join') throw new CliError(`${id} is not a join`);
+      // Print nothing on failure: integration commands must not merge an incomplete set.
+      const { shas, missing } = await joinSnapshotRefs(core, paths, id);
+      if (missing.length) throw new CliError(`missing snapshot ref(s) for ${id}: ${missing.join(', ')}`);
+      process.stdout.write(shas.map((s) => s + '\n').join(''));
       return 0;
     }
 
     case 'clean': {
       const { values } = parseArgs({ args: rest, options: { run: { type: 'string' }, yes: { type: 'boolean' } } });
       const { runId, repo } = await pickRun(values.run);
-      const core = loadCore(repo, runId);
-      const blocks = [...core.state.nodes.values()].map((n) => n.blockId).filter((b): b is string => !!b);
-      const bindings = new Set(Object.values(core.state.meta?.bindings ?? {}));
-      const spawned = blocks.filter((b) => !bindings.has(b));
+      const spawned = cleanTargets(readEvents(new RunPaths(repo, runId).eventsFile));
       if (!values.yes) {
         process.stdout.write(`would close ${spawned.length} spawned pane(s) of ${runId}; re-run with --yes to confirm (branches and worktrees are kept)\n`);
         return 0;

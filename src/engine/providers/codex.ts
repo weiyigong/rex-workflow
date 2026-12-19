@@ -57,12 +57,43 @@ export function recentRollouts(days = 3, now = new Date()): string[] {
   return out;
 }
 
+/** Texts of the user turns a rollout records (codex 0.179+: `response_item` user messages; older: `event_msg` `user_message`). */
+export function rolloutUserTexts(text: string): string[] {
+  const out: string[] = [];
+  for (const line of text.split('\n')) {
+    if (!line.includes('"user')) continue;
+    try {
+      const o = JSON.parse(line) as { type?: string; payload?: { type?: string; role?: string; message?: unknown; content?: { type?: string; text?: unknown }[] } };
+      const p = o.payload;
+      if (o.type === 'event_msg' && p?.type === 'user_message' && typeof p.message === 'string') out.push(p.message);
+      else if (o.type === 'response_item' && p?.type === 'message' && p.role === 'user' && Array.isArray(p.content)) {
+        for (const c of p.content) if (typeof c?.text === 'string') out.push(c.text);
+      }
+    } catch {
+      /* partial line being written */
+    }
+  }
+  return out;
+}
+
 /**
- * Launch-time session-id fallback (M0-S4): user threads whose recorded cwd is `cwd` and that started
- * after `sinceMs`. Returns all candidates; the caller treats >1 as ambiguous.
+ * Launch-time session-id discovery (M0-S4, SPEC §2.5.2): user threads whose recorded cwd is `cwd`, that
+ * started after `sinceMs`, AND whose user turns include `prompt`, the activation's own pointer (it travels
+ * in the launch argv, so codex records it as the thread's first user message; a fork's copied history
+ * holds only its parent's pointers). Checkout and time alone are no evidence: concurrent codex agents of
+ * a `shared` / `integration` checkout would swap threads. A rollout that has no user turn yet is not
+ * claimed (the caller retries). Returns all matches; the caller treats >1 as ambiguous.
  */
-export function findCodexThreads(cwd: string, sinceMs: number): string[] {
+export function findCodexThreads(cwd: string, sinceMs: number, prompt: string): string[] {
   const ids: string[] = [];
+  // codex may record the resolved path (e.g. /private/var/… for /var/…): accept either spelling.
+  const dirs = new Set([cwd]);
+  try {
+    dirs.add(fs.realpathSync(cwd));
+  } catch {
+    /* gone */
+  }
+  const want = prompt.trim();
   for (const f of recentRollouts()) {
     try {
       if (fs.statSync(f).mtimeMs < sinceMs) continue;
@@ -70,9 +101,15 @@ export function findCodexThreads(cwd: string, sinceMs: number): string[] {
       continue;
     }
     const m = rolloutMeta(f);
-    if (!m || m.cwd !== cwd || (m.thread_source && m.thread_source !== 'user')) continue;
+    if (!m || !dirs.has(m.cwd) || (m.thread_source && m.thread_source !== 'user')) continue;
     if (m.timestamp && Date.parse(m.timestamp) < sinceMs - 5000) continue;
-    ids.push(m.id);
+    let text: string;
+    try {
+      text = fs.readFileSync(f, 'utf8');
+    } catch {
+      continue;
+    }
+    if (rolloutUserTexts(text).some((t) => t.includes(want))) ids.push(m.id);
   }
   return ids;
 }

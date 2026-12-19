@@ -349,7 +349,9 @@ describe('validateWorkflow — agent definitions', () => {
     const t = (def: Raw) => ({ ...minimal(), agents: { a: def } });
     expect(errors(t({ provider: 'agy', tools: ['Read'] }))).toEqual(['tools_unenforceable']);
     expect(errors(t({ provider: 'codex', disallowed_tools: ['Bash'] }))).toEqual(['tools_unenforceable']);
-    expect(errors(t({ provider: 'claude', tools: ['Read'], disallowed_tools: ['Bash'] }))).toEqual([]);
+    expect(errors(t({ provider: 'claude', tools: ['Read', 'Bash'], disallowed_tools: ['Edit'] }))).toEqual([]);
+    // codex review: a claude agent without Bash cannot run `rex-wf done`
+    expect(errors(t({ provider: 'claude', tools: ['Read'], disallowed_tools: ['Bash'] }))).toEqual(['done_unreachable']);
     // empty lists are not a restriction
     expect(errors(t({ provider: 'agy', tools: [], disallowed_tools: [] }))).toEqual([]);
   });
@@ -1091,9 +1093,10 @@ describe('resolveAgent', () => {
     expect(resolveAgent({ use: 'writer', effort: 'low' }, defs)!.instructions).toBe('inline');
   });
 
-  it('launchSignature covers provider/model/native/mode/effort only', () => {
+  it('launchSignature covers launch settings and restrictions, not instructions', () => {
     const base = defs.coder!;
-    expect(launchSignature({ ...base, instructions: 'x', tools: [] })).toBe(launchSignature(base));
+    expect(launchSignature({ ...base, instructions: 'x' })).toBe(launchSignature(base));
+    expect(launchSignature({ ...base, tools: [] })).not.toBe(launchSignature(base)); // codex review: tools are enforced at launch
     expect(launchSignature({ ...base, effort: 'low' })).not.toBe(launchSignature(base));
     expect(launchSignature({ ...base, native: 'n' })).not.toBe(launchSignature(base));
     expect(launchSignature({ ...base, mode: 'manual' })).not.toBe(launchSignature(base));

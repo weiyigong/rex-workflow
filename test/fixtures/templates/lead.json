@@ -75,7 +75,7 @@
       "id": "round_integrate",
       "type": "shell",
       "cwd": "integration",
-      "cmd": "set -e; for sha in $(\"$REX_WF_BIN\" refs join_round); do git merge --no-ff --no-edit \"$sha\"; done",
+      "cmd": "set -e; refs=$(\"$REX_WF_BIN\" refs join_round) || exit 1; for sha in $refs; do git merge --no-ff --no-edit \"$sha\"; done",
       "ui": { "x": 820, "y": 160 }
     },
     {

@@ -26,6 +26,12 @@ export interface PromptParts {
   notesPath: string;
   /** Path of iter-1/prompt.md for warm re-entry reminders. */
   originalPrompt: string | null;
+  /**
+   * The node's first-round task, rendered with its original input: given to a revision round that
+   * starts in a cold session (Restart fresh, `on_reentry: fresh`, a new attached pane), whose
+   * re-entry prompt alone only says what to change.
+   */
+  originalTask?: string | null;
 }
 
 /** `[rex-wf <ticket>] Read <abs>/prompt.md and follow it.` (ARCHITECTURE §4.2) */
@@ -101,6 +107,9 @@ export function buildPrompt(p: PromptParts): string {
     out.push(`> Your original context is in \`${p.originalPrompt}\`; read it again if you no longer have it.`, '');
   }
   if (p.role) out.push('## Role', '', p.role, '');
+  if (p.originalTask?.trim()) {
+    out.push('## Original task', '', 'You are picking up work on this task in a new session. It is your original assignment, for context; the current request follows under Task.', '', p.originalTask.trim(), '');
+  }
   out.push('## Task', '', p.task.trim(), '');
   out.push(finishProtocol(p), '');
   return out.join('\n');

@@ -493,7 +493,7 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>): Json 
       id: 'integrate',
       type: 'shell',
       cwd: 'integration',
-      cmd: 'set -e; git reset --hard "$WF_BASE_SHA"; for sha in $("$REX_WF_BIN" refs join_coders); do git merge --no-ff --no-edit "$sha"; done',
+      cmd: 'set -e; refs=$("$REX_WF_BIN" refs join_coders) || exit 1; git reset --hard "$WF_BASE_SHA"; for sha in $refs; do git merge --no-ff --no-edit "$sha"; done',
       ui: ui(X.integrate, mid),
     },
     {
@@ -782,7 +782,7 @@ function lead(coders: string[] | undefined): Json {
         id: 'round_integrate',
         type: 'shell',
         cwd: 'integration',
-        cmd: 'set -e; for sha in $("$REX_WF_BIN" refs join_round); do git merge --no-ff --no-edit "$sha"; done',
+        cmd: 'set -e; refs=$("$REX_WF_BIN" refs join_round) || exit 1; for sha in $refs; do git merge --no-ff --no-edit "$sha"; done',
         ui: ui(820, mid),
       },
       {

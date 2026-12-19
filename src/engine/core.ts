@@ -24,7 +24,16 @@ export interface Completion {
   at: string;
   manual: boolean;
   snapshot: { sha: string; ref: string } | null;
+  /** Set by routing: whether this completion delivered anything downstream (false when routing holds,
+   * an exhausted loop or an unconnected port, stopped all of its outputs). */
+  delivered?: boolean;
+  /** Set when a back-edge later superseded the round this completion belongs to (the node is in the
+   * invalidation set R): its inputs are stale, so it is never re-run with them (Retry / Restart). */
+  invalidated?: boolean;
 }
+
+/** Holds raised by routing a completion (not by the node's own progress). */
+export const ROUTING_HOLDS: ReadonlySet<HoldReason> = new Set<HoldReason>(['loop_exhausted', 'unconnected_port']);
 
 export interface IterRecord {
   iter: number;
@@ -200,6 +209,12 @@ export class RunCore {
     return this.graph.node(id);
   }
 
+  /** Arrivals a Retry / Restart would replay (the current or last activation's); empty: nothing to re-run. */
+  replayArrivals(id: string): Arrival[] {
+    const n = this.node(id);
+    return n.arrivals.length ? n.arrivals : (n.history.at(-1)?.arrivals ?? []);
+  }
+
   // ---------------------------------------------------------------------------
   // Event application
   // ---------------------------------------------------------------------------
@@ -360,14 +375,15 @@ export class RunCore {
       case 'node_reactivate': {
         // Re-queue the node with the arrivals of its last activation (Retry / Restart fresh).
         const n = this.node(ev.node);
+        const replay = this.replayArrivals(ev.node);
+        // Never activate a node out of nothing: one that never received inputs has nothing to re-run.
+        if (!replay.length) return;
         if (n.phase === 'active') {
           this.supersede(n);
         }
         n.phase = n.completed ? 'done' : 'idle';
-        const replay = n.arrivals.length ? n.arrivals : n.history.at(-1)?.arrivals ?? [];
         // Keep tokens that queued while the node was active (they are newer than the replay).
         n.pending = [...replay, ...n.pending.filter((p) => !replay.some((r) => sameArrival(r, p)))];
-        if (!n.pending.length) n.pending = [{ edge: `(${ev.reason})`, from: ev.node, port: ev.reason, iter: n.iter, generation: s.generation, verdicts: [], loop: false }];
         if (ev.reason === 'restart') {
           n.sessionId = null;
           n.sessionIter = null;
@@ -441,6 +457,15 @@ export class RunCore {
       else s.dispatch.delete(j.id);
     }
 
+    // The loop edges this completion fires are ONE batch (e.g. a reviewer's revise_1 + revise_2). If any of
+    // them is exhausted, none of them fires: the batch goes to the exhausted edges' on_exhausted routes (or
+    // holds) instead. Firing the rest would let the exhaustion target (say a review gate → integration) run
+    // while a sibling revision is outstanding, against a join whose input the back-edge just invalidated.
+    const firedLoops = ports.flatMap((p) => this.graph.outEdges(nodeId, p).filter((e) => e.loop));
+    const isExhausted = (e: GraphEdge) => (s.traversals.get(e.id) ?? 0) >= (e.maxTraversals ?? 1);
+    const batchExhausted = firedLoops.some(isExhausted);
+    const suppressed = batchExhausted ? firedLoops.filter((e) => !isExhausted(e)).map((e) => e.id) : [];
+
     const deliveries: { edge: GraphEdge; to: string; loop: boolean; exhausted: boolean }[] = [];
     for (const port of ports) {
       const edges = this.graph.outEdges(nodeId, port);
@@ -466,16 +491,19 @@ export class RunCore {
             deliveries.push({ edge: e, to: e.onExhausted, loop: false, exhausted: true });
           } else {
             const id = `${nodeId}:${c.iter}:exhausted:${e.id}`;
-            s.holds.set(id, { id, node: nodeId, iter: c.iter, reason: 'loop_exhausted', detail: `loop ${e.id} reached max_traversals ${max}`, edge: e.id, at: c.at });
+            const also = suppressed.length ? `; not taken with it: ${suppressed.join(', ')}` : '';
+            s.holds.set(id, { id, node: nodeId, iter: c.iter, reason: 'loop_exhausted', detail: `loop ${e.id} reached max_traversals ${max}${also}`, edge: e.id, at: c.at });
           }
           continue;
         }
+        if (batchExhausted) continue; // a sibling loop of this batch is exhausted: do not revise alone
         s.traversals.set(e.id, t + 1);
         this.fireBackEdge(e);
         deliveries.push({ edge: e, to: e.to, loop: true, exhausted: false });
       }
       for (const e of edges.filter((x) => !x.loop)) deliveries.push({ edge: e, to: e.to, loop: false, exhausted: false });
     }
+    c.delivered = deliveries.length > 0;
     for (const d of deliveries) {
       this.deliver(d.to, {
         edge: d.edge.id,
@@ -502,6 +530,15 @@ export class RunCore {
       const xn = this.node(x);
       if (xn.phase === 'active') this.supersede(xn);
       xn.pending = xn.pending.filter((p) => !R.has(p.from));
+      // Completions of the superseded round (all but the one firing this back-edge right now) are stale:
+      // a completion whose outputs routing stopped may no longer be re-run with that round's inputs, and
+      // the routing holds it raised are about a round that no longer exists (left in place, they would
+      // also hold the node's next activation).
+      const firing = x === u ? xn.completed : null;
+      if (xn.completed && xn.completed !== firing) xn.completed.invalidated = true;
+      for (const [id, h] of s.holds) {
+        if (h.node === x && ROUTING_HOLDS.has(h.reason) && !(x === u && h.iter === xn.iter)) s.holds.delete(id);
+      }
     }
     // Reset counters of inner loops u2 → v2 (ARCHITECTURE §3.2 step 4).
     for (const e2 of this.graph.edges) {
@@ -641,17 +678,29 @@ export class RunCore {
     let slots = this.wf.max_parallel - this.activeAgentCount();
     const activate: string[] = [];
     const queued: string[] = [];
+    // One pane per session group: a node waits while another member of its reuse chain / attach slot runs.
+    const busy = new Set<string>();
+    for (const n of this.state.nodes.values()) if (n.type === 'agent' && n.phase === 'active') busy.add(this.paneGroup(n.id));
     for (const id of ready) {
       if (this.def(id).type === 'agent') {
-        if (slots <= 0) {
+        const group = this.paneGroup(id);
+        if (slots <= 0 || busy.has(group)) {
           queued.push(id);
           continue;
         }
+        busy.add(group);
         slots--;
       }
       activate.push(id);
     }
     return { activate, queued };
+  }
+
+  /** The pane an agent node runs in: its attach slot, or the root of its `session: reuse:` chain. */
+  paneGroup(nodeId: string): string {
+    const d = this.def(nodeId);
+    if (d.type === 'agent' && d.target === 'attach') return `slot:${d.slot ?? d.id}`;
+    return `session:${this.sessionRootId(nodeId)}`;
   }
 
   /** Event to activate `id` now (consumes its pending arrivals). */

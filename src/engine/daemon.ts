@@ -8,10 +8,10 @@ import fs from 'node:fs';
 import net from 'node:net';
 import { type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
 import { tryLock } from './fsutil.ts';
-import { daemonPidFile, daemonSocket, stateDir } from './paths.ts';
+import { daemonLogFile, daemonPidFile, daemonSocket, stateDir } from './paths.ts';
 import { RunHost, type Timing } from './reconciler.ts';
 import { RexClient, RexEventStream } from './rexClient.ts';
-import { readRunsIndex } from './runsIndex.ts';
+import { indexedRunRepo, readRunsIndex, sameDir } from './runsIndex.ts';
 
 const VERSION = '0.1.0';
 
@@ -19,9 +19,29 @@ export interface DaemonOptions {
   tickMs?: number;
   idleExitMs?: number;
   timing?: Partial<Timing>;
+  /** How long `start_run` waits for the Rex session when RunHost has no `ready()` (default 60 s). */
+  startTimeoutMs?: number;
 }
 
 type Sub = { sock: net.Socket; runId: string | null };
+
+/**
+ * Optional RunHost lifecycle hooks, called only when present so this file does not depend on the
+ * exact RunHost version: `ready()` resolves once the run's Rex session exists (rejecting with Rex's
+ * error), `dispose()` releases the host's event-log descriptor.
+ */
+type HostLifecycle = { ready?: () => Promise<void>; dispose?: () => void; isCurrent?: () => boolean };
+
+function disposeHost(h: RunHost): void {
+  const dispose = (h as RunHost & HostLifecycle).dispose;
+  if (typeof dispose === 'function') dispose.call(h);
+}
+
+/** The host's run folder was deleted (and maybe recreated for a new run with the same id). */
+function isStale(h: RunHost): boolean {
+  const current = (h as RunHost & HostLifecycle).isCurrent;
+  return typeof current === 'function' && !current.call(h);
+}
 
 export class Daemon {
   private hosts = new Map<string, RunHost>();
@@ -38,6 +58,7 @@ export class Daemon {
     this.opts = opts;
     this.events = new RexEventStream(this.rex, (e) => {
       for (const h of this.hosts.values()) {
+        if (isStale(h)) continue; // its run folder is gone: the next tick evicts it, never reconcile into it
         if (e.session_id && e.session_id === h.core.state.rexSession) void h.kick();
         else if (e.block_id && h.blockIds().has(e.block_id)) void h.kick();
       }
@@ -65,7 +86,12 @@ export class Daemon {
     fs.chmodSync(sock, 0o600);
     this.log(`daemon ${process.pid} listening on ${sock}`);
     for (const [id, e] of Object.entries(readRunsIndex())) {
-      if (e.status === 'active') this.attach(e.repo, id);
+      if (e.status !== 'active') continue;
+      try {
+        this.attach(e.repo, id);
+      } catch (err) {
+        this.log(`cannot replay run ${id}: ${(err as Error).message}`);
+      }
     }
     this.events.start();
     this.tick = setInterval(() => this.onTick(), this.opts.tickMs ?? 2000);
@@ -73,9 +99,26 @@ export class Daemon {
     return true;
   }
 
+  /**
+   * The host of `runId`, opened if needed. Run ids are unique per user (runs.json is the registry),
+   * so a request naming another repo than the one that owns the id is refused, never served by the
+   * other repo's host.
+   */
   private attach(repo: string, runId: string): RunHost | null {
-    const existing = this.hosts.get(runId);
-    if (existing) return existing;
+    let existing = this.hosts.get(runId);
+    if (existing && isStale(existing)) {
+      // Its run folder is gone: never serve (or keep reconciling) a host whose log is unlinked.
+      this.evict(runId, existing);
+      existing = undefined;
+    }
+    if (existing && sameDir(existing.paths.repo, repo)) return existing;
+    if (existing) {
+      // The id moved to another repo only if this host's run folder was deleted (runsIndex.reserveRunId).
+      if (fs.existsSync(existing.paths.runDir)) throw new Error(`run id "${runId}" belongs to ${existing.paths.repo}, not ${repo}`);
+      this.evict(runId, existing);
+    }
+    const owner = indexedRunRepo(runId);
+    if (owner && !sameDir(owner, repo)) throw new Error(`run id "${runId}" belongs to ${owner}, not ${repo}`);
     let host: RunHost;
     try {
       host = RunHost.open(repo, runId, {
@@ -108,10 +151,8 @@ export class Daemon {
 
   private onTick(): void {
     for (const [id, h] of this.hosts) {
-      if (h.ended) {
-        this.watchers.get(id)?.close();
-        this.watchers.delete(id);
-        this.hosts.delete(id);
+      if (h.ended || isStale(h)) {
+        this.evict(id, h);
         continue;
       }
       void h.kick();
@@ -122,6 +163,43 @@ export class Daemon {
     if (idle > 0 && Date.now() - this.lastBusy > idle) {
       this.log('idle; exiting');
       this.shutdown();
+    }
+  }
+
+  /** Stop a run that failed to start and drop its host. */
+  private async abandon(id: string, h: RunHost): Promise<void> {
+    try {
+      await h.stop();
+    } catch (err) {
+      this.log(`stopping run ${id} after a failed start: ${(err as Error).message}`);
+    }
+    if (this.hosts.get(id) === h) this.evict(id, h);
+  }
+
+  private evict(id: string, h: RunHost): void {
+    this.watchers.get(id)?.close();
+    this.watchers.delete(id);
+    this.hosts.delete(id);
+    disposeHost(h);
+  }
+
+  /**
+   * Resolve once the run is really started: its Rex session exists (or the run already ended).
+   * `kick()` cannot tell us: it returns at once while another pass (attach's) is running, and it
+   * logs reconcile errors instead of throwing them.
+   */
+  private async awaitStarted(h: RunHost): Promise<void> {
+    const ready = (h as RunHost & HostLifecycle).ready;
+    if (typeof ready === 'function') {
+      await ready.call(h);
+      return;
+    }
+    const deadline = Date.now() + (this.opts.startTimeoutMs ?? 60_000);
+    for (;;) {
+      await h.kick();
+      if (h.ended || h.core.state.rexSession) return;
+      if (Date.now() > deadline) throw new Error(`run ${h.runId}: the Rex session could not be created (see ${daemonLogFile()})`);
+      await new Promise((r) => setTimeout(r, 200));
     }
   }
 
@@ -162,9 +240,13 @@ export class Daemon {
 
   private host(runId: string): RunHost {
     let h = this.hosts.get(runId);
+    if (h && isStale(h)) {
+      this.evict(runId, h);
+      h = undefined;
+    }
     if (!h) {
-      const e = readRunsIndex()[runId];
-      if (e) h = this.attach(e.repo, runId) ?? undefined;
+      const repo = indexedRunRepo(runId);
+      if (repo) h = this.attach(repo, runId) ?? undefined;
     }
     if (!h) throw new Error(`unknown run "${runId}"`);
     return h;
@@ -179,15 +261,26 @@ export class Daemon {
         const p = params as IpcMethods['wake']['params'];
         if (p.run_id) {
           const e = readRunsIndex()[p.run_id];
-          if (e && e.status === 'active') void this.attach(e.repo, p.run_id)?.kick();
+          const repo = indexedRunRepo(p.run_id);
+          if (e && repo && e.status === 'active') void this.attach(repo, p.run_id)?.kick();
         } else for (const h of this.hosts.values()) void h.kick();
         return { ok: true };
       }
       case 'start_run': {
         const p = params as IpcMethods['start_run']['params'];
+        const owner = indexedRunRepo(p.run_id);
+        if (!owner) throw new Error(`run ${p.run_id} is not registered in runs.json`);
+        if (!sameDir(owner, p.repo)) throw new Error(`run id "${p.run_id}" belongs to ${owner}, not ${p.repo}`);
         const h = this.attach(p.repo, p.run_id);
-        if (!h) throw new Error(`cannot start run ${p.run_id}`);
-        await h.kick();
+        if (!h) throw new Error(`cannot start run ${p.run_id} (see ${daemonLogFile()})`);
+        try {
+          await this.awaitStarted(h);
+        } catch (e) {
+          // The caller is told the start failed: the run must not linger as active and start on its own
+          // later (every tick would retry the session). Stop it, so it is ended for every client.
+          await this.abandon(p.run_id, h);
+          throw new Error(`${(e as Error).message}; run ${p.run_id} was stopped`);
+        }
         return { ok: true };
       }
       case 'status': {
@@ -195,7 +288,7 @@ export class Daemon {
         const runs: RunSnapshot[] = [];
         if (p.run_id) runs.push(this.host(p.run_id).snapshot());
         else {
-          for (const h of this.hosts.values()) if (!p.repo || h.paths.repo === p.repo) runs.push(h.snapshot());
+          for (const h of this.hosts.values()) if (!isStale(h) && (!p.repo || h.paths.repo === p.repo)) runs.push(h.snapshot());
         }
         return { runs };
       }
@@ -239,6 +332,7 @@ export class Daemon {
     this.events.stop();
     if (this.tick) clearInterval(this.tick);
     for (const w of this.watchers.values()) w.close();
+    for (const h of this.hosts.values()) disposeHost(h);
     this.server?.close();
     try {
       fs.rmSync(daemonSocket(), { force: true });

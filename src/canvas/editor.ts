@@ -7,7 +7,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeFileAtomic } from '../engine/fsutil.ts';
-import { type Diagnostic, type ValidateOptions, validateWorkflow } from '../schema/validate.ts';
+import { CLI_NODE_ARG_RE, type Diagnostic, cliNodeArgIsLocal, SHELL_ENV_RE, type ValidateOptions, validateWorkflow } from '../schema/validate.ts';
+
+/** Dangling shell references are part of workflow validation (`rex-wf validate` / `run` see them too). */
+export { shellRefDiagnostics } from '../schema/validate.ts';
 import { NODE_ID_RE, type NodeType, WorkflowNodeSchema, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
 import { autoLayout } from './autoLayout.ts';
 import { History } from './history.ts';
@@ -56,6 +59,33 @@ export function renameTemplateRefs(tpl: string, id: string, to: string): string 
   });
 }
 
+/** Data keys a node declares (`data_schema`), i.e. the `<KEY>`s of its `WF_DATA_<ID>_<KEY>` vars. */
+const dataKeys = (n: RawNode | undefined): string[] =>
+  n && typeof n.data_schema === 'object' && n.data_schema !== null && !Array.isArray(n.data_schema) ? Object.keys(n.data_schema) : [];
+
+/**
+ * Rewrite references to node `id` that the engine resolves by name inside commands: the generated
+ * env vars (`$WF_REF_<ID>`, `$WF_BRANCH_<ID>`, `$WF_DATA_<ID>_<KEY>` for the node's declared `keys`)
+ * and the literal argument of `rex-wf ref|refs|branch <id>` (not with `--run <other run>`, where it names
+ * a node of that run). Anything else is left alone; a reference that no longer names a node is reported
+ * by `shellRefDiagnostics`.
+ */
+export function renameShellRefs(text: string, id: string, to: string, keys: readonly string[] = []): string {
+  const ID = id.toUpperCase();
+  const TO = to.toUpperCase();
+  const data = new Set(keys.map((k) => `${ID}_${k.toUpperCase()}`));
+  return text
+    .replace(SHELL_ENV_RE, (whole, kind: string, rest: string) => {
+      if (kind !== 'DATA') return rest === ID ? `WF_${kind}_${TO}` : whole;
+      return data.has(rest) ? `WF_DATA_${TO}${rest.slice(ID.length)}` : whole;
+    })
+    .replace(CLI_NODE_ARG_RE, (whole: string, ...rest: unknown[]) => {
+      const { head, run, q, id: arg } = rest.at(-1) as { head: string; run?: string; q: string; id: string };
+      const after = (rest.at(-2) as string).slice((rest.at(-3) as number) + whole.length);
+      return arg === id && cliNodeArgIsLocal(run, after) ? `${head}${q}${to}${q}` : whole;
+    });
+}
+
 /** What saveIfUnchanged did: wrote the file, or refused because the file changed on disk. */
 export type SaveResult = 'saved' | 'conflict';
 
@@ -69,7 +99,7 @@ export function newNodeTemplate(type: NodeType, id: string): RawNode {
     case 'gate':
       return { id, type };
     case 'report':
-      return { id, type, template: `# {{run.name}}\n\n{{arrivals}}\n` };
+      return { id, type, template: `# Report ({{run.id}})\n\n{{arrivals}}\n` };
     case 'join':
       return { id, type };
     case 'end':
@@ -232,13 +262,14 @@ export class WorkflowDoc {
     });
   }
 
-  /** Rename a node and every reference to it. */
+  /** Rename a node and every reference to it, including generated shell env names and `rex-wf ref` args. */
   renameNode(id: string, to: string): void {
     const n = this.need(id);
     if (!to) throw new Error('id is required');
     if (id === to) return;
     if (!NODE_ID_RE.test(to) || to === 'integration') throw new Error(`invalid node id "${to}"`);
     if (this.node(to)) throw new Error(`node "${to}" already exists`);
+    const keys = dataKeys(n);
     this.change(null, () => {
       n.id = to;
       const node = (x: string) => (x === id ? to : x);
@@ -254,7 +285,7 @@ export class WorkflowDoc {
         if (x.at === id) x.at = to;
         if (x.dispatcher === id) x.dispatcher = to;
         if (Array.isArray(x.show)) for (const s of x.show as { node?: string }[]) if (typeof s === 'object' && s && s.node === id) s.node = to;
-        for (const k of TEMPLATE_FIELDS) if (typeof x[k] === 'string') x[k] = renameTemplateRefs(x[k], id, to);
+        for (const k of TEMPLATE_FIELDS) if (typeof x[k] === 'string') x[k] = renameShellRefs(renameTemplateRefs(x[k], id, to), id, to, keys);
         const schema = x.data_schema;
         if (typeof schema === 'object' && schema !== null)
           for (const f of Object.values(schema as Record<string, unknown>))
@@ -277,6 +308,8 @@ export class WorkflowDoc {
     this.change(`field:${id}:${key}`, () => {
       if (value === undefined) delete n[key];
       else n[key] = value;
+      // A test/land shell only validates with its required cwd (test_cwd / land_cwd): set it along (one undo step).
+      if (n.type === 'shell' && key === 'role' && (value === 'test' || value === 'land')) n.cwd = value === 'test' ? 'integration' : 'repo';
     });
   }
 

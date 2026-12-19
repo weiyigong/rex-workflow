@@ -20,6 +20,7 @@ function author(doc: WorkflowDoc) {
   const test = doc.addNode('shell', { x: 260, y: 40 }, 'test');
   doc.setNodeField(test, 'cmd', 'npm test');
   doc.setNodeField(test, 'role', 'test');
+  doc.setNodeField(test, 'cwd', 'integration'); // role: test qualifies the integration SHA
   const gate = doc.addNode('gate', { x: 400, y: 40 }, 'review');
   doc.connect('start', 'out', coder);
   doc.connect(coder, 'done', test);

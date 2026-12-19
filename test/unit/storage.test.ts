@@ -327,13 +327,14 @@ describe('git helpers', () => {
     expect(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8')).toBe('a2\n');
   });
 
-  it('ensureScratch replaces a stray unregistered directory at the target path', async () => {
+  // Codex review P1: an unrecognized folder at the scratch path is never deleted (it may be another
+  // repo's checkout or user data); only provably owned ones are replaced (see codexInfra.test.ts).
+  it('ensureScratch refuses a stray unregistered directory at the target path', async () => {
     const { repo, c1 } = makeRepo();
     const dir = path.join(tmp(), 'scratch');
     write(dir, 'leftover.txt', 'junk');
-    await ensureScratch(repo, dir, c1);
-    expect(fs.existsSync(path.join(dir, 'leftover.txt'))).toBe(false);
-    expect(await headSha(dir)).toBe(c1);
+    await expect(ensureScratch(repo, dir, c1)).rejects.toThrow(/refusing to replace/);
+    expect(fs.readFileSync(path.join(dir, 'leftover.txt'), 'utf8')).toBe('junk');
   });
 
   // BUG (src/engine/git.ts:75-79,92,98): worktreeRegistered() only consults `git worktree list`, which still
@@ -505,10 +506,17 @@ describe('git helpers', () => {
 
     it('fails (GitError) outside a git checkout and leaves no temp index dir behind', async () => {
       const dir = tmp();
-      const before = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('rexwf-idx-')).length;
-      await expect(snapshot(dir, 'refs/x', 'm')).rejects.toThrow(/git rev-parse HEAD failed/);
-      const after = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('rexwf-idx-')).length;
-      expect(after).toBeLessThanOrEqual(before);
+      // A private temp root: other test files snapshot concurrently in the shared one.
+      const root = tmp();
+      const saved = process.env.TMPDIR;
+      process.env.TMPDIR = root;
+      try {
+        await expect(snapshot(dir, 'refs/x', 'm')).rejects.toThrow(/git rev-parse HEAD failed/);
+      } finally {
+        if (saved === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = saved;
+      }
+      expect(fs.readdirSync(root).filter((n) => n.startsWith('rexwf-idx-'))).toEqual([]);
     });
   });
 

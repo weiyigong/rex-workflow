@@ -16,18 +16,20 @@ import type { ConfirmInfo, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, parseSession } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
-import { RunCore } from './core.ts';
+import { ROUTING_HOLDS, RunCore } from './core.ts';
 import { EventLog, readEvents } from './eventLog.ts';
 import { exists, nowIso, readJson, sha256, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
 import { commitCount, currentBranch, diffRange, git, gitOut, headSha, revParse, snapshot, workingTree } from './git.ts';
 import { binPath, daemonEnv } from './ipcClient.ts';
 import { ITER_FILES, RunPaths } from './paths.ts';
-import { descendants, isShellName, psSnapshot, toolSubprocesses } from './procs.ts';
+import { type ProcRow, descendants, isShellName, psSnapshot, toolSubprocesses } from './procs.ts';
 import { buildPrompt, nudgeText, pointer, roleHeader } from './prompt.ts';
+import { findAgyConversations } from './providers/agy.ts';
+import { findCodexThreads } from './providers/codex.ts';
 import { adapterFor } from './providers/index.ts';
 import { flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
-import { updateRunsIndex } from './runsIndex.ts';
+import { reserveRunId, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { killGroup, readShellExit, startShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
 
@@ -38,6 +40,15 @@ export interface HostOptions {
   log?: (msg: string) => void;
   /** Liveness timings (tests shrink them). */
   timing?: Partial<Timing>;
+  /** Process inspection (default: `ps` / `lsof`; unit tests inject stand-ins so they never need either). */
+  procs?: ProcInspector;
+}
+
+export interface ProcInspector {
+  /** All processes (quiet_after activity, tool subprocesses, agy discovery, canvas relaunch). */
+  snapshot?: () => Promise<Map<number, ProcRow>>;
+  /** Files the pids hold open (agy conversation discovery). */
+  openFiles?: (pids: readonly number[]) => Promise<string[]>;
 }
 
 export interface Timing {
@@ -78,6 +89,25 @@ interface Live {
 }
 
 const GATE_SHA_FILE = '.gate-sha';
+/**
+ * Marks a delivery-safety hold id: `<node>:<iter>:<reason>:unconfirmed@<block>/<pid>`. Re-checked every
+ * pass; "Clear" on it is the consent to deliver into exactly that process.
+ */
+const UNCONFIRMED = ':unconfirmed@';
+/**
+ * Marks a hold on a pane whose foreground is a shell (no agent): `<node>:<iter>:<reason>:noagent@<block>/<pid>`.
+ * Re-checked every pass like UNCONFIRMED (the task goes in once an agent there reports ready), but
+ * never a consent: nothing is ever typed into a shell prompt.
+ */
+const NO_AGENT = ':noagent@';
+/** Delivery-safety holds: re-checked by every delivery attempt, superseded by the next one. */
+const isDeliveryHold = (id: string) => id.includes(UNCONFIRMED) || id.includes(NO_AGENT);
+/** The commit an agent's checkout was at when its iteration started (fork children start there). */
+const START_SHA_FILE = 'start-sha';
+/** The integration commit a `role: test` iteration runs against (written before the command starts). */
+const TEST_SHA_FILE = 'test-sha';
+/** Author of the engine's own commits (Re-integrate merges). */
+const ENGINE_GIT_IDENTITY = { GIT_AUTHOR_NAME: 'rex-wf', GIT_AUTHOR_EMAIL: 'rex-wf@localhost', GIT_COMMITTER_NAME: 'rex-wf', GIT_COMMITTER_EMAIL: 'rex-wf@localhost' };
 
 export class RunHost {
   readonly paths: RunPaths;
@@ -94,6 +124,19 @@ export class RunHost {
   private spawnAttempts = new Map<string, number>();
   private shells = new Map<string, number>();
   private usageSeen = new Map<string, Usage>();
+  private testShaOf = new Map<string, string | null>();
+  /** `node:iter` activations that got a pane (spawn_done): Resume must not cold-start those. */
+  private readonly launchedIters = new Set<string>();
+  /** Hold ids a human cleared with "Clear" (consent to deliver anyway, see attachSafe). */
+  private readonly consented = new Set<string>();
+  /** node → iteration a pending Retry / Restart re-runs. */
+  private readonly reactivated = new Map<string, number>();
+  /** `node:iter` → the original iteration whose task this recovery activation repeats. */
+  private readonly recoveryOf = new Map<string, number>();
+  /** Nodes a Restart fresh re-queued: their next activation starts a new session. */
+  private readonly restartPending = new Set<string>();
+  /** `node:iter` activations a Restart fresh started (never the reused / continued session or pane). */
+  private readonly freshIters = new Set<string>();
   private lastPoll = 0;
   readonly workflowChanged: boolean;
 
@@ -119,8 +162,11 @@ export class RunHost {
     if (!frozen) throw new Error(`run ${runId}: missing ${probe.frozenWorkflow}`);
     const wf = WorkflowSchema.parse(frozen.workflow);
     const events = readEvents(probe.eventsFile);
+    // createRun registers the id before it logs run_started: a run without it is still being created
+    // (or its creation failed). A host opened now would have no metadata and never re-read the log.
     const started = events.find((e) => e.t === 'run_started');
-    const paths = new RunPaths(repo, runId, started && started.t === 'run_started' ? started.worktrees_root : undefined);
+    if (!started || started.t !== 'run_started') throw new Error(`run ${runId}: not started yet (no run_started in ${probe.eventsFile})`);
+    const paths = new RunPaths(repo, runId, started.worktrees_root);
     let changed = false;
     if (frozen.source && frozen.source_sha256) {
       try {
@@ -130,7 +176,20 @@ export class RunHost {
       }
     }
     const log = EventLog.open(paths.eventsFile);
-    return new RunHost(paths, wf, frozen.agents, log, events, opts, changed);
+    const host = new RunHost(paths, wf, frozen.agents, log, events, opts, changed);
+    host.logIdentity = fileIdentity(paths.eventsFile);
+    return host;
+  }
+
+  /** Identity (device, inode, birth time) of the event log this host replayed and appends to. */
+  private logIdentity: string | null = null;
+
+  /**
+   * False once this host's run folder was deleted (or deleted and recreated for a new run with the same
+   * id): the host would otherwise keep appending to an unlinked log and write into the new run's folder.
+   */
+  isCurrent(): boolean {
+    return this.logIdentity !== null && fileIdentity(this.paths.eventsFile) === this.logIdentity;
   }
 
   get runId(): string {
@@ -154,8 +213,32 @@ export class RunHost {
     if (ev.t === 'spawn_done') {
       if (!this.spawnedBlocks.has(ev.node)) this.spawnedBlocks.set(ev.node, new Set());
       this.spawnedBlocks.get(ev.node)!.add(ev.block_id);
+      this.launchedIters.add(`${ev.node}:${ev.iter}`);
+    }
+    // A human "Clear" of a delivery-safety hold is the consent to deliver into exactly that process.
+    if (ev.t === 'hold_cleared' && ev.action === 'clear') this.consented.add(ev.id);
+    // Retry / Restart re-run an iteration: its successor repeats that iteration's task (not a new round).
+    if (ev.t === 'node_reactivate' && this.core.replayArrivals(ev.node).length) {
+      this.reactivated.set(ev.node, this.core.node(ev.node).iter);
+      if (ev.reason === 'restart') this.restartPending.add(ev.node);
+    }
+    if (ev.t === 'node_activated' && this.restartPending.delete(ev.node)) this.freshIters.add(`${ev.node}:${ev.iter}`);
+    if (ev.t === 'node_activated') {
+      const of = this.reactivated.get(ev.node);
+      this.reactivated.delete(ev.node);
+      const prev = of ? this.core.node(ev.node).history.find((h) => h.iter === of) : undefined;
+      // Only a pure replay: an activation that also carries a new arrival is a genuine new round.
+      if (of && prev && ev.arrivals.every((a) => prev.arrivals.some((p) => p.edge === a.edge && p.iter === a.iter && p.generation === a.generation))) {
+        this.recoveryOf.set(`${ev.node}:${ev.iter}`, this.recoveryOf.get(`${ev.node}:${of}`) ?? of);
+      }
     }
     if (ev.t === 'node_completed' && ev.session_id && ev.usage) this.usageSeen.set(ev.session_id, this.addUsage(this.usageSeen.get(ev.session_id), ev.usage));
+    // The commit each test iteration's outcome was recorded for (null: none), so a failure's SHA
+    // travels with its arrival (test overrides are pinned to it).
+    if (ev.t === 'node_completed' && !this.testShaOf.has(`${ev.node}:${ev.iter}`)) {
+      const d = this.wf.nodes.find((x) => x.id === ev.node);
+      if (d?.type === 'shell' && d.role === 'test') this.testShaOf.set(`${ev.node}:${ev.iter}`, ev.test_sha ?? null);
+    }
     this.core.apply(ev);
     for (const s of this.core.state.lastSuperseded) {
       const dir = this.paths.iterDir(s.node, s.iter);
@@ -200,6 +283,7 @@ export class RunHost {
 
   /** Request a pass; passes never overlap (a request during a pass schedules one more). */
   async kick(): Promise<void> {
+    if (this.disposed) return;
     if (this.running) {
       this.again = true;
       return;
@@ -209,13 +293,22 @@ export class RunHost {
       do {
         this.again = false;
         await this.pass();
-      } while (this.again);
+      } while (this.again && !this.disposed);
     } catch (e) {
       this.say(`reconcile error: ${(e as Error).stack ?? e}`);
     } finally {
       this.running = false;
       this.publish();
+      if (this.disposed) this.log.close();
     }
+  }
+
+  private disposed = false;
+
+  /** Release the event-log fd (daemon eviction/shutdown); deferred while a pass runs. */
+  dispose(): void {
+    this.disposed = true;
+    if (!this.running) this.log.close();
   }
 
   private async pass(): Promise<void> {
@@ -313,15 +406,26 @@ export class RunHost {
     return node.slot ?? node.id;
   }
 
-  /** Session id last reported by an agent in this attach slot (the attached pane's own session). */
+  /**
+   * Session id last reported by an agent in this attach slot while it was bound to its current pane
+   * (a Rebind to another pane means another agent session: nothing it reported carries over).
+   */
   private slotSession(node: AgentNode): string | null {
     let best: { at: string; id: string } | null = null;
+    for (const x of this.slotWork(node)) if (x.sessionId && (!best || x.completed!.at > best.at)) best = { at: x.completed!.at, id: x.sessionId };
+    return best?.id ?? null;
+  }
+
+  /** Completed work of this attach slot in the pane it is bound to now. */
+  private slotWork(node: AgentNode) {
+    const bound = this.core.state.bindings.get(this.slotOf(node)) ?? null;
+    const out = [];
     for (const d of this.wf.nodes) {
       if (d.type !== 'agent' || !this.isAttach(d) || this.slotOf(d) !== this.slotOf(node)) continue;
       const x = this.core.node(d.id);
-      if (x.sessionId && x.completed && (!best || x.completed.at > best.at)) best = { at: x.completed.at, id: x.sessionId };
+      if (x.completed && bound && x.blockId === bound) out.push(x);
     }
-    return best?.id ?? null;
+    return out;
   }
 
   /** Where a live session's pack seen-state lives: its session root, or its attach slot. */
@@ -330,19 +434,130 @@ export class RunHost {
     return path.join(this.paths.nodeDir(this.sessionRoot(node).id), 'pack-seen.json');
   }
 
-  /** The bound pane of an attach node if it still exists and runs an agent (not a bare shell). */
-  private async attachedPane(node: AgentNode): Promise<{ block: string | null; problem: string | null }> {
+  /**
+   * The bound pane of an attach node, if the task may be typed into it right now (ARCH §3.4). An
+   * attached pane is the user's own: text goes in only on a positive signal, namely the foreground
+   * process is this provider's agent AND that very process reported `idle`/`done` (a record owned
+   * by the foreground pid). Otherwise the node is held with what was seen, and "Clear" on that hold
+   * means "deliver anyway" into exactly that process (the hold id names block and pid). `blocked` /
+   * `working` are never overridden (`blocked` from any record of that process: codex reports its
+   * startup gates as `blocked` records with an id). The foreground is read once more right before the send, so a
+   * process change after the status check sends nothing. Returns null to wait (maybe held).
+   */
+  private async attachSafe(node: AgentNode, iter: number): Promise<string | null> {
     const slot = this.slotOf(node);
     const block = this.core.state.bindings.get(slot) ?? null;
-    if (!block) return { block: null, problem: `slot "${slot}" is not bound to a pane (Rebind it)` };
-    try {
-      if (!(await this.rex.blockExists(block))) return { block: null, problem: `the pane bound to slot "${slot}" (${block}) is gone (Rebind the slot)` };
-      const fg = (await this.rex.process(block)).foreground;
-      if (!fg || isShellName(fg.name)) return { block: null, problem: `the pane bound to slot "${slot}" (${block}) has no agent running: start your agent there, or Rebind the slot` };
-      return { block, problem: null };
-    } catch (e) {
-      return { block: null, problem: `cannot inspect the pane bound to slot "${slot}": ${(e as Error).message}` };
+    if (!block) {
+      this.hold(node.id, iter, 'missing_attach', `slot "${slot}" is not bound to a pane (Rebind it)`);
+      return null;
     }
+    try {
+      if (!(await this.rex.blockExists(block))) {
+        if (this.deliveryTarget(node, iter, block)) this.hold(node.id, iter, 'missing_attach', `the pane bound to slot "${slot}" (${block}) is gone (Rebind the slot)`);
+        return null;
+      }
+    } catch (e) {
+      if (this.deliveryTarget(node, iter, block)) this.hold(node.id, iter, 'missing_attach', `cannot inspect the pane bound to slot "${slot}": ${(e as Error).message}`);
+      return null;
+    }
+    return this.paneReady(node, iter, block, { where: `the pane bound to slot "${slot}" (${block})`, alternative: 'Rebind the slot', attach: true });
+  }
+
+  /**
+   * Whether the task may be typed into `block` right now (ARCH §3.4), for an attached pane and for a
+   * live pane the engine spawned earlier (session reuse / continue) alike: the foreground process is this
+   * provider's agent AND that very process reported `idle`/`done` (a record owned by the foreground pid).
+   * Its agent may have handed the terminal to another program ($EDITOR, a pager), or still be at a
+   * prompt. Otherwise the node is held with what was seen (re-checked every pass), and "Clear" on that
+   * hold is the consent to deliver anyway into exactly that process (a shell never: nothing is typed at
+   * a shell prompt). `blocked` / `working` only wait. The foreground is read once more right before the
+   * send. Returns the block, or null to wait (maybe held).
+   */
+  private async paneReady(node: AgentNode, iter: number, block: string, o: { where: string; alternative: string; attach: boolean }): Promise<string | null> {
+    const def = this.agentDef(node);
+    let fg: { pid: number; name: string } | null;
+    let records: ProgramRecord[];
+    try {
+      fg = (await this.rex.process(block)).foreground ?? null;
+      if (!this.deliveryTarget(node, iter, block)) return null;
+      if (!fg || isShellName(fg.name)) {
+        // Re-checked every pass: the task goes in as soon as an agent started there reports ready.
+        const holdId = `${node.id}:${iter}:${o.attach ? 'missing_attach' : 'pane_not_ready'}${NO_AGENT}${block}/${fg?.pid ?? 0}`;
+        this.clearUnconfirmed(node.id, holdId, 'superseded');
+        if (!this.core.state.holds.has(holdId)) {
+          const detail = `${o.where} has no agent running (foreground: ${fg ? `\`${baseName(fg.name)}\`, pid ${fg.pid}` : 'none'}), so nothing was typed into it. Start your ${def.provider} agent there (the task is sent once it reports ready), or ${o.alternative}`;
+          this.emit({ t: 'hold', id: holdId, node: node.id, iter, reason: o.attach ? 'missing_attach' : 'pane_not_ready', detail });
+        }
+        return null;
+      }
+      records = await this.rex.programStatus(block);
+    } catch (e) {
+      if (o.attach && this.deliveryTarget(node, iter, block)) this.hold(node.id, iter, 'missing_attach', `cannot inspect ${o.where}: ${(e as Error).message}`);
+      return null;
+    }
+    if (!this.deliveryTarget(node, iter, block)) return null;
+    const name = baseName(fg.name);
+    const isAgent = adapterFor(def.provider).processNames.includes(name);
+    const state = ownRecord(records, (r) => r.owner?.pid === fg.pid)?.state ?? null;
+    const l = this.live.get(node.id) ?? this.freshLive();
+    this.live.set(node.id, l);
+    if (state === 'blocked' || state === 'working') {
+      l.status = state;
+      l.detail = state === 'blocked' ? 'pane is waiting for input; the task is sent once it is free' : 'waiting for the pane to finish its current turn';
+      return null;
+    }
+    const ready = isAgent && (state === 'idle' || state === 'done');
+    const reason: HoldReason = !o.attach ? 'pane_not_ready' : isAgent ? 'startup_timeout' : 'missing_attach';
+    const holdId = `${node.id}:${iter}:${reason}${UNCONFIRMED}${block}/${fg.pid}`;
+    if (!ready && !this.consented.has(holdId)) {
+      this.clearUnconfirmed(node.id, holdId, 'superseded'); // a hold about an earlier process is moot
+      const anyway = 'Clear this hold to deliver anyway into that process';
+      const detail = isAgent
+        ? `the ${def.provider} agent in ${o.where} (pid ${fg.pid}) has not reported that it is ready (no idle status from it): it may be at a startup, trust or login prompt, so nothing was typed into it. Answer it in the pane (the task is sent as soon as it reports idle), ${o.alternative}, or ${anyway}`
+        : `${o.where} runs \`${name}\` (pid ${fg.pid}), not a ${def.provider} agent, so nothing was typed into it. ${o.attach ? 'Start your agent there' : `Return to the ${def.provider} agent there`} (the task is sent once it reports ready), ${o.alternative}, or ${anyway}`;
+      if (!this.core.state.holds.has(holdId)) this.emit({ t: 'hold', id: holdId, node: node.id, iter, reason, detail });
+      return null;
+    }
+    let again: { pid: number; name: string } | null;
+    try {
+      again = (await this.rex.process(block)).foreground ?? null;
+    } catch {
+      return null;
+    }
+    if (!again || isShellName(again.name) || again.pid !== fg.pid) return null; // the next pass inspects the new process
+    // The caller sends with no await in between: this is the last word on where the task goes.
+    if (!this.deliveryTarget(node, iter, block)) return null;
+    this.clearUnconfirmed(node.id, null, 'ready');
+    return block;
+  }
+
+  /**
+   * Whether `block` is still where this activation's task goes: the node is still active in that
+   * iteration with nothing sent yet, and its slot (attach) or its session root (reuse / continue) still
+   * points at that pane. Inspecting a pane awaits Rex, and a Rebind, Retry, Restart or Stop may land
+   * meanwhile; anything decided about the old pane is then dropped, with no side effect.
+   */
+  private deliveryTarget(node: AgentNode, iter: number, block: string): boolean {
+    const n = this.core.node(node.id);
+    if (this.core.state.ended || n.phase !== 'active' || n.iter !== iter || n.send === 'intent' || n.send === 'done') return false;
+    if (this.isAttach(node)) return this.core.state.bindings.get(this.slotOf(node)) === block;
+    return this.core.node(this.sessionRoot(node).id).blockId === block;
+  }
+
+  /** An activation Restart fresh started: a new session in a new pane, whatever its session / on_reentry say. */
+  private freshStart(node: AgentNode, iter: number): boolean {
+    return !this.isAttach(node) && this.freshIters.has(`${node.id}:${iter}`);
+  }
+
+  /** Clear the delivery-safety holds of a node (all, or all but `keep`). */
+  private clearUnconfirmed(nodeId: string, keep: string | null, action: string): void {
+    for (const h of [...this.core.state.holds.values()]) if (h.node === nodeId && h.id !== keep && isDeliveryHold(h.id)) this.emit({ t: 'hold_cleared', id: h.id, action });
+  }
+
+  /** Held only by delivery-safety holds (which the next delivery attempt re-checks by itself). */
+  private onlyUnconfirmedHolds(nodeId: string): boolean {
+    const hs = [...this.core.state.holds.values()].filter((h) => h.node === nodeId);
+    return hs.length > 0 && hs.every((h) => isDeliveryHold(h.id));
   }
 
   /** Checkout directory an agent node works in (null for attach). */
@@ -398,11 +613,14 @@ export class RunHost {
     const iterDir = this.paths.iterDir(node.id, iter);
     fs.mkdirSync(iterDir, { recursive: true });
 
-    // Workspace.
+    // Workspace. A fork child inherits its parent's conversation, so its checkout starts at the commit
+    // that conversation explored (SPEC §2.5.3), never at the run's base behind the parent's edits.
+    const session = parseSession(node.session);
     let cwd = this.checkoutOf(node);
     if (root.id === node.id) {
       if (ws === 'worktree') {
-        const r = await prepareWorktree(this.wf, this.paths, node.id, this.baseSha());
+        const newFork = session.kind === 'fork' && !(await revParse(this.paths.repo, `refs/heads/${this.paths.branch(node.id)}`).catch(() => null));
+        const r = await prepareWorktree(this.wf, this.paths, node.id, newFork ? this.forkStart(node) : this.baseSha());
         this.warn(r.warnings);
         cwd = r.dir;
         if (iter > 1 && node.refresh === 'integration' && (await revParse(this.paths.repo, this.paths.integrationBranch))) {
@@ -410,7 +628,8 @@ export class RunHost {
           if (!m.ok) throw new Error(`refresh from integration failed in ${r.dir}: ${m.detail}`);
         }
       } else if (ws === 'scratch') {
-        const r = await prepareScratch(this.wf, this.paths, node.id, await this.resolveAt(node, iter, arrivals));
+        const at = session.kind === 'fork' && !node.at ? this.forkStart(node) : await this.resolveAt(node, iter, arrivals);
+        const r = await prepareScratch(this.wf, this.paths, node.id, at);
         this.warn(r.warnings);
         cwd = r.dir;
       } else if (ws === 'integration') {
@@ -423,19 +642,31 @@ export class RunHost {
     const attach = this.isAttach(node);
     if (!cwd && attach) cwd = this.paths.repo;
     if (!cwd) throw new Error(`node ${node.id}: no checkout`);
+    if (!attach) {
+      const head = await headSha(cwd).catch(() => null);
+      if (head) writeFileAtomic(path.join(iterDir, START_SHA_FILE), head + '\n');
+    }
 
     // Delivery mode.
     const n = this.core.node(node.id);
-    const session = parseSession(node.session);
-    const live = attach ? null : await this.livePane(root.id === node.id ? node.id : root.id);
+    // Restart fresh: a new session in a new pane, never the live (reused / continued) one.
+    const fresh = this.freshStart(node, iter);
+    const live = attach || fresh ? null : await this.livePane(root.id === node.id ? node.id : root.id);
     let delivery: 'spawn' | 'send' = 'spawn';
     if (attach) delivery = 'send';
     else if (session.kind === 'reuse' && live) delivery = 'send';
     else if (iter > 1 && node.on_reentry === 'continue' && live && root.id === node.id) delivery = 'send';
-    const sessionId = attach ? this.slotSession(node) : session.kind === 'reuse' ? (this.core.node(root.id).sessionId ?? null) : n.sessionId;
+    const sessionId = attach ? this.slotSession(node) : fresh ? null : session.kind === 'reuse' ? (this.core.node(root.id).sessionId ?? null) : n.sessionId;
 
-    // Prompt.
-    const firstIteration = iter === 1 || node.on_reentry === 'fresh' || (delivery === 'spawn' && !sessionId);
+    // Prompt. A Retry / Restart repeats the task of the iteration it re-runs: only a genuine re-entry
+    // (a new arrival) is a revision round. A session that never saw this node's task (a fresh or
+    // failed-to-resume spawn, an attached pane that has done nothing for this run) is cold.
+    const plan = delivery === 'spawn' ? this.sessionPlan(node, iter) : { resumeId: null, forkFrom: null };
+    const forking = !!plan.forkFrom;
+    const resuming = !!plan.resumeId;
+    const revision = (this.recoveryOf.get(`${node.id}:${iter}`) ?? iter) > 1;
+    const cold = attach ? this.slotWork(node).length === 0 : delivery === 'spawn' && !resuming;
+    const firstIteration = !revision || node.on_reentry === 'fresh' || cold;
     const packItems = this.packItems(node);
     const arrivalsText = formatArrivals(this.core, this.paths, arrivals);
     let packTexts: string[] = [];
@@ -448,6 +679,7 @@ export class RunHost {
         briefPath: path.join(this.paths.contextDir, 'brief.md'),
         arrivalsText,
         contextDir: this.paths.contextDir,
+        excludePaths: this.wf.workspace_setup.copy_untracked,
       });
       // Seen-state belongs to the live session, which `reuse:` nodes share with their root.
       const seenFile = this.seenFileOf(node);
@@ -456,13 +688,15 @@ export class RunHost {
       saveSeen(seenFile, { ...next, session_id: sessionId });
       packTexts = send.map((i) => i.text);
     }
-    const forking = session.kind === 'fork' && delivery === 'spawn' && iter === 1;
     if (session.kind === 'fork') await this.recordForkParent(node, iter);
-    const resuming = delivery === 'spawn' && !!sessionId && adapter.supportsResume && !forking;
     const nativeRole = def.provider === 'claude' && adapter.nativeInstructions && delivery === 'spawn' && !forking && !resuming;
     const role = nativeRole && iter === 1 ? null : roleHeader(def, this.paths.repo);
-    const tpl = iter > 1 && node.reentry_prompt ? node.reentry_prompt : node.prompt;
+    const tpl = revision && node.reentry_prompt ? node.reentry_prompt : node.prompt;
     const task = render(tpl, { core: this.core, paths: this.paths, node, iter, arrivals });
+    // A revision round in a session that never saw the task: the original task (with its original
+    // input) comes along, since the re-entry prompt alone only says what to change.
+    const first = this.core.node(node.id).history.find((h) => h.iter === 1);
+    const originalTask = revision && firstIteration && tpl !== node.prompt && first ? render(node.prompt, { core: this.core, paths: this.paths, node, iter: 1, arrivals: first.arrivals }) : null;
     const verdicts = agentVerdicts(node);
     const ticket = this.ticketOf(node.id, iter);
     const prompt = buildPrompt({
@@ -481,7 +715,8 @@ export class RunHost {
       firstIteration,
       notes: !!node.notes,
       notesPath: path.join(this.paths.nodeDir(node.id), 'notes.md'),
-      originalPrompt: iter > 1 ? path.join(this.paths.iterDir(node.id, 1), ITER_FILES.prompt) : null,
+      originalPrompt: revision ? path.join(this.paths.iterDir(node.id, 1), ITER_FILES.prompt) : null,
+      originalTask,
     });
     const nodesInfo: InputJson['nodes'] = {};
     for (const id of this.core.state.nodes.keys()) {
@@ -535,31 +770,21 @@ export class RunHost {
     const root = this.sessionRoot(node);
     let block: string | null;
     if (this.isAttach(node)) {
-      const a = await this.attachedPane(node);
-      if (!a.block) {
-        this.hold(node.id, iter, 'missing_attach', a.problem!);
-        return 'wait';
+      block = await this.attachSafe(node, iter);
+      if (!block) return 'wait';
+    } else {
+      // Our own spawned pane (its agent finished an earlier task in it): the same positive signal as an
+      // attached pane, since its agent may have handed the terminal to another program meanwhile.
+      const live = await this.livePane(root.id);
+      if (!live) {
+        // The pane went away since the prompt was prepared: rebuild the prompt for a (resumed) spawn.
+        if ((await this.prepareAgent(node, iter, this.core.node(node.id).arrivals)) !== 'spawn') return 'wait';
+        // Its delivery-safety holds were about the pane that is gone (a held node is never spawned).
+        this.clearUnconfirmed(node.id, null, 'superseded');
+        return 'spawn';
       }
-      block = a.block;
-    } else block = await this.livePane(root.id);
-    if (!block) {
-      // The pane went away since the prompt was prepared: rebuild the prompt for a (resumed) spawn.
-      return (await this.prepareAgent(node, iter, this.core.node(node.id).arrivals)) === 'spawn' ? 'spawn' : 'wait';
-    }
-    let state: string | null = null;
-    try {
-      const fg = (await this.rex.process(block)).foreground;
-      const rec = (await this.rex.programStatus(block)).find((r) => !r.id && (!r.owner || r.owner.pid === fg?.pid));
-      state = rec?.state ?? null;
-    } catch {
-      return 'wait';
-    }
-    const l = this.live.get(node.id) ?? this.freshLive();
-    this.live.set(node.id, l);
-    if (state === 'blocked' || state === 'working') {
-      l.status = state === 'blocked' ? 'blocked' : 'working';
-      l.detail = state === 'blocked' ? 'pane is waiting for input; the task is sent once it is free' : 'waiting for the pane to finish its current turn';
-      return 'wait';
+      block = await this.paneReady(node, iter, live, { where: `the pane of ${root.id === node.id ? node.id : `${root.id} (session reuse)`} (${live})`, alternative: 'Restart fresh', attach: false });
+      if (!block) return 'wait';
     }
     if (this.isAttach(node)) this.emit({ t: 'session_changed', node: node.id, session_id: this.slotSession(node), block_id: block });
     else if (root.id !== node.id) this.emit({ t: 'session_changed', node: node.id, session_id: this.core.node(root.id).sessionId, block_id: block });
@@ -649,15 +874,14 @@ export class RunHost {
     for (let i = 0; i < ids.length; i += perTab) await this.spawnWindow(ids.slice(i, i + perTab));
   }
 
-  private launchFor(nodeId: string, iter: number): { argv: string[]; sessionId: string | null; cwd: string } {
-    const node = this.core.def(nodeId) as AgentNode;
+  /**
+   * Which existing session a spawn of this activation continues (resume) or branches from (fork); both
+   * null for a fresh session. prepareAgent (warm or cold prompt) and launchFor (argv) share it.
+   */
+  private sessionPlan(node: AgentNode, iter: number): { resumeId: string | null; forkFrom: string | null } {
     const def = this.agentDef(node);
-    const adapter = adapterFor(def.provider);
-    const n = this.core.node(nodeId);
+    const n = this.core.node(node.id);
     const session = parseSession(node.session);
-    const root = this.sessionRoot(node);
-    const cwd = this.checkoutOf(node)!;
-    const iterDir = this.paths.iterDir(nodeId, iter);
     let resumeId: string | null = null;
     let forkFrom: string | null = null;
     // Only a session known to exist is resumed or forked: a pre-assigned id whose pane never started is not.
@@ -666,11 +890,23 @@ export class RunHost {
       return x.sessionId && x.sessionIter !== null ? x.sessionId : null;
     };
     if (n.sessionId && n.sessionIter === iter) resumeId = n.sessionId; // this activation already ran: Resume continues it (fork/fresh apply to its first launch only)
-    else if (session.kind === 'fork' && iter === 1) forkFrom = confirmed(session.target); // as prepareAgent: later iterations continue or start fresh
-    else if (session.kind === 'reuse') resumeId = confirmed(root.id);
-    else if (node.on_reentry === 'continue') resumeId = confirmed(nodeId);
-    if (resumeId && !adapter.supportsResume) resumeId = null;
-    if (resumeId && def.provider === 'agy' && n.sessionId && this.agyWorkspace(nodeId) !== cwd) resumeId = null; // M0-S5
+    else if (this.freshStart(node, iter)) resumeId = null; // Restart fresh: neither the reused nor the continued session
+    else if (session.kind === 'fork' && iter === 1) forkFrom = confirmed(session.target); // later iterations continue or start fresh
+    else if (session.kind === 'reuse') resumeId = confirmed(this.sessionRoot(node).id);
+    else if (node.on_reentry === 'continue') resumeId = confirmed(node.id);
+    if (resumeId && !adapterFor(def.provider).supportsResume) resumeId = null;
+    if (resumeId && def.provider === 'agy' && n.sessionId && this.agyWorkspace(node.id) !== this.checkoutOf(node)) resumeId = null; // M0-S5
+    return { resumeId, forkFrom };
+  }
+
+  private launchFor(nodeId: string, iter: number): { argv: string[]; sessionId: string | null; cwd: string; mode: 'resume' | 'fork' | 'fresh' } {
+    const node = this.core.def(nodeId) as AgentNode;
+    const def = this.agentDef(node);
+    const adapter = adapterFor(def.provider);
+    const n = this.core.node(nodeId);
+    const cwd = this.checkoutOf(node)!;
+    const iterDir = this.paths.iterDir(nodeId, iter);
+    const { resumeId, forkFrom } = this.sessionPlan(node, iter);
     // A crash between intent and outcome: the pane (if any) runs with the id the intent recorded.
     const pending = n.spawn === 'intent' && n.intentSessionId && n.intentSessionId === n.sessionId ? n.intentSessionId : null;
     const sessionId = adapter.preassignsSessionId && !resumeId ? (pending ?? crypto.randomUUID()) : resumeId;
@@ -686,7 +922,7 @@ export class RunHost {
       resumeSessionId: forkFrom ? null : resumeId,
       forkFromSessionId: forkFrom,
     });
-    return { argv, sessionId, cwd };
+    return { argv, sessionId, cwd, mode: forkFrom ? 'fork' : resumeId ? 'resume' : 'fresh' };
   }
 
   private agyWorkspace(nodeId: string): string | null {
@@ -791,6 +1027,33 @@ export class RunHost {
     }
   }
 
+  /**
+   * The commit a fork child's checkout starts at: what its parent's session last saw, i.e. the
+   * parent's snapshot (worktree / integration) or the commit its checkout was at (scratch / shared).
+   * Throws (the node is held) when that cannot be established: a child on other files than its
+   * inherited conversation describes would act on a wrong picture of the code.
+   */
+  private forkStart(node: AgentNode): string {
+    const session = parseSession(node.session);
+    const parentId = session.kind === 'fork' ? session.target : node.id;
+    const fail = (why: string) =>
+      new Error(`fork child ${node.id} cannot start where its parent "${parentId}" left off: ${why}. Complete ${node.id} by hand, or change its session to "new"`);
+    const pdef = this.core.def(parentId);
+    const c = this.core.node(parentId).completed;
+    if (pdef.type !== 'agent' || !c) throw fail('the parent has not completed');
+    if (c.snapshot?.sha) return c.snapshot.sha;
+    const ws = agentWorkspace(this.sessionRoot(pdef));
+    if (ws === 'worktree' || ws === 'integration') throw fail(`its iteration ${c.iter} ended without a snapshot (status ${c.status}${c.manual ? ', completed by hand' : ''})`);
+    let sha = '';
+    try {
+      sha = fs.readFileSync(path.join(this.paths.iterDir(parentId, c.iter), START_SHA_FILE), 'utf8').trim();
+    } catch {
+      /* not recorded */
+    }
+    if (!/^[0-9a-f]{40,64}$/.test(sha)) throw fail(`the commit its ${ws ?? 'attached'} checkout was at is not recorded`);
+    return sha;
+  }
+
   /** Fork children share their parent's transcript (and old paths): note the parent's checkout state. */
   private async recordForkParent(node: AgentNode, iter: number): Promise<void> {
     const session = parseSession(node.session);
@@ -819,7 +1082,8 @@ export class RunHost {
     const n = this.core.node(node.id);
     const iterDir = this.paths.iterDir(node.id, iter);
     if (await this.consumeResult(node, iter)) return;
-    if (this.core.isHeld(node.id)) return;
+    // A delivery-safety hold is re-checked every pass: the task goes in once the pane reports ready.
+    if (this.core.isHeld(node.id) && !this.onlyUnconfirmedHolds(node.id)) return;
     if (n.spawn === 'intent') {
       if (this.spawning.has(node.id)) return; // a spawn for this node is in flight in this process
       // Crash between spawn intent and outcome: replay the original key first; Rex returns the
@@ -973,7 +1237,7 @@ export class RunHost {
   private async pollAgents(): Promise<void> {
     const actives = [...this.core.state.nodes.values()].filter((n) => n.phase === 'active' && n.type === 'agent' && n.blockId && (n.spawn === 'done' || n.send === 'done'));
     if (!actives.length) return;
-    const ps = await psSnapshot();
+    const ps = (await this.procSnapshot()) ?? new Map<number, ProcRow>();
     for (const n of actives) {
       const node = this.core.def(n.id) as AgentNode;
       if (this.core.isHeld(n.id)) continue;
@@ -1022,7 +1286,7 @@ export class RunHost {
       if (!agentRunning) {
         if (now - l.spawnedAt > this.timing.deadGraceMs && this.isAttach(node)) {
           l.status = 'dead';
-          this.hold(n.id, n.iter, 'missing_attach', `the agent in the pane bound to slot "${this.slotOf(node)}" exited (or came back as a shell after a Rex restart) without \`rex-wf done\`: restart your agent there and Clear, or Rebind the slot`);
+          this.hold(n.id, n.iter, 'missing_attach', `the agent in the pane bound to slot "${this.slotOf(node)}" exited (or came back as a shell after a Rex restart) without \`rex-wf done\`: restart your agent there and Rebind the slot to it (the task is sent again), or Rebind the slot to another pane`);
         } else if (now - l.spawnedAt > this.timing.deadGraceMs) {
           l.status = 'dead';
           this.hold(n.id, n.iter, 'dead_agent', `the ${def.provider} process in pane ${block} exited without \`rex-wf done\` (Resume or Restart fresh)`);
@@ -1030,8 +1294,16 @@ export class RunHost {
         continue;
       }
       l.pid = fg!.pid;
-      // Records owned by another (dead) process are stale (M0-1, M0-7).
-      const rec = records.find((r) => !r.id && (!r.owner || r.owner.pid === fg!.pid || adapter.processNames.includes(r.owner.name)));
+      if (!n.sessionId && n.spawn === 'done') await this.discoverSession(n.id, n.iter, def, fg!.pid, ps);
+      // Records owned by another (dead) process are stale (M0-1, M0-7). An attached pane is the user's
+      // own (ARCH §3.4): only a record of the foreground process itself, and only while that process is
+      // this provider's agent, counts there (the agent may have handed the terminal to $EDITOR, say).
+      const attachedAgent = this.isAttach(node) && adapter.processNames.includes(baseName(fg!.name));
+      const rec = this.isAttach(node)
+        ? attachedAgent
+          ? ownRecord(records, (r) => r.owner?.pid === fg!.pid)
+          : null
+        : ownRecord(records, (r) => !r.owner || r.owner.pid === fg!.pid || adapter.processNames.includes(r.owner.name));
       const key = rec ? `${rec.state}|${rec.updated_at}|${rec.msg ?? ''}` : '';
       if (rec) l.sawRecord = true;
       if (key && key !== l.lastStatusKey) {
@@ -1071,6 +1343,8 @@ export class RunHost {
         l.detail = rec?.msg ?? null;
         if (!n.nudged && now - l.idleSince > this.timing.nudgeAfterMs) {
           try {
+            // The process that reported idle must still be the foreground right before typing.
+            if ((await this.rex.process(block)).foreground?.pid !== fg!.pid) continue;
             await this.rex.sendSubmit(block, nudgeText(this.ticketOf(n.id, n.iter), this.meta().bin));
             this.emit({ t: 'nudge_sent', node: n.id, iter: n.iter });
             l.nudgedAt = now;
@@ -1093,6 +1367,59 @@ export class RunHost {
         l.detail = rec?.msg ?? null;
       }
     }
+  }
+
+  /**
+   * One process snapshot, or null when process inspection is unavailable (no `ps`, or spawning it is not
+   * permitted): polling then goes on without CPU / tool-subprocess signals instead of stopping.
+   */
+  private async procSnapshot(): Promise<Map<number, ProcRow> | null> {
+    const m = await (this.opts.procs?.snapshot ?? psSnapshot)().catch(() => null);
+    return m?.size ? m : null;
+  }
+
+  /** Last discovery attempt per `node:iter` (ms). */
+  private readonly discoverAt = new Map<string, number>();
+
+  /**
+   * codex and agy do not pre-assign session ids, and `rex-wf done` reports one only at the end: find
+   * the live session of a freshly spawned agent while it runs (SPEC §2.5.2), so Resume can continue it
+   * if the agent dies before finishing. codex: the user thread whose rollout records this checkout,
+   * started after the spawn, and holds this activation's launch pointer as a user turn (M0-S4; checkout
+   * and time alone would swap concurrent threads of a shared checkout); agy: the conversation the agent's
+   * process tree holds open. Only an
+   * unambiguous match that no other node of the run owns is recorded; otherwise nothing is (and Resume
+   * refuses rather than cold-starting).
+   */
+  private async discoverSession(nodeId: string, iter: number, def: AgentDefinition, pid: number, ps: Map<number, ProcRow>): Promise<void> {
+    if ((def.provider !== 'codex' && def.provider !== 'agy') || process.env.REX_WF_FAKE_AGENT) return;
+    const key = `${nodeId}:${iter}`;
+    if (Date.now() - (this.discoverAt.get(key) ?? 0) < 3000) return;
+    this.discoverAt.set(key, Date.now());
+    const file = path.join(this.paths.nodeDir(nodeId), 'session.json');
+    const rec = readJson<{ cwd?: string; spawned_at?: string; session_id?: string }>(file);
+    const since = rec?.spawned_at ? Date.parse(rec.spawned_at) : Number.NaN;
+    if (!rec?.cwd || !Number.isFinite(since)) return;
+    let found: string[] = [];
+    try {
+      found =
+        def.provider === 'codex'
+          ? findCodexThreads(rec.cwd, since - 2000, pointer(this.ticketOf(nodeId, iter), this.paths.iterDir(nodeId, iter)))
+          : await findAgyConversations([pid, ...descendants(ps, pid).map((r) => r.pid)], since - 10_000, this.opts.procs?.openFiles);
+    } catch {
+      return;
+    }
+    // The world moved while we looked (completed, restarted, found by another pass): record nothing.
+    const now = this.core.node(nodeId);
+    if (now.phase !== 'active' || now.iter !== iter || now.sessionId) return;
+    const owned = new Set([...this.core.state.nodes.values()].filter((x) => x.id !== nodeId && x.sessionId).map((x) => x.sessionId!));
+    found = found.filter((id) => !owned.has(id));
+    if (found.length !== 1) return;
+    const id = found[0]!;
+    this.emit({ t: 'session_changed', node: nodeId, session_id: id, block_id: null });
+    writeJsonAtomic(file, { ...rec, session_id: id });
+    this.bindSeen(nodeId, id);
+    this.say(`${nodeId}: ${def.provider} session ${id} found while it runs`);
   }
 
   private transcriptSig(provider: string, sessionId: string | null): string {
@@ -1178,14 +1505,16 @@ export class RunHost {
         if (!(await this.checkBase(node.id, iter))) return;
       }
       fs.mkdirSync(iterDir, { recursive: true });
-      if (node.role === 'test') {
+      if (node.role === 'test' && node.cwd !== 'integration') {
+        // Only a run in the integration checkout tests the integration commit; a run in the user's
+        // checkout tests other code, so it never qualifies any SHA for landing (validation rejects it).
+        this.warn([`${node.id}: role "test" runs in the "${node.cwd}" checkout, not "integration": its outcome is not recorded for any SHA and cannot qualify a landing`]);
+      } else if (node.role === 'test') {
         // Test outcomes are keyed by integration HEAD (SPEC §2.3): uncommitted edits in the checkout
         // (e.g. a manual fix before "Re-run tests") are committed first, so the tested tree is a SHA.
         try {
-          // Never commit in the user's checkout; a test run elsewhere is still keyed to integration HEAD.
-          const tested = node.cwd === 'integration' ? await this.commitDirty(cwd, node.id, iter) : await revParse(this.paths.repo, this.paths.integrationBranch);
-          if (!tested) throw new Error(`no integration branch ${this.paths.integrationBranch}`);
-          writeFileAtomic(path.join(iterDir, 'test-sha'), tested + '\n');
+          const tested = await this.commitDirty(cwd, node.id, iter);
+          writeFileAtomic(path.join(iterDir, TEST_SHA_FILE), tested + '\n');
         } catch (e) {
           this.hold(node.id, iter, 'workspace_failed', `could not record the tested commit: ${(e as Error).message}`);
           return;
@@ -1231,36 +1560,54 @@ export class RunHost {
     const n = this.core.node(node.id);
     if (n.shell !== 'done') this.emit({ t: 'shell_done', node: node.id, iter, exit_code: exit.exitCode, timed_out: exit.timedOut });
     const ok = exit.exitCode === 0;
+    const key = `${node.id}:${iter}`;
+    // Passes call this every round until the completion is logged: one verification at a time.
+    if (this.finishing.has(key)) return;
+    this.finishing.add(key);
     void (async () => {
       let testSha: string | null = null;
       let note = '';
-      if (node.role === 'test') {
+      if (node.role === 'test' && node.cwd !== 'integration') {
+        note = ' (not run in the integration checkout: outcome not recorded for any SHA)';
+      } else if (node.role === 'test') {
         // Record the outcome only for the commit that was actually tested, unchanged since.
-        const integ = node.cwd === 'integration';
         const tested = (() => {
           try {
-            return fs.readFileSync(path.join(this.paths.iterDir(node.id, iter), 'test-sha'), 'utf8').trim();
+            return fs.readFileSync(path.join(this.paths.iterDir(node.id, iter), TEST_SHA_FILE), 'utf8').trim();
           } catch {
             return null;
           }
         })();
-        const head = integ ? await headSha(this.paths.integrationDir).catch(() => null) : await revParse(this.paths.repo, this.paths.integrationBranch).catch(() => null);
+        const head = await headSha(this.paths.integrationDir).catch(() => null);
         // Tracked content only: files the test itself creates (reports, caches) do not make it "changed".
         const clean =
           !!head &&
-          (!integ ||
-            (await workingTree(this.paths.integrationDir, this.wf.workspace_setup.copy_untracked, true).catch(() => null)) ===
-              (await gitOut(this.paths.integrationDir, ['rev-parse', 'HEAD^{tree}']).catch(() => '')));
+          (await workingTree(this.paths.integrationDir, this.wf.workspace_setup.copy_untracked, true).catch(() => null)) ===
+            (await gitOut(this.paths.integrationDir, ['rev-parse', 'HEAD^{tree}']).catch(() => ''));
         if (tested && head === tested && clean) testSha = tested;
         else note = ' (checkout changed during the test run: outcome not recorded for any SHA)';
       }
+      // Verified on role: land (ARCH §5.4): a zero exit is not enough, the base branch must now be
+      // exactly the approved SHA (a no-op or wrong-ref command must never be recorded as landed).
+      const landedAt = node.role === 'land' && ok ? await revParse(this.paths.repo, `refs/heads/${this.meta().base_branch}`).catch(() => null) : null;
+      // No await below: the checks and the events they justify are one atomic step.
       if (this.core.node(node.id).phase !== 'active' || this.core.node(node.id).iter !== iter) return;
       if (node.role === 'land' && ok) {
+        const approved = this.core.state.approvedSha;
+        if (!approved || landedAt !== approved) {
+          const base = this.meta().base_branch;
+          this.hold(
+            node.id,
+            iter,
+            'error',
+            `the land command exited 0 but ${base} is at ${landedAt?.slice(0, 10) ?? '?'}, not the approved ${approved?.slice(0, 10) ?? '(none)'}: nothing was landed. Fix the command and Retry, or land it yourself (git merge --ff-only ${approved ?? '<sha>'}) and Complete`,
+          );
+          return;
+        }
         const refs = readJson<Record<string, unknown>>(this.paths.refsFile) ?? {};
-        writeJsonAtomic(this.paths.refsFile, { ...refs, landed_sha: this.core.state.approvedSha, landed_at: nowIso(), base_branch: this.meta().base_branch });
+        writeJsonAtomic(this.paths.refsFile, { ...refs, landed_sha: approved, landed_at: nowIso(), base_branch: this.meta().base_branch });
         // Our own fast-forward moved the base branch: re-base the run so it is not flagged as moved.
-        const now = await revParse(this.paths.repo, `refs/heads/${this.meta().base_branch}`).catch(() => null);
-        if (now) this.emit({ t: 'base_rebased', sha: now, reason: 'landed' });
+        this.emit({ t: 'base_rebased', sha: approved, reason: 'landed' });
       }
       this.emit({
         t: 'node_completed',
@@ -1274,8 +1621,12 @@ export class RunHost {
         test_sha: testSha,
       });
       void this.kick();
-    })();
+    })()
+      .catch((e: Error) => this.say(`finishing ${key}: ${e.message}`))
+      .finally(() => this.finishing.delete(key));
   }
+
+  private readonly finishing = new Set<string>();
 
   // ---------------------------------------------------------------------------
   // Report / gate
@@ -1290,17 +1641,6 @@ export class RunHost {
     const text = render(node.template, { core: this.core, paths: this.paths, node, iter, arrivals: n.arrivals });
     writeFileAtomic(path.join(iterDir, ITER_FILES.report), text);
     this.emit({ t: 'node_completed', node: nodeId, iter, generation: n.activeGen ?? this.core.state.generation, status: 'ok', verdicts: ['out'], data: {}, summary: path.join(iterDir, ITER_FILES.report) });
-  }
-
-  /** Can choice `port` of `gateId` lead (through anything, gates included) to a `role: land` shell? */
-  private reachesLand(gateId: string, port: string): boolean {
-    const g = this.core.graph;
-    const reach = g.forwardReach(g.outEdges(gateId, port).filter((e) => !e.loop).map((e) => e.to));
-    for (const id of reach) {
-      const d = this.core.def(id);
-      if (d.type === 'shell' && d.role === 'land') return true;
-    }
-    return false;
   }
 
   /** Files a gate's `show` list points at (SPEC §2.3), resolved against the latest iterations. */
@@ -1344,10 +1684,11 @@ export class RunHost {
 
   /**
    * A landing choice is refused (ARCH §5.4) when the integration moved since the gate opened (the
-   * human reviewed another diff: it is regenerated) or when HEAD was never tested and nobody took an
-   * override path for it (only in workflows that have a `role: test` step).
+   * human reviewed another diff: it is regenerated) or, when it routes to landing now (`landsNow`), when
+   * HEAD was never tested and nobody took an override path for it (only in workflows that have a
+   * `role: test` step).
    */
-  private async landingPrecheck(def: GateNode, iter: number, sha: string | null, overridingFailure: boolean): Promise<void> {
+  private async landingPrecheck(def: GateNode, iter: number, sha: string | null, overrideSha: string | null, landsNow: boolean): Promise<void> {
     const iterDir = this.paths.iterDir(def.id, iter);
     let opened: string | null = null;
     try {
@@ -1359,37 +1700,91 @@ export class RunHost {
       await this.prepareGate(def, iter, this.core.node(def.id).arrivals);
       throw new Error(`the integration branch moved since this gate opened (now ${sha?.slice(0, 10) ?? 'none'}): gate.md and the integration diff were regenerated; review them, then decide again`);
     }
-    if (!sha) return;
+    // The tested check is about what lands now: a landing-capable choice whose firing route re-runs the
+    // tests (or meets another gate) first, e.g. a retest loop with traversals left, is not refused for it.
+    if (!sha || !landsNow) return;
     const hasTests = this.wf.nodes.some((x) => x.type === 'shell' && x.role === 'test');
     const s = this.core.state;
-    // Landing on through a failed test is itself the override path (recorded once confirmed), for the SHA that failed.
-    const overriding = overridingFailure && s.tests.get(sha) === 'failed';
+    // Landing on through a failed test is itself the override path (recorded once confirmed), only for the SHA that failed.
+    const overriding = overrideSha === sha;
     if (hasTests && s.tests.get(sha) !== 'passed' && !overriding && !s.overrides.some((o) => o.sha === sha)) {
       const t = s.tests.get(sha);
       throw new Error(`integration ${sha.slice(0, 10)} ${t === 'failed' ? 'failed its tests' : 'was never tested'} and no override path was taken for it: re-run the tests first`);
     }
   }
 
+  /**
+   * Whether deciding `choice` on gate `nodeId` NOW routes forward to a `role: land` shell without re-running
+   * a test first (SPEC §2.3 override trace). Only the edges that fire for this decision count, as RunCore
+   * routes a completion: the port's forward edges, plus the `on_exhausted` routes of its loop edges that
+   * are exhausted now (an exhausted batch fires none of its loops). A loop with traversals left goes back
+   * (e.g. to re-run the failed test): it does not land now. A `role: test` shell on the way re-runs the
+   * tests: the route stops there. With `stopAtGates` it also stops at another gate (which decides again).
+   * Downstream exhaustion routes are followed conservatively. Separate from landingChoices(), which
+   * conservatively decides which choices need the landing confirm.
+   */
+  private routesToLandNow(nodeId: string, choice: string, stopAtGates: boolean): boolean {
+    const g = this.core.graph;
+    const seeds: string[] = [];
+    for (const e of g.outEdges(nodeId, choice)) {
+      if (!e.loop) seeds.push(e.to);
+      else if ((this.core.state.traversals.get(e.id) ?? 0) >= (e.maxTraversals ?? 1) && e.onExhausted && e.onExhausted !== 'blocked' && g.nodes.has(e.onExhausted)) seeds.push(e.onExhausted);
+    }
+    const stop = new Set([...g.nodes.values()].filter((x) => (x.type === 'shell' && x.role === 'test') || (stopAtGates && x.type === 'gate')).map((x) => x.id));
+    return [...g.forwardReach(seeds, stop)].some((id) => {
+      const x = g.nodes.get(id);
+      return x?.type === 'shell' && x.role === 'land';
+    });
+  }
+
+  /** Serializes gate decisions of this run: each validates and commits against the state the previous one left. */
+  private decisions: Promise<unknown> = Promise.resolve();
+
   /** Landing choices need a 2-step confirm pinned to the integration HEAD (SPEC §2.3 gate rule). */
-  async gateDecide(nodeId: string, iter: number, choice: string, note: string | null, confirmSha: string | null): Promise<{ ok: true } | { ok: false; needs_confirm: ConfirmInfo }> {
+  gateDecide(nodeId: string, iter: number, choice: string, note: string | null, confirmSha: string | null): Promise<{ ok: true } | { ok: false; needs_confirm: ConfirmInfo }> {
+    const run = this.decisions.then(() => this.decideGate(nodeId, iter, choice, note, confirmSha));
+    this.decisions = run.catch(() => undefined);
+    return run;
+  }
+
+  private async decideGate(nodeId: string, iter: number, choice: string, note: string | null, confirmSha: string | null): Promise<{ ok: true } | { ok: false; needs_confirm: ConfirmInfo }> {
     const def = this.core.def(nodeId);
     if (def.type !== 'gate') throw new Error(`${nodeId} is not a gate`);
+    const assertPending = () => {
+      if (this.core.state.ended) throw new Error(`the run has ended (${this.core.state.ended.outcome})`);
+      const x = this.core.node(nodeId);
+      if (x.phase !== 'active' || x.iter !== iter) throw new Error(`gate ${nodeId} iter ${iter} is not pending`);
+    };
+    assertPending();
     const n = this.core.node(nodeId);
-    if (n.phase !== 'active' || n.iter !== iter) throw new Error(`gate ${nodeId} iter ${iter} is not pending`);
     const c = gateChoices(def).find((x) => x.id === choice);
     if (!c) throw new Error(`unknown choice "${choice}" (choices: ${gateChoices(def).map((x) => x.id).join(', ')})`);
     if (c.note === 'required' && !note?.trim()) throw new Error(`choice "${choice}" requires a note`);
     const landing = this.core.graph.landingChoices(def).includes(choice);
-    // Override trace (SPEC §2.3): sending a failed-test integration on toward landing is recorded per SHA.
-    const failedTest = flattenArrivals(n.arrivals).some((a) => {
+    // Override trace (SPEC §2.3): sending a failed-test integration on toward landing is recorded for
+    // the SHA that failed, and only while the integration is still at that SHA.
+    const failed = flattenArrivals(n.arrivals).filter((a) => {
       const src = this.core.def(a.from);
       return src.type === 'shell' && src.role === 'test' && a.verdicts.includes('fail');
     });
-    const overriding = failedTest && this.reachesLand(nodeId, choice);
+    // Does this decision send the failed integration forward toward a `role: land` shell (not back to re-test)?
+    const overriding = failed.length > 0 && this.routesToLandNow(nodeId, choice, false);
+    // Does it reach a land shell now (no test re-run or other gate first)? Only then is HEAD's test status checked.
+    const landsNow = landing && this.routesToLandNow(nodeId, choice, true);
+    const pinsHead = landing || !!c.confirm || overriding;
+    const head = pinsHead ? ((await revParse(this.paths.repo, this.paths.integrationBranch)) ?? null) : null;
+    let overrideSha: string | null = null;
+    if (overriding) {
+      const shas = new Set(failed.map((a) => this.testShaOf.get(`${a.from}:${a.iter}`) ?? null));
+      const pinned = shas.size === 1 ? [...shas][0]! : null;
+      if (!pinned) throw new Error('the failed test outcome is not recorded for a single integration commit (the checkout changed during the run, or it was completed by hand): re-run the tests before overriding them');
+      if (head !== pinned) throw new Error(`the integration branch moved since the tests failed at ${pinned.slice(0, 10)} (now ${head?.slice(0, 10) ?? 'none'}): re-run the tests on the new commit before overriding them`);
+      overrideSha = pinned;
+    }
     let approved: string | null = null;
     if (landing || c.confirm) {
-      const sha = (await revParse(this.paths.repo, this.paths.integrationBranch)) ?? null;
-      if (landing) await this.landingPrecheck(def, iter, sha, overriding);
+      const sha = head;
+      if (landing) await this.landingPrecheck(def, iter, sha, overrideSha, landsNow);
       if (!confirmSha || confirmSha !== (sha ?? 'none')) {
         const count = sha ? await commitCount(this.paths.repo, this.baseSha(), sha).catch(() => null) : null;
         const tests = sha ? (this.core.state.tests.get(sha) ?? 'not run') : 'n/a';
@@ -1412,10 +1807,13 @@ export class RunHost {
       }
       if (landing) approved = sha;
     }
-    if (overriding) {
-      const sha = await revParse(this.paths.repo, this.paths.integrationBranch).catch(() => null);
-      this.emit({ t: 'override', kind: 'test_override', node: nodeId, sha, note: note?.trim() || `tests failed; "${c.label}" chosen anyway` });
-    }
+    // Commit point: re-validate against the state as it is now (the gate may have been cancelled or the
+    // run stopped, and the integration may have moved while git ran), then log without awaiting.
+    const now = pinsHead ? ((await revParse(this.paths.repo, this.paths.integrationBranch)) ?? null) : null;
+    assertPending();
+    if (now !== head) throw new Error(`the integration branch moved while deciding (now ${now?.slice(0, 10) ?? 'none'}): review it, then decide again`);
+    if ((failed.length > 0 && this.routesToLandNow(nodeId, choice, false) !== overriding) || (landing && this.routesToLandNow(nodeId, choice, true) !== landsNow)) throw new Error('the routing of this choice changed while deciding (a loop was reset or exhausted): decide again');
+    if (overriding) this.emit({ t: 'override', kind: 'test_override', node: nodeId, sha: overrideSha, note: note?.trim() || `tests failed; "${c.label}" chosen anyway` });
     const iterDir = this.paths.iterDir(nodeId, iter);
     fs.mkdirSync(iterDir, { recursive: true });
     writeFileAtomic(path.join(iterDir, ITER_FILES.feedback), `# ${def.id}: ${c.label}\n\n${note?.trim() || '(no note)'}\n`);
@@ -1431,6 +1829,7 @@ export class RunHost {
 
   pause(): void {
     if (!this.core.state.paused && !this.core.state.ended) this.emit({ t: 'run_paused' });
+    this.publish();
   }
 
   resume(): void {
@@ -1442,21 +1841,41 @@ export class RunHost {
     if (this.core.state.ended) return;
     // Running agents and shells are never killed (SPEC §3); the run just stops tracking them.
     this.emit({ t: 'run_stopped' });
-    await this.finish();
+    try {
+      await this.finish();
+    } finally {
+      // The daemon evicts ended hosts on its next tick, possibly before any pass runs: subscribers get
+      // the final state now (no node of an ended run is shown as waiting on you).
+      this.publish();
+    }
   }
 
   async recover(nodeId: string, action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate', opts: { port?: string; hold?: string; block_id?: string }): Promise<string> {
     const n = this.core.node(nodeId);
     const def = this.core.def(nodeId);
+    // Every action is validated here, not only in the canvas menu: the CLI and IPC reach this directly.
+    if (this.core.state.ended) throw new Error(`the run has ended (${this.core.state.ended.outcome}): nothing to recover`);
     const clearHolds = (why: string) => {
       for (const h of [...this.core.state.holds.values()]) if (h.node === nodeId && (!opts.hold || h.id === opts.hold)) this.emit({ t: 'hold_cleared', id: h.id, action: why });
     };
     switch (action) {
-      case 'clear':
-        clearHolds('clear');
+      case 'clear': {
+        // Clearing a delivery-safety hold on a process is the consent to type the task into it, so it
+        // takes that hold's id (the hold the human saw): a plain Clear never doubles as that consent,
+        // even when such a hold replaced the one shown meanwhile.
+        const mine = [...this.core.state.holds.values()].filter((h) => h.node === nodeId);
+        const hs = mine.filter((h) => (opts.hold ? h.id === opts.hold : !h.id.includes(UNCONFIRMED)));
+        if (!hs.length) {
+          const consent = opts.hold ? undefined : mine.find((h) => h.id.includes(UNCONFIRMED));
+          if (consent) throw new Error(`${nodeId} is held until its pane is ready (${consent.detail}). To deliver anyway into that process, clear exactly that hold: --hold ${consent.id}`);
+          throw new Error(opts.hold ? `${nodeId} has no hold ${opts.hold}` : `${nodeId} has no hold to clear`);
+        }
+        for (const h of hs) this.emit({ t: 'hold_cleared', id: h.id, action: 'clear' });
         break;
+      }
       case 'retry':
       case 'restart':
+        this.assertRerunnable(nodeId, action);
         if (def.type === 'agent' && this.spawning.has(nodeId)) throw new Error(`${nodeId} is being spawned right now; try again in a moment`);
         clearHolds(action);
         this.killShell(nodeId); // never two copies of a command in one checkout
@@ -1469,15 +1888,22 @@ export class RunHost {
         break;
       case 'resume': {
         if (def.type !== 'agent') throw new Error('resume applies to agent nodes');
-        if (this.isAttach(def)) throw new Error('resume does not apply to attached panes; restart your agent there and Clear, or Rebind the slot');
+        if (this.isAttach(def)) throw new Error('resume does not apply to attached panes; restart your agent there and Rebind the slot to it (the task is sent again)');
         if (n.phase !== 'active') throw new Error(`${nodeId} is not running`);
         if (this.spawning.has(nodeId)) throw new Error(`${nodeId} is being spawned right now`);
-        const alive = (await this.livePane(nodeId)) ?? (await this.livePane(this.sessionRoot(def).id));
+        // A Restart fresh activation has its own pane: the reused session's pane is not its agent.
+        const alive = (await this.livePane(nodeId)) ?? (this.freshStart(def, n.iter) ? null : await this.livePane(this.sessionRoot(def).id));
         if (alive) throw new Error(`the agent in pane ${alive} is still running: answer it there, or use Restart fresh`);
-        clearHolds('resume');
         const session = this.core.state.rexSession;
         if (!session) throw new Error('run has no Rex session');
         const l = this.launchFor(nodeId, n.iter);
+        // Resume continues a known session (SPEC §2.5.2: never a silent cold start). Only an activation
+        // whose agent never got a pane may launch without one: there is nothing to lose.
+        if (l.mode !== 'resume' && this.launchedIters.has(`${nodeId}:${n.iter}`)) {
+          const provider = this.agentDef(def).provider;
+          throw new Error(`no resumable ${provider} session is known for ${nodeId} (none was reported or found for this activation${provider === 'agy' ? ', or it belongs to another folder' : ''}): use Restart fresh, which rebuilds the task from disk`);
+        }
+        clearHolds('resume');
         const attempt = (this.spawnAttempts.get(`${nodeId}:${n.iter}`) ?? 0) + 1;
         const key = `${this.keyBase}:spawn:${nodeId}.${n.iter}:resume:e${this.core.state.eventCount}:a${attempt}`;
         this.emit({ t: 'spawn_intent', node: nodeId, iter: n.iter, key, session_id: l.sessionId });
@@ -1486,10 +1912,11 @@ export class RunHost {
       }
       case 'complete': {
         if (def.type === 'gate') throw new Error('gates cannot be completed manually; decide them');
+        if (n.phase !== 'active') throw new Error(`${nodeId} is not running`);
         const ports = this.core.manualPorts(nodeId);
+        if (!ports.length) throw new Error(`${nodeId} (${def.type}) has no port to complete manually`);
         const port = opts.port ?? (ports.length === 1 ? ports[0] : undefined);
         if (!port || !ports.includes(port)) throw new Error(`choose a port: ${ports.join(', ')}`);
-        if (n.phase !== 'active') throw new Error(`${nodeId} is not running`);
         const isTest = def.type === 'shell' && def.role === 'test';
         let snap: { sha: string; ref: string } | null = null;
         if (def.type === 'shell' && def.role === 'land' && port === 'ok') {
@@ -1524,13 +1951,18 @@ export class RunHost {
       }
       case 'reintegrate': {
         // "Base branch moved since run start" → Re-integrate on the new base (ARCH §5.3).
-        if (![...this.core.state.holds.values()].some((h) => h.reason === 'base_moved')) throw new Error('the base branch has not moved');
+        const moved = () => [...this.core.state.holds.values()].some((h) => h.reason === 'base_moved');
+        if (!moved()) throw new Error('the base branch has not moved');
         const sha = await revParse(this.paths.repo, `refs/heads/${this.meta().base_branch}`);
         if (!sha) throw new Error(`cannot resolve ${this.meta().base_branch}`);
+        // The integration branch takes in the new base, keeping every round already integrated on it
+        // (a conflict throws and leaves the run held on base_moved, nothing changed).
+        await this.mergeBaseIntoIntegration(sha);
+        if (!moved()) throw new Error('the base branch has not moved'); // a concurrent Re-integrate got here first
         this.emit({ t: 'base_rebased', sha, reason: 'reintegrate' });
         for (const h of [...this.core.state.holds.values()]) if (h.reason === 'base_moved') this.emit({ t: 'hold_cleared', id: h.id, action: 'reintegrate' });
         // Cancel anything running on the old integration (test / land), then re-run the earliest
-        // integration step that already ran; nodes before it will merge onto the new base anyway.
+        // integration step that already ran (the integration branch now contains the new base).
         const order = this.core.graph.forwardTopo().order;
         const integ = order.filter((id) => {
           const d = this.core.def(id);
@@ -1539,8 +1971,8 @@ export class RunHost {
         const first = integ.find((id) => this.core.node(id).completed || this.core.node(id).phase === 'active');
         // Only what runs on the old integration (forward of it, on_exhausted routes included) is redone;
         // parallel branches go on. With nothing of it in progress (e.g. a loop body's integrate from an
-        // earlier round), the next integration merges onto the new base anyway: re-running it would fire
-        // its back-edge and supersede the current round.
+        // earlier round), the next integration builds on the updated branch anyway: re-running it would
+        // fire its back-edge and supersede the current round.
         const downstream = first ? new Set([...this.core.graph.forwardReach(first)].filter((id) => id !== first)) : new Set<string>();
         const inProgress = !!first && (this.core.node(first).phase === 'active' || [...downstream].some((id) => this.core.node(id).phase === 'active'));
         if (first && inProgress) {
@@ -1567,11 +1999,21 @@ export class RunHost {
         // Every node of this slot follows the new pane; undelivered work is re-sent there.
         for (const d of this.wf.nodes) {
           if (d.type !== 'agent' || !this.isAttach(d) || this.slotOf(d) !== slot) continue;
-          for (const h of [...this.core.state.holds.values()]) if (h.node === d.id) this.emit({ t: 'hold_cleared', id: h.id, action: 'rebind' });
+          // Only holds about the pane (delivery, liveness): a routing hold of a completed node and
+          // base_moved are about the graph and the repo, which a new pane does not change.
+          for (const h of [...this.core.state.holds.values()]) {
+            if (h.node === d.id && !ROUTING_HOLDS.has(h.reason) && h.reason !== 'base_moved') this.emit({ t: 'hold_cleared', id: h.id, action: 'rebind' });
+          }
           const x = this.core.node(d.id);
-          if (x.phase === 'active' && x.send !== 'done') {
+          if (x.phase !== 'active') continue;
+          if (x.send !== 'done') {
             fs.rmSync(path.join(this.paths.iterDir(d.id, x.iter), '.delivery'), { force: true });
             if (x.send === 'intent') this.emit({ t: 'send_failed', node: d.id, iter: x.iter, error: 'rebound before delivery was confirmed' });
+          } else if (!fs.existsSync(path.join(this.paths.iterDir(d.id, x.iter), ITER_FILES.result))) {
+            // Delivered to the previous pane and unfinished: the agent that had it is gone (or the human
+            // moved the slot away from it). Re-run it in the new pane as a fresh activation: a new ticket,
+            // so a late `done` from the old pane is refused (SUPERSEDED), and a cold prompt with the full task.
+            this.emit({ t: 'node_reactivate', node: d.id, reason: 'restart' });
           }
         }
         break;
@@ -1579,6 +2021,39 @@ export class RunHost {
     }
     void this.kick();
     return `${action} ${nodeId}`;
+  }
+
+  /**
+   * Retry / Restart re-run a node's current iteration (or a completed one whose every output routing
+   * stopped, so nothing of it went downstream, while its round is still current) with that iteration's
+   * own input. Anything else would start work the graph has not reached (a
+   * step before its inputs exist, a command behind an undecided gate) or repeat finished work.
+   */
+  private assertRerunnable(nodeId: string, action: 'retry' | 'restart'): void {
+    const def = this.core.def(nodeId);
+    const n = this.core.node(nodeId);
+    if (def.type === 'gate') throw new Error(`gates are decided, not ${action === 'retry' ? 'retried' : 'restarted'}: decide ${nodeId} instead`);
+    if (def.type !== 'agent' && def.type !== 'shell') throw new Error(`${action} does not apply to ${def.type} nodes (${nodeId})`);
+    if (action === 'restart' && def.type !== 'agent') throw new Error(`restart applies to agent nodes; use retry to run the command of ${nodeId} again`);
+    if (!n.iter || !n.history.length || !n.arrivals.length) throw new Error(`${nodeId} has never run: nothing to ${action} (it starts when its inputs arrive)`);
+    if (n.phase === 'active') return;
+    if (n.phase === 'done') {
+      // Only a completion that routing stopped entirely (an exhausted loop, an unconnected port) may run
+      // again: once any of its outputs went downstream, re-running it would send a second token there.
+      // That is a fact of the completion, not of its hold: a human may Clear (or Rebind away) the hold
+      // first. But once a back-edge superseded its round, its inputs are stale (the step before it, say
+      // a gate, is pending again or already decided anew): it runs again only when the graph reaches it.
+      if (n.completed?.delivered === false && n.completed.invalidated) {
+        throw new Error(`${nodeId} stopped in a round that a loop has since restarted: nothing to ${action} (it runs again when its inputs arrive in the new round)`);
+      }
+      if (n.completed?.delivered === false) return;
+      const holds = [...this.core.state.holds.values()].filter((h) => h.node === nodeId && h.iter === n.iter);
+      const what = n.completed?.status === 'error' ? 'error' : (n.completed?.verdicts.join(', ') ?? 'done');
+      const moved = holds.some((h) => h.reason === 'base_moved') ? ' (the base branch moved: Re-integrate on the new base, or Stop)' : '';
+      const sent = n.completed?.delivered ? ' and its output went downstream' : '';
+      throw new Error(`${nodeId} already completed (${what})${sent}: nothing to ${action}${moved}`);
+    }
+    throw new Error(`${nodeId} is not running (${n.phase === 'cancelled' ? 'cancelled' : 'superseded by a newer round'}): nothing to ${action}`);
   }
 
   /** Commit uncommitted edits of a checkout onto its branch (copy_untracked excluded); returns HEAD. */
@@ -1594,6 +2069,40 @@ export class RunHost {
     return sha;
   }
 
+  /**
+   * Re-integrate (ARCH §5.3): merge the new base commit into the integration branch, in its checkout,
+   * so the integration contains it while every snapshot/round integrated so far is preserved (`lead`
+   * accumulates rounds on that branch and never rebuilds it). Throws, leaving everything as it was, when
+   * the checkout has uncommitted work or the merge conflicts.
+   */
+  private async mergeBaseIntoIntegration(baseSha: string): Promise<void> {
+    const integ = await revParse(this.paths.repo, this.paths.integrationBranch).catch(() => null);
+    if (!integ) return; // nothing integrated yet: the branch will be created on the new base
+    if ((await git(this.paths.repo, ['merge-base', '--is-ancestor', baseSha, integ], { allowFail: true })).code === 0) return;
+    const base = this.meta().base_branch;
+    // Never race a command that is itself rewriting the integration branch (a test only reads it).
+    for (const d of this.wf.nodes) {
+      if (d.type !== 'shell' || d.cwd !== 'integration' || d.role === 'test') continue;
+      const x = this.core.node(d.id);
+      const pid = x.phase === 'active' && x.shell === 'started' ? (this.shells.get(`${d.id}:${x.iter}`) ?? x.shellPid) : null;
+      if (pid && pidAliveSafe(pid)) throw new Error(`${d.id} is updating the integration branch right now: wait for it to finish, then Re-integrate`);
+    }
+    this.warn((await prepareIntegration(this.wf, this.paths, this.baseSha())).warnings);
+    const dir = this.paths.integrationDir;
+    if ((await headSha(dir)) !== integ) throw new Error(`the integration checkout ${dir} is not on ${this.paths.integrationBranch}: check it out there, then Re-integrate`);
+    const exclude = this.wf.workspace_setup.copy_untracked;
+    if ((await workingTree(dir, exclude, true)) !== (await gitOut(dir, ['rev-parse', 'HEAD^{tree}']))) {
+      throw new Error(`the integration checkout ${dir} has uncommitted changes: commit or discard them, then Re-integrate`);
+    }
+    const r = await git(dir, ['merge', '--no-ff', '--no-edit', '-m', `rex-wf ${this.runId}: merge ${base} (${baseSha.slice(0, 10)}) into the integration`, baseSha], { allowFail: true, env: ENGINE_GIT_IDENTITY });
+    if (r.code === 0) return;
+    // Undo only our own merge (a failure before it started, e.g. a locked index, left nothing to undo).
+    if ((await revParse(dir, 'MERGE_HEAD').catch(() => null)) === baseSha) await git(dir, ['merge', '--abort'], { allowFail: true });
+    throw new Error(
+      `merging the new ${base} (${baseSha.slice(0, 10)}) into ${this.paths.integrationBranch} conflicts; nothing was changed and the run stays held. Merge it yourself in ${dir} (git merge ${baseSha}), commit, then Re-integrate again, or Stop.\n${(r.stderr || r.stdout).trim()}`,
+    );
+  }
+
   /** Kill the running command of a shell node's current iteration, if any. */
   private killShell(nodeId: string): void {
     const n = this.core.node(nodeId);
@@ -1606,10 +2115,24 @@ export class RunHost {
   // Rex session & end of run
   // ---------------------------------------------------------------------------
 
-  private async ensureSession(): Promise<void> {
-    const s = this.core.state;
-    if (s.rexSession) return;
-    const meta = this.meta();
+  private sessionInit: Promise<void> | null = null;
+
+  /** Single-flight: a pass and a daemon `start_run` waiting on ready() share one createSession call. */
+  private ensureSession(): Promise<void> {
+    if (this.core.state.rexSession) return Promise.resolve();
+    this.sessionInit ??= this.createRexSession().finally(() => {
+      this.sessionInit = null;
+    });
+    return this.sessionInit;
+  }
+
+  /** Daemon start_run: resolves once the Rex session exists (or the run ended); rejects with Rex's error. */
+  async ready(): Promise<void> {
+    if (!this.core.state.ended) await this.ensureSession();
+    void this.kick();
+  }
+
+  private async createRexSession(): Promise<void> {
     const r = await this.rex.createSession(`${this.wf.name} ${this.runId}`, { label: 'workflow', layout: this.canvasLayout() }, `${this.keyBase}:session`);
     this.emit({ t: 'rex_session', session_id: r.session_id, canvas_block: r.block_ids[0] ?? null });
     updateRunsIndex((runs) => {
@@ -1642,7 +2165,9 @@ export class RunHost {
       try {
         const fg = (await this.rex.process(s.canvasBlock)).foreground;
         // Only an idle shell prompt (no children) may receive the command; never type into a live canvas.
-        if (fg && isShellName(fg.name) && !descendants(await psSnapshot(), fg.pid).length) {
+        // No snapshot (ps unavailable) is no proof the shell is idle: type nothing.
+        const ps = fg && isShellName(fg.name) ? await this.procSnapshot() : null;
+        if (fg && ps && !descendants(ps, fg.pid).length) {
           await this.rex.sendSubmit(s.canvasBlock, `'${this.meta().bin}' canvas --run ${this.runId}`);
         }
       } catch {
@@ -1748,10 +2273,13 @@ export class RunHost {
     const nodes: NodeView[] = this.wf.nodes.map((def) => {
       const n = this.core.node(def.id);
       const l = this.live.get(def.id);
-      const holds = [...s.holds.values()].filter((h) => h.node === def.id).map((h) => ({ id: h.id, reason: h.reason, detail: h.detail }));
+      // An ended run waits on nobody: its open gates and holds are no longer actionable (or notified),
+      // and what was still running is no longer tracked (agents are never killed: SPEC §3).
+      const holds = s.ended ? [] : [...s.holds.values()].filter((h) => h.node === def.id).map((h) => ({ id: h.id, reason: h.reason, detail: h.detail }));
       let status: string = n.phase;
       let detail: string | null = null;
-      if (n.phase === 'active') {
+      if (n.phase === 'active' && s.ended) status = 'cancelled';
+      else if (n.phase === 'active') {
         if (holds.length) status = 'needs you';
         else if (def.type === 'gate') status = 'waiting on you';
         else if (def.type === 'agent') {
@@ -1773,7 +2301,8 @@ export class RunHost {
         session_id: n.sessionId,
         detail: detail ?? n.completed?.summary ?? null,
         holds,
-        manual_ports: n.phase === 'active' ? this.core.manualPorts(def.id) : [],
+        manual_ports: n.phase === 'active' && !s.ended ? this.core.manualPorts(def.id) : [],
+        rerunnable: !s.ended && n.phase === 'done' && (def.type === 'agent' || def.type === 'shell') && n.completed?.delivered === false && !n.completed.invalidated,
         slot: def.type === 'agent' && this.isAttach(def) ? this.slotOf(def) : null,
         ...(def.type === 'gate'
           ? { choices: gateChoices(def).map((c) => ({ id: c.id, label: c.label, key: c.key, note: c.note, landing: this.core.graph.landingChoices(def).includes(c.id) })) }
@@ -1838,6 +2367,30 @@ export class RunHost {
   }
 }
 
+/**
+ * The OSC 7501 record a process reported about itself (ARCH §3.4): its main (id-less) record, except
+ * that any of its records being `blocked` wins, because codex reports its startup gates (trust, hooks,
+ * update) as `blocked` records WITH an id (M0 §2.3). `owns` picks the records that count as its own
+ * (records of another, exited process are stale). Null when it reported nothing.
+ */
+function ownRecord(records: ProgramRecord[], owns: (r: ProgramRecord) => boolean): ProgramRecord | null {
+  const mine = records.filter(owns);
+  return mine.find((r) => r.state === 'blocked') ?? mine.find((r) => !r.id) ?? null;
+}
+
+function fileIdentity(file: string): string | null {
+  try {
+    const st = fs.statSync(file);
+    return `${st.dev}:${st.ino}:${st.birthtimeMs}`; // birth time too: a recreated file may get the old inode number
+  } catch {
+    return null;
+  }
+}
+
+function baseName(name: string): string {
+  return name.slice(name.lastIndexOf('/') + 1);
+}
+
 function pidAliveSafe(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -1860,35 +2413,59 @@ export async function createRun(o: {
   worktreesRoot: string;
 }): Promise<RunPaths> {
   const paths = new RunPaths(o.repo, o.runId, o.worktreesRoot);
-  if (fs.existsSync(paths.runDir)) throw new Error(`run ${o.runId} already exists`);
-  fs.mkdirSync(paths.engineDir, { recursive: true });
-  fs.mkdirSync(paths.contextDir, { recursive: true });
-  const baseBranch = (await currentBranch(o.repo)) ?? 'HEAD';
-  const baseSha = await headSha(o.repo);
-  const frozen = { workflow: o.workflow, agents: o.agents, source: o.source, source_sha256: o.source ? sha256(fs.readFileSync(o.source)) : null };
-  writeJsonAtomic(paths.frozenWorkflow, frozen);
-  writeJsonAtomic(paths.bindingsFile, o.bindings);
-  const log = EventLog.open(paths.eventsFile);
-  log.append({
-    t: 'run_started',
-    run_id: o.runId,
-    workflow_name: o.workflow.name,
-    repo: o.repo,
-    base_branch: baseBranch,
-    base_sha: baseSha,
-    input: o.input,
-    params: { ...o.workflow.params, ...o.params },
-    bindings: o.bindings,
-    rex_session: null,
-    worktrees_root: o.worktreesRoot,
-    workflow_sha256: sha256(JSON.stringify(o.workflow)),
-    bin: binPath(),
-  });
-  log.close();
-  updateRunsIndex((runs) => {
-    runs[o.runId] = { run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot };
-  });
+  // Claims the id atomically across repos and creates paths.runDir; throws if the id is taken.
+  reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot });
+  try {
+    fs.mkdirSync(paths.engineDir, { recursive: true });
+    fs.mkdirSync(paths.contextDir, { recursive: true });
+    const baseBranch = (await currentBranch(o.repo)) ?? 'HEAD';
+    const baseSha = await headSha(o.repo);
+    const frozen = { workflow: o.workflow, agents: o.agents, source: o.source, source_sha256: o.source ? sha256(fs.readFileSync(o.source)) : null };
+    writeJsonAtomic(paths.frozenWorkflow, frozen);
+    writeJsonAtomic(paths.bindingsFile, o.bindings);
+    const log = EventLog.open(paths.eventsFile);
+    try {
+      log.append({
+        t: 'run_started',
+        run_id: o.runId,
+        workflow_name: o.workflow.name,
+        repo: o.repo,
+        base_branch: baseBranch,
+        base_sha: baseSha,
+        input: o.input,
+        params: { ...o.workflow.params, ...o.params },
+        bindings: o.bindings,
+        rex_session: null,
+        worktrees_root: o.worktreesRoot,
+        workflow_sha256: sha256(JSON.stringify(o.workflow)),
+        bin: binPath(),
+      });
+    } finally {
+      log.close();
+    }
+  } catch (e) {
+    // A half-created run would hold the id forever (and the daemon would fail to replay it).
+    fs.rmSync(paths.runDir, { recursive: true, force: true });
+    updateRunsIndex((runs) => {
+      if (runs[o.runId] && sameDir(runs[o.runId]!.repo, o.repo)) delete runs[o.runId];
+    });
+    throw e;
+  }
   return paths;
+}
+
+/**
+ * Stop a run without a daemon (`rex-wf run` when the daemon cannot be reached to start or stop it):
+ * logs run_stopped and marks the runs.json entry ended, exactly as RunHost.stop() does,
+ * so no daemon replays it later. Never touches Rex. A no-op for a run that already ended.
+ */
+export async function stopRunOffline(repo: string, runId: string): Promise<void> {
+  const host = RunHost.open(repo, runId, { rex: new RexClient() });
+  try {
+    await host.stop();
+  } finally {
+    host.dispose();
+  }
 }
 
 /** Make sure `.rex-wf/runs/` never lands in commits (info/exclude of the main repo). */

@@ -61,6 +61,8 @@ export type NodeView = {
   detail?: string | null;
   holds?: { id: string; reason: string; detail: string }[];
   manual_ports?: string[];
+  /** A finished node whose completion routing stopped (nothing went downstream) in the current round: Retry/Restart apply. */
+  rerunnable?: boolean;
   /** Attach slot (attach agent nodes only). */
   slot?: string | null;
   choices?: { id: string; label: string; key?: string; note: string; landing: boolean }[];

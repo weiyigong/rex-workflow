@@ -98,7 +98,38 @@ export function resolveAgent(
   return merged;
 }
 
-/** Launch settings that must match for `session: "reuse:<node>"` (SPEC §2.5). */
+/**
+ * Launch settings that must match for `session: "reuse:<node>"` (SPEC §2.5). A reusing node only gets a
+ * prompt sent into the existing pane, so everything enforced at launch — permission mode, tool sets and
+ * denials, MCP servers, setting sources, forwarded env names, extra CLI args — must already be identical.
+ * Set-like lists are normalized (order, duplicates, empty ≡ unset); `mcp_config` and `extra_args` are
+ * order-sensitive CLI arguments and compared as given.
+ */
 export function launchSignature(def: AgentDefinition): string {
-  return JSON.stringify([def.provider, def.model ?? null, def.native ?? null, def.mode, def.effort ?? null]);
+  const set = (xs: readonly string[] | undefined) => (xs?.length ? [...new Set(xs)].sort() : null);
+  return JSON.stringify([
+    def.provider,
+    def.model ?? null,
+    def.native ?? null,
+    def.mode,
+    def.effort ?? null,
+    set(def.tools),
+    set(def.disallowed_tools),
+    def.mcp_config,
+    def.setting_sources,
+    set(def.env),
+    def.extra_args,
+  ]);
+}
+
+/**
+ * Whether a tool-enforcing (claude) definition keeps a way to run `rex-wf done` — the Bash tool, which
+ * the adapter pre-approves for `<bin> done`. `--tools` limits the available tool set (so Bash must be in
+ * it, or the list must be `default`), and a blanket Bash denial removes it.
+ */
+export function canRunDone(def: AgentDefinition): boolean {
+  if (!TOOL_ENFORCING_PROVIDERS.includes(def.provider)) return true;
+  const tools = def.tools ?? [];
+  if (tools.length && !tools.some((t) => t === 'Bash' || t === 'default')) return false;
+  return !(def.disallowed_tools ?? []).some((t) => /^Bash(\(\s*(\*|:\*)?\s*\))?$/.test(t.trim()));
 }

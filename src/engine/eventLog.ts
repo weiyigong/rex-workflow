@@ -25,6 +25,8 @@ export class EventLog {
   }
 
   append(e: NewEvent, at: string = nowIso()): RunEvent {
+    // After close the fd number may already belong to another file: never write through it.
+    if (this.fd < 0) throw new Error(`${this.file}: event log is closed`);
     const ev = { ...e, at } as RunEvent;
     fs.writeSync(this.fd, JSON.stringify(ev) + '\n');
     fs.fsyncSync(this.fd);
@@ -32,8 +34,11 @@ export class EventLog {
   }
 
   close(): void {
+    if (this.fd < 0) return;
+    const fd = this.fd;
+    this.fd = -1;
     try {
-      fs.closeSync(this.fd);
+      fs.closeSync(fd);
     } catch {
       /* already closed */
     }
