@@ -1,0 +1,122 @@
+/**
+ * `runs/<run>/engine/events.jsonl` record types (ARCHITECTURE §2).
+ *
+ * The log is the replay source of truth. Facts (completions, decisions) are logged; routing
+ * (tokens, joins, loop invalidation) is DERIVED deterministically from facts by `RunCore.apply`,
+ * so replaying the same log always reproduces the same state. External side effects are bracketed
+ * by `*_intent` / `*_done` / `*_failed` records (write-ahead intent logging).
+ */
+
+export interface Arrival {
+  /** Edge id `<from>.<port>-><to>`. */
+  edge: string;
+  from: string;
+  port: string;
+  iter: number;
+  /** Activation generation of the producing iteration. */
+  generation: number;
+  verdicts: string[];
+  loop: boolean;
+  /** True when this token was routed by a loop's on_exhausted target instead of the loop edge. */
+  exhausted?: boolean;
+  /** For tokens emitted by a join: the inputs that arrived for this round. */
+  via?: Arrival[];
+}
+
+export interface Usage {
+  input: number;
+  cache_read: number;
+  cache_write: number;
+  output: number;
+}
+
+export type HoldReason =
+  | 'unconnected_port'
+  | 'loop_exhausted'
+  | 'send_unknown'
+  | 'shell_unknown'
+  | 'spawn_failed'
+  | 'startup_timeout'
+  | 'dead_agent'
+  | 'no_done_after_nudge'
+  | 'base_moved'
+  | 'wrong_branch'
+  | 'bare_resumed'
+  | 'missing_attach'
+  | 'workspace_failed'
+  | 'snapshot_failed'
+  | 'fork_parent_edited'
+  | 'gate_stale_sha'
+  | 'error';
+
+export interface RunMeta {
+  run_id: string;
+  workflow_name: string;
+  repo: string;
+  base_branch: string;
+  base_sha: string;
+  input: string;
+  params: Record<string, string>;
+  bindings: Record<string, string>;
+  rex_session: string | null;
+  worktrees_root: string;
+  workflow_sha256: string;
+  bin: string;
+}
+
+type At = { at: string };
+
+export type RunEvent = At &
+  (
+    | ({ t: 'run_started' } & RunMeta)
+    | { t: 'rex_session'; session_id: string; canvas_block: string | null }
+    | { t: 'node_activated'; node: string; iter: number; generation: number; arrivals: Arrival[]; reason?: 'token' | 'retry' | 'restart' }
+    | { t: 'spawn_intent'; node: string; iter: number; key: string; session_id?: string | null }
+    | { t: 'spawn_done'; node: string; iter: number; block_id: string; session_id?: string | null; argv?: string[] }
+    | { t: 'spawn_failed'; node: string; iter: number; error: string }
+    | { t: 'send_intent'; node: string; iter: number; block_id: string }
+    | { t: 'send_done'; node: string; iter: number; block_id: string }
+    | { t: 'send_failed'; node: string; iter: number; error: string }
+    | { t: 'nudge_sent'; node: string; iter: number }
+    | { t: 'shell_intent'; node: string; iter: number }
+    | { t: 'shell_started'; node: string; iter: number; pid: number }
+    | { t: 'shell_done'; node: string; iter: number; exit_code: number | null; timed_out: boolean }
+    | {
+        t: 'node_completed';
+        node: string;
+        iter: number;
+        generation: number;
+        status: 'ok' | 'error';
+        verdicts: string[];
+        data: Record<string, string>;
+        summary?: string | null;
+        error?: string | null;
+        session_id?: string | null;
+        snapshot?: { sha: string; ref: string } | null;
+        test_sha?: string | null;
+        usage?: Usage | null;
+        manual?: boolean;
+      }
+    | { t: 'gate_decided'; node: string; iter: number; choice: string; note: string | null; approved_sha: string | null; confirmed: boolean }
+    | { t: 'hold'; id: string; node: string; iter: number; reason: HoldReason; detail: string; edge?: string }
+    | { t: 'hold_cleared'; id: string; action: string }
+    /** An attach slot was (re)bound to a pane (Rebind). */
+    | { t: 'slot_bound'; slot: string; block_id: string }
+    /** The run's base SHA moved on purpose: after landing, or a Re-integrate on the new base. */
+    | { t: 'base_rebased'; sha: string; reason: 'landed' | 'reintegrate' }
+    | { t: 'loop_reset'; edge: string }
+    | { t: 'node_reactivate'; node: string; reason: 'retry' | 'restart' }
+    | { t: 'node_cancelled'; node: string; iter: number; reason: string }
+    | { t: 'override'; kind: 'test_override' | 'manual_complete' | 'gate_override'; node: string; sha: string | null; note: string | null }
+    | { t: 'session_changed'; node: string; session_id: string | null; block_id: string | null }
+    | { t: 'brief_published'; node: string; iter: number; sha: string | null }
+    | { t: 'run_paused' }
+    | { t: 'run_resumed' }
+    | { t: 'run_stopped' }
+    | { t: 'run_ended'; outcome: 'completed' | 'stopped' | 'failed'; end_node: string | null }
+  );
+
+export type RunEventType = RunEvent['t'];
+export type EventOf<T extends RunEventType> = Extract<RunEvent, { t: T }>;
+/** An event before the log stamps `at`. */
+export type NewEvent = RunEvent extends infer E ? (E extends At ? Omit<E, 'at'> : never) : never;

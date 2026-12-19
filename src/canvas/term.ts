@@ -1,0 +1,416 @@
+/**
+ * Raw terminal I/O for the canvas (ARCHITECTURE §7): alt screen, SGR mouse, focus and in-band resize
+ * reports, synchronized output, OSC 10/11 theme probe with a DA1 sentinel (M0-5: Rex replies to
+ * OSC 10/11 only when the block has a theme). No TUI framework.
+ */
+import { EventEmitter } from 'node:events';
+import { PROBE_ID, probe as kittyProbe, probeResult } from './kitty.ts';
+import { type CellSize, QUERY_CELL_SIZE, parseCsiT } from './sprites.ts';
+
+export type KeyName = 'up' | 'down' | 'left' | 'right' | 'enter' | 'esc' | 'tab' | 'backtab' | 'backspace' | 'home' | 'end' | 'pgup' | 'pgdn' | 'delete';
+
+/**
+ * `burst`: the key arrived in one read together with other plain keys (no escape sequence in it),
+ * which is how a paste looks on a terminal without bracketed paste. Note prompts use it to keep a
+ * pasted newline as text instead of submitting.
+ */
+export type Key =
+  | { kind: 'char'; ch: string; ctrl: boolean; alt: boolean; burst?: boolean }
+  | { kind: 'key'; name: KeyName; shift: boolean; alt?: boolean; burst?: boolean };
+
+export interface Mouse {
+  button: number;
+  x: number;
+  y: number;
+  release: boolean;
+  drag: boolean;
+  wheel: -1 | 0 | 1;
+}
+
+export interface Rgb {
+  r: number;
+  g: number;
+  b: number;
+}
+
+export interface TermEvents {
+  key: [Key];
+  mouse: [Mouse];
+  resize: [{ cols: number; rows: number }];
+  focus: [boolean];
+  /** Bracketed paste (mode 2004): the pasted text, raw (may hold newlines and control characters). */
+  paste: [string];
+  /** The terminal went away (input closed or output broken): the pane or its session is gone. */
+  hangup: [];
+  /** Cell size in pixels (CSI 16 t reply or a mode-2048 resize report). */
+  cellsize: [CellSize];
+}
+
+const ESC = '\x1b';
+const PASTE_END = `${ESC}[201~`;
+/** How long an unfinished escape sequence may wait for its next bytes. */
+const ESC_WAIT_MS = 30;
+const SEQ_WAIT_MS = 200;
+const PASTE_WAIT_MS = 1500;
+/** Second bytes that start an OSC / DCS / APC / PM / SOS string (also Alt+] / P / _ / ^ / X). */
+const STRING_INTROS = new Set([']', 'P', '_', '^', 'X']);
+
+/**
+ * Could `c`, the byte after ESC <intro>, start a reply the terminal sends unasked (a late probe
+ * answer)? OSC replies start with a number (`ESC ] 11;rgb:…`), Kitty graphics replies with `G`
+ * (`ESC _ G…`), DCS replies with a digit, `>` or `!` (DECRQSS, XTVERSION, DA3). PM / SOS: never.
+ */
+function fitsReply(intro: string, c: string): boolean {
+  if (intro === ']') return /\d/.test(c);
+  if (intro === '_') return c === 'G';
+  if (intro === 'P') return /[\d>!]/.test(c);
+  return false;
+}
+
+/** Characters a text prompt accepts as typed: no C0/C1 controls, no DEL. */
+export function isPrintable(ch: string): boolean {
+  return ch.length > 0 && !/[\x00-\x1f\x7f-\x9f]/.test(ch);
+}
+
+/** Pasted text for a prompt: CRLF/CR become '\n' (or a space when single-line), tabs a space, other controls dropped. */
+export function cleanPaste(s: string, multiline: boolean): string {
+  const t = s.replace(/\r\n?/g, '\n').replace(/\t/g, ' ');
+  return (multiline ? t : t.replace(/\n/g, ' ')).replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '');
+}
+
+export class Term extends EventEmitter<TermEvents> {
+  readonly input: NodeJS.ReadStream;
+  readonly output: NodeJS.WriteStream;
+  cols = 80;
+  rows = 24;
+  private buf = '';
+  /** Text collected since ESC[200~ (null when not inside a bracketed paste). */
+  private paste: string | null = null;
+  private burst = false;
+  private stallTimer: NodeJS.Timeout | null = null;
+  /** When the unfinished unit at the start of buf began waiting (new bytes never extend its wait). */
+  private pendingSince: number | null = null;
+  private active = false;
+  private probeWaiters: ((s: string) => void)[] = [];
+
+  constructor(input: NodeJS.ReadStream = process.stdin, output: NodeJS.WriteStream = process.stdout) {
+    super();
+    this.input = input;
+    this.output = output;
+  }
+
+  write(s: string): void {
+    this.output.write(s);
+  }
+
+  enter(): void {
+    if (this.active) return;
+    this.active = true;
+    if (this.input.isTTY) this.input.setRawMode(true);
+    this.input.setEncoding('utf8');
+    this.input.on('data', this.onData);
+    this.input.on('end', this.onHangup);
+    this.input.on('close', this.onHangup);
+    this.output.on('error', this.onHangup);
+    this.input.resume();
+    this.cols = this.output.columns || 80;
+    this.rows = this.output.rows || 24;
+    this.output.on('resize', this.onResize);
+    // alt screen, hide cursor, button+drag mouse (SGR), focus events, in-band resize (2048), bracketed paste (2004)
+    this.write(`${ESC}[?1049h${ESC}[?25l${ESC}[?1000h${ESC}[?1002h${ESC}[?1006h${ESC}[?1004h${ESC}[?2048h${ESC}[?2004h`);
+  }
+
+  /** Restore the terminal. Synchronous and idempotent, so it is safe from a process 'exit' handler. */
+  leave(): void {
+    if (!this.active) return;
+    this.active = false;
+    if (this.stallTimer) clearTimeout(this.stallTimer);
+    this.stallTimer = null;
+    this.pendingSince = null;
+    this.buf = '';
+    this.paste = null;
+    this.write(`${ESC}[?2004l${ESC}[?2048l${ESC}[?1004l${ESC}[?1006l${ESC}[?1002l${ESC}[?1000l${ESC}[0m${ESC}[?25h${ESC}[?1049l`);
+    this.input.off('data', this.onData);
+    this.input.off('end', this.onHangup);
+    this.input.off('close', this.onHangup);
+    this.output.off('resize', this.onResize);
+    if (this.input.isTTY) this.input.setRawMode(false);
+    this.input.pause();
+  }
+
+  private onHangup = (): void => {
+    this.emit('hangup');
+  };
+
+  private onResize = (): void => {
+    this.cols = this.output.columns || this.cols;
+    this.rows = this.output.rows || this.rows;
+    this.emit('resize', { cols: this.cols, rows: this.rows });
+  };
+
+  /**
+   * Kitty graphics support (`a=q` probe; a DA1 reply with no `_G` reply first means no) and the cell
+   * size in pixels (CSI 16 t), for the M3b pixel tier.
+   */
+  async probeGraphics(timeoutMs = 400): Promise<{ kitty: boolean; cell: CellSize | null }> {
+    const replies: string[] = [];
+    let cell: CellSize | null = null;
+    const onCell = (c: CellSize) => (cell = c);
+    this.on('cellsize', onCell);
+    const done = new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, timeoutMs);
+      this.probeWaiters.push((s) => {
+        replies.push(s);
+        if (/^\x1b\[\?[\d;]*c$/.test(s)) {
+          clearTimeout(t);
+          resolve();
+        }
+      });
+    });
+    this.write(QUERY_CELL_SIZE + kittyProbe(PROBE_ID, true));
+    await done;
+    this.probeWaiters = [];
+    // The cell-size reply precedes DA1, but give a straggler a moment.
+    if (!cell) await new Promise((r) => setTimeout(r, 30));
+    this.off('cellsize', onCell);
+    return { kitty: probeResult(replies.join(''), PROBE_ID) === true, cell };
+  }
+
+  /** Probe fg/bg via OSC 10/11; DA1 always answers, so its reply ends the wait (M0-5). */
+  async probeTheme(timeoutMs = 400): Promise<{ fg: Rgb | null; bg: Rgb | null }> {
+    const replies: string[] = [];
+    const done = new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, timeoutMs);
+      this.probeWaiters.push((s) => {
+        replies.push(s);
+        if (/^\x1b\[\?[\d;]*c$/.test(s)) {
+          clearTimeout(t);
+          resolve();
+        }
+      });
+    });
+    this.write(`${ESC}]10;?\x07${ESC}]11;?\x07${ESC}[c`);
+    await done;
+    this.probeWaiters = [];
+    const parse = (n: number): Rgb | null => {
+      const r = replies.find((x) => x.startsWith(`${ESC}]${n};`));
+      const m = r && /rgb:([0-9a-f]+)\/([0-9a-f]+)\/([0-9a-f]+)/i.exec(r);
+      if (!m) return null;
+      const c = (h: string) => Math.round((parseInt(h, 16) / (16 ** h.length - 1)) * 255);
+      return { r: c(m[1]!), g: c(m[2]!), b: c(m[3]!) };
+    };
+    return { fg: parse(10), bg: parse(11) };
+  }
+
+  private onData = (d: string): void => this.feed(d);
+
+  /** Feed raw input (public for tests). Keys, mouse, paste and replies are emitted synchronously. */
+  feed(d: string): void {
+    this.burst = !d.includes(ESC) && [...d].length > 1;
+    this.buf += d;
+    this.drain();
+  }
+
+  private drain(): void {
+    if (this.stallTimer) clearTimeout(this.stallTimer);
+    this.stallTimer = null;
+    for (;;) {
+      if (this.paste !== null) {
+        const end = this.buf.indexOf(PASTE_END);
+        if (end < 0) {
+          // Keep a possibly split end marker in buf; everything before it is pasted text.
+          let keep = Math.min(PASTE_END.length - 1, this.buf.length);
+          while (keep > 0 && !PASTE_END.startsWith(this.buf.slice(this.buf.length - keep))) keep--;
+          this.paste += this.buf.slice(0, this.buf.length - keep);
+          this.buf = this.buf.slice(this.buf.length - keep);
+          break;
+        }
+        const text = this.paste + this.buf.slice(0, end);
+        this.paste = null;
+        this.buf = this.buf.slice(end + PASTE_END.length);
+        this.emit('paste', text);
+        continue;
+      }
+      if (!this.buf.length) break;
+      const consumed = this.parseOne(this.buf);
+      if (consumed === 0) break;
+      this.buf = this.buf.slice(consumed);
+      this.pendingSince = null;
+    }
+    if (this.paste !== null) {
+      this.stallTimer = setTimeout(() => this.stall(), PASTE_WAIT_MS);
+    } else if (this.buf.length) {
+      // The wait is counted from when this unit started, so a stream of new bytes cannot hold it open.
+      this.pendingSince ??= Date.now();
+      const short = this.buf === ESC || (this.buf.length === 2 && STRING_INTROS.has(this.buf[1]!) && !this.probing);
+      const ms = Math.max(0, (short ? ESC_WAIT_MS : SEQ_WAIT_MS) - (Date.now() - this.pendingSince));
+      this.stallTimer = setTimeout(() => this.stall(), ms);
+    } else this.pendingSince = null;
+  }
+
+  /** A probe is waiting for replies (strings are then always parsed as replies). */
+  private get probing(): boolean {
+    return this.probeWaiters.length > 0;
+  }
+
+  /** Input stopped mid-sequence: a lone ESC is the Esc key; an unfinished sequence is dropped (never typed). */
+  private stall(): void {
+    this.stallTimer = null;
+    if (this.paste !== null) {
+      const text = this.paste + this.buf;
+      this.paste = null;
+      this.buf = '';
+      this.emit('paste', text);
+      return;
+    }
+    this.pendingSince = null;
+    if (!this.buf.startsWith(ESC)) return;
+    const intro = this.buf[1];
+    if (intro && STRING_INTROS.has(intro) && !this.probing) {
+      // No terminator in time and no probe asked for one: it was Alt+<intro>; what followed was typed.
+      const rest = this.buf.slice(2);
+      this.buf = '';
+      this.emit('key', { kind: 'char', ch: intro, ctrl: false, alt: true });
+      if (rest) {
+        this.buf = rest;
+        this.drain();
+      }
+      return;
+    }
+    this.buf = '';
+    this.emit('key', { kind: 'key', name: 'esc', shift: false });
+  }
+
+  /** Parse one input unit at the start of `s`; returns chars consumed (0 = incomplete). */
+  private parseOne(s: string): number {
+    if (s[0] !== ESC) return this.plain(s, false);
+    if (s.length < 2) return 0;
+    const n = s[1]!;
+    // ESC ESC…: the first is the Esc key; the second starts the next unit (never Alt+Esc).
+    if (n === ESC) {
+      this.emit('key', { kind: 'key', name: 'esc', shift: false });
+      return 1;
+    }
+    if (n === '[') return this.parseCsi(s);
+    if (STRING_INTROS.has(n)) {
+      // Outside a probe, ESC _ (etc.) is usually Alt+_ typed by the user: a string only when the
+      // next byte fits a reply. Alone, wait ESC_WAIT_MS for that byte (stall() then emits Alt+key).
+      if (!this.probing) {
+        if (s.length < 3) return 0;
+        if (!fitsReply(n, s[2]!)) return 1 + this.plain(s.slice(1), true);
+      }
+      return this.parseString(s);
+    }
+    if (n === 'O') {
+      if (s.length < 3) return 0;
+      const map: Record<string, KeyName> = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end' };
+      const name = map[s[2]!];
+      if (name) this.emit('key', { kind: 'key', name, shift: false });
+      return 3;
+    }
+    // Alt+key
+    return 1 + this.plain(s.slice(1), true);
+  }
+
+  /** One key that is not an escape sequence (optionally Alt-prefixed). */
+  private plain(s: string, alt: boolean): number {
+    const c = s[0]!;
+    const code = c.charCodeAt(0);
+    const burst = this.burst && !alt ? { burst: true } : {};
+    if (c === '\r' || c === '\n') this.emit('key', { kind: 'key', name: 'enter', shift: false, alt, ...burst });
+    else if (c === '\t') this.emit('key', { kind: 'key', name: 'tab', shift: false, alt, ...burst });
+    else if (code === 0x7f || code === 0x08) this.emit('key', { kind: 'key', name: 'backspace', shift: false, alt, ...burst });
+    else if (code < 0x20) this.emit('key', { kind: 'char', ch: String.fromCharCode(code + 96), ctrl: true, alt, ...burst });
+    else {
+      const ch = String.fromCodePoint(s.codePointAt(0)!);
+      this.emit('key', { kind: 'char', ch, ctrl: false, alt, ...burst });
+      return ch.length;
+    }
+    return 1;
+  }
+
+  private parseCsi(s: string): number {
+    const m = /^\x1b\[([<?>=]?)([\d;:]*)([\x20-\x2f]*)([\x40-\x7e])/.exec(s);
+    if (m) {
+      const [all, priv, params, , final] = m;
+      this.csi(priv!, params!, final!, all!);
+      return all!.length;
+    }
+    // A valid prefix: wait for the rest (the stall timer drops it if it never comes).
+    if (/^\x1b\[[<?>=]?[\d;:]*[\x20-\x2f]*$/.test(s)) return 0;
+    // Malformed: swallow it through its final byte, or up to the byte that broke it. Its bytes are
+    // never emitted as keys.
+    for (let i = 2; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0x40 && c <= 0x7e) return i + 1;
+      if (c < 0x20 || c > 0x7e) return i;
+    }
+    return s.length;
+  }
+
+  /** OSC (BEL or ST terminated) and DCS/APC/PM/SOS (ST terminated) strings. */
+  private parseString(s: string): number {
+    const st = s.indexOf(`${ESC}\\`, 2);
+    const bel = s[1] === ']' ? s.indexOf('\x07', 2) : -1;
+    const end = bel >= 0 && (st < 0 || bel < st) ? bel + 1 : st >= 0 ? st + 2 : -1;
+    if (end < 0) return s.length > 4096 ? s.length : 0;
+    if (s[1] === ']' || s[1] === '_') {
+      const seq = s.slice(0, end);
+      for (const w of this.probeWaiters) w(seq);
+    }
+    return end;
+  }
+
+  private csi(priv: string, params: string, final: string, all: string): void {
+    if (priv === '?' && final === 'c') {
+      for (const w of this.probeWaiters) w(all);
+      return;
+    }
+    if (priv === '<' && (final === 'M' || final === 'm')) {
+      const [b = 0, x = 1, y = 1] = params.split(';').map(Number);
+      const wheel = b & 64 ? ((b & 1) ? 1 : -1) : 0;
+      this.emit('mouse', { button: b & 3, x: x - 1, y: y - 1, release: final === 'm', drag: !!(b & 32), wheel: wheel as -1 | 0 | 1 });
+      return;
+    }
+    if (final === 'I' || final === 'O') {
+      if (!params) this.emit('focus', final === 'I');
+      return;
+    }
+    if (final === 't') {
+      const r = parseCsiT(params);
+      // Cell size first: the resize handler then renders (once) at the new cell size.
+      if (r?.cell) this.emit('cellsize', r.cell);
+      if (r?.kind === 'resize' && r.rows && r.cols) {
+        this.rows = r.rows;
+        this.cols = r.cols;
+        this.emit('resize', { cols: r.cols, rows: r.rows });
+      }
+      return;
+    }
+    if (final === '~' && params === '200') {
+      this.paste = '';
+      return;
+    }
+    const mods = (Number(params.split(';')[1]) || 1) - 1;
+    const shift = !!(mods & 1);
+    const alt = !!(mods & 2);
+    const names: Record<string, KeyName> = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end', Z: 'backtab' };
+    const named = names[final];
+    if (named) {
+      this.emit('key', { kind: 'key', name: named, shift, alt });
+      return;
+    }
+    if (final === '~') {
+      const code = params.split(';')[0];
+      const map: Record<string, KeyName> = { '5': 'pgup', '6': 'pgdn', '3': 'delete', '1': 'home', '4': 'end' };
+      const name = map[code ?? ''];
+      if (name) this.emit('key', { kind: 'key', name, shift, alt });
+    }
+  }
+}
+
+/** Relative luminance check used to pick the light or dark palette. */
+export function isDark(bg: Rgb | null): boolean {
+  if (!bg) return true;
+  return 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b < 128;
+}

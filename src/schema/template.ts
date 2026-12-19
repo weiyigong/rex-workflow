@@ -1,0 +1,90 @@
+/**
+ * Template variables (SPEC §2.4): dotted paths only, `{{ path }}`.
+ * No expressions, filters or escaping — unknown paths are validation errors,
+ * and missing values render as `(none)`.
+ */
+
+export const NONE = '(none)';
+
+export const RUN_FIELDS = [
+  'id',
+  'input',
+  'base_branch',
+  'base_sha',
+  'integration_branch',
+  'integration_diff',
+  'approved_sha',
+] as const;
+export type RunField = (typeof RUN_FIELDS)[number];
+
+export const NODE_FIELDS = ['path', 'dir', 'diff', 'log', 'ref', 'branch'] as const;
+export type NodeField = (typeof NODE_FIELDS)[number];
+
+export type TemplateRef =
+  | { kind: 'run'; field: RunField }
+  | { kind: 'param'; key: string }
+  | { kind: 'node_id' }
+  | { kind: 'iter' }
+  | { kind: 'arrivals' }
+  | { kind: 'feedback' }
+  | { kind: 'nodes'; node: string; field: NodeField }
+  | { kind: 'nodes_data'; node: string; key: string };
+
+export type ParsedRef = { raw: string; start: number; end: number } & ({ ok: true; ref: TemplateRef } | { ok: false; error: string });
+
+const VAR_RE = /\{\{\s*([^{}]*?)\s*\}\}/g;
+
+export function parseRef(path: string): { ok: true; ref: TemplateRef } | { ok: false; error: string } {
+  const parts = path.split('.');
+  const [root, a, b, c] = parts;
+  const bad = (error: string) => ({ ok: false as const, error });
+  if (parts.some((p) => p.length === 0)) return bad(`malformed template path "${path}"`);
+  switch (root) {
+    case 'run':
+      if (parts.length === 2 && (RUN_FIELDS as readonly string[]).includes(a!)) return { ok: true, ref: { kind: 'run', field: a as RunField } };
+      return bad(`unknown run variable "{{${path}}}" (expected run.${RUN_FIELDS.join('|')})`);
+    case 'params':
+      if (parts.length === 2) return { ok: true, ref: { kind: 'param', key: a! } };
+      return bad(`malformed params variable "{{${path}}}"`);
+    case 'node':
+      if (parts.length === 2 && a === 'id') return { ok: true, ref: { kind: 'node_id' } };
+      return bad(`unknown variable "{{${path}}}" (only node.id is defined)`);
+    case 'iter':
+      if (parts.length === 1) return { ok: true, ref: { kind: 'iter' } };
+      break;
+    case 'arrivals':
+      if (parts.length === 1) return { ok: true, ref: { kind: 'arrivals' } };
+      break;
+    case 'feedback':
+      if (parts.length === 1) return { ok: true, ref: { kind: 'feedback' } };
+      break;
+    case 'nodes':
+      if (parts.length === 3 && (NODE_FIELDS as readonly string[]).includes(b!)) {
+        return { ok: true, ref: { kind: 'nodes', node: a!, field: b as NodeField } };
+      }
+      if (parts.length === 4 && b === 'data') return { ok: true, ref: { kind: 'nodes_data', node: a!, key: c! } };
+      return bad(`unknown nodes variable "{{${path}}}" (expected nodes.<id>.${NODE_FIELDS.join('|')}|data.<key>)`);
+  }
+  return bad(`unknown template variable "{{${path}}}"`);
+}
+
+export function parseTemplate(tpl: string): ParsedRef[] {
+  const out: ParsedRef[] = [];
+  for (const m of tpl.matchAll(VAR_RE)) {
+    const raw = m[1] ?? '';
+    out.push({ raw, start: m.index, end: m.index + m[0].length, ...parseRef(raw) });
+  }
+  return out;
+}
+
+/** Resolver returns `undefined`/`null` for "not available yet" → rendered as `(none)`. */
+export type TemplateResolver = (ref: TemplateRef) => string | undefined | null;
+
+export function renderTemplate(tpl: string, resolve: TemplateResolver): string {
+  return tpl.replace(VAR_RE, (whole, raw: string) => {
+    const parsed = parseRef(raw.trim());
+    if (!parsed.ok) return whole; // validation reports these; never silently drop text
+    const value = resolve(parsed.ref);
+    return value === undefined || value === null || value === '' ? NONE : value;
+  });
+}

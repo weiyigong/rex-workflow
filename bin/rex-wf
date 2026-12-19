@@ -1,0 +1,10 @@
+#!/bin/sh
+# rex-wf launcher: runs the TypeScript CLI directly on Node 26 (native type stripping).
+# Resolve this script's real directory (follows symlinks) so the CLI can be linked onto PATH.
+self="$0"
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+root=$(cd "$(dirname "$self")/.." && pwd -P)
+exec node --no-warnings=ExperimentalWarning "$root/src/cli/index.ts" "$@"

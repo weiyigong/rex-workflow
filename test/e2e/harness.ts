@@ -1,0 +1,217 @@
+/**
+ * End-to-end harness: real daemon, real Rex panes, fake agent. Runs ONLY against an isolated Rex
+ * server given by REXWF_E2E_SERVER (e.g. unix:///…/iso/rex.sock); never the live server.
+ */
+import { execFile, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { RunEvent } from '../../src/schema/events.ts';
+import type { RunSnapshot } from '../../src/schema/ipc.ts';
+import { equalSplit } from '../../src/engine/rexClient.ts';
+
+export const ROOT = path.resolve(import.meta.dirname, '..', '..');
+export const BIN = path.join(ROOT, 'bin', 'rex-wf');
+export const FAKE = path.join(ROOT, 'test', 'fixtures', 'fake-agent.mjs');
+export const SERVER = process.env.REXWF_E2E_SERVER ?? '';
+export const LIVE_INSTANCE = process.env.REXWF_LIVE_INSTANCE ?? '';
+
+/** Refuse to run unless SERVER answers and is not the live server. */
+export function isolatedServerOk(): boolean {
+  if (!SERVER) return false;
+  try {
+    const out = execFileSync('rex', ['-S', SERVER, '--autostart=false', 'whoami', '--json'], { encoding: 'utf8', timeout: 5000 });
+    const id = (JSON.parse(out) as { instance_id?: string }).instance_id;
+    return !!id && id !== LIVE_INSTANCE;
+  } catch {
+    return false;
+  }
+}
+
+export interface Env {
+  dir: string;
+  repo: string;
+  env: NodeJS.ProcessEnv;
+  fakeLog: string;
+}
+
+export function makeEnv(name: string, workflow: object, plan: object = {}, extraEnv: Record<string, string> = {}, prep?: (repo: string) => void): Env {
+  const base = process.env.REXWF_E2E_DIR ?? path.join(ROOT, '.e2e');
+  const dir = path.join(base, `${name}-${process.pid}-${Date.now().toString(36)}`);
+  const repo = path.join(dir, 'repo');
+  fs.mkdirSync(path.join(repo, '.rex-wf', 'workflows'), { recursive: true });
+  const git = (...a: string[]) => execFileSync('git', a, { cwd: repo, stdio: 'ignore' });
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'hello\n');
+  fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'wf.json'), JSON.stringify(workflow, null, 2));
+  prep?.(repo);
+  git('add', '-A');
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init'], { cwd: repo });
+  const fakeLog = path.join(dir, 'fake.log');
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    REX_WF_STATE_DIR: path.join(dir, 'state'),
+    REX_WF_REX_SERVER: SERVER,
+    REX_SERVER: SERVER,
+    REX_WF_FAKE_AGENT: FAKE,
+    REX_WF_WORKTREES: path.join(dir, 'wt'),
+    REX_WF_TICK_MS: '400',
+    REX_WF_IDLE_EXIT_MS: '60000',
+    FAKE_LOG: fakeLog,
+    FAKE_PLAN: JSON.stringify(plan),
+    ...extraEnv,
+  };
+  delete env.REX_WF_NODE;
+  delete env.REX_WF_RUN;
+  return { dir, repo, env, fakeLog };
+}
+
+export function cli(e: Env, args: string[], timeoutMs = 60_000): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(BIN, args, { cwd: e.repo, env: e.env, encoding: 'utf8', timeout: timeoutMs }, (err, stdout, stderr) => {
+      resolve({ code: err ? ((err as { code?: number }).code ?? 1) : 0, stdout, stderr });
+    });
+  });
+}
+
+export function events(e: Env, runId: string): RunEvent[] {
+  const f = path.join(e.repo, '.rex-wf', 'runs', runId, 'engine', 'events.jsonl');
+  if (!fs.existsSync(f)) return [];
+  return fs
+    .readFileSync(f, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as RunEvent);
+}
+
+export function fakeLog(e: Env): { ev: string; ticket?: string; line?: string }[] {
+  if (!fs.existsSync(e.fakeLog)) return [];
+  return fs
+    .readFileSync(e.fakeLog, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+}
+
+export async function status(e: Env, runId: string): Promise<RunSnapshot> {
+  const r = await cli(e, ['status', '--run', runId, '--json']);
+  if (r.code !== 0) throw new Error(`status failed: ${r.stderr}`);
+  return (JSON.parse(r.stdout) as RunSnapshot[])[0]!;
+}
+
+export async function waitFor<T>(what: string, fn: () => T | Promise<T>, timeoutMs = 30_000, everyMs = 300): Promise<NonNullable<T>> {
+  const end = Date.now() + timeoutMs;
+  let last: unknown;
+  while (Date.now() < end) {
+    try {
+      const v = await fn();
+      if (v) return v as NonNullable<T>;
+    } catch (err) {
+      last = err;
+    }
+    await new Promise((r) => setTimeout(r, everyMs));
+  }
+  throw new Error(`timed out waiting for ${what}${last ? `: ${(last as Error).message}` : ''}`);
+}
+
+export function daemonPid(e: Env): number | null {
+  try {
+    const pid = Number(fs.readFileSync(path.join(e.env.REX_WF_STATE_DIR!, 'daemon.pid'), 'utf8').trim());
+    process.kill(pid, 0);
+    return pid;
+  } catch {
+    return null;
+  }
+}
+
+/** Stop the daemon and remove the run's Rex session from the isolated server. */
+export async function teardown(e: Env, runId: string): Promise<void> {
+  const st = await status(e, runId).catch(() => null);
+  await cli(e, ['stop', '--run', runId]).catch(() => undefined);
+  const pid = daemonPid(e);
+  if (pid) process.kill(pid, 'SIGTERM');
+  const sid = st?.rex_session;
+  if (sid) {
+    try {
+      execFileSync('rex', ['-S', SERVER, '--autostart=false', 'kill', sid], { stdio: 'ignore', timeout: 10_000 });
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+export function linear(over: { quiet?: number } = {}): object {
+  return {
+    version: 1,
+    name: 'linear-m1a',
+    agents: { worker: { provider: 'claude', effort: 'medium', mode: 'auto' } },
+    nodes: [
+      { id: 'start', type: 'start' },
+      { id: 'worker', type: 'agent', agent: 'worker', workspace: 'scratch', prompt: 'Task: {{run.input}}', ...(over.quiet !== undefined ? { quiet_after_sec: over.quiet } : {}) },
+      { id: 'check', type: 'shell', cwd: 'repo', cmd: 'git status --short' },
+      { id: 'report', type: 'report', template: '# Done ({{run.id}})\n\nDeliverable: {{nodes.worker.path}}\nCheck log: {{nodes.check.log}}\n' },
+      { id: 'done', type: 'end', outcome: 'completed' },
+    ],
+    edges: [
+      { from: 'start.out', to: 'worker' },
+      { from: 'worker.done', to: 'check' },
+      { from: 'check.ok', to: 'report' },
+      { from: 'report.out', to: 'done' },
+    ],
+  };
+}
+
+/** Call the run's daemon over IPC (as the canvas does). Throws with the daemon's message on error. */
+export function ipc<T = Record<string, unknown>>(e: Env, method: string, params: object): T {
+  const out = execFileSync(process.execPath, [path.join(ROOT, 'test', 'e2e', 'ipc-call.ts'), method, JSON.stringify(params)], { env: e.env, encoding: 'utf8', timeout: 30_000 });
+  return JSON.parse(out) as T;
+}
+
+export function git(e: Env, ...args: string[]): string {
+  return execFileSync('git', args, { cwd: e.repo, encoding: 'utf8' }).trim();
+}
+
+export function template(name: string): Record<string, unknown> {
+  return JSON.parse(fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'templates', `${name}.json`), 'utf8'));
+}
+
+/** Two-step landing decision: first call must ask for confirmation, second (with the SHA) decides. */
+export function decideLanding(e: Env, runId: string, node: string, choice: string): { approved_sha: string; text: string } {
+  const r1 = ipc<{ ok: boolean; needs_confirm?: { approved_sha: string; text: string } }>(e, 'gate_decide', { run_id: runId, node, iter: 1, choice, note: null, confirm_sha: null });
+  if (r1.ok || !r1.needs_confirm) throw new Error('landing choice did not ask for confirmation');
+  // A confirm with no integration SHA yet is acknowledged with the token "none" (as the canvas does).
+  const r2 = ipc<{ ok: boolean }>(e, 'gate_decide', { run_id: runId, node, iter: 1, choice, note: null, confirm_sha: r1.needs_confirm.approved_sha ?? 'none' });
+  if (!r2.ok) throw new Error('confirmation was refused');
+  return r1.needs_confirm;
+}
+
+/** Panes the user "already has open": fake agents in their own Rex session (for attach slots). */
+export function attachedPanes(e: Env, labels: string[]): { session: string; blocks: Record<string, string>; close: () => void } {
+  const env: Record<string, string> = {
+    REX_WF_BIN: BIN,
+    FAKE_PLAN: e.env.FAKE_PLAN ?? '{}',
+    FAKE_LOG: e.fakeLog,
+    REX_WF_STATE_DIR: e.env.REX_WF_STATE_DIR!,
+    REX_WF_REX_SERVER: SERVER,
+    REX_SERVER: SERVER,
+  };
+  const block = (label: string) => ({ block: { flavor: 'com.superlogical.terminal.shell', label, options: { command: [FAKE], cwd: e.repo, env, exit: { on_completion: false } } } });
+  const layout = equalSplit(labels.map(block) as never);
+  const out = execFileSync('rex', ['-S', SERVER, '--autostart=false', 'api', 'call', 'session.create', '-'], {
+    input: JSON.stringify({ label: `user panes ${path.basename(e.dir)}`, initial_windows: [{ window_label: 'mine', layout }] }),
+    encoding: 'utf8',
+  });
+  const r = JSON.parse(out) as { session_id: string; initial_windows?: { block_ids: string[] }[]; windows?: { block_ids: string[] }[] };
+  const ids = (r.initial_windows ?? r.windows ?? [])[0]?.block_ids ?? [];
+  const blocks = Object.fromEntries(labels.map((l, i) => [l, ids[i]!]));
+  return {
+    session: r.session_id,
+    blocks,
+    close: () => {
+      try {
+        execFileSync('rex', ['-S', SERVER, '--autostart=false', 'kill', r.session_id], { stdio: 'ignore', timeout: 10_000 });
+      } catch {
+        /* gone */
+      }
+    },
+  };
+}

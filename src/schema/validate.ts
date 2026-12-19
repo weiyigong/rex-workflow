@@ -1,0 +1,465 @@
+import { z } from 'zod';
+import {
+  type AgentDefinition,
+  AgentDefinitionSchema,
+  LAUNCH_ONLY_FIELDS,
+  PROVIDER_EFFORTS,
+  TOOL_ENFORCING_PROVIDERS,
+  agentRefName,
+  launchSignature,
+  resolveAgent,
+} from './agents.ts';
+import { Graph } from './graph.ts';
+import { parseTemplate } from './template.ts';
+import {
+  type AgentNode,
+  type Workflow,
+  type WorkflowNode,
+  RESERVED_NODE_IDS,
+  WorkflowSchema,
+  agentVerdicts,
+  agentWorkspace,
+  gateChoices,
+  nodePorts,
+  parseSession,
+} from './workflow.ts';
+
+export interface Diagnostic {
+  level: 'error' | 'warning';
+  code: string;
+  message: string;
+  /** Node id, edge id (`a.port->b`), or JSON path. */
+  at?: string;
+}
+
+export interface ValidateOptions {
+  /** Shared agent definitions from `.rex-wf/agents/*.json` (workflow `agents` take precedence). */
+  repoAgents?: Record<string, AgentDefinition>;
+  /** Returns false if a native agent/profile name is not installed on this machine. */
+  nativeAgentExists?: (provider: AgentDefinition['provider'], name: string) => boolean;
+  /** Providers whose adapter supports `session: "fork:<node>"` (gated by M0-S2 / M0-S4). */
+  forkProviders?: readonly AgentDefinition['provider'][];
+}
+
+export interface ValidationResult {
+  ok: boolean;
+  workflow?: Workflow;
+  agents: Record<string, AgentDefinition>;
+  diagnostics: Diagnostic[];
+}
+
+function zodDiagnostics(err: z.ZodError): Diagnostic[] {
+  return err.issues.map((i) => ({
+    level: 'error' as const,
+    code: 'schema',
+    message: i.message,
+    at: i.path.map(String).join('.') || undefined,
+  }));
+}
+
+/** Parse + statically validate a workflow (SPEC §2.3 rules, ARCHITECTURE §3.2 dispatched-join rules). */
+export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): ValidationResult {
+  const parsed = WorkflowSchema.safeParse(input);
+  if (!parsed.success) return { ok: false, agents: {}, diagnostics: zodDiagnostics(parsed.error) };
+  const wf = parsed.data;
+  const agents: Record<string, AgentDefinition> = { ...(opts.repoAgents ?? {}), ...wf.agents };
+  const diags: Diagnostic[] = [];
+  const err = (code: string, message: string, at?: string) => diags.push({ level: 'error', code, message, at });
+  const warn = (code: string, message: string, at?: string) => diags.push({ level: 'warning', code, message, at });
+
+  // ---- nodes: ids, counts ---------------------------------------------------
+  const seen = new Set<string>();
+  for (const n of wf.nodes) {
+    if (seen.has(n.id)) err('duplicate_node', `duplicate node id "${n.id}"`, n.id);
+    seen.add(n.id);
+    if ((RESERVED_NODE_IDS as readonly string[]).includes(n.id)) err('reserved_id', `node id "${n.id}" is reserved`, n.id);
+  }
+  const starts = wf.nodes.filter((n) => n.type === 'start');
+  if (starts.length !== 1) err('start_count', `workflow must have exactly 1 start node (found ${starts.length})`);
+  if (!wf.nodes.some((n) => n.type === 'end' && n.outcome === 'completed')) {
+    err('no_completed_end', 'workflow needs at least one end node with outcome "completed"');
+  }
+
+  const g = new Graph(wf);
+
+  // ---- edges ------------------------------------------------------------------
+  const edgeKeys = new Set<string>();
+  for (const e of g.edges) {
+    const src = g.nodes.get(e.from);
+    if (!src) {
+      err('edge_unknown_node', `edge source node "${e.from}" does not exist`, e.id);
+      continue;
+    }
+    const dst = g.nodes.get(e.to);
+    if (!dst) err('edge_unknown_node', `edge target node "${e.to}" does not exist`, e.id);
+    if (dst?.type === 'start') err('edge_into_start', 'start node cannot have incoming edges', e.id);
+    const ports = nodePorts(src);
+    if (![...ports.main, ...ports.optional].includes(e.port)) {
+      err('edge_unknown_port', `node "${e.from}" (${src.type}) has no port "${e.port}" (ports: ${[...ports.main, ...ports.optional].join(', ') || 'none'})`, e.id);
+    }
+    if (edgeKeys.has(e.id)) err('duplicate_edge', `duplicate edge ${e.id}`, e.id);
+    edgeKeys.add(e.id);
+    if (e.loop) {
+      if (e.maxTraversals === undefined) err('loop_needs_max', 'loop edges require max_traversals', e.id);
+      const ex = e.onExhausted;
+      if (ex !== undefined && ex !== 'blocked' && !g.nodes.has(ex)) {
+        err('on_exhausted_unknown', `on_exhausted target "${ex}" does not exist`, e.id);
+      }
+    } else {
+      if (e.maxTraversals !== undefined) err('max_without_loop', 'max_traversals is only valid on loop: true edges', e.id);
+      if (e.onExhausted !== undefined) err('exhausted_without_loop', 'on_exhausted is only valid on loop: true edges', e.id);
+    }
+  }
+  for (const n of wf.nodes) {
+    if (n.type === 'end' && g.outEdges(n.id).length) err('end_outgoing', 'end nodes cannot have outgoing edges', n.id);
+  }
+  if (diags.some((d) => d.level === 'error')) return { ok: false, workflow: wf, agents, diagnostics: diags };
+
+  // ---- DAG (forward = non-loop + on_exhausted routes) -------------------------
+  const { cyclic } = g.forwardTopo();
+  if (cyclic.length) {
+    err('forward_cycle', `graph without loop: true edges (plus on_exhausted routes) must be a DAG; cycle through: ${cyclic.join(', ')} — mark the back-edge loop: true`);
+  }
+
+  // ---- reachability -------------------------------------------------------------
+  const start = starts[0];
+  if (start) {
+    const fromStart = g.fullReach(start.id);
+    const ends = wf.nodes.filter((n) => n.type === 'end').map((n) => n.id);
+    const canEnd = g.reach(ends, g.fullPred);
+    for (const n of wf.nodes) {
+      if (!fromStart.has(n.id)) err('unreachable', `node "${n.id}" is not reachable from start`, n.id);
+      else if (!canEnd.has(n.id)) err('no_path_to_end', `node "${n.id}" cannot reach an end node`, n.id);
+    }
+  }
+
+  // ---- main ports connected ----------------------------------------------------
+  for (const n of wf.nodes) {
+    for (const p of nodePorts(n).main) {
+      if (!g.outEdges(n.id, p).length) err('unconnected_port', `main port "${n.id}.${p}" is not connected`, n.id);
+    }
+  }
+
+  // ---- per-type rules ---------------------------------------------------------------
+  const dom = g.dominators();
+  const forkProviders = opts.forkProviders ?? [];
+  for (const n of wf.nodes) {
+    if (n.type === 'agent') validateAgentNode(n, g, agents, dom, forkProviders, opts, err, warn);
+    if (n.type === 'join') validateJoin(n, g, err);
+    if (n.type === 'gate') {
+      const ids = new Set<string>();
+      for (const c of gateChoices(n)) {
+        if (ids.has(c.id)) err('duplicate_choice', `duplicate gate choice "${c.id}"`, n.id);
+        ids.add(c.id);
+      }
+      const keys = gateChoices(n).map((c) => c.key).filter(Boolean);
+      if (new Set(keys).size !== keys.length) err('duplicate_choice_key', 'gate choice keys must be unique', n.id);
+      for (const s of n.show) {
+        if (s !== 'integration_diff' && !g.nodes.has(s.node)) err('show_unknown_node', `gate shows unknown node "${s.node}"`, n.id);
+      }
+    }
+    if (n.type === 'shell' && n.role === 'land' && n.cwd !== 'repo') err('land_cwd', 'role: "land" shells must run with cwd: "repo"', n.id);
+  }
+  // A landing shell must sit behind a gate.
+  const gateIds = new Set(wf.nodes.filter((x) => x.type === 'gate').map((x) => x.id));
+  for (const n of wf.nodes) {
+    if (n.type === 'shell' && n.role === 'land' && start && g.fullReach(start.id, gateIds).has(n.id)) {
+      err('land_without_gate', `land node "${n.id}" is reachable from start without passing a gate`, n.id);
+    }
+  }
+
+  // ---- shared-session chains ----------------------------------------------------
+  validateSessionChains(wf, g, err);
+
+  // ---- templates --------------------------------------------------------------------
+  for (const n of wf.nodes) {
+    for (const [field, tpl] of templateFields(n)) validateTemplate(tpl, n, field, wf, g, agents, err, warn);
+  }
+
+  // ---- fan-out without join (warning) ----------------------------------------------
+  const joins = new Set(wf.nodes.filter((n) => n.type === 'join').map((n) => n.id));
+  const endIds = new Set(wf.nodes.filter((n) => n.type === 'end').map((n) => n.id));
+  for (const n of wf.nodes) {
+    const byPort = new Map<string, string[]>();
+    for (const e of g.outEdges(n.id)) if (!e.loop) byPort.set(e.port, [...(byPort.get(e.port) ?? []), e.to]);
+    const fanTargets = [...byPort.values()].filter((t) => t.length > 1).flat();
+    // Non-exclusive verdicts of one agent may fire together, so their targets run in parallel too.
+    const parallelPorts = n.type === 'agent' ? Object.entries(agentVerdicts(n)).filter(([, v]) => !v.exclusive).map(([k]) => k) : [];
+    const multiTargets = parallelPorts.length > 1 ? parallelPorts.flatMap((p) => byPort.get(p) ?? []) : [];
+    const targets = [...new Set([...fanTargets, ...multiTargets])];
+    if (targets.length < 2) continue;
+    for (const t of targets) {
+      const r = g.forwardReach(t, joins);
+      if ([...r].some((x) => endIds.has(x))) {
+        warn('fanout_without_join', `parallel branch "${n.id}" → "${t}" can reach an end without passing a join`, n.id);
+      }
+    }
+  }
+
+  return { ok: !diags.some((d) => d.level === 'error'), workflow: wf, agents, diagnostics: diags };
+}
+
+type Report = (code: string, message: string, at?: string) => void;
+
+function validateAgentNode(
+  n: AgentNode,
+  g: Graph,
+  agents: Record<string, AgentDefinition>,
+  dom: Map<string, Set<string>>,
+  forkProviders: readonly AgentDefinition['provider'][],
+  opts: ValidateOptions,
+  err: Report,
+  warn: Report,
+) {
+  const name = agentRefName(n.agent);
+  const def = resolveAgent(n.agent, agents);
+  if (!def) {
+    err('unknown_agent', `agent "${name}" is not defined in workflow agents or .rex-wf/agents/`, n.id);
+    return;
+  }
+  const reparsed = AgentDefinitionSchema.safeParse(def);
+  if (!reparsed.success) for (const i of reparsed.error.issues) err('agent_override', i.message, n.id);
+  if (def.instructions !== undefined && def.instructions_file !== undefined) {
+    err('instructions_both', `agent "${name}" sets both instructions and instructions_file`, n.id);
+  }
+  if (def.effort !== undefined) {
+    const allowed = PROVIDER_EFFORTS[def.provider];
+    if (!allowed.length) warn('effort_ignored', `provider "${def.provider}" takes effort via its profile; "effort" is ignored`, n.id);
+    else if (!allowed.includes(def.effort)) err('bad_effort', `effort "${def.effort}" is not valid for ${def.provider} (${allowed.join(', ')})`, n.id);
+  }
+  const restricts = (def.tools?.length ?? 0) > 0 || (def.disallowed_tools?.length ?? 0) > 0;
+  if (restricts && !TOOL_ENFORCING_PROVIDERS.includes(def.provider)) {
+    err('tools_unenforceable', `provider "${def.provider}" cannot enforce tools/disallowed_tools; move the restriction into a native agent definition`, n.id);
+  }
+  if (def.native && opts.nativeAgentExists && !opts.nativeAgentExists(def.provider, def.native)) {
+    err('native_not_found', `native agent '${def.native}' not found on this machine`, n.id);
+  }
+
+  const session = parseSession(n.session);
+  const ws = agentWorkspace(n);
+  if (n.target === 'attach') {
+    if (n.workspace && n.workspace !== 'shared') err('attach_workspace', `workspace "${n.workspace}" is invalid on attach nodes`, n.id);
+    if (n.session !== undefined) err('attach_session', 'session is invalid on attach nodes', n.id);
+    if (typeof n.agent !== 'string') {
+      for (const k of LAUNCH_ONLY_FIELDS) {
+        if ((n.agent as Record<string, unknown>)[k] !== undefined) err('attach_launch_field', `launch-only field "${k}" is invalid on attach nodes`, n.id);
+      }
+    }
+  } else {
+    if (n.slot !== undefined) err('slot_without_attach', 'slot is only valid with target: "attach"', n.id);
+  }
+  if (n.at !== undefined) {
+    if (ws !== 'scratch') err('at_without_scratch', 'at is only valid with workspace: "scratch"', n.id);
+    else if (n.at !== 'base' && n.at !== 'integration') {
+      if (!g.nodes.has(n.at)) err('at_unknown', `at: "${n.at}" names an unknown node`, n.id);
+      else if (!g.fullReach(n.at).has(n.id) || n.at === n.id) err('at_not_ancestor', `at: "${n.at}" must be an ancestor of "${n.id}"`, n.id);
+      else {
+        const anc = g.nodes.get(n.at)!;
+        if (anc.type !== 'agent' || agentWorkspace(anc) !== 'worktree') {
+          err('at_no_snapshot', `at: "${n.at}" must be a worktree agent (only worktree nodes produce snapshots)`, n.id);
+        }
+      }
+    }
+  }
+  if (n.refresh !== undefined && n.refresh !== 'none' && ws !== 'worktree') {
+    err('refresh_without_worktree', 'refresh is only valid with workspace: "worktree"', n.id);
+  }
+  if (ws === 'shared' && n.target === 'spawn' && def.mode === 'auto') {
+    warn('shared_auto', 'an auto-mode agent in the shared main checkout can edit your working tree directly', n.id);
+  }
+
+  if (session.kind !== 'new') {
+    const t = g.nodes.get(session.target);
+    if (!t || t.type !== 'agent') {
+      err('session_target', `session target "${session.target}" must be an agent node`, n.id);
+    } else {
+      const tdef = resolveAgent(t.agent, agents);
+      if (t.target === 'attach') err('session_target_attach', 'session cannot reuse/fork an attach node (use a shared slot instead)', n.id);
+      if (!dom.get(n.id)?.has(t.id) || t.id === n.id) {
+        err('session_not_ancestor', `session target "${t.id}" must be an ancestor on every path to "${n.id}"`, n.id);
+      }
+      if (tdef && tdef.provider !== def.provider) err('session_provider', `session ${session.kind} requires the same provider (${tdef.provider} vs ${def.provider})`, n.id);
+      if (session.kind === 'reuse') {
+        if (tdef && launchSignature(tdef) !== launchSignature(def)) {
+          err('reuse_launch_mismatch', 'session reuse requires identical launch settings (provider, model, native, mode, effort)', n.id);
+        }
+        if (agentWorkspace(t) !== ws) err('reuse_workspace', `session reuse requires the same workspace kind (${agentWorkspace(t)} vs ${ws})`, n.id);
+      } else {
+        if (!forkProviders.includes(def.provider)) err('fork_unsupported', `session fork is not enabled for provider "${def.provider}"`, n.id);
+        if (tdef && (tdef.native ?? null) !== (def.native ?? null)) err('fork_native', 'a forked node cannot change native (it inherits the parent system prompt)', n.id);
+        if (def.extra_args.some((a) => /^--(append-)?system-prompt/.test(a))) {
+          err('fork_system_prompt', 'a forked node cannot pass --system-prompt*/--append-system-prompt* (ignored by forks)', n.id);
+        }
+        if (ws !== 'worktree' && ws !== 'scratch') err('fork_workspace', 'a forked node needs its own worktree or scratch checkout', n.id);
+      }
+    }
+  }
+
+  // verdicts & data
+  const verdicts = agentVerdicts(n);
+  if ('error' in verdicts) err('reserved_verdict', '"error" is a reserved port (rex-wf done --error)', n.id);
+  const schema = n.data_schema ?? {};
+  for (const [v, spec] of Object.entries(verdicts)) {
+    for (const k of spec.requires_data) {
+      if (n.data_schema && !Object.hasOwn(schema, k)) err('requires_data_unknown', `verdict "${v}" requires data "${k}" not declared in data_schema`, n.id);
+    }
+  }
+  for (const [k, f] of Object.entries(schema)) {
+    if (f.type === 'node_ref') {
+      for (const ref of f.of ?? []) if (!g.nodes.has(ref)) err('data_ref_unknown', `data_schema.${k}.of names unknown node "${ref}"`, n.id);
+    } else if (f.of) {
+      // string with enumerated values: fine
+    }
+  }
+  if (n.writes_brief && ws === null) warn('brief_attach', 'writes_brief on an attach node relies on the attached agent following the finish protocol', n.id);
+}
+
+function validateJoin(n: Extract<WorkflowNode, { type: 'join' }>, g: Graph, err: Report) {
+  const inc = g.inEdges(n.id);
+  if (n.mode === 'all') {
+    if (n.dispatcher !== undefined) err('dispatcher_without_mode', 'dispatcher is only valid with mode: "dispatched"', n.id);
+    return;
+  }
+  if (!n.dispatcher) {
+    err('dispatched_needs_dispatcher', 'mode: "dispatched" requires dispatcher', n.id);
+    return;
+  }
+  const d = g.nodes.get(n.dispatcher);
+  if (!d) {
+    err('dispatcher_unknown', `dispatcher "${n.dispatcher}" does not exist`, n.id);
+    return;
+  }
+  const fromD = g.forwardReach(d.id);
+  // Rule 1: every incoming source reachable from dispatcher.
+  for (const e of inc) {
+    if (!fromD.has(e.from)) err('dispatch_rule1', `join input "${e.from}" is not reachable from dispatcher "${d.id}"`, n.id);
+  }
+  // Branches: per dispatcher port, nodes reachable from its targets that can still reach the join.
+  const branches = g.dispatchBranches(n.id, d.id);
+  // Rule 2: disjoint.
+  const owner = new Map<string, string>();
+  for (const [p, b] of branches) {
+    for (const x of b) {
+      const prev = owner.get(x);
+      if (prev) err('dispatch_rule2', `node "${x}" belongs to dispatcher branches "${prev}" and "${p}"`, n.id);
+      owner.set(x, p);
+    }
+  }
+  // Rule 3: no forward edge enters a branch from outside it.
+  for (const [p, b] of branches) {
+    for (const x of b) {
+      for (const e of g.inEdges(x)) {
+        if (e.loop) continue;
+        const inside = b.has(e.from) || (e.from === d.id && e.port === p);
+        if (!inside) err('dispatch_rule3', `edge ${e.id} enters dispatcher branch "${p}" from outside`, n.id);
+      }
+    }
+  }
+  // Rule 4: the only path back to dispatcher from a branch goes through the join.
+  for (const [p, b] of branches) {
+    const r = g.fullReach(b, new Set([n.id]));
+    if (r.has(d.id)) err('dispatch_rule4', `branch "${p}" can return to dispatcher "${d.id}" without passing join "${n.id}"`, n.id);
+  }
+  // Every join input should be covered by some branch.
+  for (const e of inc) {
+    if (!owner.has(e.from)) err('dispatch_uncovered', `join input "${e.from}" is not inside any dispatcher branch`, n.id);
+  }
+}
+
+function validateSessionChains(wf: Workflow, g: Graph, err: Report) {
+  // Group nodes by their session root (reuse targets) and by shared attach slot.
+  const rootOf = (id: string, depth = 0): string => {
+    const n = g.nodes.get(id);
+    if (!n || n.type !== 'agent' || depth > 64) return id;
+    const s = parseSession(n.session);
+    return s.kind === 'reuse' ? rootOf(s.target, depth + 1) : id;
+  };
+  const groups = new Map<string, string[]>();
+  for (const n of wf.nodes) {
+    if (n.type !== 'agent') continue;
+    const key = n.target === 'attach' ? `slot:${n.slot ?? n.id}` : `session:${rootOf(n.id)}`;
+    groups.set(key, [...(groups.get(key) ?? []), n.id]);
+  }
+  for (const [key, members] of groups) {
+    if (members.length < 2) continue;
+    for (let i = 0; i < members.length; i++) {
+      for (let j = i + 1; j < members.length; j++) {
+        const a = members[i]!;
+        const b = members[j]!;
+        if (!g.fullReach(a).has(b) && !g.fullReach(b).has(a)) {
+          err('shared_session_concurrent', `nodes "${a}" and "${b}" share ${key} but can run concurrently (must form a single chain)`, b);
+        }
+      }
+    }
+  }
+}
+
+function templateFields(n: WorkflowNode): [string, string][] {
+  switch (n.type) {
+    case 'agent':
+      return [['prompt', n.prompt], ...(n.reentry_prompt ? ([['reentry_prompt', n.reentry_prompt]] as [string, string][]) : [])];
+    case 'shell':
+      return [['cmd', n.cmd]];
+    case 'report':
+      return [['template', n.template]];
+    case 'gate':
+      return n.confirm_label ? [['confirm_label', n.confirm_label]] : [];
+    default:
+      return [];
+  }
+}
+
+function validateTemplate(
+  tpl: string,
+  n: WorkflowNode,
+  field: string,
+  wf: Workflow,
+  g: Graph,
+  agents: Record<string, AgentDefinition>,
+  err: Report,
+  warn: Report,
+) {
+  const at = `${n.id}.${field}`;
+  for (const r of parseTemplate(tpl)) {
+    if (!r.ok) {
+      err('template_unknown', r.error, at);
+      continue;
+    }
+    const ref = r.ref;
+    if (ref.kind === 'param' && !Object.hasOwn(wf.params, ref.key)) err('template_param', `{{params.${ref.key}}} is not declared in params`, at);
+    if (ref.kind === 'nodes' || ref.kind === 'nodes_data') {
+      const src = g.nodes.get(ref.node);
+      if (!src) {
+        err('template_node', `{{${r.raw}}} names unknown node "${ref.node}"`, at);
+        continue;
+      }
+      if (!g.fullReach(ref.node).has(n.id)) err('template_unreachable', `{{${r.raw}}}: "${n.id}" is not reachable from "${ref.node}"`, at);
+      if (ref.kind === 'nodes' && (ref.field === 'ref' || ref.field === 'branch')) {
+        const ws = src.type === 'agent' ? agentWorkspace(src) : null;
+        if (ws !== 'worktree') warn('template_no_snapshot', `{{${r.raw}}}: "${ref.node}" is not a worktree agent, so it has no ${ref.field}`, at);
+      }
+      if (ref.kind === 'nodes' && ref.field === 'log' && src.type !== 'shell') warn('template_log', `{{${r.raw}}}: only shell nodes have a log`, at);
+      if (ref.kind === 'nodes_data' && src.type === 'agent' && src.data_schema && !(ref.key in src.data_schema)) {
+        warn('template_data_key', `{{${r.raw}}}: "${ref.key}" is not in ${ref.node}.data_schema`, at);
+      }
+    }
+    if ((ref.kind === 'arrivals' || ref.kind === 'feedback' || ref.kind === 'iter' || ref.kind === 'node_id') && n.type !== 'agent' && n.type !== 'report' && n.type !== 'shell') {
+      warn('template_context', `{{${r.raw}}} has no meaning on a ${n.type} node`, at);
+    }
+  }
+  void agents;
+}
+
+/** Convenience for CLI/tests: throws with a readable message when invalid. */
+export function parseWorkflowOrThrow(input: unknown, opts?: ValidateOptions): { workflow: Workflow; agents: Record<string, AgentDefinition>; warnings: Diagnostic[] } {
+  const r = validateWorkflow(input, opts);
+  if (!r.ok || !r.workflow) {
+    const msg = r.diagnostics.filter((d) => d.level === 'error').map(formatDiagnostic).join('\n');
+    throw new Error(`invalid workflow:\n${msg}`);
+  }
+  return { workflow: r.workflow, agents: r.agents, warnings: r.diagnostics.filter((d) => d.level === 'warning') };
+}
+
+export function formatDiagnostic(d: Diagnostic): string {
+  return `${d.level}: ${d.at ? `[${d.at}] ` : ''}${d.message} (${d.code})`;
+}

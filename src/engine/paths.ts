@@ -1,0 +1,100 @@
+import os from 'node:os';
+import path from 'node:path';
+
+/** Per-user daemon state (SPEC §2.1). Overridable for tests via REX_WF_STATE_DIR. */
+export function stateDir(): string {
+  return process.env.REX_WF_STATE_DIR ?? path.join(os.homedir(), '.local', 'state', 'rex-wf');
+}
+
+export const daemonSocket = () => path.join(stateDir(), 'daemon.sock');
+export const daemonPidFile = () => path.join(stateDir(), 'daemon.pid');
+export const daemonLogFile = () => path.join(stateDir(), 'daemon.log');
+export const runsIndexFile = () => path.join(stateDir(), 'runs.json');
+
+/** All filesystem locations of one run. */
+export class RunPaths {
+  readonly repo: string;
+  readonly runId: string;
+  readonly worktreesRoot: string;
+
+  constructor(repo: string, runId: string, worktreesRoot?: string) {
+    this.repo = repo;
+    this.runId = runId;
+    this.worktreesRoot = worktreesRoot ?? defaultWorktreesRoot(repo);
+  }
+
+  get wfDir() {
+    return path.join(this.repo, '.rex-wf');
+  }
+  get runDir() {
+    return path.join(this.wfDir, 'runs', this.runId);
+  }
+  get nodesDir() {
+    return path.join(this.runDir, 'nodes');
+  }
+  get contextDir() {
+    return path.join(this.nodesDir, '_context');
+  }
+  get engineDir() {
+    return path.join(this.runDir, 'engine');
+  }
+  get frozenWorkflow() {
+    return path.join(this.engineDir, 'workflow.json');
+  }
+  get eventsFile() {
+    return path.join(this.engineDir, 'events.jsonl');
+  }
+  get bindingsFile() {
+    return path.join(this.engineDir, 'bindings.json');
+  }
+  get refsFile() {
+    return path.join(this.engineDir, 'refs.json');
+  }
+  get integrationDiff() {
+    return path.join(this.engineDir, 'integration.diff');
+  }
+  get summaryFile() {
+    return path.join(this.engineDir, 'summary.md');
+  }
+  nodeDir(node: string) {
+    return path.join(this.nodesDir, node);
+  }
+  iterDir(node: string, iter: number) {
+    return path.join(this.nodesDir, node, `iter-${iter}`);
+  }
+  /** Checkout directory for a node (worktree or scratch) or `integration`. */
+  checkoutDir(name: string) {
+    return path.join(this.worktreesRoot, path.basename(this.repo), this.runId, name);
+  }
+  get integrationDir() {
+    return this.checkoutDir('integration');
+  }
+  branch(node: string) {
+    return `wf/${this.runId}/${node}`;
+  }
+  get integrationBranch() {
+    return `wf/${this.runId}/integration`;
+  }
+  snapRef(node: string, iter: number) {
+    return `refs/rex-wf/snap/${this.runId}/${node}/iter-${iter}`;
+  }
+}
+
+/** Sibling folder outside the repo so watchers/indexers never scan agent checkouts (SPEC §2.1). */
+export function defaultWorktreesRoot(repo: string): string {
+  return process.env.REX_WF_WORKTREES ?? path.join(path.dirname(repo), '.rex-wf-worktrees');
+}
+
+export const ITER_FILES = {
+  input: 'input.json',
+  prompt: 'prompt.md',
+  output: 'output.md',
+  brief: 'brief.md',
+  result: 'result.json',
+  diff: 'diff.patch',
+  shellLog: 'shell.log',
+  shellExit: 'shell.exit',
+  feedback: 'feedback.md',
+  report: 'report.md',
+  superseded: 'SUPERSEDED',
+} as const;

@@ -1,0 +1,26 @@
+{
+  "name": "rex-wf",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native-in-Rex visual workflow orchestration for CLI coding agents",
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "bin": {
+    "rex-wf": "bin/rex-wf"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json",
+    "check": "pnpm typecheck && pnpm test"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,58 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { runInitLua } from '../../src/cli/initLua.ts';
+
+/**
+ * The Lua module is checked with Rex's own Lua 5.1: `rex config check <file>` loads a config file
+ * inside the rex binary and needs no server. `-S <missing socket> --autostart=false` guarantees no
+ * Rex server is contacted or started. Skipped when `rex` is not installed.
+ */
+const ROOT = fs.realpathSync(path.resolve(import.meta.dirname, '..', '..'));
+const MODULE = path.join(ROOT, 'rex', 'lua', 'rex_workflow', 'init.lua');
+const HARNESS = path.join(ROOT, 'test', 'lua', 'harness.lua');
+const hasRex = spawnSync('rex', ['version'], { encoding: 'utf8' }).error === undefined;
+
+let tmp: string;
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-lua-'));
+});
+afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+function configCheck(file: string, env: Record<string, string> = {}) {
+  return spawnSync('rex', ['-S', path.join(tmp, 'no-server.sock'), '--autostart=false', 'config', 'check', '--json', file], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: tmp, ...env },
+    timeout: 20_000,
+  });
+}
+
+describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check)', () => {
+  it('passes the offline harness (fake rex API, real Lua 5.1)', () => {
+    for (const d of ['state-gates', 'state-run', 'state-idle']) fs.mkdirSync(path.join(tmp, d));
+    const r = spawnSync('rex', ['-S', path.join(tmp, 'no-server.sock'), '--autostart=false', 'config', 'check', HARNESS], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: tmp, HARNESS_MODULE: MODULE, HARNESS_DIR: tmp },
+      timeout: 20_000,
+    });
+    expect(r.stdout + r.stderr).toMatch(/harness: all \d+ passed/);
+    expect(r.status).toBe(0);
+  });
+
+  for (const keys of ['none', 'leader', 'direct'] as const) {
+    it(`the init.lua that init-lua writes loads cleanly (--keys ${keys})`, async () => {
+      const config = path.join(tmp, 'init.lua');
+      const code = await runInitLua(['--yes', '--config', config, '--keys', keys], { out: () => {}, err: () => {}, env: { HOME: tmp }, root: ROOT, nodePath: process.execPath });
+      expect(code).toBe(0);
+      const r = configCheck(config);
+      expect(r.status).toBe(0);
+      const report = JSON.parse(r.stdout) as { actions: { name: string; category: string }[]; bindings: number; diagnostics: unknown[] };
+      expect(report.diagnostics).toEqual([]);
+      expect(report.actions.map((a) => a.name).sort()).toEqual(['workflow_canvas', 'workflow_focus_blocked', 'workflow_gates', 'workflow_run']);
+      expect(report.actions.every((a) => a.category === 'Workflow')).toBe(true);
+      expect(report.bindings).toBe(keys === 'none' ? 0 : 4);
+    });
+  }
+});

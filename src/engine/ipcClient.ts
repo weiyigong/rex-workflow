@@ -1,0 +1,156 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION } from '../schema/ipc.ts';
+import { daemonLogFile, daemonSocket, stateDir } from './paths.ts';
+
+/** Absolute path of the `rex-wf` launcher (no spaces, so `Bash(<abs>/rex-wf done:*)` matches literally). */
+export function binPath(): string {
+  if (process.env.REX_WF_BIN) return process.env.REX_WF_BIN;
+  return path.resolve(import.meta.dirname, '..', '..', 'bin', 'rex-wf');
+}
+
+export class IpcClient {
+  private sock: net.Socket;
+  private buf = '';
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private listeners: ((e: IpcEvent) => void)[] = [];
+  private closed = false;
+
+  private constructor(sock: net.Socket) {
+    this.sock = sock;
+    sock.setEncoding('utf8');
+    sock.on('data', (d: string) => this.onData(d));
+    sock.on('close', () => {
+      this.closed = true;
+      for (const p of this.pending.values()) p.reject(new Error('daemon connection closed'));
+      this.pending.clear();
+    });
+    sock.on('error', () => {
+      /* surfaced via close */
+    });
+  }
+
+  static connect(socketPath = daemonSocket(), timeoutMs = 2000): Promise<IpcClient> {
+    return new Promise((resolve, reject) => {
+      const sock = net.createConnection(socketPath);
+      const t = setTimeout(() => {
+        sock.destroy();
+        reject(new Error('daemon connect timeout'));
+      }, timeoutMs);
+      sock.once('connect', () => {
+        clearTimeout(t);
+        resolve(new IpcClient(sock));
+      });
+      sock.once('error', (e) => {
+        clearTimeout(t);
+        reject(e);
+      });
+    });
+  }
+
+  private onData(d: string) {
+    this.buf += d;
+    let nl: number;
+    while ((nl = this.buf.indexOf('\n')) >= 0) {
+      const line = this.buf.slice(0, nl);
+      this.buf = this.buf.slice(nl + 1);
+      if (!line.trim()) continue;
+      let msg: { id?: number; ok?: boolean; result?: unknown; error?: string; event?: string };
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (msg.event) {
+        for (const l of this.listeners) l(msg as IpcEvent);
+        continue;
+      }
+      const p = msg.id !== undefined ? this.pending.get(msg.id) : undefined;
+      if (!p) continue;
+      this.pending.delete(msg.id!);
+      if (msg.ok) p.resolve(msg.result);
+      else p.reject(new Error(msg.error ?? 'daemon error'));
+    }
+  }
+
+  call<M extends IpcMethod>(method: M, params: IpcMethods[M]['params'], timeoutMs = 30_000): Promise<IpcMethods[M]['result']> {
+    if (this.closed) return Promise.reject(new Error('daemon connection closed'));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`daemon call ${method} timed out`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (v) => {
+          clearTimeout(t);
+          resolve(v as IpcMethods[M]['result']);
+        },
+        reject: (e) => {
+          clearTimeout(t);
+          reject(e);
+        },
+      });
+      this.sock.write(JSON.stringify({ id, method, params }) + '\n');
+    });
+  }
+
+  onEvent(fn: (e: IpcEvent) => void): void {
+    this.listeners.push(fn);
+  }
+
+  close(): void {
+    this.sock.end();
+  }
+}
+
+/** Connect to the daemon, starting it in the background if needed (SPEC: every CLI command autostarts it). */
+export async function connectDaemon(opts: { autostart?: boolean } = {}): Promise<IpcClient> {
+  try {
+    const c = await IpcClient.connect();
+    await c.call('hello', { protocol: PROTOCOL_VERSION, client: 'cli' });
+    return c;
+  } catch (e) {
+    if (opts.autostart === false) throw e;
+  }
+  startDaemonProcess();
+  let lastErr: unknown;
+  for (let i = 0; i < 50; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    try {
+      const c = await IpcClient.connect();
+      await c.call('hello', { protocol: PROTOCOL_VERSION, client: 'cli' });
+      return c;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw new Error(`could not start rex-wf daemon (see ${daemonLogFile()}): ${(lastErr as Error)?.message}`);
+}
+
+/** Daemon env: drop per-agent/per-pane variables so they never leak into shell nodes (M0-S8 env hygiene). */
+export function daemonEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (/^(CLAUDECODE|CLAUDE_CODE_|ANTIGRAVITY_|CODEX_(THREAD|SESSION|SANDBOX|TOOL|CI)|REX_BLOCK$|REX_WF_(NODE|TICKET|RUN)$)/.test(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+export function startDaemonProcess(): void {
+  fs.mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
+  const log = fs.openSync(daemonLogFile(), 'a', 0o600);
+  const entry = path.resolve(import.meta.dirname, '..', 'cli', 'index.ts');
+  const child = spawn(process.execPath, ['--no-warnings=ExperimentalWarning', entry, 'daemon'], {
+    detached: true,
+    stdio: ['ignore', log, log],
+    env: daemonEnv(process.env),
+    cwd: stateDir(),
+  });
+  child.unref();
+  fs.closeSync(log);
+}

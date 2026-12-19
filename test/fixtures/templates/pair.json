@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "name": "pair",
+  "params": { "test_cmd": "true" },
+  "agents": {
+    "coder":    { "provider": "claude", "effort": "high", "mode": "auto" },
+    "reviewer": { "provider": "agy",    "effort": "high", "mode": "auto" }
+  },
+  "nodes": [
+    { "id": "start", "type": "start", "ui": { "x": 40, "y": 100 } },
+    {
+      "id": "coder",
+      "type": "agent",
+      "agent": "coder",
+      "workspace": "worktree",
+      "on_reentry": "continue",
+      "notes": true,
+      "prompt": "Task: {{run.input}}\n\nImplement the task cleanly in this worktree and summarize your changes in output.md.",
+      "reentry_prompt": "Review/human feedback arrived:\n{{arrivals}}\nFeedback: {{feedback}}\n\nAddress every point in this worktree and update output.md.",
+      "ui": { "x": 200, "y": 100 }
+    },
+    {
+      "id": "reviewer",
+      "type": "agent",
+      "agent": "reviewer",
+      "workspace": "scratch",
+      "at": "coder",
+      "on_reentry": "continue",
+      "verdicts": {
+        "pass":   { "exclusive": true },
+        "revise": { "exclusive": true }
+      },
+      "prompt": "Task: {{run.input}}\nCoder deliverable: {{nodes.coder.path}}\nDiff: {{nodes.coder.diff}}\n\nYou are checked out at the coder's snapshot. Inspect the code and run tests if helpful. Write your review to output.md and emit --verdict pass or --verdict revise.",
+      "reentry_prompt": "Coder updated its implementation:\n{{arrivals}}\n\nRe-review the updated snapshot, update output.md, and emit --verdict pass or --verdict revise.",
+      "ui": { "x": 380, "y": 100 }
+    },
+    {
+      "id": "integrate",
+      "type": "shell",
+      "cwd": "integration",
+      "cmd": "set -e; git reset --hard \"$WF_BASE_SHA\"; git merge --no-ff --no-edit \"$WF_REF_CODER\"",
+      "ui": { "x": 560, "y": 100 }
+    },
+    {
+      "id": "test",
+      "type": "shell",
+      "cwd": "integration",
+      "role": "test",
+      "cmd": "{{params.test_cmd}}",
+      "ui": { "x": 720, "y": 100 }
+    },
+    {
+      "id": "land_gate",
+      "type": "gate",
+      "show": ["integration_diff", { "node": "reviewer" }, { "node": "test", "artifact": "log" }],
+      "confirm_label": "Land pair changes onto {{run.base_branch}}?",
+      "ui": { "x": 880, "y": 100 }
+    },
+    {
+      "id": "land",
+      "type": "shell",
+      "cwd": "repo",
+      "role": "land",
+      "cmd": "git merge --ff-only \"$WF_APPROVED_SHA\"",
+      "ui": { "x": 1040, "y": 100 }
+    },
+    {
+      "id": "report",
+      "type": "report",
+      "template": "# Pair Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n",
+      "ui": { "x": 1200, "y": 100 }
+    },
+    { "id": "done", "type": "end", "outcome": "completed", "ui": { "x": 1360, "y": 100 } }
+  ],
+  "edges": [
+    { "from": "start.out", "to": "coder" },
+    { "from": "coder.done", "to": "reviewer" },
+    { "from": "reviewer.revise", "to": "coder", "loop": true, "max_traversals": 3, "on_exhausted": "blocked" },
+    { "from": "reviewer.pass", "to": "integrate" },
+    { "from": "integrate.ok", "to": "test" },
+    { "from": "test.ok", "to": "land_gate" },
+    { "from": "test.fail", "to": "coder", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "land_gate.approved", "to": "land" },
+    { "from": "land_gate.rejected", "to": "coder", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "land.ok", "to": "report" },
+    { "from": "report.out", "to": "done" }
+  ]
+}

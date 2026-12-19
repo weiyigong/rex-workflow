@@ -1,0 +1,242 @@
+import { z } from 'zod';
+import { AgentDefinitionSchema, AgentRefSchema } from './agents.ts';
+
+/** SPEC §2.3 node id grammar. `integration` is reserved. */
+export const NODE_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
+export const RESERVED_NODE_IDS = ['integration'] as const;
+/** Verdict / gate-choice ids become ports and env-var fragments, so they share a conservative grammar. */
+export const PORT_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
+
+const NodeId = z.string().regex(NODE_ID_RE, 'node id must match ^[a-z][a-z0-9_]{0,31}$');
+const PortId = z.string().regex(PORT_ID_RE, 'port id must match ^[a-z][a-z0-9_]{0,31}$');
+const Ui = z.record(z.string(), z.unknown()).optional();
+const RelPath = z
+  .string()
+  .min(1)
+  .refine((p) => !p.startsWith('/') && !p.split('/').includes('..'), 'must be a relative path inside the iteration folder');
+
+export const VerdictSpecSchema = z.strictObject({
+  exclusive: z.boolean().default(false),
+  requires_data: z.array(z.string().min(1)).default([]),
+  requires_files: z.array(RelPath).default([]),
+});
+export type VerdictSpec = z.infer<typeof VerdictSpecSchema>;
+
+export const DataFieldSchema = z.strictObject({
+  type: z.enum(['string', 'node_ref']),
+  of: z.array(z.string()).optional(),
+});
+export type DataField = z.infer<typeof DataFieldSchema>;
+
+const PackItem = z.enum(['instruction_bridge', 'repo_map', 'brief', 'arrivals']);
+export type PackItemName = z.infer<typeof PackItem>;
+
+const base = { id: NodeId, label: z.string().optional(), ui: Ui };
+
+export const StartNodeSchema = z.strictObject({ ...base, type: z.literal('start') });
+
+export const AgentNodeSchema = z.strictObject({
+  ...base,
+  type: z.literal('agent'),
+  agent: AgentRefSchema,
+  target: z.enum(['spawn', 'attach']).default('spawn'),
+  slot: z.string().regex(NODE_ID_RE).optional(),
+  workspace: z.enum(['worktree', 'scratch', 'integration', 'shared']).optional(),
+  at: z.string().optional(),
+  refresh: z.enum(['none', 'integration']).optional(),
+  session: z
+    .string()
+    .regex(/^(new|reuse:[a-z][a-z0-9_]{0,31}|fork:[a-z][a-z0-9_]{0,31})$/, 'session must be "new", "reuse:<node>" or "fork:<node>"')
+    .optional(),
+  on_reentry: z.enum(['continue', 'fresh']).default('continue'),
+  pack: z.union([z.boolean(), z.array(PackItem)]).default(true),
+  writes_brief: z.boolean().default(false),
+  notes: z.boolean().optional(),
+  prompt: z.string().min(1),
+  reentry_prompt: z.string().min(1).optional(),
+  verdicts: z.union([z.array(PortId).min(1), z.record(PortId, VerdictSpecSchema)]).optional(),
+  data_schema: z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), DataFieldSchema).optional(),
+  requires_files: z.array(RelPath).default([]),
+  quiet_after_sec: z.number().int().min(0).default(600),
+});
+
+export const ShellNodeSchema = z.strictObject({
+  ...base,
+  type: z.literal('shell'),
+  cmd: z.string().min(1),
+  cwd: z.enum(['repo', 'integration']).default('repo'),
+  role: z.enum(['normal', 'test', 'land']).default('normal'),
+  timeout_sec: z.number().int().positive().default(600),
+});
+
+export const JoinNodeSchema = z.strictObject({
+  ...base,
+  type: z.literal('join'),
+  mode: z.enum(['all', 'dispatched']).default('all'),
+  dispatcher: NodeId.optional(),
+});
+
+export const GateChoiceSchema = z.strictObject({
+  id: PortId,
+  label: z.string().min(1),
+  note: z.enum(['none', 'optional', 'required']).default('none'),
+  confirm: z.boolean().optional(),
+  key: z.string().length(1).optional(),
+});
+export type GateChoice = z.infer<typeof GateChoiceSchema>;
+
+export const GateShowSchema = z.union([
+  z.literal('integration_diff'),
+  z.strictObject({ node: NodeId, artifact: z.enum(['output', 'diff', 'log']).default('output') }),
+]);
+export type GateShow = z.infer<typeof GateShowSchema>;
+
+export const DEFAULT_GATE_CHOICES: GateChoice[] = [
+  { id: 'approved', label: 'Approve', note: 'none', key: 'y' },
+  { id: 'rejected', label: 'Reject', note: 'optional', key: 'n' },
+];
+
+export const GateNodeSchema = z.strictObject({
+  ...base,
+  type: z.literal('gate'),
+  show: z.array(GateShowSchema).default([]),
+  choices: z.array(GateChoiceSchema).min(1).optional(),
+  confirm_label: z.string().optional(),
+});
+
+export const ReportNodeSchema = z.strictObject({
+  ...base,
+  type: z.literal('report'),
+  template: z.string().min(1),
+});
+
+export const EndNodeSchema = z.strictObject({
+  ...base,
+  type: z.literal('end'),
+  outcome: z.enum(['completed', 'stopped', 'failed']).default('completed'),
+});
+
+export const WorkflowNodeSchema = z.discriminatedUnion('type', [
+  StartNodeSchema,
+  AgentNodeSchema,
+  ShellNodeSchema,
+  JoinNodeSchema,
+  GateNodeSchema,
+  ReportNodeSchema,
+  EndNodeSchema,
+]);
+
+export const WorkflowEdgeSchema = z.strictObject({
+  from: z.string().regex(/^[a-z][a-z0-9_]{0,31}\.[a-z][a-z0-9_]{0,31}$/, 'edge.from must be "<node>.<port>"'),
+  to: NodeId,
+  loop: z.boolean().default(false),
+  max_traversals: z.number().int().positive().optional(),
+  on_exhausted: z.string().optional(),
+  label: z.string().optional(),
+  ui: Ui,
+});
+
+export const WorkspaceSetupSchema = z.strictObject({
+  commands: z.array(z.string().min(1)).default([]),
+  copy_untracked: z.array(z.string().min(1)).default([]),
+});
+
+export const ContextConfigSchema = z.strictObject({
+  pack: z
+    .strictObject({
+      budget_kb: z.number().positive().default(24),
+      instruction_bridge: z.boolean().default(true),
+      repo_map: z.boolean().default(true),
+    })
+    .default({ budget_kb: 24, instruction_bridge: true, repo_map: true }),
+});
+
+export const WorkflowSchema = z.strictObject({
+  $schema: z.string().optional(),
+  version: z.literal(1),
+  name: z.string().min(1).max(64),
+  description: z.string().optional(),
+  layout: z.enum(['stage-splits', 'tabs']).default('stage-splits'),
+  max_panes_per_tab: z.number().int().min(1).max(8).default(3),
+  max_parallel: z.number().int().min(1).default(4),
+  params: z.record(z.string().regex(/^[a-z][a-z0-9_]*$/), z.string()).default({}),
+  workspace_setup: WorkspaceSetupSchema.default({ commands: [], copy_untracked: [] }),
+  context: ContextConfigSchema.default({ pack: { budget_kb: 24, instruction_bridge: true, repo_map: true } }),
+  agents: z.record(z.string().min(1), AgentDefinitionSchema).default({}),
+  nodes: z.array(WorkflowNodeSchema).min(1),
+  edges: z.array(WorkflowEdgeSchema),
+  ui: Ui,
+});
+
+export type WorkflowInput = z.input<typeof WorkflowSchema>;
+export type Workflow = z.infer<typeof WorkflowSchema>;
+export type WorkflowNode = z.infer<typeof WorkflowNodeSchema>;
+export type WorkflowEdge = z.infer<typeof WorkflowEdgeSchema>;
+export type StartNode = z.infer<typeof StartNodeSchema>;
+export type AgentNode = z.infer<typeof AgentNodeSchema>;
+export type ShellNode = z.infer<typeof ShellNodeSchema>;
+export type JoinNode = z.infer<typeof JoinNodeSchema>;
+export type GateNode = z.infer<typeof GateNodeSchema>;
+export type ReportNode = z.infer<typeof ReportNodeSchema>;
+export type EndNode = z.infer<typeof EndNodeSchema>;
+export type NodeType = WorkflowNode['type'];
+
+export type AgentWorkspace = 'worktree' | 'scratch' | 'integration' | 'shared';
+
+/** Effective workspace for an agent node: spawned defaults to worktree; attach has none. */
+export function agentWorkspace(node: AgentNode): AgentWorkspace | null {
+  if (node.target === 'attach') return node.workspace ?? null;
+  return node.workspace ?? 'worktree';
+}
+
+/** Normalized verdict map for an agent node (shorthand list → objects, default `["done"]`). */
+export function agentVerdicts(node: AgentNode): Record<string, VerdictSpec> {
+  const v = node.verdicts;
+  if (!v) return { done: { exclusive: false, requires_data: [], requires_files: [] } };
+  if (Array.isArray(v)) {
+    return Object.fromEntries(v.map((k) => [k, { exclusive: false, requires_data: [], requires_files: [] }]));
+  }
+  return v;
+}
+
+export function gateChoices(node: GateNode): GateChoice[] {
+  return node.choices ?? DEFAULT_GATE_CHOICES;
+}
+
+export type SessionMode = { kind: 'new' } | { kind: 'reuse'; target: string } | { kind: 'fork'; target: string };
+
+export function parseSession(s: string | undefined): SessionMode {
+  if (!s || s === 'new') return { kind: 'new' };
+  const [kind, target] = s.split(':') as ['reuse' | 'fork', string];
+  return { kind, target };
+}
+
+/** Ports a node emits on its own (main + failure ports). */
+export function nodePorts(node: WorkflowNode): { main: string[]; optional: string[] } {
+  switch (node.type) {
+    case 'start':
+      return { main: ['out'], optional: [] };
+    case 'agent':
+      return { main: Object.keys(agentVerdicts(node)), optional: ['error'] };
+    case 'shell':
+      return { main: ['ok'], optional: ['fail'] };
+    case 'join':
+      return { main: ['out'], optional: [] };
+    case 'gate':
+      return { main: gateChoices(node).map((c) => c.id), optional: [] };
+    case 'report':
+      return { main: ['out'], optional: [] };
+    case 'end':
+      return { main: [], optional: [] };
+  }
+}
+
+export function parseEdgeFrom(from: string): { node: string; port: string } {
+  const dot = from.indexOf('.');
+  return { node: from.slice(0, dot), port: from.slice(dot + 1) };
+}
+
+/** Stable edge identity used by joins, traversal counters and event logs. */
+export function edgeId(e: Pick<WorkflowEdge, 'from' | 'to'>): string {
+  return `${e.from}->${e.to}`;
+}

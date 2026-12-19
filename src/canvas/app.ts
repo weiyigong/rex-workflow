@@ -1,0 +1,774 @@
+/**
+ * `rex-wf canvas`: live, interactive run monitor in a Rex pane (M1b cells tier).
+ * Talks to the daemon over its socket; never decides anything itself (gate decisions and recovery
+ * are daemon calls; the landing confirm is the daemon's 2-step protocol).
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import type { ConfirmInfo, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
+import { RexClient } from '../engine/rexClient.ts';
+import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
+import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
+import { PixelTier } from './pixels.ts';
+import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
+
+type MenuItem = { label: string; run: () => Promise<void> | void };
+
+/** Gate, note and confirm modes pin the gate iteration shown when they opened (decisions send it). */
+type Mode =
+  | { kind: 'normal' }
+  | { kind: 'help' }
+  | { kind: 'gate'; node: string; iter: number }
+  | { kind: 'note'; node: string; iter: number; choice: string; required: boolean; buf: string }
+  | { kind: 'confirm'; node: string; iter: number; choice: string; note: string | null; info: ConfirmInfo }
+  | { kind: 'menu'; title: string; items: MenuItem[] }
+  | { kind: 'stop' }
+  | { kind: 'input'; title: string; buf: string; submit: (text: string) => Promise<void> };
+
+type Choice = NonNullable<NodeView['choices']>[number];
+
+const b64 = (s: string) => Buffer.from(s).toString('base64');
+const URGENT = new Set(['waiting on you', 'needs you']);
+/** A newly urgent node takes the selection only after this long without a key press or click. */
+const AUTO_SELECT_IDLE_MS = 4000;
+/** Holds that mean the agent process is gone or never started: the only cases Resume is for. */
+const RESUMABLE_HOLDS = new Set(['dead_agent', 'spawn_failed', 'startup_timeout']);
+/** Normal-mode canvas keys; on a selected pending gate they win over a gate choice with the same key. */
+const CANVAS_KEYS = new Set(['q', '?', 'h', 'j', 'k', 'l', 'v', 'r', 'p', 'S', 'g']);
+const CLOSED = Symbol('canvas closed');
+
+export class CanvasApp {
+  private term: Term;
+  private scr: Screen;
+  private ipc!: IpcClient;
+  private rex = new RexClient();
+  private readonly pixels = new PixelTier();
+  private snap: RunSnapshot | null = null;
+  private scene: Scene | null = null;
+  private view: ViewState = { ox: 0, oy: 0, selected: null };
+  private mode: Mode = { kind: 'normal' };
+  private message: { text: string; error: boolean; at: number } | null = null;
+  private p: Palette = palette(true);
+  private records = new Map<string, string>();
+  private readonly runId: string;
+  private dirty = true;
+  private closed = false;
+  private fatal: unknown = null;
+  private resolveClosed!: () => void;
+  private readonly closedP = new Promise<void>((r) => (this.resolveClosed = r));
+  /** Last key press / click / paste (ms). 0 = never, so the first urgent node is selected at once. */
+  private lastInputAt = 0;
+  /** A node that became urgent while the user was busy; selected once they are idle. */
+  private pendingUrgent: string | null = null;
+  /** The selection was moved automatically and the user has not pressed anything since. */
+  private autoMoved = false;
+  /** Pause state when the snapshot cannot tell (it has no paused flag while nodes are active). */
+  private pauseRequested = false;
+  /** Gate whose decision is in flight (its update must not cancel the prompt that sent it). */
+  private deciding: string | null = null;
+
+  constructor(runId: string) {
+    this.runId = runId;
+    this.term = new Term();
+    this.scr = new Screen(80, 24);
+  }
+
+  /**
+   * Runs until quit. Whatever ends it (q, a signal, a daemon error during setup, a throw in an event
+   * handler, process exit) leaves the terminal restored and this canvas's OSC 7501 records cleared;
+   * errors are rethrown after the restore so the CLI prints them on the normal screen.
+   */
+  async run(): Promise<void> {
+    this.ipc = await connectDaemon();
+    const onExit = () => this.quit();
+    const onFatal = (e: unknown) => this.crash(e);
+    const onSignal = () => this.quit();
+    const signals = ['SIGTERM', 'SIGHUP', 'SIGINT'] as const;
+    process.on('exit', onExit);
+    process.on('uncaughtException', onFatal);
+    process.on('unhandledRejection', onFatal);
+    for (const sig of signals) process.on(sig, onSignal);
+    const timers: NodeJS.Timeout[] = [];
+    try {
+      this.term.enter();
+      const theme = await this.untilClosed(this.term.probeTheme());
+      this.p = palette(isDark(theme.bg));
+      await this.untilClosed(
+        this.pixels.init(this.term, { fg: theme.fg, dark: isDark(theme.bg) }, () =>
+          this.guard(() => {
+            this.dirty = true;
+            this.render();
+          }),
+        ),
+      );
+      this.scr.resize(this.term.cols, this.term.rows);
+      this.term.on('key', (k) => void this.onKey(k).catch((e: Error) => this.flash(e.message, true)));
+      this.term.on('paste', (t) => this.guard(() => this.onPaste(t)));
+      this.term.on('mouse', (m) => this.guard(() => this.onMouse(m)));
+      this.term.on('hangup', () => this.quit());
+      this.term.on('resize', ({ cols, rows }) =>
+        this.guard(() => {
+          this.scr.resize(cols, rows);
+          this.pixels.invalidate();
+          this.dirty = true;
+          this.render();
+        }),
+      );
+      this.term.on('focus', (inFocus) => void this.onFocus(inFocus).catch((e: unknown) => this.crash(e)));
+      const onEvent = (e: IpcEvent) => this.guard(() => e.event === 'run_update' && e.run_id === this.runId && this.update(e.snapshot));
+      this.ipc.onEvent(onEvent);
+      const st = await this.untilClosed(this.ipc.call('status', { run_id: this.runId }));
+      if (st.runs[0]) this.update(st.runs[0]);
+      await this.untilClosed(this.ipc.call('subscribe', { run_id: this.runId }));
+      // Reconnect if the daemon restarts.
+      timers.push(
+        setInterval(async () => {
+          if (this.closed) return;
+          // Our pane (or its session) was closed while the process lingered: never outlive it.
+          const self = process.env.REX_BLOCK;
+          if (self && !(await this.rex.blockExists(self).catch(() => true))) return this.quit();
+          try {
+            await this.ipc.call('hello', { protocol: 1, client: 'canvas' }, 3000);
+          } catch {
+            try {
+              const c = await connectDaemon();
+              if (this.closed) return c.close();
+              this.ipc = c;
+              this.ipc.onEvent(onEvent);
+              await this.ipc.call('subscribe', { run_id: this.runId });
+              const s = await this.ipc.call('status', { run_id: this.runId });
+              if (s.runs[0]) this.update(s.runs[0]);
+            } catch {
+              this.flash('daemon not reachable; retrying…', true);
+            }
+          }
+        }, 5000),
+      );
+      timers.push(
+        setInterval(() =>
+          this.guard(() => {
+            let changed = this.maybeAutoSelect();
+            if (this.message && Date.now() - this.message.at > 6000) {
+              this.message = null;
+              changed = true;
+            }
+            if (changed) this.render();
+          }),
+        1000),
+      );
+      await this.closedP;
+    } catch (e) {
+      if (e !== CLOSED) this.fatal ??= e;
+    } finally {
+      for (const t of timers) clearInterval(t);
+      this.quit();
+      this.ipc.close();
+      process.off('exit', onExit);
+      process.off('uncaughtException', onFatal);
+      process.off('unhandledRejection', onFatal);
+      for (const sig of signals) process.off(sig, onSignal);
+    }
+    if (this.fatal) throw this.fatal;
+  }
+
+  /** Await `p`, or throw CLOSED as soon as the canvas quits (so run() never hangs on a dead setup step). */
+  private async untilClosed<T>(p: Promise<T>): Promise<T> {
+    const r = await Promise.race([p, this.closedP.then(() => CLOSED)]);
+    if (r === CLOSED) throw CLOSED;
+    return r as T;
+  }
+
+  /** Synchronous event-handler bodies: an unexpected throw ends the canvas cleanly instead of leaking. */
+  private guard(fn: () => unknown): void {
+    try {
+      fn();
+    } catch (e) {
+      this.crash(e);
+    }
+  }
+
+  private crash(e: unknown): void {
+    this.fatal ??= e;
+    this.quit();
+  }
+
+  /** Clear our OSC 7501 records and restore the terminal. Synchronous and idempotent. */
+  private quit(): void {
+    if (this.closed) return;
+    this.closed = true; // first: no update / emitRecords may write after this
+    try {
+      for (const id of this.records.keys()) this.term.write(`\x1b]7501;state=clear:id=${id}\x07`);
+      this.records.clear();
+    } finally {
+      if (this.pixels.on) this.term.write(this.pixels.clear());
+      this.term.leave();
+      this.resolveClosed();
+    }
+  }
+
+  private async onFocus(inFocus: boolean): Promise<void> {
+    if (!inFocus || this.closed) return;
+    const t = await this.term.probeTheme(250);
+    if (t.bg) {
+      this.p = palette(isDark(t.bg));
+      this.pixels.setTheme({ fg: t.fg, dark: isDark(t.bg) });
+    }
+    this.pixels.invalidate(); // a tab switch may have dropped the images (M0-10)
+    this.scr.resize(this.term.cols, this.term.rows);
+    this.render();
+  }
+
+  private update(s: RunSnapshot): void {
+    if (this.closed) return;
+    const first = !this.snap;
+    const prev = new Map((this.snap?.nodes ?? []).map((n) => [n.id, n.status]));
+    this.snap = s;
+    this.scene = buildScene(s);
+    // A node that newly needs a human is queued for the selection; maybeAutoSelect decides when.
+    const urgent = s.nodes.find((n) => URGENT.has(n.status) && prev.get(n.id) !== n.status);
+    if (urgent && !first) this.pendingUrgent = urgent.id;
+    if (first || !this.view.selected || !s.nodes.some((n) => n.id === this.view.selected)) {
+      const pick = s.nodes.find((n) => n.status === 'waiting on you') ?? s.nodes.find((n) => n.status === 'needs you') ?? s.nodes.find((n) => n.status === 'working') ?? s.nodes[0];
+      this.view.selected = pick?.id ?? null;
+    }
+    this.maybeAutoSelect();
+    // Without a paused flag: 'paused' with any reason but 'you paused' means scheduling is not paused
+    // (core.derived checks the pause flag first); while nodes run the state says 'running' either way.
+    if (s.state === 'paused') this.pauseRequested = s.detail === 'you paused';
+    else if (s.state === 'ended') this.pauseRequested = false;
+    // A gate prompt is for one iteration: drop it if the gate stopped waiting or moved to another iter.
+    const m = this.mode;
+    if ((m.kind === 'gate' || m.kind === 'note' || m.kind === 'confirm') && this.deciding !== m.node) {
+      const n = s.nodes.find((x) => x.id === m.node);
+      if (!n || n.status !== 'waiting on you' || n.iter !== m.iter) {
+        this.mode = { kind: 'normal' };
+        const why = n && n.status === 'waiting on you' ? `moved on to iter ${n.iter}` : 'is no longer waiting';
+        this.message = { text: `${n?.label ?? m.node} ${why}; nothing was decided`, error: true, at: Date.now() };
+      }
+    }
+    this.emitRecords();
+    this.render();
+  }
+
+  /**
+   * Move the selection to a newly urgent node only when the user is idle (no key/click for
+   * AUTO_SELECT_IDLE_MS), in normal mode, and not sitting on another urgent node. Until then the bar
+   * names it. After a move, the first decision key is swallowed (see onKey). Returns true if moved.
+   */
+  private maybeAutoSelect(): boolean {
+    const id = this.pendingUrgent;
+    if (!id || !this.snap) return false;
+    const n = this.snap.nodes.find((x) => x.id === id);
+    if (!n || !URGENT.has(n.status) || this.view.selected === id) {
+      this.pendingUrgent = null;
+      return false;
+    }
+    if (this.mode.kind !== 'normal' || Date.now() - this.lastInputAt < AUTO_SELECT_IDLE_MS) return false;
+    const cur = this.selected();
+    if (cur && URGENT.has(cur.status)) return false;
+    this.view.selected = id;
+    this.pendingUrgent = null;
+    this.autoMoved = true;
+    return true;
+  }
+
+  /** OSC 7501 records only for what no agent pane reports itself (ARCHITECTURE §7). */
+  private emitRecords(): void {
+    if (this.closed) return;
+    const s = this.snap!;
+    const want = new Map<string, string>();
+    for (const n of s.nodes) {
+      if (n.type === 'gate' && n.status === 'waiting on you') want.set(`gate/${n.id}`, `state=blocked:kind=permission:msg=${b64(`Gate ${n.label}: your decision`)}`);
+      for (const h of n.holds ?? []) want.set(`hold/${n.id}`, `state=blocked:kind=question:msg=${b64(`${n.label}: ${h.reason.replace(/_/g, ' ')}`)}`);
+      if (n.type === 'agent' && n.status === 'quiet' && !(n.holds ?? []).length) want.set(`hold/${n.id}`, `state=blocked:kind=question:msg=${b64(`${n.label}: quiet`)}`);
+      if (n.type === 'report' && n.status.startsWith('out')) want.set(`report/${n.id}`, `state=done:msg=${b64(`Report ${n.label} ready`)}`);
+    }
+    if (s.state === 'ended') want.set(`run/${s.run_id}`, `state=done:msg=${b64(`Run ${s.detail}`)}`);
+    if (s.state === 'paused' && s.detail === 'stalled') want.set(`run/${s.run_id}`, `state=blocked:kind=question:msg=${b64('Run stalled')}`);
+    for (const [id, v] of want) {
+      if (this.records.get(id) !== v) this.term.write(`\x1b]7501;id=${id}:${v}\x07`);
+    }
+    for (const id of this.records.keys()) if (!want.has(id)) this.term.write(`\x1b]7501;state=clear:id=${id}\x07`);
+    this.records = want;
+  }
+
+  /** Scheduling paused? Uses the snapshot's `paused` flag when the daemon sends one. */
+  private isPaused(): boolean {
+    const s = this.snap;
+    if (!s) return false;
+    const flag = (s as RunSnapshot & { paused?: unknown }).paused;
+    return typeof flag === 'boolean' ? flag : this.pauseRequested;
+  }
+
+  private flash(text: string, error = false): void {
+    this.message = { text, error, at: Date.now() };
+    this.render();
+  }
+
+  private selected(): NodeView | null {
+    return this.snap?.nodes.find((n) => n.id === this.view.selected) ?? null;
+  }
+
+  private node(id: string): NodeView | undefined {
+    return this.snap?.nodes.find((x) => x.id === id);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering
+  // ---------------------------------------------------------------------------
+
+  private render(): void {
+    if (this.closed) return;
+    const scr = this.scr;
+    const p = this.p;
+    scr.clear();
+    const s = this.snap;
+    const footer = 3;
+    const graphRows = Math.max(1, scr.rows - footer);
+    if (!s || !this.scene) {
+      scr.text(2, 1, `rex-wf canvas — connecting to run ${this.runId}…`, { fg: p.dim });
+    } else {
+      clampView(this.view, this.scene, scr.cols, graphRows);
+      drawGraph(scr, s, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene) });
+      // Header (top-right): run state
+      const schedPaused = s.state === 'running' && this.isPaused();
+      const head = ` ${s.workflow} · ${s.run_id} · ${s.state}${s.detail ? ` (${s.detail})` : ''}${schedPaused ? ' · scheduling paused' : ''} `;
+      const hs = s.state === 'ended' ? p.ok : s.state === 'paused' ? (s.detail === 'you paused' ? p.quiet : p.needs) : schedPaused ? p.quiet : p.working;
+      scr.text(Math.max(0, scr.cols - textWidth(head) - 1), 0, head, { fg: hs, bold: true });
+      if (s.workflow_changed) scr.text(1, 0, ' workflow changed since this run started ', { fg: p.quiet });
+      this.drawInfo(graphRows);
+    }
+    this.drawBar();
+    if (this.mode.kind === 'help') this.drawHelp();
+    if (this.mode.kind === 'menu') this.drawMenu(this.mode);
+    if (this.mode.kind === 'confirm') this.drawConfirm(this.mode.info);
+    const spr = this.pixels.frame(this.pixelSnap(), this.scene, this.view, p, { cols: scr.cols, rows: Math.max(1, scr.rows - 3) }, this.overlayOpen());
+    const out = scr.flush();
+    // Sprites and text in one synchronized update (flush() already closes it with ?2026l).
+    if (spr) this.term.write('\x1b[?2026h' + spr + (out || '\x1b[?2026l'));
+    else if (out) this.term.write(out);
+  }
+
+  private pixelSnap(): RunSnapshot | null {
+    return this.snap;
+  }
+
+  /** A filled box is drawn over the graph: hide the sprites (they would show through). */
+  private overlayOpen(): boolean {
+    const k = this.mode.kind;
+    return k === 'help' || k === 'menu' || (k === 'confirm' && textWidth(`CONFIRM ${this.mode.info.text}   [y] confirm   [n/Esc] cancel`) > this.scr.cols - 2);
+  }
+
+  private drawInfo(row: number): void {
+    const scr = this.scr;
+    const p = this.p;
+    const n = this.selected();
+    scr.fill(0, row, scr.cols, 1, '─', { fg: p.dim });
+    if (!n) return;
+    const { color, badge } = statusStyle(n, p);
+    let x = scr.text(1, row + 1, ` ${n.label} `, { bold: true });
+    x = scr.text(x, row + 1, `${badge}`, { fg: color });
+    if (n.iter) x = scr.text(x, row + 1, `  iter ${n.iter}`, { fg: p.dim });
+    if (n.provider) x = scr.text(x, row + 1, `  ${n.provider}`, { fg: p.dim });
+    if (n.usage) x = scr.text(x, row + 1, `  in ${k(n.usage.input)} · cache ${k(n.usage.cache_read)} · out ${k(n.usage.output)}`, { fg: p.dim });
+    const detail = n.holds?.[0] ? `${n.holds[0].reason.replace(/_/g, ' ')}: ${n.holds[0].detail}` : (n.detail ?? '');
+    if (detail) scr.text(x + 2, row + 1, fit(detail.split('\n')[0]!, scr.cols - x - 3), { fg: n.holds?.length ? p.needs : p.dim });
+  }
+
+  private drawBar(): void {
+    const scr = this.scr;
+    const p = this.p;
+    const y = scr.rows - 1;
+    const bar = { bg: p.barBg };
+    scr.fill(0, y, scr.cols, 1, ' ', bar);
+    const m = this.mode;
+    const width = scr.cols - 2;
+    let text: string;
+    let style = { ...bar, fg: p.fg } as { bg: string; fg: string | null; bold?: boolean };
+    if (this.message && (m.kind === 'normal' || m.kind === 'help' || m.kind === 'menu')) {
+      text = this.message.text;
+      style = { ...bar, fg: this.message.error ? p.needs : p.ok, bold: true };
+    } else if (m.kind === 'gate') {
+      const n = this.node(m.node);
+      const choices = n?.choices ?? [];
+      const list = choices.map((c, i) => `[${i + 1}${c.key ? `/${c.key}` : ''}] ${c.label}${c.landing ? ' (lands)' : ''}`).join('   ');
+      text = `Decide ${n?.label}: ${list}${choices.some((c) => c.key === 'v') ? '' : '   [v] view'}   [Esc] cancel`;
+      style = { ...bar, fg: p.gate, bold: true };
+    } else if (m.kind === 'input') {
+      const head = `${m.title}: `;
+      const tail = '█   [Enter] ok  [Esc] cancel';
+      text = head + fitTail(m.buf, width - textWidth(head) - textWidth(tail)) + tail;
+      style = { ...bar, fg: p.accent, bold: true };
+    } else if (m.kind === 'note') {
+      // Newlines show as ↵; the end of the note (where typing happens) stays visible.
+      const head = `Note for "${m.choice}"${m.required ? ' (required)' : ' (optional, Enter to skip)'}: `;
+      text = head + fitTail(m.buf.replace(/\n/g, '↵'), width - textWidth(head) - 1) + '█';
+      style = { ...bar, fg: p.gate, bold: true };
+    } else if (m.kind === 'confirm') {
+      // The key hints always fit; the facts are cut here but shown in full in the box above.
+      const hints = '   [y] confirm   [n/Esc] cancel';
+      text = fit(`CONFIRM ${m.info.text}`, width - textWidth(hints)) + hints;
+      style = { ...bar, fg: p.needs, bold: true };
+    } else if (m.kind === 'stop') {
+      text = 'Stop this run? Running agents keep running; the run is marked ended (stopped).   [y] stop   [n] cancel';
+      style = { ...bar, fg: p.needs, bold: true };
+    } else {
+      const n = this.selected();
+      const hints = ['←↑↓→ select', 'Enter open', 'v view'];
+      if (n?.status === 'waiting on you') hints.unshift('Enter/1-9 decide');
+      const pending = this.pendingUrgent ? this.node(this.pendingUrgent) : undefined;
+      if (pending) hints.unshift(`new: ${pending.label} ${pending.status}`);
+      if (n && (n.holds?.length || n.status === 'needs you' || n.status === 'quiet' || n.status === 'working' || n.status === 'idle')) hints.push('r recover');
+      hints.push(this.isPaused() ? 'p resume' : 'p pause', 'S stop', '? help', 'q quit');
+      text = hints.join('  ·  ');
+      style = { ...bar, fg: p.dim };
+    }
+    scr.text(1, y, fit(text, width), style);
+  }
+
+  private drawHelp(): void {
+    const lines = [
+      'rex-wf canvas',
+      '',
+      '←↑↓→ / hjkl / click   select node (Tab / Shift-Tab cycle)',
+      'Enter                agent: focus its pane · shell: open log · gate: decide',
+      '1-9, y/n             decide a pending gate (landing choices ask to confirm)',
+      '                     in the decide bar (Enter) every choice key works; on a',
+      '                     selected gate, q ? hjkl v r p S stay canvas keys',
+      'v                    view output / log / report / diff in a floating pager',
+      'r                    recovery: resume · restart fresh · retry · complete manually · clear',
+      'p / S                pause-resume scheduling / stop the run',
+      'q                    quit the canvas (the run keeps going)',
+      '',
+      'A node that newly needs you is selected once you have not typed for a few seconds.',
+      '',
+      'Esc to close',
+    ];
+    this.box(lines);
+  }
+
+  private drawMenu(m: { title: string; items: { label: string }[] }): void {
+    this.box([m.title, '', ...m.items.map((it, i) => `[${i + 1}] ${it.label}`), '', 'Esc to cancel']);
+  }
+
+  /** The engine's confirm facts in full (SHA, tests, override trace), wrapped, when the bar cuts them. */
+  private drawConfirm(info: ConfirmInfo): void {
+    if (textWidth(`CONFIRM ${info.text}   [y] confirm   [n/Esc] cancel`) <= this.scr.cols - 2) return;
+    const inner = Math.max(10, this.scr.cols - 8);
+    // One engine fact per line (label + SHA, tests, each override), wrapped to the box.
+    const facts = `CONFIRM ${info.text}`.split('; ').flatMap((part) => wrap(part, inner));
+    this.box([...facts, '', '[y] confirm   [n/Esc] cancel'], true);
+  }
+
+  private box(lines: string[], keepLast = false): void {
+    const scr = this.scr;
+    const w = Math.min(scr.cols - 4, Math.max(...lines.map(textWidth)) + 4);
+    const h = Math.min(scr.rows - 4, lines.length + 2);
+    if (w < 4 || h < 3) return;
+    const x = Math.floor((scr.cols - w) / 2);
+    const y = Math.floor((scr.rows - h) / 2);
+    const st = { bg: this.p.barBg, fg: this.p.fg };
+    scr.fill(x, y, w, h, ' ', st);
+    scr.text(x, y, '╭' + '─'.repeat(w - 2) + '╮', { ...st, fg: this.p.accent });
+    scr.text(x, y + h - 1, '╰' + '─'.repeat(w - 2) + '╯', { ...st, fg: this.p.accent });
+    for (let i = 1; i < h - 1; i++) {
+      scr.put(x, y + i, '│', { ...st, fg: this.p.accent });
+      scr.put(x + w - 1, y + i, '│', { ...st, fg: this.p.accent });
+    }
+    let shown = lines.slice(0, h - 2);
+    if (keepLast && lines.length > h - 2 && h - 2 >= 2) shown = [...lines.slice(0, h - 4), '…', lines.at(-1)!];
+    shown.forEach((l, i) => scr.text(x + 2, y + 1 + i, fit(l, w - 4), { ...st, bold: i === 0 }));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Input
+  // ---------------------------------------------------------------------------
+
+  /** Any deliberate input: resets the idle clock and the "selection moved automatically" guard. */
+  private touch(): boolean {
+    const moved = this.autoMoved;
+    this.autoMoved = false;
+    this.lastInputAt = Date.now();
+    return moved;
+  }
+
+  private onMouse(m: Mouse): void {
+    if (!this.scene || m.release) return;
+    this.touch();
+    if (m.wheel) {
+      this.view.oy = Math.max(0, this.view.oy + m.wheel * 2);
+      this.render();
+      return;
+    }
+    const id = hitTest(this.scene, this.view, m.x, m.y);
+    if (id) {
+      this.view.selected = id;
+      this.render();
+    }
+  }
+
+  /** Bracketed paste: text for the note / input prompts (newlines kept in notes); ignored elsewhere. */
+  private onPaste(text: string): void {
+    this.touch();
+    const m = this.mode;
+    if (m.kind === 'note') m.buf += cleanPaste(text, true);
+    else if (m.kind === 'input') m.buf += cleanPaste(text, false);
+    else return this.flash('paste ignored: only a text prompt takes pasted text', true);
+    this.render();
+  }
+
+  private async onKey(k: Key): Promise<void> {
+    const autoMoved = this.touch();
+    const m = this.mode;
+    if (k.kind === 'char' && k.ctrl && k.ch === 'c') return this.quit();
+    if (m.kind === 'help') {
+      this.mode = { kind: 'normal' };
+      return this.render();
+    }
+    if (m.kind === 'menu') {
+      if (k.kind === 'key' && k.name === 'esc') this.mode = { kind: 'normal' };
+      else if (k.kind === 'char' && /^[1-9]$/.test(k.ch)) {
+        const it = m.items[Number(k.ch) - 1];
+        this.mode = { kind: 'normal' };
+        if (it) await it.run();
+      }
+      return this.render();
+    }
+    if (m.kind === 'stop') {
+      this.mode = { kind: 'normal' };
+      if (k.kind === 'char' && k.ch === 'y') {
+        await this.ipc.call('stop', { run_id: this.runId });
+        this.flash('run stopped');
+      }
+      return this.render();
+    }
+    if (m.kind === 'input') {
+      if (k.kind === 'key' && k.name === 'esc') this.mode = { kind: 'normal' };
+      else if (k.kind === 'key' && k.name === 'backspace') m.buf = dropLast(m.buf);
+      else if (k.kind === 'key' && k.name === 'enter') {
+        this.mode = { kind: 'normal' };
+        if (m.buf.trim()) await m.submit(m.buf.trim());
+      } else if (k.kind === 'char' && !k.ctrl && isPrintable(k.ch)) m.buf += k.ch;
+      return this.render();
+    }
+    if (m.kind === 'note') {
+      if (k.kind === 'key' && k.name === 'esc') this.mode = { kind: 'normal' };
+      else if (k.kind === 'key' && k.name === 'backspace') m.buf = dropLast(m.buf);
+      else if (k.kind === 'key' && k.name === 'enter') {
+        // Alt+Enter, or an Enter inside an unbracketed paste burst, is a newline in the note.
+        if (k.alt || k.burst) m.buf += '\n';
+        else if (m.required && !m.buf.trim()) this.flash('a note is required', true);
+        else await this.decide(m.node, m.iter, m.choice, m.buf.trim() || null, null);
+      } else if (k.kind === 'char' && !k.ctrl && isPrintable(k.ch)) m.buf += k.ch;
+      return this.render();
+    }
+    if (m.kind === 'confirm') {
+      if (k.kind === 'char' && k.ch === 'y') await this.decide(m.node, m.iter, m.choice, m.note, m.info.approved_sha ?? 'none');
+      else if ((k.kind === 'char' && k.ch === 'n') || (k.kind === 'key' && k.name === 'esc')) {
+        this.mode = { kind: 'normal' };
+        this.flash('cancelled');
+      }
+      return this.render();
+    }
+    if (m.kind === 'gate') {
+      // In the decide bar, choices win over every canvas key ('v' views only if no choice uses it).
+      const n = this.node(m.node);
+      const choices = n?.choices ?? [];
+      if (k.kind === 'key' && k.name === 'esc') {
+        this.mode = { kind: 'normal' };
+        return this.render();
+      }
+      if (k.kind === 'char' && !k.ctrl && !k.alt) {
+        const byNum = /^[1-9]$/.test(k.ch) ? choices[Number(k.ch) - 1] : undefined;
+        const c = byNum ?? choices.find((x) => x.key === k.ch);
+        if (c) return this.choose(m.node, m.iter, c);
+        if (k.ch === 'v') return this.view_(n ?? null);
+      }
+      return;
+    }
+    // normal
+    if (k.kind === 'key') {
+      if (k.name === 'esc') return;
+      if (k.name === 'enter') return this.open();
+      if (k.name === 'up' || k.name === 'down' || k.name === 'left' || k.name === 'right') return this.move(k.name);
+      if (k.name === 'tab' || k.name === 'backtab') return this.cycle(k.name === 'tab' ? 1 : -1);
+      return;
+    }
+    if (k.ctrl || k.alt) return;
+    const ch = k.ch;
+    // On a selected pending gate, the canvas keys below still win; a choice whose key clashes with one
+    // is picked by its number, or by its key after Enter opens the decide bar.
+    if (ch === 'q') return this.quit();
+    if (ch === '?') {
+      this.mode = { kind: 'help' };
+      return this.render();
+    }
+    if (ch === 'h') return this.move('left');
+    if (ch === 'l') return this.move('right');
+    if (ch === 'k') return this.move('up');
+    if (ch === 'j') return this.move('down');
+    if (ch === 'v') return this.view_(this.selected());
+    if (ch === 'r') return this.recoverMenu();
+    if (ch === 'g') return this.flash(this.pixels.toggle());
+    if (ch === 'p') {
+      const paused = this.isPaused();
+      await this.ipc.call(paused ? 'resume' : 'pause', { run_id: this.runId });
+      this.pauseRequested = !paused;
+      return this.flash(paused ? 'resumed' : 'paused: running agents continue, nothing new starts');
+    }
+    if (ch === 'S') {
+      this.mode = { kind: 'stop' };
+      return this.render();
+    }
+    const n = this.selected();
+    if (n?.status === 'waiting on you' && !CANVAS_KEYS.has(ch) && (/^[1-9]$/.test(ch) || (n.choices ?? []).some((c) => c.key === ch))) {
+      // The selection just moved here on its own and the user has not touched anything since: the key
+      // was probably meant for the node they were looking at. Do not decide on it.
+      if (autoMoved) return this.flash(`selection moved to ${n.label} on its own; press ${ch} again to decide it`, true);
+      this.mode = { kind: 'gate', node: n.id, iter: n.iter };
+      return this.onKey(k);
+    }
+  }
+
+  private move(dir: 'up' | 'down' | 'left' | 'right'): void {
+    if (!this.scene) return;
+    const id = neighbour(this.scene, this.view.selected, dir);
+    if (id) this.view.selected = id;
+    this.render();
+  }
+
+  private cycle(d: number): void {
+    const nodes = this.snap?.nodes ?? [];
+    if (!nodes.length) return;
+    const i = nodes.findIndex((n) => n.id === this.view.selected);
+    this.view.selected = nodes[(i + d + nodes.length) % nodes.length]!.id;
+    this.render();
+  }
+
+  private async open(): Promise<void> {
+    const n = this.selected();
+    if (!n) return;
+    if (n.status === 'waiting on you') {
+      this.mode = { kind: 'gate', node: n.id, iter: n.iter };
+      return this.render();
+    }
+    if (n.type === 'agent' && n.block_id) {
+      try {
+        await this.rex.focus(n.block_id);
+        this.flash(`focused ${n.label}`);
+      } catch (e) {
+        this.flash(`could not focus the pane: ${(e as Error).message.split('\n')[0]}`, true);
+      }
+      return;
+    }
+    return this.view_(n);
+  }
+
+  private choose(node: string, iter: number, c: Choice): void {
+    if (c.note === 'required' || c.note === 'optional') this.mode = { kind: 'note', node, iter, choice: c.id, required: c.note === 'required', buf: '' };
+    else void this.decide(node, iter, c.id, null, null).catch((e: Error) => this.flash(e.message, true));
+    this.render();
+  }
+
+  /** Decide the gate iteration the prompt was opened for (the engine refuses it if that iter is gone). */
+  private async decide(node: string, iter: number, choice: string, note: string | null, confirmSha: string | null): Promise<void> {
+    const label = this.node(node)?.label ?? node;
+    this.deciding = node;
+    let r;
+    try {
+      r = await this.ipc.call('gate_decide', { run_id: this.runId, node, iter, choice, note, confirm_sha: confirmSha });
+    } finally {
+      this.deciding = null;
+    }
+    if (!r.ok) {
+      this.mode = { kind: 'confirm', node, iter, choice, note, info: r.needs_confirm };
+      return this.render();
+    }
+    this.mode = { kind: 'normal' };
+    this.flash(`${label}: ${choice}`);
+  }
+
+  /** Open an artifact in `$PAGER` inside a floating Rex pane over the canvas. */
+  private async view_(n: NodeView | null): Promise<void> {
+    if (!n || !this.snap) return;
+    const files = [n.artifact, ...(n.artifacts ?? [])].filter((f): f is string => !!f && fs.existsSync(f));
+    if (!files.length) return this.flash('nothing to view yet', true);
+    const s = this.snap;
+    if (!s.rex_session || !s.canvas_block) return this.flash('no Rex session for this run', true);
+    try {
+      const blocks = await this.rex.listBlocks(s.rex_session);
+      const win = blocks.find((b) => b.block_id === s.canvas_block)?.window_id;
+      if (!win) throw new Error('canvas window not found');
+      const pager = process.env.PAGER || 'less -R';
+      await this.rex.newFloating(s.rex_session, win, {
+        label: `view ${n.label}`,
+        argv: ['/bin/sh', '-c', `${pager} "$@"`, 'sh', ...files],
+        cwd: path.dirname(files[0]!),
+      });
+    } catch (e) {
+      this.flash(`viewer failed: ${(e as Error).message.split('\n')[0]}`, true);
+    }
+  }
+
+  private recoverMenu(): void {
+    const n = this.selected();
+    if (!n) return;
+    const items: MenuItem[] = [];
+    const call = (action: 'resume' | 'restart' | 'retry' | 'complete' | 'clear' | 'reintegrate' | 'rebind', port?: string) => async () => {
+      const r = await this.ipc.call('recover', { run_id: this.runId, node: n.id, action, port });
+      this.flash(r.detail ?? action);
+    };
+    const running = ['working', 'needs you', 'quiet', 'idle'].includes(n.status) || !!n.holds?.length;
+    if (n.type === 'agent' && n.slot) {
+      items.push({
+        label: `Rebind slot "${n.slot}" to another pane…`,
+        run: async () => {
+          this.mode = {
+            kind: 'input',
+            title: `Block id for slot "${n.slot}" (rex list-blocks)`,
+            buf: '',
+            submit: async (block) => {
+              const r = await this.ipc.call('recover', { run_id: this.runId, node: n.id, action: 'rebind', block_id: block });
+              this.flash(r.detail ?? 'rebound');
+            },
+          };
+        },
+      });
+    } else if (n.type === 'agent' && running) {
+      // Resume only when the agent process is gone (its pane died or it never started) and there is a
+      // session to resume: resuming a live agent runs two processes on one session; resuming without
+      // a session id silently cold-starts (SPEC §2.5). The item keeps its place so numbers stay stable.
+      const gone = !!n.holds?.some((h) => RESUMABLE_HOLDS.has(h.reason));
+      const why = !n.session_id
+        ? 'no session id was captured for this node; use Restart fresh'
+        : !gone
+          ? 'the agent is still running; Resume is for a pane that died or never started (use Restart fresh)'
+          : null;
+      if (why) items.push({ label: 'Resume session — not available', run: () => this.flash(`cannot resume: ${why}`, true) });
+      else items.push({ label: 'Resume session (same session, full launch flags)', run: call('resume') });
+      items.push({ label: 'Restart fresh from disk (new session)', run: call('restart') });
+    }
+    if (n.type === 'shell' && running) items.push({ label: 'Retry the command', run: call('retry') });
+    if (n.type !== 'gate') for (const port of n.manual_ports ?? []) items.push({ label: `Complete manually → fire "${port}" (logged as an override)`, run: call('complete', port) });
+    if (n.holds?.some((h) => h.reason === 'base_moved')) {
+      items.push({ label: 'Re-integrate on the new base', run: call('reintegrate') });
+      items.push({ label: 'Stop the run', run: async () => void (this.mode = { kind: 'stop' }) });
+    }
+    if (n.holds?.length) items.push({ label: 'Clear the hold (I fixed it)', run: call('clear') });
+    if (!items.length) return this.flash(n.type === 'gate' ? 'gates are decided, not recovered (Enter)' : 'nothing to recover here', true);
+    this.mode = { kind: 'menu', title: `Recover ${n.label}`, items };
+    this.render();
+  }
+}
+
+/** Remove the last grapheme (one Backspace). */
+function dropLast(s: string): string {
+  const gs = graphemes(s);
+  gs.pop();
+  return gs.join('');
+}
+
+function k(n: number): string {
+  return n < 0 ? 'n/a' : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+}

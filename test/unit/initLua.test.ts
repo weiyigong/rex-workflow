@@ -1,0 +1,294 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { MARK_BEGIN, MARK_END, defaultConfigPath, findBlock, luaString, renderBlock, runInitLua, stableNodePath } from '../../src/cli/initLua.ts';
+
+const ROOT = fs.realpathSync(path.resolve(import.meta.dirname, '..', '..'));
+const NODE = '/opt/node/bin/node';
+
+let tmp: string;
+let home: string;
+let config: string;
+let saved: Record<string, string | undefined>;
+
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-initlua-'));
+  home = path.join(tmp, 'home');
+  fs.mkdirSync(home);
+  config = path.join(tmp, 'cfg', 'init.lua');
+  // Never let a test see (let alone touch) the real HOME or Rex config.
+  saved = { HOME: process.env.HOME, REX_CONFIG: process.env.REX_CONFIG, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+  process.env.HOME = home;
+  delete process.env.REX_CONFIG;
+  delete process.env.XDG_CONFIG_HOME;
+});
+
+afterEach(() => {
+  for (const [k, v] of Object.entries(saved)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+interface Ran {
+  code: number;
+  out: string;
+  err: string;
+}
+
+async function run(args: string[], extra: { isTTY?: boolean; confirm?: (q: string) => Promise<boolean>; now?: () => Date } = {}): Promise<Ran> {
+  let out = '';
+  let err = '';
+  const code = await runInitLua(args, {
+    out: (s) => void (out += s),
+    err: (s) => void (err += s),
+    env: { HOME: home },
+    isTTY: extra.isTTY ?? false,
+    confirm: extra.confirm,
+    now: extra.now,
+    root: ROOT,
+    nodePath: NODE,
+  });
+  return { code, out, err };
+}
+
+const read = (f: string) => fs.readFileSync(f, 'utf8');
+const backups = (f: string) => fs.readdirSync(path.dirname(f)).filter((n) => n.startsWith(`${path.basename(f)}.bak-`));
+
+describe('rendering', () => {
+  it('is the two SPEC lines between markers, with absolute paths of this checkout', () => {
+    const block = renderBlock({ root: ROOT, bin: path.join(ROOT, 'bin', 'rex-wf'), node: NODE, keys: 'none' });
+    const lines = block.trimEnd().split('\n');
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toBe(MARK_BEGIN);
+    expect(lines[1]).toBe(`package.path = "${ROOT}/rex/lua/?.lua;${ROOT}/rex/lua/?/init.lua;" .. package.path`);
+    expect(lines[2]).toBe(`require("rex_workflow").setup({ bin = "${ROOT}/bin/rex-wf", node = "${NODE}" })`);
+    expect(lines[3]).toBe(MARK_END);
+  });
+
+  it('adds keys and leader only when asked', () => {
+    const block = renderBlock({ root: ROOT, bin: '/b', node: NODE, keys: 'leader', leader: 'ctrl+b' });
+    expect(block).toContain('setup({ bin = "/b", node = "/opt/node/bin/node", keys = "leader", leader = "ctrl+b" })');
+  });
+
+  it('escapes Lua strings', () => {
+    expect(luaString('a"b\\c\nd\x01')).toBe('"a\\"b\\\\c\\nd\\001"');
+  });
+
+  it('refuses checkout paths that package.path cannot hold', () => {
+    expect(() => renderBlock({ root: '/x;y', bin: '/b', node: NODE, keys: 'none' })).toThrow(/package\.path/);
+  });
+
+  it('records a PATH entry for node when it resolves to the running node', () => {
+    const real = path.join(tmp, 'Cellar', 'node', '26.0.0', 'bin', 'node');
+    fs.mkdirSync(path.dirname(real), { recursive: true });
+    fs.writeFileSync(real, '');
+    const binDir = path.join(tmp, 'brew-bin');
+    fs.mkdirSync(binDir);
+    fs.symlinkSync(real, path.join(binDir, 'node'));
+    expect(stableNodePath({ PATH: `/nonexistent:${binDir}` }, real)).toBe(path.join(binDir, 'node'));
+    expect(stableNodePath({ PATH: '/nonexistent' }, real)).toBe(real);
+  });
+
+  it('finds Rex init.lua the way `rex config --help` describes', () => {
+    expect(defaultConfigPath({ HOME: '/h' }, 'darwin')).toBe('/h/.config/rex/init.lua');
+    expect(defaultConfigPath({ HOME: '/h', XDG_CONFIG_HOME: '/x' }, 'linux')).toBe('/x/rex/init.lua');
+    expect(defaultConfigPath({ HOME: '/h', XDG_CONFIG_HOME: '/x', REX_CONFIG: '/r/init.lua' }, 'darwin')).toBe('/r/init.lua');
+  });
+});
+
+describe('rex-wf init-lua', () => {
+  it('--print prints the lines and writes nothing', async () => {
+    const r = await run(['--print', '--config', config]);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(MARK_BEGIN);
+    expect(r.out).toContain('require("rex_workflow").setup({ bin = ');
+    expect(fs.existsSync(config)).toBe(false);
+    expect(fs.existsSync(path.dirname(config))).toBe(false);
+  });
+
+  it('refuses to write without --yes when there is no TTY, but shows the lines', async () => {
+    const r = await run(['--config', config]);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain('will add these 2 lines');
+    expect(r.out).toContain(`package.path = "${ROOT}/rex/lua/?.lua;`);
+    expect(r.err).toMatch(/nothing written; re-run with --yes/);
+    expect(fs.existsSync(config)).toBe(false);
+  });
+
+  it('on a TTY asks y/N and writes nothing on "no"', async () => {
+    const asked: string[] = [];
+    const r = await run(['--config', config], { isTTY: true, confirm: async (q) => (asked.push(q), false) });
+    expect(asked).toEqual([`Write ${config}? [y/N] `]);
+    expect(r.code).toBe(1);
+    expect(fs.existsSync(config)).toBe(false);
+  });
+
+  it('on a TTY writes after "yes"', async () => {
+    const r = await run(['--config', config], { isTTY: true, confirm: async () => true });
+    expect(r.code).toBe(0);
+    expect(findBlock(read(config))).not.toBeNull();
+  });
+
+  it('--yes creates a new file with the marked block and no backup', async () => {
+    const r = await run(['--yes', '--config', config]);
+    expect(r.code).toBe(0);
+    const text = read(config);
+    expect(text.startsWith(MARK_BEGIN + '\n')).toBe(true);
+    expect(text.endsWith(MARK_END + '\n')).toBe(true);
+    expect(text.split('\n').filter((l) => l && !l.startsWith('--'))).toHaveLength(2);
+    expect(backups(config)).toEqual([]);
+    expect(r.out).toContain('Rex was not reloaded');
+  });
+
+  it('appends to an existing file after a backup, leaving the rest untouched', async () => {
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    const original = 'rex.bind("cmd+d", "pane.split", { direction = "right" })\n';
+    fs.writeFileSync(config, original);
+    const r = await run(['--yes', '--config', config], { now: () => new Date(2026, 11, 19, 8, 30, 5) });
+    expect(r.code).toBe(0);
+    const text = read(config);
+    expect(text.startsWith(original + '\n' + MARK_BEGIN)).toBe(true);
+    expect(backups(config)).toEqual(['init.lua.bak-20261219-083005']);
+    expect(read(config + '.bak-20261219-083005')).toBe(original);
+    expect(r.out).toContain('backup: ');
+  });
+
+  it('is idempotent: a second run changes nothing and makes no backup', async () => {
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    fs.writeFileSync(config, '-- mine\n');
+    await run(['--yes', '--config', config]);
+    const once = read(config);
+    const nBackups = backups(config).length;
+    const r = await run(['--yes', '--config', config]);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('nothing to do');
+    expect(read(config)).toBe(once);
+    expect(backups(config)).toHaveLength(nBackups);
+  });
+
+  it('a changed block needs --update, which replaces only the block', async () => {
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    fs.writeFileSync(config, '-- before\n');
+    await run(['--yes', '--config', config]);
+    fs.appendFileSync(config, '-- after\n');
+
+    const refused = await run(['--yes', '--keys', 'leader', '--config', config]);
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain('--update');
+    expect(read(config)).not.toContain('keys = "leader"');
+
+    const r = await run(['--yes', '--update', '--keys', 'leader', '--config', config]);
+    expect(r.code).toBe(0);
+    const text = read(config);
+    expect(text).toContain('keys = "leader"');
+    expect(text.startsWith('-- before\n\n' + MARK_BEGIN)).toBe(true);
+    expect(text.endsWith(MARK_END + '\n-- after\n')).toBe(true);
+    expect(text.split(MARK_BEGIN)).toHaveLength(2);
+  });
+
+  it('--uninstall restores the original file (after a backup)', async () => {
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    const original = '-- my config\nrex.bind("ctrl+b>c", "window.new")\n';
+    fs.writeFileSync(config, original);
+    await run(['--yes', '--config', config], { now: () => new Date(2026, 0, 1, 0, 0, 0) });
+    const r = await run(['--yes', '--uninstall', '--config', config], { now: () => new Date(2026, 0, 1, 0, 0, 0) });
+    expect(r.code).toBe(0);
+    expect(read(config)).toBe(original);
+    // Two backups in the same second get distinct names.
+    expect(backups(config).sort()).toEqual(['init.lua.bak-20260101-000000', 'init.lua.bak-20260101-000000-1']);
+    expect(read(config + '.bak-20260101-000000-1')).toContain(MARK_BEGIN);
+  });
+
+  it('--uninstall without --yes refuses, and with nothing installed does nothing', async () => {
+    await run(['--yes', '--config', config]);
+    const before = read(config);
+    const refused = await run(['--uninstall', '--config', config]);
+    expect(refused.code).toBe(1);
+    expect(read(config)).toBe(before);
+
+    fs.writeFileSync(config, '-- empty\n');
+    const r = await run(['--yes', '--uninstall', '--config', config]);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('no rex-wf block');
+    expect(read(config)).toBe('-- empty\n');
+  });
+
+  it('refuses to add a second copy when rex_workflow was loaded by hand', async () => {
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    const manual = 'require("rex_workflow").setup({ bin = "/x/rex-wf" })\n';
+    fs.writeFileSync(config, manual);
+    const r = await run(['--yes', '--config', config]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('remove those lines first');
+    expect(read(config)).toBe(manual);
+    expect(backups(config)).toEqual([]);
+  });
+
+  it('rejects a begin marker without an end marker', async () => {
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    fs.writeFileSync(config, `${MARK_BEGIN}\nrequire("rex_workflow")\n`);
+    const r = await run(['--yes', '--config', config]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('fix the file by hand');
+  });
+
+  it('--node overrides the recorded node', async () => {
+    const r = await run(['--print', '--node', '/usr/local/bin/node']);
+    expect(r.out).toContain('node = "/usr/local/bin/node"');
+  });
+
+  it('validates flags', async () => {
+    expect((await run(['--keys', 'bogus', '--config', config])).code).toBe(2);
+    expect((await run(['--leader', 'ctrl+b', '--config', config])).code).toBe(2);
+    expect((await run(['--update', '--uninstall', '--config', config])).code).toBe(2);
+    expect((await run(['extra'])).code).toBe(2);
+  });
+
+  it('writes through a symlinked init.lua: the link stays, the real file gets the block and the backup', async () => {
+    const dotfiles = path.join(tmp, 'dotfiles');
+    fs.mkdirSync(dotfiles);
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    const real = path.join(dotfiles, 'init.lua');
+    const original = 'rex.bind("cmd+d", "pane.split", { direction = "right" })\n';
+    fs.writeFileSync(real, original);
+    fs.symlinkSync('../dotfiles/init.lua', config);
+    const r = await run(['--yes', '--config', config], { now: () => new Date(2026, 11, 19, 8, 30, 5) });
+    expect(r.code).toBe(0);
+    expect(fs.lstatSync(config).isSymbolicLink()).toBe(true);
+    expect(fs.readlinkSync(config)).toBe('../dotfiles/init.lua');
+    expect(findBlock(read(real))).not.toBeNull();
+    expect(read(real).startsWith(original)).toBe(true);
+    expect(backups(real)).toEqual(['init.lua.bak-20261219-083005']);
+    expect(read(`${real}.bak-20261219-083005`)).toBe(original);
+    expect(backups(config)).toEqual([]);
+    expect(fs.readdirSync(path.dirname(config))).toEqual(['init.lua']); // no temp file left beside the link
+    expect(r.out).toContain(`(symlink to ${fs.realpathSync(real)})`);
+    // --uninstall edits the same real file, still through the link.
+    const u = await run(['--yes', '--uninstall', '--config', config]);
+    expect(u.code).toBe(0);
+    expect(fs.lstatSync(config).isSymbolicLink()).toBe(true);
+    expect(read(real)).toBe(original);
+  });
+
+  it('a dangling symlinked init.lua is created at its target, keeping the link', async () => {
+    fs.mkdirSync(path.dirname(config), { recursive: true });
+    const real = path.join(tmp, 'dotfiles', 'rex', 'init.lua');
+    fs.symlinkSync(real, config);
+    const r = await run(['--yes', '--config', config]);
+    expect(r.code).toBe(0);
+    expect(fs.lstatSync(config).isSymbolicLink()).toBe(true);
+    expect(findBlock(read(real))).not.toBeNull();
+  });
+
+  it('defaults to ~/.config/rex/init.lua under HOME (a temp dir here, never the real one)', async () => {
+    const r = await run(['--yes']);
+    expect(r.code).toBe(0);
+    const target = path.join(home, '.config', 'rex', 'init.lua');
+    expect(r.out).toContain(`Wrote ${target}`);
+    expect(findBlock(read(target))).not.toBeNull();
+    expect(target.startsWith(tmp)).toBe(true);
+  });
+});

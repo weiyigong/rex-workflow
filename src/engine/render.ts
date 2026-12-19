@@ -1,0 +1,176 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Arrival } from '../schema/events.ts';
+import { NONE, renderTemplate, type TemplateRef } from '../schema/template.ts';
+import { type WorkflowNode, agentWorkspace } from '../schema/workflow.ts';
+import type { RunCore } from './core.ts';
+import { ITER_FILES, type RunPaths } from './paths.ts';
+
+/** Info about the latest completed iteration of a node, as exposed to templates / input.json. */
+export interface NodeInfo {
+  iter: number;
+  dir: string;
+  path: string;
+  diff: string | null;
+  log: string | null;
+  ref: string | null;
+  branch: string | null;
+  data: Record<string, string>;
+}
+
+export function nodeInfo(core: RunCore, paths: RunPaths, id: string): NodeInfo | null {
+  const n = core.node(id);
+  const c = n.completed;
+  if (!c) return null;
+  const def = core.def(id);
+  const dir = paths.iterDir(id, c.iter);
+  // A `session: reuse:` node works in its chain root's checkout, on the root's branch.
+  const rootId = core.sessionRootId(id);
+  const root = core.def(rootId);
+  const isWorktree = def.type === 'agent' && root.type === 'agent' && agentWorkspace(root) === 'worktree';
+  return {
+    iter: c.iter,
+    dir,
+    path: path.join(dir, def.type === 'report' ? ITER_FILES.report : def.type === 'gate' ? ITER_FILES.feedback : ITER_FILES.output),
+    diff: isWorktree ? path.join(dir, ITER_FILES.diff) : null,
+    log: def.type === 'shell' ? path.join(dir, ITER_FILES.shellLog) : null,
+    ref: isWorktree ? (c.snapshot?.sha ?? null) : null,
+    branch: isWorktree ? paths.branch(rootId) : null,
+    data: c.data,
+  };
+}
+
+/** The file a back-edge source leaves as feedback (SPEC §2.4 `{{feedback}}`). */
+export function feedbackFile(core: RunCore, paths: RunPaths, a: Arrival): string {
+  const def = core.def(a.from);
+  const dir = paths.iterDir(a.from, a.iter);
+  if (def.type === 'gate') return path.join(dir, ITER_FILES.feedback);
+  if (def.type === 'shell') return path.join(dir, ITER_FILES.shellLog);
+  return path.join(dir, ITER_FILES.output);
+}
+
+/** Extract the `## Handoff` section of an output.md (or the start of the file), bounded. */
+export function handoffOf(file: string, maxBytes = 2000): string | null {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+  const m = /^#{1,3}\s*Handoff\b.*$/im.exec(text);
+  let body = m ? text.slice(m.index + m[0].length) : text;
+  if (m) {
+    const next = /^#{1,3}\s+\S/m.exec(body);
+    if (next) body = body.slice(0, next.index);
+  }
+  body = body.trim();
+  if (Buffer.byteLength(body) > maxBytes) body = Buffer.from(body).subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/, '') + `\n… (truncated; full text: ${file})`;
+  return body || null;
+}
+
+/** Flatten join pass-through arrivals into their underlying inputs. */
+export function flattenArrivals(arrivals: Arrival[]): Arrival[] {
+  return arrivals.flatMap((a) => (a.via?.length ? flattenArrivals(a.via) : [a]));
+}
+
+export function formatArrivals(core: RunCore, paths: RunPaths, arrivals: Arrival[], maxBytesEach = 2000): string {
+  const flat = flattenArrivals(arrivals).filter((a) => core.def(a.from).type !== 'start');
+  if (!flat.length) return NONE;
+  return flat
+    .map((a) => {
+      const def = core.def(a.from);
+      const dir = paths.iterDir(a.from, a.iter);
+      const lines = [`- **${a.from}** (iter ${a.iter}) → ${a.verdicts.join(', ') || a.port}${a.exhausted ? ' (loop limit reached)' : ''}`];
+      if (def.type === 'agent') {
+        lines.push(`  - output: ${path.join(dir, ITER_FILES.output)}`);
+        if (agentWorkspace(def) === 'worktree') lines.push(`  - diff: ${path.join(dir, ITER_FILES.diff)}`);
+        const result = readResultSummary(path.join(dir, ITER_FILES.result));
+        const handoff = handoffOf(path.join(dir, ITER_FILES.output), maxBytesEach) ?? result;
+        if (handoff) lines.push(indent(`handoff:\n${handoff}`, '    '));
+      } else if (def.type === 'shell') {
+        lines.push(`  - log: ${path.join(dir, ITER_FILES.shellLog)}`);
+      } else if (def.type === 'gate') {
+        const fb = path.join(dir, ITER_FILES.feedback);
+        if (fs.existsSync(fb)) lines.push(`  - human note: ${fb}`);
+      }
+      return lines.join('\n');
+    })
+    .join('\n');
+}
+
+function readResultSummary(file: string): string | null {
+  try {
+    const r = JSON.parse(fs.readFileSync(file, 'utf8')) as { summary?: string | null };
+    return r.summary ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function indent(s: string, pad: string): string {
+  return s
+    .split('\n')
+    .map((l) => pad + l)
+    .join('\n');
+}
+
+export interface RenderContext {
+  core: RunCore;
+  paths: RunPaths;
+  node: WorkflowNode;
+  iter: number;
+  arrivals: Arrival[];
+  integrationBranch?: string;
+}
+
+/** Template resolver bound to one activation (SPEC §2.4). */
+export function resolver(ctx: RenderContext): (ref: TemplateRef) => string | null {
+  const { core, paths } = ctx;
+  const meta = core.state.meta;
+  return (ref) => {
+    switch (ref.kind) {
+      case 'run':
+        switch (ref.field) {
+          case 'id':
+            return paths.runId;
+          case 'input':
+            return meta?.input ?? null;
+          case 'base_branch':
+            return meta?.base_branch ?? null;
+          case 'base_sha':
+            return meta?.base_sha ?? null;
+          case 'integration_branch':
+            return paths.integrationBranch;
+          case 'integration_diff':
+            return fs.existsSync(paths.integrationDiff) ? paths.integrationDiff : null;
+          case 'approved_sha':
+            return core.state.approvedSha;
+        }
+        return null;
+      case 'param':
+        return meta && Object.hasOwn(meta.params, ref.key) ? (meta.params[ref.key] ?? null) : null;
+      case 'node_id':
+        return ctx.node.id;
+      case 'iter':
+        return String(ctx.iter);
+      case 'arrivals':
+        return formatArrivals(core, paths, ctx.arrivals);
+      case 'feedback': {
+        const loopArrival = flattenArrivals(ctx.arrivals).find((a) => a.loop || a.exhausted) ?? (ctx.iter > 1 ? flattenArrivals(ctx.arrivals)[0] : undefined);
+        return loopArrival ? feedbackFile(core, paths, loopArrival) : null;
+      }
+      case 'nodes': {
+        const info = nodeInfo(core, paths, ref.node);
+        return info ? (info[ref.field] ?? null) : null;
+      }
+      case 'nodes_data': {
+        const info = nodeInfo(core, paths, ref.node);
+        return info?.data[ref.key] ?? null;
+      }
+    }
+  };
+}
+
+export function render(tpl: string, ctx: RenderContext): string {
+  return renderTemplate(tpl, resolver(ctx));
+}

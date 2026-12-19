@@ -1,0 +1,301 @@
+import { type ChildProcess, execFile, spawn } from 'node:child_process';
+import readline from 'node:readline';
+
+/** Shell-flavor block spec for layouts (M0-8 verified shape). */
+export interface BlockSpec {
+  label: string;
+  argv: string[];
+  cwd: string;
+  env?: Record<string, string>;
+  /** Keep the pane after its program exits (spawned agent panes: false; canvas: false). */
+  keepOpen?: boolean;
+  size?: { columns: number; rows: number };
+}
+
+export type LayoutNode = { block: Record<string, unknown> } | { split: { direction: 'horizontal' | 'vertical'; ratio?: number; before: LayoutNode; after: LayoutNode } };
+
+export interface ProgramRecord {
+  id?: string;
+  state: string;
+  kind?: string;
+  msg?: string;
+  title?: string;
+  app?: string;
+  effective_app?: string;
+  updated_at: string;
+  owner?: { pid: number; name: string };
+}
+
+export interface ProcessInfo {
+  foreground?: { pid: number; name: string; path?: string; argv0?: string; cwd?: string; script?: string } | null;
+  last_exit?: { exit_code?: number; error?: string } | null;
+  [k: string]: unknown;
+}
+
+export interface RexEvent {
+  session_id: string | null;
+  type: string;
+  block_id?: string;
+  name?: string;
+  payload: Record<string, unknown>;
+}
+
+export class RexError extends Error {
+  readonly args: string[];
+  readonly stderr: string;
+  constructor(args: string[], stderr: string) {
+    super(`rex ${args.join(' ')}: ${stderr.trim() || 'failed'}`);
+    this.args = args;
+    this.stderr = stderr;
+  }
+}
+
+/** Equal-size nested split layout: explicit ratio 1/k per level (M0-8: default 0.5 would give 50/25/25). */
+export function equalSplit(blocks: LayoutNode[], direction: 'horizontal' | 'vertical' = 'horizontal'): LayoutNode {
+  if (blocks.length === 0) throw new Error('empty layout');
+  if (blocks.length === 1) return blocks[0]!;
+  const [first, ...rest] = blocks;
+  return { split: { direction, ratio: 1 / blocks.length, before: first!, after: equalSplit(rest, direction) } };
+}
+
+export function shellBlock(b: BlockSpec): LayoutNode {
+  const options: Record<string, unknown> = { command: b.argv, cwd: b.cwd };
+  if (b.env && Object.keys(b.env).length) options.env = b.env;
+  if (b.size) options.size = b.size;
+  if (b.keepOpen) options.exit = { on_completion: false };
+  return { block: { flavor: 'com.superlogical.terminal.shell', label: b.label, options } };
+}
+
+/**
+ * Thin wrapper over the `rex` CLI (never the socket directly). Every block-scoped call passes the
+ * FULL block id as `-s` too, since a block id alone does not select a foreign session (M0-1).
+ */
+export class RexClient {
+  readonly bin: string;
+  readonly server: string | null;
+
+  constructor(opts: { bin?: string; server?: string | null } = {}) {
+    this.bin = opts.bin ?? process.env.REX_WF_REX_BIN ?? 'rex';
+    this.server = opts.server ?? process.env.REX_WF_REX_SERVER ?? null;
+  }
+
+  private baseArgs(): string[] {
+    return this.server ? ['-S', this.server, '--autostart=false'] : [];
+  }
+
+  run(args: string[], input?: string, timeoutMs = 20_000): Promise<string> {
+    const full = [...this.baseArgs(), ...args];
+    return new Promise((resolve, reject) => {
+      const child = execFile(this.bin, full, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+        if (err) return reject(new RexError(full, stderr || err.message));
+        resolve(stdout);
+      });
+      if (input !== undefined) child.stdin?.end(input);
+      else child.stdin?.end();
+    });
+  }
+
+  async json<T>(args: string[], input?: string): Promise<T> {
+    const out = await this.run(args, input);
+    const t = out.trim();
+    return (t ? JSON.parse(t) : null) as T;
+  }
+
+  api<T = unknown>(method: string, params: Record<string, unknown>, session?: string): Promise<T> {
+    return this.json<T>(['api', 'call', ...(session ? ['-s', session] : []), method, '-'], JSON.stringify(params));
+  }
+
+  blockCall<T = unknown>(blockId: string, method: string, params: Record<string, unknown> = {}): Promise<T> {
+    return this.json<T>(['block', 'call', '-s', blockId, '-b', blockId, method, '-'], JSON.stringify(params));
+  }
+
+  async createSession(label: string, firstWindow: { label: string; layout: LayoutNode }, idempotencyKey?: string): Promise<{ session_id: string; block_ids: string[]; window_id: string }> {
+    const r = await this.api<{ session_id: string; initial_windows?: { window_id: string; block_ids: string[] }[]; windows?: { window_id: string; block_ids: string[] }[] }>('session.create', {
+      label,
+      ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+      initial_windows: [{ window_label: firstWindow.label, layout: firstWindow.layout }],
+    });
+    const w = r.initial_windows?.[0] ?? r.windows?.[0];
+    return { session_id: r.session_id, block_ids: w?.block_ids ?? [], window_id: w?.window_id ?? '' };
+  }
+
+  newWindow(session: string, opts: { label: string; layout: LayoutNode; focus?: boolean; idempotencyKey?: string }): Promise<{ window_id: string; block_ids: string[] }> {
+    return this.api('session.new_window', {
+      session_id: session,
+      window_label: opts.label,
+      focus: opts.focus ?? false,
+      ...(opts.idempotencyKey ? { idempotency_key: opts.idempotencyKey } : {}),
+      layout: opts.layout,
+    }, session);
+  }
+
+  newSplit(session: string, anchorBlock: string, spec: BlockSpec, direction: 'right' | 'below' = 'right', idempotencyKey?: string): Promise<{ block_ids: string[] }> {
+    const node = shellBlock(spec) as { block: Record<string, unknown> };
+    return this.api('session.new_split', {
+      session_id: session,
+      anchor_id: anchorBlock,
+      direction: direction === 'right' ? 'horizontal' : 'vertical',
+      side: 'after',
+      focus: false,
+      ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+      layout: node,
+    }, session);
+  }
+
+  /** Floating pane over `windowId` (e.g. `$PAGER` / `$EDITOR`), centered at 80% of the window. */
+  newFloating(session: string, windowId: string, spec: BlockSpec): Promise<{ block_ids?: string[] }> {
+    return this.api('session.new_layer', { session_id: session, window_id: windowId, bounds: [0.1, 0.08, 0.8, 0.84], focus: true, layout: shellBlock(spec) }, session);
+  }
+
+  async listBlocks(session: string): Promise<{ block_id: string; label?: string; placement?: string; window_id?: string }[]> {
+    const r = await this.api<{ blocks: { block_id: string; label?: string; placement?: string; window_id?: string }[] | null }>('session.list_blocks', { session_id: session }, session);
+    return r.blocks ?? [];
+  }
+
+  async sessionOf(blockId: string): Promise<string | null> {
+    try {
+      const r = await this.api<{ results: { status: string; target?: { session_id?: string } }[] }>('target.resolve', { kinds: ['session'], queries: [blockId] });
+      const res = r.results?.[0];
+      return res?.status === 'resolved' ? (res.target?.session_id ?? null) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async blockExists(blockId: string): Promise<boolean> {
+    try {
+      await this.blockCall(blockId, 'size');
+      return true;
+    } catch (e) {
+      if (e instanceof RexError && /not found|no such|unknown block/i.test(e.stderr)) return false;
+      throw e;
+    }
+  }
+
+  async programStatus(blockId: string): Promise<ProgramRecord[]> {
+    const r = await this.blockCall<{ records: ProgramRecord[] | null }>(blockId, 'program_status');
+    return r.records ?? [];
+  }
+
+  process(blockId: string): Promise<ProcessInfo> {
+    return this.blockCall<ProcessInfo>(blockId, 'process');
+  }
+
+  async sendSubmit(blockId: string, text: string): Promise<void> {
+    await this.run(['send', '-s', blockId, '-b', blockId, '--submit', text]);
+  }
+
+  async focus(blockId: string): Promise<void> {
+    await this.run(['focus', '-s', blockId, blockId]);
+  }
+
+  async closeBlock(blockId: string): Promise<void> {
+    const session = await this.sessionOf(blockId);
+    await this.api('block.close', { session_id: session ?? undefined, block_id: blockId }, session ?? undefined);
+  }
+
+  async setBlockLabel(blockId: string, label: string): Promise<void> {
+    const session = await this.sessionOf(blockId);
+    if (session) await this.api('session.set_block_label', { session_id: session, block_id: blockId, label }, session);
+  }
+
+  moveWindowFirst(session: string, windowId: string, beforeWindowId: string | null): Promise<unknown> {
+    return this.api('session.move_window', { session_id: session, window_id: windowId, before_window_id: beforeWindowId }, session);
+  }
+
+  async view(session: string): Promise<{ windows?: { window_id: string; label?: string }[]; active_window_id?: string }> {
+    return this.api('session.view', { session_id: session }, session);
+  }
+
+  async sessionExists(session: string): Promise<boolean> {
+    try {
+      await this.view(session);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async clientsOf(session: string): Promise<{ client_id: string; label?: string }[]> {
+    try {
+      const r = await this.json<{ clients?: { client_id: string; label?: string }[] } | { client_id: string; label?: string }[]>(['client', 'ls', '-s', session, '--json']);
+      return Array.isArray(r) ? r : (r?.clients ?? []);
+    } catch {
+      return [];
+    }
+  }
+
+  async selectSession(client: string, session: string, windowId?: string): Promise<void> {
+    await this.run(['-C', client, 'do', 'session.select', `session_id=${session}`, ...(windowId ? [`window_id=${windowId}`] : [])]);
+  }
+}
+
+/**
+ * One `rex events --all --json` stream filtered to the sessions we care about (M0-1 option A).
+ * Noisy event kinds are dropped early. The stream is restarted with backoff if it exits.
+ */
+export class RexEventStream {
+  private child: ChildProcess | null = null;
+  private stopped = false;
+  private backoff = 500;
+  readonly sessions = new Set<string>();
+  private readonly onEvent: (e: RexEvent) => void;
+  private readonly client: RexClient;
+
+  static readonly NOISE = new Set(['client_joined', 'client_left', 'client_connected', 'client_disconnected', 'title_changed', 'size_changed', 'block_owner_changed', 'session_view_changed']);
+
+  constructor(client: RexClient, onEvent: (e: RexEvent) => void) {
+    this.client = client;
+    this.onEvent = onEvent;
+  }
+
+  start(): void {
+    if (this.child || this.stopped) return;
+    const args = [...(this.client.server ? ['-S', this.client.server, '--autostart=false'] : []), 'events', '--all', '--json'];
+    const child = spawn(this.client.bin, args, { stdio: ['ignore', 'pipe', 'ignore'] });
+    this.child = child;
+    const rl = readline.createInterface({ input: child.stdout! });
+    rl.on('line', (line) => {
+      this.backoff = 500;
+      const e = parseRexEvent(line);
+      if (!e || RexEventStream.NOISE.has(e.name ?? e.type)) return;
+      if (e.session_id && this.sessions.size && !this.sessions.has(e.session_id) && e.type !== 'session_destroyed') return;
+      this.onEvent(e);
+    });
+    child.on('exit', () => {
+      this.child = null;
+      if (this.stopped) return;
+      setTimeout(() => this.start(), this.backoff).unref();
+      this.backoff = Math.min(this.backoff * 2, 15_000);
+    });
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.child?.kill();
+  }
+}
+
+/** Normalize the nested `rex events --json` envelope (M0-1 shapes). */
+export function parseRexEvent(line: string): RexEvent | null {
+  let o: { type?: string; payload?: Record<string, unknown> };
+  try {
+    o = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!o.type) return null;
+  if (o.type === 'session_event') {
+    const p = o.payload as { session_id?: string; event?: { type?: string; payload?: Record<string, unknown> } };
+    const inner = p?.event;
+    if (!inner?.type) return null;
+    if (inner.type === 'block_event') {
+      const bp = inner.payload as { block_id?: string; name?: string; payload?: Record<string, unknown> };
+      return { session_id: p.session_id ?? null, type: 'block_event', block_id: bp.block_id, name: bp.name, payload: bp.payload ?? {} };
+    }
+    const bid = (inner.payload as { block_id?: string } | undefined)?.block_id;
+    return { session_id: p.session_id ?? null, type: inner.type, name: inner.type, ...(bid ? { block_id: bid } : {}), payload: inner.payload ?? {} };
+  }
+  const sid = (o.payload as { session_id?: string; session?: { session_id?: string } } | undefined);
+  return { session_id: sid?.session_id ?? sid?.session?.session_id ?? null, type: o.type, name: o.type, payload: o.payload ?? {} };
+}

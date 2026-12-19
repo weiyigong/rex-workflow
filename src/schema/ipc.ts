@@ -1,0 +1,96 @@
+/**
+ * Daemon socket protocol: newline-delimited JSON over `~/.local/state/rex-wf/daemon.sock` (0600).
+ * Request:  { id, method, params }      Response: { id, ok: true, result } | { id, ok: false, error }
+ * Events (subscriptions): { event: 'run_update', run_id, snapshot }
+ */
+export const PROTOCOL_VERSION = 1;
+
+export interface RunRef {
+  run_id: string;
+}
+
+export type IpcMethods = {
+  hello: { params: { protocol: number; client: string }; result: { protocol: number; pid: number; version: string } };
+  wake: { params: { run_id?: string; reason?: string }; result: { ok: true } };
+  start_run: { params: { repo: string; run_id: string }; result: { ok: true } };
+  status: { params: { run_id?: string; repo?: string }; result: { runs: RunSnapshot[] } };
+  pause: { params: RunRef; result: { ok: true } };
+  resume: { params: RunRef; result: { ok: true } };
+  stop: { params: RunRef; result: { ok: true } };
+  gate_decide: {
+    params: RunRef & { node: string; iter: number; choice: string; note?: string | null; confirm_sha?: string | null };
+    result: { ok: true } | { ok: false; needs_confirm: ConfirmInfo };
+  };
+  recover: {
+    params: RunRef & { node: string; action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate'; port?: string; block_id?: string; hold?: string; provider?: string };
+    result: { ok: true; detail?: string };
+  };
+  subscribe: { params: { run_id?: string }; result: { ok: true } };
+  shutdown: { params: Record<string, never>; result: { ok: true } };
+};
+
+export type IpcMethod = keyof IpcMethods;
+
+export interface IpcRequest<M extends IpcMethod = IpcMethod> {
+  id: number;
+  method: M;
+  params: IpcMethods[M]['params'];
+}
+
+export type IpcResponse = { id: number; ok: true; result: unknown } | { id: number; ok: false; error: string };
+
+export interface ConfirmInfo {
+  choice: string;
+  label: string;
+  approved_sha: string | null;
+  commit_count: number | null;
+  tests: string;
+  overrides: string[];
+  text: string;
+}
+
+export type NodeView = {
+  id: string;
+  type: string;
+  status: string;
+  iter: number;
+  label: string;
+  provider?: string | null;
+  block_id?: string | null;
+  session_id?: string | null;
+  detail?: string | null;
+  holds?: { id: string; reason: string; detail: string }[];
+  manual_ports?: string[];
+  /** Attach slot (attach agent nodes only). */
+  slot?: string | null;
+  choices?: { id: string; label: string; key?: string; note: string; landing: boolean }[];
+  usage?: { input: number; cache_read: number; cache_write: number; output: number } | null;
+  ui?: { x?: number; y?: number } | null;
+  /** Main artifact path of the latest iteration (output.md / shell.log / report.md / feedback.md). */
+  artifact?: string | null;
+  /** Extra artifacts (diff.patch, gate.md) for the viewer. */
+  artifacts?: string[];
+};
+
+export interface RunSnapshot {
+  run_id: string;
+  repo: string;
+  workflow: string;
+  state: string;
+  detail: string;
+  rex_session: string | null;
+  canvas_block: string | null;
+  started_at: string | null;
+  workflow_changed: boolean;
+  nodes: NodeView[];
+  edges: { id: string; from: string; port: string; to: string; loop: boolean; max: number | null; traversals: number; on_exhausted: string | null }[];
+  holds: { id: string; node: string; reason: string; detail: string }[];
+  overrides: string[];
+  /** Setup warnings (e.g. a copy_untracked file that is not gitignored), once each. */
+  warnings?: string[];
+  /** Scheduling paused by the user (independent of the derived state, which stays "running" while nodes are active). */
+  paused?: boolean;
+  generation: number;
+}
+
+export type IpcEvent = { event: 'run_update'; run_id: string; snapshot: RunSnapshot };

@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "name": "race",
+  "params": { "test_cmd": "true" },
+  "agents": {
+    "claude": { "provider": "claude", "effort": "high", "mode": "auto" },
+    "agy":    { "provider": "agy",    "effort": "high", "mode": "auto" },
+    "codex":  { "provider": "codex",  "mode": "auto" }
+  },
+  "nodes": [
+    { "id": "start", "type": "start", "ui": { "x": 40, "y": 160 } },
+    {
+      "id": "coder_1",
+      "type": "agent",
+      "agent": "claude",
+      "workspace": "worktree",
+      "prompt": "Task: {{run.input}}\n\nImplement a clean, well-tested solution in this worktree and summarize in output.md.",
+      "ui": { "x": 220, "y": 40 }
+    },
+    {
+      "id": "coder_2",
+      "type": "agent",
+      "agent": "agy",
+      "workspace": "worktree",
+      "prompt": "Task: {{run.input}}\n\nImplement a clean, well-tested solution in this worktree and summarize in output.md.",
+      "ui": { "x": 220, "y": 160 }
+    },
+    {
+      "id": "coder_3",
+      "type": "agent",
+      "agent": "codex",
+      "workspace": "worktree",
+      "prompt": "Task: {{run.input}}\n\nImplement a clean, well-tested solution in this worktree and summarize in output.md.",
+      "ui": { "x": 220, "y": 280 }
+    },
+    { "id": "join_coders", "type": "join", "ui": { "x": 420, "y": 160 } },
+    {
+      "id": "judge",
+      "type": "agent",
+      "agent": "claude",
+      "workspace": "scratch",
+      "verdicts": {
+        "pick": { "exclusive": true, "requires_data": ["winner"] },
+        "none": { "exclusive": true }
+      },
+      "data_schema": {
+        "winner": { "type": "node_ref", "of": ["coder_1", "coder_2", "coder_3"] }
+      },
+      "prompt": "Task: {{run.input}}\n\nCandidate arrivals:\n{{arrivals}}\n\nCompare all implementations, write your evaluation matrix to output.md, and emit `--verdict pick --data winner=<coder_1|coder_2|coder_3>` (or `--verdict none` if no candidate is acceptable).",
+      "ui": { "x": 580, "y": 160 }
+    },
+    {
+      "id": "integrate_winner",
+      "type": "shell",
+      "cwd": "integration",
+      "cmd": "set -e; WIN_REF=$(\"$REX_WF_BIN\" ref \"$WF_DATA_JUDGE_WINNER\"); git reset --hard \"$WF_BASE_SHA\"; git merge --no-ff --no-edit \"$WIN_REF\"",
+      "ui": { "x": 760, "y": 160 }
+    },
+    {
+      "id": "test",
+      "type": "shell",
+      "cwd": "integration",
+      "role": "test",
+      "cmd": "{{params.test_cmd}}",
+      "ui": { "x": 940, "y": 160 }
+    },
+    {
+      "id": "land_gate",
+      "type": "gate",
+      "show": ["integration_diff", { "node": "judge" }, { "node": "test", "artifact": "log" }],
+      "choices": [
+        { "id": "land", "label": "Land winner" },
+        { "id": "stop", "label": "Discard and stop" }
+      ],
+      "confirm_label": "Land winner ({{nodes.judge.data.winner}}) onto {{run.base_branch}}?",
+      "ui": { "x": 1100, "y": 160 }
+    },
+    {
+      "id": "land",
+      "type": "shell",
+      "cwd": "repo",
+      "role": "land",
+      "cmd": "git merge --ff-only \"$WF_APPROVED_SHA\"",
+      "ui": { "x": 1280, "y": 120 }
+    },
+    {
+      "id": "report",
+      "type": "report",
+      "template": "# Race Complete ({{run.id}})\n\n- **Winner:** `{{nodes.judge.data.winner}}` (landed `{{run.approved_sha}}` on `{{run.base_branch}}`)\n- **Judge matrix:** {{nodes.judge.path}}\n- **Diff:** {{run.integration_diff}}\n- **Preserved candidates:** `{{nodes.coder_1.branch}}`, `{{nodes.coder_2.branch}}`, `{{nodes.coder_3.branch}}`\n",
+      "ui": { "x": 1440, "y": 120 }
+    },
+    { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 1600, "y": 120 } },
+    { "id": "aborted", "type": "end", "outcome": "stopped",   "ui": { "x": 1280, "y": 240 } }
+  ],
+  "edges": [
+    { "from": "start.out", "to": "coder_1" },
+    { "from": "start.out", "to": "coder_2" },
+    { "from": "start.out", "to": "coder_3" },
+    { "from": "coder_1.done", "to": "join_coders" },
+    { "from": "coder_2.done", "to": "join_coders" },
+    { "from": "coder_3.done", "to": "join_coders" },
+    { "from": "join_coders.out", "to": "judge" },
+    { "from": "judge.pick", "to": "integrate_winner" },
+    { "from": "judge.none", "to": "aborted" },
+    { "from": "integrate_winner.ok", "to": "test" },
+    { "from": "test.ok", "to": "land_gate" },
+    { "from": "land_gate.land", "to": "land" },
+    { "from": "land_gate.stop", "to": "aborted" },
+    { "from": "land.ok", "to": "report" },
+    { "from": "report.out", "to": "done" }
+  ]
+}

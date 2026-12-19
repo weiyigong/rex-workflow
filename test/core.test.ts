@@ -1,0 +1,341 @@
+import { describe, expect, it } from 'vitest';
+import { replay, RunCore } from '../src/engine/core.ts';
+import { parseWorkflowOrThrow } from '../src/schema/validate.ts';
+import { happy, iterations, loadTemplate, simulate } from './helpers.ts';
+
+describe('RunCore — linear', () => {
+  it('runs linear-m1a start → worker → check → report → done', () => {
+    const { core, log } = simulate(loadTemplate('linear-m1a'), happy());
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(['worker', 'check', 'report'].map((n) => iterations(core, n))).toEqual([1, 1, 1]);
+    expect(log.at(-1)).toMatchObject({ t: 'run_ended', outcome: 'completed', end_node: 'done' });
+  });
+
+  it('linear-m1b reject path ends stopped', () => {
+    const { core } = simulate(loadTemplate('linear-m1b'), happy({ gate: () => ({ verdicts: ['rejected'] }) }));
+    expect(core.state.ended).toMatchObject({ outcome: 'stopped', node: 'aborted' });
+    expect(iterations(core, 'report')).toBe(0);
+  });
+
+  it('replays deterministically to identical state', () => {
+    const { core, log } = simulate(loadTemplate('solo'), happy({ test: (i) => ({ verdicts: [i < 3 ? 'fail' : 'ok'] }) }));
+    const again = replay(loadTemplate('solo'), log);
+    const snap = (c: RunCore) =>
+      JSON.stringify({
+        gen: c.state.generation,
+        nodes: [...c.state.nodes.values()].map((n) => [n.id, n.iter, n.phase, n.history.map((h) => h.status)]),
+        trav: [...c.state.traversals],
+        ended: c.state.ended,
+      });
+    expect(snap(again)).toBe(snap(core));
+  });
+});
+
+describe('RunCore — loops', () => {
+  it('solo: test fails twice, worker re-enters, then lands', () => {
+    const { core } = simulate(loadTemplate('solo'), happy({ test: (i) => ({ verdicts: [i <= 2 ? 'fail' : 'ok'] }) }));
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(iterations(core, 'worker')).toBe(3);
+    expect(core.state.traversals.get('test.fail->worker')).toBe(2);
+  });
+
+  it('solo: loop exhaustion with on_exhausted=blocked creates a hold and pauses', () => {
+    const { core } = simulate(loadTemplate('solo'), happy({ test: () => ({ verdicts: ['fail'] }) }));
+    expect(core.state.ended).toBeNull();
+    expect(iterations(core, 'worker')).toBe(4); // first + 3 traversals
+    const holds = [...core.state.holds.values()];
+    expect(holds).toHaveLength(1);
+    expect(holds[0]).toMatchObject({ node: 'test', reason: 'loop_exhausted', edge: 'test.fail->worker' });
+    expect(core.derived()).toEqual({ state: 'paused', reason: 'needs you' });
+  });
+
+  it('discuss: reply loop exhausts into synthesize via on_exhausted route', () => {
+    const { core } = simulate(loadTemplate('discuss'), happy({ agent_a: () => ({ verdicts: ['reply'] }), agent_b: () => ({ verdicts: ['reply'] }) }));
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(iterations(core, 'agent_a')).toBe(4);
+    expect(iterations(core, 'agent_b')).toBe(4);
+    expect(iterations(core, 'synthesize')).toBe(1);
+    const synth = core.node('synthesize').history[0]!;
+    expect(synth.arrivals[0]).toMatchObject({ from: 'agent_b', exhausted: true });
+  });
+
+  it('team: revise_1 alone re-runs coder_1 only; join fires with only the fresh arrival', () => {
+    const { core } = simulate(loadTemplate('team'), happy({ reviewer: (i) => ({ verdicts: [i === 1 ? 'revise_1' : 'pass'] }) }));
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(iterations(core, 'coder_1')).toBe(2);
+    expect(iterations(core, 'coder_2')).toBe(1);
+    const rev2 = core.node('reviewer').history[1]!;
+    expect(rev2.arrivals).toHaveLength(1);
+    expect(rev2.arrivals[0]!.via!.map((a) => a.from)).toEqual(['coder_1']);
+  });
+
+  it('team: revise_1 + revise_2 together re-run both coders under one completion', () => {
+    const { core } = simulate(loadTemplate('team'), happy({ reviewer: (i) => ({ verdicts: i === 1 ? ['revise_1', 'revise_2'] : ['pass'] }) }));
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(iterations(core, 'coder_1')).toBe(2);
+    expect(iterations(core, 'coder_2')).toBe(2);
+    expect(core.node('reviewer').history[1]!.arrivals[0]!.via!.map((a) => a.from).sort()).toEqual(['coder_1', 'coder_2']);
+  });
+
+  it('team: integrate.fail routes to resolve_conflicts then test', () => {
+    const { core } = simulate(loadTemplate('team'), happy({ integrate: () => ({ verdicts: ['fail'] }) }));
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(iterations(core, 'resolve_conflicts')).toBe(1);
+  });
+});
+
+describe('RunCore — dispatched join (lead)', () => {
+  it('dispatches a subset, waits only for it, and loops rounds', () => {
+    const { core } = simulate(
+      loadTemplate('lead'),
+      happy({ lead: (i) => ({ verdicts: i === 1 ? ['to_helper_1', 'to_research'] : i === 2 ? ['to_helper_2'] : ['finish'] }) }),
+    );
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(iterations(core, 'helper_1')).toBe(1);
+    expect(iterations(core, 'researcher')).toBe(1);
+    expect(iterations(core, 'helper_2')).toBe(1);
+    expect(iterations(core, 'round_integrate')).toBe(2);
+    const join = core.node('join_round').history;
+    expect(join[0]!.arrivals.map((a) => a.from).sort()).toEqual(['helper_1', 'researcher']);
+    expect(join[1]!.arrivals.map((a) => a.from)).toEqual(['helper_2']);
+  });
+
+  it('8-round cap routes to round_gate; continue resets the inner loop counter', () => {
+    let gateSeen = 0;
+    const { core } = simulate(
+      loadTemplate('lead'),
+      happy({
+        lead: (i) => ({ verdicts: i <= 12 ? ['to_helper_1'] : ['finish'] }),
+        round_gate: () => {
+          gateSeen++;
+          return { verdicts: ['continue'] };
+        },
+      }),
+    );
+    expect(gateSeen).toBe(1);
+    expect(core.state.ended?.outcome).toBe('completed');
+    // 9 round_integrate completions before the gate (8 traversals + the exhausted one), then 4 more rounds.
+    expect(iterations(core, 'round_integrate')).toBe(12);
+    expect(core.state.traversals.get('round_integrate.ok->lead')).toBe(3);
+  });
+
+  it('finish only: dispatched join is not armed', () => {
+    const { core } = simulate(loadTemplate('lead'), happy({ lead: () => ({ verdicts: ['finish'] }) }));
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(iterations(core, 'join_round')).toBe(0);
+  });
+});
+
+describe('RunCore — scheduling', () => {
+  it('max_parallel queues extra agents', () => {
+    const wf = { ...loadTemplate('panel'), max_parallel: 2 };
+    const core = new RunCore(wf);
+    core.apply({ t: 'run_started', at: 't0', run_id: 'r-x-1', workflow_name: 'panel', repo: '/r', base_branch: 'main', base_sha: 'b', input: '', params: {}, bindings: {}, rex_session: null, worktrees_root: '/w', workflow_sha256: '', bin: '' });
+    const s = core.schedule();
+    expect(s.activate).toEqual(['panel_1', 'panel_2']);
+    expect(s.queued).toEqual(['panel_3']);
+  });
+
+  it('pause blocks activation; derived state reports you paused', () => {
+    const core = new RunCore(loadTemplate('linear-m1a'));
+    core.apply({ t: 'run_started', at: 't0', run_id: 'r-x-1', workflow_name: 'l', repo: '/r', base_branch: 'main', base_sha: 'b', input: '', params: {}, bindings: {}, rex_session: null, worktrees_root: '/w', workflow_sha256: '', bin: '' });
+    core.apply({ t: 'run_paused', at: 't1' });
+    expect(core.schedule().activate).toEqual([]);
+    expect(core.derived()).toEqual({ state: 'paused', reason: 'you paused' });
+    core.apply({ t: 'run_resumed', at: 't2' });
+    expect(core.schedule().activate).toEqual(['worker']);
+  });
+
+  it('unconnected error port creates a hold', () => {
+    const { core } = simulate(loadTemplate('linear-m1a'), happy({ worker: () => ({ verdicts: [], status: 'error' }) }));
+    expect([...core.state.holds.values()][0]).toMatchObject({ node: 'worker', reason: 'unconnected_port' });
+    expect(core.state.ended).toBeNull();
+  });
+
+  it('reaching end with a pending gate cancels it and ends when idle', () => {
+    const wf = parseWorkflowOrThrow({
+      version: 1,
+      name: 'race-end',
+      agents: { a: { provider: 'claude' } },
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: 'quick', type: 'shell', cmd: 'true' },
+        { id: 'g', type: 'gate' },
+        { id: 'done', type: 'end' },
+        { id: 'stopped', type: 'end', outcome: 'stopped' },
+      ],
+      edges: [
+        { from: 'start.out', to: 'quick' },
+        { from: 'start.out', to: 'g' },
+        { from: 'quick.ok', to: 'done' },
+        { from: 'g.approved', to: 'done' },
+        { from: 'g.rejected', to: 'stopped' },
+      ],
+    }).workflow;
+    const { core } = simulate(wf, happy({ g: () => 'hang' }));
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(core.node('g').phase).toBe('cancelled');
+  });
+
+  it('supersedes in-flight nodes in R(v) when a back-edge fires', () => {
+    const wf = parseWorkflowOrThrow({
+      version: 1,
+      name: 'super',
+      agents: { a: { provider: 'claude' } },
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: 'x', type: 'agent', agent: 'a', prompt: 'x' },
+        { id: 'y', type: 'agent', agent: 'a', prompt: 'y' },
+        { id: 'judge', type: 'agent', agent: 'a', prompt: 'j', verdicts: { again: { exclusive: true }, ok: { exclusive: true } } },
+        { id: 'j', type: 'join' },
+        { id: 'done', type: 'end' },
+      ],
+      edges: [
+        { from: 'start.out', to: 'x' },
+        { from: 'x.done', to: 'y' },
+        { from: 'x.done', to: 'judge' },
+        { from: 'y.done', to: 'j' },
+        { from: 'judge.ok', to: 'j' },
+        { from: 'judge.again', to: 'x', loop: true, max_traversals: 1 },
+        { from: 'j.out', to: 'done' },
+      ],
+    }).workflow;
+    const { core } = simulate(
+      wf,
+      happy({ y: (i) => (i === 1 ? 'hang' : { verdicts: ['done'] }), judge: (i) => ({ verdicts: [i === 1 ? 'again' : 'ok'] }) }),
+    );
+    expect(core.node('y').history[0]!.status).toBe('superseded');
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(iterations(core, 'x')).toBe(2);
+  });
+
+  it('a late completion for a superseded iteration is ignored', () => {
+    const core = new RunCore(loadTemplate('linear-m1a'));
+    core.apply({ t: 'run_started', at: 't0', run_id: 'r-x-1', workflow_name: 'l', repo: '/r', base_branch: 'main', base_sha: 'b', input: '', params: {}, bindings: {}, rex_session: null, worktrees_root: '/w', workflow_sha256: '', bin: '' });
+    core.apply({ ...core.activationEvent('worker'), at: 't1' });
+    const gen = core.node('worker').activeGen!;
+    core.apply({ t: 'node_completed', at: 't2', node: 'worker', iter: 1, generation: gen + 99, status: 'ok', verdicts: ['done'], data: {} });
+    expect(core.node('worker').phase).toBe('active');
+  });
+});
+
+describe('RunCore — gated template', () => {
+  it('test failure → test_gate override → land_gate land', () => {
+    const { core } = simulate(
+      loadTemplate('gated'),
+      happy({
+        test: () => ({ verdicts: ['fail'] }),
+        test_gate: () => ({ verdicts: ['override'] }),
+      }),
+    );
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(iterations(core, 'land')).toBe(1);
+  });
+
+  it('review exhaustion routes to review_gate; accept integrates', () => {
+    const { core } = simulate(
+      loadTemplate('gated'),
+      happy({
+        reviewer: () => ({ verdicts: ['revise_1'] }),
+        review_gate: () => ({ verdicts: ['accept'] }),
+      }),
+    );
+    expect(core.state.ended?.outcome).toBe('completed');
+    expect(iterations(core, 'coder_1')).toBe(4);
+    expect(iterations(core, 'coder_2')).toBe(1);
+    expect(iterations(core, 'review_gate')).toBe(1);
+  });
+
+  it('landing choices are computed per gate', () => {
+    const core = new RunCore(loadTemplate('gated'));
+    const g = (id: string) => core.def(id) as Parameters<typeof core.graph.landingChoices>[0];
+    expect(core.graph.landingChoices(g('land_gate'))).toEqual(['land']);
+    expect(core.graph.landingChoices(g('test_gate'))).toEqual([]);
+    expect(core.graph.landingChoices(g('review_gate'))).toEqual([]);
+  });
+});
+
+describe('RunCore — review fixes (holds, sessions, reactivation)', () => {
+  const at = '2026-01-01T00:00:00.000Z';
+  const start = (core: RunCore) =>
+    core.apply({ t: 'run_started', run_id: 'r1', workflow_name: 'x', repo: '/r', base_branch: 'main', base_sha: 'b', input: '', params: {}, bindings: {}, rex_session: null, worktrees_root: '/wt', workflow_sha256: 'x', bin: '/b', at } as never);
+  const ev = (e: object) => ({ ...e, at }) as never;
+
+  it('a hold is dropped when its node completes (resolved in the pane) and on re-activation', () => {
+    const core = new RunCore(loadTemplate('linear-m1a'));
+    start(core);
+    core.apply(ev(core.activationEvent('worker')));
+    core.apply(ev({ t: 'hold', id: 'worker:1:no_done_after_nudge', node: 'worker', iter: 1, reason: 'no_done_after_nudge', detail: '' }));
+    expect(core.isHeld('worker')).toBe(true);
+    core.apply(ev({ t: 'node_completed', node: 'worker', iter: 1, generation: core.node('worker').activeGen, status: 'ok', verdicts: ['done'], data: {} }));
+    expect(core.node('worker').completed).not.toBeNull();
+    expect(core.isHeld('worker')).toBe(false);
+    expect(core.state.holds.size).toBe(0);
+  });
+
+  it('a pre-assigned session id is not confirmed until the pane starts or the agent reports it', () => {
+    const core = new RunCore(loadTemplate('linear-m1a'));
+    start(core);
+    core.apply(ev(core.activationEvent('worker')));
+    core.apply(ev({ t: 'spawn_intent', node: 'worker', iter: 1, key: 'k', session_id: 'U' }));
+    expect(core.node('worker')).toMatchObject({ sessionId: 'U', sessionIter: null });
+    core.apply(ev({ t: 'spawn_done', node: 'worker', iter: 1, block_id: 'b1', session_id: 'U', argv: [] }));
+    expect(core.node('worker')).toMatchObject({ sessionId: 'U', sessionIter: 1 });
+  });
+
+  it('node_reactivate keeps tokens that queued while the node was active', () => {
+    const core = new RunCore(loadTemplate('linear-m1a'));
+    start(core);
+    core.apply(ev(core.activationEvent('worker')));
+    const n = core.node('worker');
+    const queued = { edge: 'x', from: 'other', port: 'out', iter: 1, generation: 0, verdicts: [], loop: false };
+    n.pending.push(queued as never);
+    core.apply(ev({ t: 'node_reactivate', node: 'worker', reason: 'restart' }));
+    expect(core.node('worker').pending.map((p) => p.from)).toContain('other');
+    expect(core.node('worker').pending.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('a cancelled iteration is reported for a SUPERSEDED sentinel', () => {
+    const core = new RunCore(loadTemplate('linear-m1a'));
+    start(core);
+    core.apply(ev(core.activationEvent('worker')));
+    core.apply(ev({ t: 'node_cancelled', node: 'worker', iter: 1, reason: 'reintegrate' }));
+    expect(core.state.lastSuperseded).toEqual([{ node: 'worker', iter: 1 }]);
+  });
+
+  it('routing holds (exhausted loop, unconnected port) survive the node finishing or re-activating', () => {
+    const core = new RunCore(loadTemplate('linear-m1a'));
+    start(core);
+    core.apply(ev(core.activationEvent('worker')));
+    core.apply(ev({ t: 'hold', id: 'worker:1:exhausted', node: 'worker', iter: 1, reason: 'loop_exhausted', detail: '' }));
+    core.apply(ev({ t: 'hold', id: 'worker:1:dead', node: 'worker', iter: 1, reason: 'dead_agent', detail: '' }));
+    core.apply(ev({ t: 'node_completed', node: 'worker', iter: 1, generation: core.node('worker').activeGen, status: 'ok', verdicts: ['done'], data: {} }));
+    expect([...core.state.holds.keys()]).toEqual(['worker:1:exhausted']);
+  });
+
+  it('an id-less fresh launch does not confirm the previous session for the new iteration', () => {
+    const core = new RunCore(loadTemplate('linear-m1a'));
+    start(core);
+    core.apply(ev(core.activationEvent('worker')));
+    core.apply(ev({ t: 'spawn_intent', node: 'worker', iter: 1, key: 'k1', session_id: null }));
+    core.apply(ev({ t: 'spawn_done', node: 'worker', iter: 1, block_id: 'b1', session_id: null, argv: [] }));
+    core.apply(ev({ t: 'node_completed', node: 'worker', iter: 1, generation: core.node('worker').activeGen, status: 'ok', verdicts: ['done'], data: {}, session_id: 'S1' }));
+    expect(core.node('worker')).toMatchObject({ sessionId: 'S1', sessionIter: 1 });
+    core.apply(ev({ t: 'node_reactivate', node: 'worker', reason: 'retry' }));
+    core.apply(ev(core.activationEvent('worker')));
+    const iter = core.node('worker').iter;
+    core.apply(ev({ t: 'spawn_intent', node: 'worker', iter, key: 'k2', session_id: null }));
+    core.apply(ev({ t: 'spawn_done', node: 'worker', iter, block_id: 'b2', session_id: null, argv: [] }));
+    expect(core.node('worker').sessionIter).toBeNull();
+    expect(core.node('worker').sessionId).toBeNull();
+  });
+
+  it('a resumed launch confirms its session for the current iteration on spawn_done', () => {
+    const core = new RunCore(loadTemplate('linear-m1a'));
+    start(core);
+    core.apply(ev(core.activationEvent('worker')));
+    core.apply(ev({ t: 'spawn_intent', node: 'worker', iter: 1, key: 'k1', session_id: 'S' }));
+    core.apply(ev({ t: 'spawn_done', node: 'worker', iter: 1, block_id: 'b1', session_id: null, argv: [] }));
+    expect(core.node('worker')).toMatchObject({ sessionId: 'S', sessionIter: 1, intentSessionId: 'S' });
+  });
+});
