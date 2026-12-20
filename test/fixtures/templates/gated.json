@@ -73,7 +73,7 @@
       "type": "shell",
       "cwd": "integration",
       "cmd": "set -e; refs=$(\"$REX_WF_BIN\" refs join_coders) || exit 1; git reset --hard \"$WF_BASE_SHA\"; for sha in $refs; do git merge --no-ff --no-edit \"$sha\"; done",
-      "ui": { "x": 1020, "y": 140 }
+      "ui": { "x": 1184, "y": 140 }
     },
     {
       "id": "resolve_conflicts",
@@ -81,7 +81,7 @@
       "agent": "reviewer",
       "workspace": "integration",
       "prompt": "Merge conflicts occurred (log: {{nodes.integrate.log}}). Resolve conflicts in this integration worktree, finish merging refs from `\"$REX_WF_BIN\" refs join_coders`, commit cleanly, and summarize in output.md.",
-      "ui": { "x": 1020, "y": 280 }
+      "ui": { "x": 1328, "y": 300 }
     },
     {
       "id": "review_gate",
@@ -92,7 +92,7 @@
         { "id": "accept", "label": "Accept diffs & integrate anyway", "note": "optional", "confirm": true },
         { "id": "stop",   "label": "Stop" }
       ],
-      "ui": { "x": 860, "y": 300 }
+      "ui": { "x": 1008, "y": 300 }
     },
     {
       "id": "test",
@@ -100,7 +100,7 @@
       "cwd": "integration",
       "role": "test",
       "cmd": "{{params.test_cmd}}",
-      "ui": { "x": 1180, "y": 140 }
+      "ui": { "x": 1552, "y": 140 }
     },
     {
       "id": "test_gate",
@@ -112,7 +112,7 @@
         { "id": "override", "label": "Override & proceed to land gate", "note": "required", "confirm": true },
         { "id": "stop",     "label": "Stop" }
       ],
-      "ui": { "x": 1180, "y": 300 }
+      "ui": { "x": 1696, "y": 300 }
     },
     {
       "id": "land_gate",
@@ -125,7 +125,7 @@
         { "id": "stop",   "label": "Stop" }
       ],
       "confirm_label": "Land integrated commits onto {{run.base_branch}}?",
-      "ui": { "x": 1380, "y": 140 }
+      "ui": { "x": 1856, "y": 140 }
     },
     {
       "id": "land",
@@ -133,16 +133,16 @@
       "cwd": "repo",
       "role": "land",
       "cmd": "git merge --ff-only \"$WF_APPROVED_SHA\"",
-      "ui": { "x": 1560, "y": 100 }
+      "ui": { "x": 2032, "y": 100 }
     },
     {
       "id": "report",
       "type": "report",
       "template": "# Gated Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n- **Coder branches:** `{{nodes.coder_1.branch}}`, `{{nodes.coder_2.branch}}`\n",
-      "ui": { "x": 1720, "y": 100 }
+      "ui": { "x": 2192, "y": 100 }
     },
-    { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 1880, "y": 100 } },
-    { "id": "aborted", "type": "end", "outcome": "stopped",   "ui": { "x": 1560, "y": 280 } }
+    { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 2352, "y": 100 } },
+    { "id": "aborted", "type": "end", "outcome": "stopped",   "ui": { "x": 2032, "y": 280 } }
   ],
   "edges": [
     { "from": "start.out", "to": "planner" },

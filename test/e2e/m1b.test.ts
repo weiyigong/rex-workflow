@@ -136,7 +136,8 @@ describe.skipIf(!ok)('M1b acceptance (isolated Rex server)', () => {
     expect(sid3).toBeTruthy();
     expect(sid3).not.toBe(sid1.t === 'spawn_intent' && sid1.session_id);
     expect(events(e, runId).some((x) => x.t === 'node_reactivate' && x.node === 'worker' && x.reason === 'restart')).toBe(true);
-    expect(fakeLog(e).filter((x) => x.ev === 'prompt').length).toBeGreaterThanOrEqual(3);
+    // The prompt lands in the pane a moment after spawn_done: wait for it rather than race it.
+    await waitFor('third prompt delivered', () => fakeLog(e).filter((x) => x.ev === 'prompt').length >= 3, 15_000);
   }, 120_000);
 
   it('3. Complete manually on a stuck shell logs an override; it is forbidden on a gate', async () => {

@@ -70,6 +70,7 @@ export function buildScene(snap: RunSnapshot): Scene {
   const edges = snap.edges.map((e) => ({
     ...e,
     on_exhausted: null as string | null,
+    text: e.loop ? ` ${e.port} ↺ ${e.traversals}/${e.max ?? '∞'} ` : undefined,
   }));
   // on_exhausted routes are drawn as dotted edges from the loop source.
   for (const e of snap.edges)
@@ -83,16 +84,13 @@ export function buildScene(snap: RunSnapshot): Scene {
         traversals: 0,
         max: null,
         on_exhausted: e.on_exhausted,
+        text: undefined,
       });
   const boxes = layoutBoxes(nodes, edges);
   const ports = new Map<string, Set<string>>();
   for (const e of edges) ports.set(e.from, (ports.get(e.from) ?? new Set()).add(e.port));
   const multi = new Set([...ports.entries()].filter(([, p]) => p.size > 1).map(([id]) => id));
   const routes = routeEdges(edges, boxes, multi);
-  for (const r of routes) {
-    const src = snap.edges.find((e) => e.id === r.edge.id);
-    if (src?.loop && r.label) r.label.text = ` ${r.edge.port} ↺ ${src.traversals}/${src.max ?? '∞'} `;
-  }
   const { w, h } = extent(boxes, routes);
   return { boxes, routes, width: w, height: h };
 }

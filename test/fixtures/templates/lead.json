@@ -38,7 +38,7 @@
       "on_reentry": "continue",
       "prompt": "Lead task: {{nodes.lead.dir}}/tasks/researcher.md\n\nInvestigate and report findings in output.md.",
       "reentry_prompt": "New lead task: {{nodes.lead.dir}}/tasks/researcher.md\n\nInvestigate and update output.md.",
-      "ui": { "x": 440, "y": 40 }
+      "ui": { "x": 488, "y": 40 }
     },
     {
       "id": "helper_1",
@@ -50,7 +50,7 @@
       "notes": true,
       "prompt": "Lead task: {{nodes.lead.dir}}/tasks/helper_1.md\n\nImplement cleanly in this worktree and summarize in output.md.",
       "reentry_prompt": "Worktree refreshed to latest integration. New lead task: {{nodes.lead.dir}}/tasks/helper_1.md\n\nImplement and update output.md.",
-      "ui": { "x": 440, "y": 160 }
+      "ui": { "x": 488, "y": 160 }
     },
     {
       "id": "helper_2",
@@ -62,21 +62,21 @@
       "notes": true,
       "prompt": "Lead task: {{nodes.lead.dir}}/tasks/helper_2.md\n\nImplement cleanly in this worktree and summarize in output.md.",
       "reentry_prompt": "Worktree refreshed to latest integration. New lead task: {{nodes.lead.dir}}/tasks/helper_2.md\n\nImplement and update output.md.",
-      "ui": { "x": 440, "y": 280 }
+      "ui": { "x": 488, "y": 280 }
     },
     {
       "id": "join_round",
       "type": "join",
       "mode": "dispatched",
       "dispatcher": "lead",
-      "ui": { "x": 640, "y": 160 }
+      "ui": { "x": 688, "y": 160 }
     },
     {
       "id": "round_integrate",
       "type": "shell",
       "cwd": "integration",
       "cmd": "set -e; refs=$(\"$REX_WF_BIN\" refs join_round) || exit 1; for sha in $refs; do git merge --no-ff --no-edit \"$sha\"; done",
-      "ui": { "x": 820, "y": 160 }
+      "ui": { "x": 868, "y": 160 }
     },
     {
       "id": "round_gate",
@@ -87,7 +87,7 @@
         { "id": "finish",   "label": "Proceed to test & land" },
         { "id": "stop",     "label": "Stop run" }
       ],
-      "ui": { "x": 820, "y": 300 }
+      "ui": { "x": 868, "y": 300 }
     },
     {
       "id": "test",
@@ -95,7 +95,7 @@
       "cwd": "integration",
       "role": "test",
       "cmd": "{{params.test_cmd}}",
-      "ui": { "x": 1020, "y": 160 }
+      "ui": { "x": 1068, "y": 160 }
     },
     {
       "id": "land_gate",
@@ -107,7 +107,7 @@
         { "id": "stop",   "label": "Discard and stop" }
       ],
       "confirm_label": "Land lead integration onto {{run.base_branch}}?",
-      "ui": { "x": 1200, "y": 160 }
+      "ui": { "x": 1248, "y": 160 }
     },
     {
       "id": "land",
@@ -115,16 +115,16 @@
       "cwd": "repo",
       "role": "land",
       "cmd": "git merge --ff-only \"$WF_APPROVED_SHA\"",
-      "ui": { "x": 1380, "y": 120 }
+      "ui": { "x": 1428, "y": 120 }
     },
     {
       "id": "report",
       "type": "report",
       "template": "# Lead Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Lead summary:** {{nodes.lead.path}}\n- **Diff:** {{run.integration_diff}}\n",
-      "ui": { "x": 1540, "y": 120 }
+      "ui": { "x": 1588, "y": 120 }
     },
-    { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 1700, "y": 120 } },
-    { "id": "aborted", "type": "end", "outcome": "stopped",   "ui": { "x": 1380, "y": 260 } }
+    { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 1748, "y": 120 } },
+    { "id": "aborted", "type": "end", "outcome": "stopped",   "ui": { "x": 1428, "y": 260 } }
   ],
   "edges": [
     { "from": "start.out", "to": "lead" },

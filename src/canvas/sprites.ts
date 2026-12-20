@@ -10,7 +10,7 @@
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { textWidth } from './buffer.ts';
 import { deleteImage, deletePlacement, encodePayload, place, transmitPayload } from './kitty.ts';
-import type { LineStyle } from './layout.ts';
+import { type LineStyle, routeCells } from './layout.ts';
 import { type Palette, type Scene, type ViewState, statusStyle } from './renderer.ts';
 import { type EdgeSpriteSpec, type Pt, type RectPx, type Rgb, type Rgba, pixelScale, rasterEdge, rasterNode, smoothRoute } from './sdf.ts';
 
@@ -181,6 +181,12 @@ export function sceneToSprites(snap: RunSnapshot, scene: Scene, view: ViewState,
   }
   const accent = sgrToRgb(p.accent, fg);
   const dim = sgrToRgb(p.dim, fg);
+  // A line is cut wherever any label sits on it (bundled lines run under their sibling's label too).
+  const labels = scene.routes.flatMap((r) => (r.label ? [{ x: r.label.x, y: r.label.y, w: textWidth(r.label.text) }] : []));
+  const gapsOf = (pts: [number, number][]) => {
+    const cells = routeCells(pts);
+    return labels.filter((g) => cells.some(([x, y]) => y === g.y && x >= g.x && x < g.x + g.w));
+  };
   const edges: SpriteEdge[] = scene.routes.map((r) => {
     const sel = view.selected != null && (r.edge.from === view.selected || r.edge.to === view.selected);
     return {
@@ -191,7 +197,7 @@ export function sceneToSprites(snap: RunSnapshot, scene: Scene, view: ViewState,
       style: r.style,
       color: rgba(sel ? accent : dim, 1),
       bold: sel,
-      gaps: r.label ? [{ x: r.label.x, y: r.label.y, w: textWidth(r.label.text) }] : [],
+      gaps: gapsOf(r.points),
     };
   });
   return { nodes, edges, view: { ox: view.ox, oy: view.oy, cols: area.cols, rows: area.rows, top: area.top ?? 0, left: area.left ?? 0 } };

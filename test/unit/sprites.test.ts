@@ -290,17 +290,30 @@ describe('SpriteLayer', () => {
     expect(L.frame(graph(BOXES, EDGES4))).toBe('');
   });
 
-  it('moving one node re-rasterizes exactly its 3 incident edges and only re-places that node', () => {
+  it('moving one node re-rasterizes exactly the edges whose route changed and only re-places that node', () => {
     const L = new SpriteLayer({ cell });
-    L.frame(graph(BOXES, EDGES4));
-    const out = L.frame(graph(moved('B', 0, 3), EDGES4));
-    expect(sorted(L.stats.rasterEdges)).toEqual(['A>B', 'B>C', 'B>D']);
+    const before = graph(BOXES, EDGES4);
+    const after = graph(moved('B', 0, 3), EDGES4);
+    L.frame(before);
+    const out = L.frame(after);
+    // B's 3 incident edges move with it; A>C detours around B, so its route changes too.
+    const shape = (f: SpriteFrame) => new Map(f.edges.map((e) => [e.id, JSON.stringify(e.points)]));
+    const changed = [...shape(after)].filter(([id, pts]) => shape(before).get(id) !== pts).map(([id]) => id);
+    expect(sorted(changed)).toEqual(['A>B', 'A>C', 'B>C', 'B>D']);
+    expect(sorted(L.stats.rasterEdges)).toEqual(sorted(changed));
     expect(L.stats.rasterNodes).toEqual([]);
     expect(L.stats.placed.filter((p) => p.startsWith('node:'))).toEqual(['node:B']);
     expect(actions(out, 'p')).toHaveLength(1);
     expect(actions(out, 't')).toHaveLength(0);
-    expect(actions(out, 'T')).toHaveLength(3);
-    expect(actions(out, 'd')).toHaveLength(3); // the 3 old edge images
+    expect(actions(out, 'T')).toHaveLength(changed.length);
+    expect(actions(out, 'd')).toHaveLength(changed.length); // the old edge images
+  });
+
+  it('an edge that does not touch the moved node keeps its sprite', () => {
+    const L = new SpriteLayer({ cell });
+    L.frame(graph(BOXES, [['A', 'B'], ['C', 'D']]));
+    L.frame(graph(moved('A', 0, 3), [['A', 'B'], ['C', 'D']]));
+    expect(L.stats.rasterEdges).toEqual(['A>B']);
   });
 
   it('scrolling is placement-only', () => {

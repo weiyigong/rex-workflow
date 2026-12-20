@@ -423,9 +423,14 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>): Json 
 
   const mid = 60 + (n - 1) * 80;
   const tail = gated ? mid - 40 : mid;
-  const X = gated
-    ? { planner: 180, plan_gate: 340, coders: 520, join: 700, reviewer: 860, integrate: 1020, test: 1180, land_gate: 1380, land: 1560, report: 1720, done: 1880 }
-    : { planner: 200, plan_gate: 0, coders: 400, join: 600, reviewer: 760, integrate: 940, test: 1120, land_gate: 1300, land: 1480, report: 1640, done: 1800 };
+  // With `escalate`, review_gate, resolve_conflicts and test_gate get a lower row of their own, each
+  // between its main-row source and target column, so every edge into and out of them runs forward.
+  const X = escalate
+    ? { planner: 180, plan_gate: 340, coders: 520, join: 700, reviewer: 860, review_gate: 1008, integrate: 1184, resolve: 1328, test: 1552, test_gate: 1696, land_gate: 1856, land: 2032, report: 2192, done: 2352 }
+    : gated
+      ? { planner: 180, plan_gate: 340, coders: 520, join: 700, reviewer: 860, review_gate: 0, integrate: 1020, resolve: 1020, test: 1180, test_gate: 0, land_gate: 1380, land: 1560, report: 1720, done: 1880 }
+      : { planner: 200, plan_gate: 0, coders: 400, join: 600, reviewer: 760, review_gate: 0, integrate: 940, resolve: 940, test: 1120, test_gate: 0, land_gate: 1300, land: 1480, report: 1640, done: 1800 };
+  const lower = escalate ? mid + 160 : mid + 140;
   const branches = coderIds.map((c) => `\`{{nodes.${c}.branch}}\``).join(', ');
   const toCoders = (from: string, max: number, onExhausted: string) => coderIds.map((c) => loop(from, c, max, onExhausted));
 
@@ -504,7 +509,7 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>): Json 
       prompt: gated
         ? 'Merge conflicts occurred (log: {{nodes.integrate.log}}). Resolve conflicts in this integration worktree, finish merging refs from `"$REX_WF_BIN" refs join_coders`, commit cleanly, and summarize in output.md.'
         : 'Merging coder snapshots hit conflicts (log: {{nodes.integrate.log}}). Resolve all conflicts in this integration worktree, finish merging any remaining refs from `"$REX_WF_BIN" refs join_coders`, commit cleanly, and summarize in output.md.',
-      ui: ui(X.integrate, mid + 140),
+      ui: ui(X.resolve, lower),
     },
   );
   if (escalate) {
@@ -517,7 +522,7 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>): Json 
         { id: 'accept', label: 'Accept diffs & integrate anyway', note: 'optional', confirm: true },
         { id: 'stop', label: 'Stop' },
       ],
-      ui: ui(X.reviewer, mid + 160),
+      ui: ui(X.review_gate, lower),
     });
   }
   nodes.push(TEST_NODE(X.test, mid));
@@ -532,7 +537,7 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>): Json 
         { id: 'override', label: 'Override & proceed to land gate', note: 'required', confirm: true },
         { id: 'stop', label: 'Stop' },
       ],
-      ui: ui(X.test, mid + 160),
+      ui: ui(X.test_gate, lower),
     });
   }
   nodes.push(
@@ -763,7 +768,7 @@ function lead(coders: string[] | undefined): Json {
         on_reentry: 'continue',
         prompt: 'Lead task: {{nodes.lead.dir}}/tasks/researcher.md\n\nInvestigate and report findings in output.md.',
         reentry_prompt: 'New lead task: {{nodes.lead.dir}}/tasks/researcher.md\n\nInvestigate and update output.md.',
-        ui: ui(440, 40),
+        ui: ui(488, 40),
       },
       ...helpers.map((h, i) => ({
         id: h,
@@ -775,15 +780,15 @@ function lead(coders: string[] | undefined): Json {
         notes: true,
         prompt: `Lead task: {{nodes.lead.dir}}/tasks/${h}.md\n\nImplement cleanly in this worktree and summarize in output.md.`,
         reentry_prompt: `Worktree refreshed to latest integration. New lead task: {{nodes.lead.dir}}/tasks/${h}.md\n\nImplement and update output.md.`,
-        ui: ui(440, 40 + (i + 1) * 120),
+        ui: ui(488, 40 + (i + 1) * 120),
       })),
-      { id: 'join_round', type: 'join', mode: 'dispatched', dispatcher: 'lead', ui: ui(640, mid) },
+      { id: 'join_round', type: 'join', mode: 'dispatched', dispatcher: 'lead', ui: ui(688, mid) },
       {
         id: 'round_integrate',
         type: 'shell',
         cwd: 'integration',
         cmd: 'set -e; refs=$("$REX_WF_BIN" refs join_round) || exit 1; for sha in $refs; do git merge --no-ff --no-edit "$sha"; done',
-        ui: ui(820, mid),
+        ui: ui(868, mid),
       },
       {
         id: 'round_gate',
@@ -794,9 +799,9 @@ function lead(coders: string[] | undefined): Json {
           { id: 'finish', label: 'Proceed to test & land' },
           { id: 'stop', label: 'Stop run' },
         ],
-        ui: ui(820, mid + 140),
+        ui: ui(868, mid + 140),
       },
-      TEST_NODE(1020, mid),
+      TEST_NODE(1068, mid),
       {
         id: 'land_gate',
         type: 'gate',
@@ -807,18 +812,18 @@ function lead(coders: string[] | undefined): Json {
           { id: 'stop', label: 'Discard and stop' },
         ],
         confirm_label: 'Land lead integration onto {{run.base_branch}}?',
-        ui: ui(1200, mid),
+        ui: ui(1248, mid),
       },
-      LAND_NODE(1380, mid - 40),
+      LAND_NODE(1428, mid - 40),
       {
         id: 'report',
         type: 'report',
         template:
           '# Lead Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Lead summary:** {{nodes.lead.path}}\n- **Diff:** {{run.integration_diff}}\n',
-        ui: ui(1540, mid - 40),
+        ui: ui(1588, mid - 40),
       },
-      done(1700, mid - 40),
-      aborted(1380, mid + 100),
+      done(1748, mid - 40),
+      aborted(1428, mid + 100),
     ],
     edges: [
       edge('start.out', 'lead'),

@@ -37,6 +37,45 @@ export function isWorkflowShape(x: unknown): x is RawWorkflow {
   return nodes.every((n) => obj(n) && typeof n.id === 'string') && edges.every((e) => obj(e) && typeof e.from === 'string' && typeof e.to === 'string');
 }
 
+/** A loop edge's `on_exhausted` node, if it routes to one (`blocked` and empty are not routes). */
+function exhaustTarget(e: RawEdge): string | null {
+  return e.loop && typeof e.on_exhausted === 'string' && e.on_exhausted && e.on_exhausted !== 'blocked' ? e.on_exhausted : null;
+}
+
+/**
+ * Edges for `L`: every edge, plus each exhaustion route as a forward step (as in schema/graph.ts), so
+ * its target ranks after the loop source. A route that would close a forward cycle (an invalid
+ * document) is left out: ranks over a cycle would grow without bound.
+ */
+function layoutEdges(edges: RawEdge[]): { id: string; from: string; port: string; to: string; loop: boolean }[] {
+  const out = edges.map((e) => {
+    const { node, port } = parseEdgeFrom(e.from);
+    return { id: edgeId(e), from: node, port, to: e.to, loop: !!e.loop };
+  });
+  const succ = new Map<string, string[]>();
+  for (const e of out) if (!e.loop) succ.set(e.from, [...(succ.get(e.from) ?? []), e.to]);
+  const reaches = (from: string, to: string) => {
+    const seen = new Set<string>();
+    const stack = [from];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (id === to) return true;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      stack.push(...(succ.get(id) ?? []));
+    }
+    return false;
+  };
+  edges.forEach((e, i) => {
+    const ex = exhaustTarget(e);
+    const own = out[i]!;
+    if (!ex || reaches(ex, own.from)) return;
+    out.push({ id: `${own.id}~exhausted`, from: own.from, port: own.port, to: ex, loop: false });
+    succ.set(own.from, [...(succ.get(own.from) ?? []), ex]);
+  });
+  return out;
+}
+
 /** Parse a workflow file's text; null when it is not JSON or not workflow-shaped. */
 function parseWorkflow(text: string): RawWorkflow | null {
   try {
@@ -354,7 +393,7 @@ export class WorkflowDoc {
   autoLayout(): void {
     const pos = autoLayout(
       this.wf.nodes.map((n) => ({ id: n.id, type: n.type, label: n.label ?? n.id })),
-      this.wf.edges.map((e) => ({ id: edgeId(e), from: parseEdgeFrom(e.from).node, port: parseEdgeFrom(e.from).port, to: e.to, loop: !!e.loop })),
+      layoutEdges(this.wf.edges),
     );
     this.change(null, () => {
       for (const n of this.wf.nodes) {
@@ -410,7 +449,7 @@ export class WorkflowDoc {
     return out;
   }
 
-  /** Nodes unreachable from start (drawn greyed). */
+  /** Nodes unreachable from start (drawn greyed), following edges and `on_exhausted` routes. */
   orphans(): Set<string> {
     const start = this.wf.nodes.find((n) => n.type === 'start');
     const seen = new Set<string>();
@@ -420,7 +459,12 @@ export class WorkflowDoc {
         const id = stack.pop()!;
         if (seen.has(id)) continue;
         seen.add(id);
-        for (const e of this.wf.edges) if (parseEdgeFrom(e.from).node === id) stack.push(e.to);
+        for (const e of this.wf.edges) {
+          if (parseEdgeFrom(e.from).node !== id) continue;
+          stack.push(e.to);
+          const ex = exhaustTarget(e);
+          if (ex) stack.push(ex);
+        }
       }
     }
     return new Set(this.wf.nodes.map((n) => n.id).filter((id) => !seen.has(id)));
