@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,6 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEMO_MESSAGE, type HomeExit, HomeApp, type HomeIpc, type HomeOptions, type HomeSteps, defaultHomeSteps, runHome } from '../../src/canvas/homeApp.ts';
 import type { Key, Mouse, Term } from '../../src/canvas/term.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
+import type { PaneRex } from '../../src/engine/panes.ts';
+import type { ProviderProbe } from '../../src/engine/providers/detect.ts';
+import type { ProgramRecord } from '../../src/engine/rexClient.ts';
+import { PROVIDERS, type Provider } from '../../src/schema/agents.ts';
 import { decideCanvasTarget, decideNoArgs } from '../../src/cli/workflowFiles.ts';
 import type { RunIndexEntry } from '../../src/engine/runsIndex.ts';
 import type { IpcEvent, NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
@@ -77,6 +81,62 @@ function writeWorkflow(name: string, content: string | object): string {
   fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content, null, 2));
   return file;
 }
+
+const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+/** Make `repo` a git repo with one commit (previews need a base commit). */
+function gitRepo(): void {
+  git(repo, 'init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'hello\n');
+  git(repo, 'add', '-A');
+  git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init');
+}
+
+/** Everything a launch could write: the repo's files (and git state), as text to compare. */
+function repoState(): string {
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const f of fs.readdirSync(d).sort()) {
+      const p = path.join(d, f);
+      if (fs.statSync(p).isDirectory()) walk(p);
+      else out.push(`${path.relative(repo, p)}:${fs.readFileSync(p).length}`);
+    }
+  };
+  walk(repo);
+  return out.join('\n');
+}
+
+const only = (...ps: Provider[]) => (): ProviderProbe[] => PROVIDERS.map((provider) => ({ provider, installed: ps.includes(provider), path: null }));
+
+/** Rex panes keyed by block id for the picker (deleting one makes it "gone"). */
+function fakePanes() {
+  const panes = [
+    { block: 'b-cl', session: 's1', label: 'Claude', fg: 'claude', state: 'idle' },
+    { block: 'b-cx', session: 's1', label: 'Codex', fg: 'codex', state: 'idle' },
+    { block: 'b-sh', session: 's1', label: 'zsh', fg: 'zsh', state: '' },
+  ];
+  const live = new Map(panes.map((p, i) => [p.block, { ...p, pid: 100 + i }]));
+  const rex: PaneRex = {
+    listSessions: async () => [{ session_id: 's1', label: 'work' }],
+    listBlocks: async (s: string) => [...live.values()].filter((p) => p.session === s).map((p) => ({ block_id: p.block, label: p.label, placement: 'placed' })),
+    process: async (b: string) => {
+      const p = live.get(b);
+      if (!p) throw new Error('block not found');
+      return { foreground: { pid: p.pid, name: p.fg } };
+    },
+    programStatus: async (b: string) => {
+      const p = live.get(b);
+      return p?.state ? [{ state: p.state, updated_at: '', owner: { pid: p.pid, name: p.fg } } as ProgramRecord] : [];
+    },
+    blockExists: async (b: string) => live.has(b),
+    sessionOf: async (b: string) => live.get(b)?.session ?? null,
+  };
+  return { rex, live };
+}
+
+const type = async (a: any, text: string) => {
+  for (const c of text) await a.onKey(ch(c));
+};
 
 type Ctx = { a: any; term: FakeTerm; index: Record<string, RunIndexEntry>; calls: { method: string; params: unknown }[]; events: ((e: IpcEvent) => void)[]; connects: number };
 
@@ -313,17 +373,27 @@ describe('Home navigation and actions', () => {
     expect(b.result).toEqual({ kind: 'canvas', runId: 'solo-1220-1100-ab12' });
   });
 
-  it('Enter on a workflow asks for the task, then execs rex-wf run and opens the run\'s canvas', async () => {
+  it('Enter on a workflow previews it; Start asks for the task, then execs rex-wf run and opens the run\'s canvas', async () => {
+    gitRepo();
     const file = writeWorkflow('solo', generateWorkflow('solo'));
-    const { a } = home();
+    const before = repoState();
+    const { a } = home({ opts: { detect: only('claude') } });
     expect(selectedText(a)).toBe('solo');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    const box = dump(a).join('\n');
+    expect(box).toContain('Run solo (workflow)');
+    expect(box).toContain('Claude · new worktree · tests skipped · approval before merge to main');
+    expect(box).toContain('Tests: SKIPPED');
+    expect(dump(a).at(-1)).toContain('[S/Enter] Start · [E] Edit settings · [Esc] cancel');
     await a.onKey(named('enter'));
     expect(a.mode.kind).toBe('input');
     expect(dump(a).at(-1)).toContain('Task for solo: █');
     await a.onKey(named('enter')); // empty: refused, prompt stays
     expect(a.mode.kind).toBe('input');
     expect(a.message.text).toMatch(/type the task/);
-    for (const c of 'fix it') await a.onKey(ch(c));
+    await type(a, 'fix it');
+    expect(repoState()).toBe(before); // nothing written before Start
     await a.onKey(named('enter'));
     const r = a.result as Extract<HomeExit, { kind: 'exec' }>;
     expect(r.kind).toBe('exec');
@@ -342,10 +412,10 @@ describe('Home navigation and actions', () => {
     expect(a.closed).toBe(false);
   });
 
-  it('r runs and e edits a workflow; an invalid one is not run', async () => {
+  it('r runs and e edits a workflow; an invalid one is not run; a preview error refuses Start', async () => {
     const solo = writeWorkflow('solo', generateWorkflow('solo'));
     writeWorkflow('broken', '{ not json');
-    const { a } = home();
+    const { a } = home({ opts: { detect: only('claude') } });
     expect(selectedText(a)).toBe('broken');
     await a.onKey(named('enter'));
     expect(a.mode.kind).toBe('normal');
@@ -353,7 +423,12 @@ describe('Home navigation and actions', () => {
     expect(a.message.text).toMatch(/^broken is invalid: .*\(e edits it\)$/);
     await a.onKey(ch('j'));
     await a.onKey(ch('r'));
-    expect(a.mode.kind).toBe('input');
+    // Not a git repo: the box says why and Start is refused.
+    expect(a.mode.kind).toBe('launch');
+    expect(dump(a).map((l) => l.replace(/^.*│ | *│$/g, '')).join(' ')).toMatch(/✗ \S+my-app is not inside a\s+git repository/);
+    await a.onKey(ch('S'));
+    expect(a.mode.kind).toBe('launch');
+    expect(a.message).toMatchObject({ error: true, text: expect.stringMatching(/^cannot start: .*not inside a git repository/) });
     await a.onKey(named('esc'));
     expect(a.mode.kind).toBe('normal');
     expect(a.closed).toBe(false);
@@ -381,8 +456,9 @@ describe('Home navigation and actions', () => {
     expect(fs.existsSync(path.join(repo, '.rex-wf', 'workflows', 'mine.json'))).toBe(false); // the editor creates it
   });
 
-  it('From template…: pick a template, confirm the name, the file is written and opened; never overwritten', async () => {
-    const { a } = home();
+  it('From template…: pick a template, preview it, Save as workflow writes exactly the preview and opens it; never overwritten', async () => {
+    gitRepo();
+    const { a } = home({ opts: { detect: only('claude', 'agy', 'codex') } });
     await select(a, 'From template…');
     await a.onKey(named('enter'));
     expect(a.mode.kind).toBe('menu');
@@ -391,30 +467,39 @@ describe('Home navigation and actions', () => {
     expect(box).toContain('pair      coder + reviewer on another model');
     await a.onKey(named('down'));
     await a.onKey(named('enter'));
-    expect(a.mode).toMatchObject({ kind: 'input', buf: 'pair' });
+    expect(a.mode.kind).toBe('launch');
+    const preview = a.mode.l.preview;
+    expect(dump(a).join('\n')).toContain('Claude coder + Agy reviewer');
+    expect(dump(a).at(-1)).toContain('[W] Save as workflow');
     const file = path.join(repo, '.rex-wf', 'workflows', 'pair.json');
-    expect(fs.existsSync(file)).toBe(false); // nothing is written before the name is confirmed
+    expect(fs.existsSync(file)).toBe(false); // nothing is written before Save
+    await a.onKey(ch('W'));
+    expect(a.mode).toMatchObject({ kind: 'input', buf: 'pair' });
     await a.onKey(named('enter'));
     expect(a.result).toEqual({ kind: 'edit', file });
-    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(generateWorkflow('pair'));
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(preview.workflow_json);
+    expect(preview.workflow_json).toEqual(generateWorkflow('pair'));
 
-    // Again with the same name: refused, the file is untouched.
+    // Again with the same name: refused, the file is untouched; Esc goes back to the box.
     fs.writeFileSync(file, 'mine');
-    const b = home().a;
+    const b = home({ opts: { detect: only('claude', 'agy', 'codex') } }).a;
     await select(b, 'From template…');
     await b.onKey(named('enter'));
     await b.onKey(ch('2')); // digits pick too
-    expect(b.mode).toMatchObject({ kind: 'input', buf: 'pair' });
+    expect(b.mode.kind).toBe('launch');
+    await b.onKey(ch('w'));
     await b.onKey(named('enter'));
     expect(b.mode.kind).toBe('input');
     expect(b.message.text).toMatch(/pair\.json already exists/);
     expect(fs.readFileSync(file, 'utf8')).toBe('mine');
     await b.onKey(named('esc'));
+    expect(b.mode.kind).toBe('launch');
+    await b.onKey(named('esc'));
     expect(b.mode.kind).toBe('normal');
     expect(b.closed).toBe(false);
   });
 
-  it('the template menu works with the mouse and Esc', async () => {
+  it('the template menu works with the mouse and Esc; Discuss asks which agents first', async () => {
     const { a } = home();
     await select(a, 'From template…');
     await a.onKey(named('enter'));
@@ -423,11 +508,242 @@ describe('Home navigation and actions', () => {
     a.onMouse(click(r.x + 1, r.y + 2)); // discuss
     expect(a.mode.list.cursor).toBe(2);
     a.onMouse(click(r.x + 1, r.y + 2));
-    expect(a.mode).toMatchObject({ kind: 'input', buf: 'discuss' });
-    await a.onKey(named('esc'));
-    await a.onKey(named('enter'));
+    await new Promise((res) => setImmediate(res));
+    expect(a.mode).toMatchObject({ kind: 'menu', title: 'Discuss: which agents?' });
+    expect(a.mode.items.map((i: any) => i.label)).toEqual(['Use open agents', 'Start new agents']);
+    await a.onKey(named('esc')); // back to the template menu
+    expect(a.mode).toMatchObject({ kind: 'menu', title: 'New workflow from a template' });
     await a.onKey(named('esc'));
     expect(a.mode.kind).toBe('normal');
+  });
+
+  it('From template → Solo: Start execs rex-wf run with the template flags (nothing saved)', async () => {
+    gitRepo();
+    const before = repoState();
+    const { a } = home({ opts: { detect: only('codex') } });
+    await select(a, 'From template…');
+    await a.onKey(named('enter'));
+    await a.onKey(ch('1'));
+    expect(a.mode.kind).toBe('launch');
+    expect(a.mode.l.preview.summary).toBe('Codex · new worktree · tests skipped · approval before merge to main');
+    expect(dump(a).join('\n')).toContain('Run solo (template solo)');
+    await a.onKey(ch('s'));
+    await type(a, 'add a flag');
+    await a.onKey(named('enter'));
+    const r = a.result as Extract<HomeExit, { kind: 'exec' }>;
+    expect(r).toMatchObject({ kind: 'exec', cwd: repo, then: 'canvas' });
+    expect(r.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:solo', '--input=add a flag', `--run-id=${r.runId}`]);
+    expect(repoState()).toBe(before);
+  });
+
+  it('Edit settings changes the agent and the test command, re-previews, and Start / Save carry them', async () => {
+    gitRepo();
+    const { a } = home({ opts: { detect: only('claude', 'codex') } });
+    await select(a, 'From template…');
+    await a.onKey(named('enter'));
+    await a.onKey(ch('1')); // solo
+    expect(a.mode.l.preview.summary).toMatch(/^Claude · /);
+    await a.onKey(ch('E'));
+    expect(a.mode).toMatchObject({ kind: 'menu', title: 'Settings for solo' });
+    expect(a.mode.items.map((i: any) => i.label)).toEqual(['worker', 'test command']);
+    await a.onKey(named('enter')); // worker
+    expect(a.mode).toMatchObject({ kind: 'menu', title: 'Agent for worker' });
+    expect(dump(a).join('\n')).toMatch(/agy\s+not installed/);
+    await a.onKey(ch('3')); // codex
+    expect(a.mode.kind).toBe('launch');
+    expect(a.mode.l.preview.summary).toBe('Codex · new worktree · tests skipped · approval before merge to main');
+    await a.onKey(ch('e'));
+    await a.onKey(ch('2')); // test command
+    expect(a.mode).toMatchObject({ kind: 'input', title: 'Test command (empty: no tests)', buf: '' });
+    await type(a, 'pnpm test');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    expect(a.mode.l.preview.summary).toBe('Codex · new worktree · tests: pnpm test · approval before merge to main');
+    expect(dump(a).join('\n')).toContain('Tests: pnpm test');
+    const wf = a.mode.l.preview.workflow_json;
+    expect(wf.params.test_cmd).toBe('pnpm test');
+
+    // Esc in a settings menu goes back to the box.
+    await a.onKey(ch('e'));
+    await a.onKey(named('esc'));
+    expect(a.mode.kind).toBe('launch');
+
+    await a.onKey(ch('w'));
+    a.mode.buf = 'mine';
+    await a.onKey(named('enter'));
+    const file = path.join(repo, '.rex-wf', 'workflows', 'mine.json');
+    expect(a.result).toEqual({ kind: 'edit', file });
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(wf);
+  });
+
+  it('Edit settings → Start passes --role and --param to rex-wf run', async () => {
+    gitRepo();
+    const { a } = home({ opts: { detect: only('claude', 'codex') } });
+    await select(a, 'From template…');
+    await a.onKey(named('enter'));
+    await a.onKey(ch('1'));
+    await a.onKey(ch('e'));
+    await a.onKey(ch('1'));
+    await a.onKey(ch('3'));
+    await a.onKey(ch('e'));
+    await a.onKey(ch('2'));
+    await type(a, 'npm test');
+    await a.onKey(named('enter'));
+    await a.onKey(named('enter')); // Start
+    await type(a, 'go');
+    await a.onKey(named('enter'));
+    expect(a.result.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:solo', '--role=worker=codex', '--param=test_cmd=npm test', '--input=go', `--run-id=${a.result.runId}`]);
+  });
+
+  it('Discuss with open agents: two distinct panes from the picker become --bind flags; a pane gone at Start is picked again', async () => {
+    gitRepo();
+    const { rex, live } = fakePanes();
+    const before = repoState();
+    const { a } = home({ opts: { detect: only('claude'), panes: rex } });
+    await select(a, 'From template…');
+    await a.onKey(named('enter'));
+    await a.onKey(ch('3')); // discuss
+    await a.onKey(ch('1')); // Use open agents
+    expect(a.mode.kind).toBe('panes');
+    expect(a.mode.picker.title).toBe('discuss: the agent pane for slot "agent_a" (1 of 2)');
+    await a.mode.picker.refresh();
+    expect(a.mode.picker.rows().map((r: any) => r.pane.block_id)).toEqual(['b-cl', 'b-cx']);
+    expect(dump(a).join('\n')).toMatch(/work · Claude · claude · idle/);
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('panes');
+    expect(a.mode.picker.title).toBe('discuss: the agent pane for slot "agent_b" (2 of 2)');
+    await a.mode.picker.refresh();
+    expect(a.mode.picker.rows().map((r: any) => r.pane.block_id)).toEqual(['b-cx']); // distinct
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    expect(a.mode.l.preview.ok).toBe(true);
+    expect(a.mode.l.preview.summary).toBe('2 agents talk in open panes · report only');
+    const box = dump(a).join('\n');
+    expect(box).toContain('open pane "Claude"');
+    expect(box).toContain('open pane "Codex"');
+    await a.onKey(named('enter'));
+    await type(a, 'split the API?');
+    live.delete('b-cx'); // the agent_b pane closes before Start
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('panes');
+    await new Promise((res) => setImmediate(res));
+    expect(a.mode.picker.error).toBe('pane "Codex" is gone — pick another');
+    live.set('b-new', { block: 'b-new', session: 's1', label: 'Agy', fg: 'agy', state: 'idle', pid: 7 });
+    await a.mode.picker.refresh();
+    expect(a.mode.picker.rows().map((r: any) => r.pane.block_id)).toEqual(['b-new']);
+    await a.onKey(named('enter'));
+    const r = a.result as Extract<HomeExit, { kind: 'exec' }>;
+    expect(r.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:discuss', '--attach', '--bind=agent_a=b-cl', '--bind=agent_b=b-new', '--input=split the API?', `--run-id=${r.runId}`]);
+    expect(repoState()).toBe(before);
+  });
+
+  const discussBox = async (a: any) => {
+    await select(a, 'From template…');
+    await a.onKey(named('enter'));
+    await a.onKey(ch('3')); // discuss
+    await a.onKey(ch('1')); // Use open agents
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter'));
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+  };
+
+  it('Esc while Start re-checks the panes (twice, out of the box too) starts nothing', async () => {
+    gitRepo();
+    const { rex, live } = fakePanes();
+    const { a } = home({ opts: { detect: only('claude'), panes: rex } });
+    await discussBox(a);
+    await a.onKey(named('enter'));
+    await type(a, 'do it');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const exists = rex.blockExists;
+    rex.blockExists = async (b: string) => (await gate, exists(b));
+    live.delete('b-cx'); // nor may a failed re-check reopen a picker after the cancel
+    const pending = a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('busy');
+    await a.onKey(named('esc'));
+    expect(a.mode.kind).toBe('normal');
+    expect(a.message.text).toBe('cancelled: nothing was started or written');
+    await a.onKey(named('esc')); // Home's own Esc would quit: that is the user's call, not the run's
+    release();
+    await pending;
+    expect(a.result).toEqual({ kind: 'quit' });
+    expect(a.mode.kind).toBe('normal');
+  });
+
+  it('a bound pane refused by a re-preview (gone, or another agent) reopens its picker with the reason', async () => {
+    gitRepo();
+    const { rex, live } = fakePanes();
+    const { a } = home({ opts: { detect: only('claude'), panes: rex } });
+    await discussBox(a);
+    const l = a.mode.l;
+    // Roles follow the picked panes: agent_a claude, agent_b codex.
+    expect(l.preview.roles.map((r: any) => [r.node, r.provider])).toEqual([
+      ['agent_a', 'claude'],
+      ['agent_b', 'codex'],
+      ['synthesize', 'claude'],
+    ]);
+    expect(dump(a).join('\n')).toContain('open pane "Codex" · Codex');
+    live.delete('b-cx');
+    await a.act(() => a.showLaunch(l)); // what Edit settings does after a change
+    expect(a.mode.kind).toBe('panes');
+    expect(a.mode.picker.title).toBe('discuss: the agent pane for slot "agent_b"');
+    await new Promise((res) => setImmediate(res));
+    expect(a.mode.picker.error).toBe('--bind agent_b=b-cx: no such pane — pick another');
+    expect(l.bindings).toEqual({ agent_a: 'b-cl' });
+    live.set('b-ag', { block: 'b-ag', session: 's1', label: 'Agy', fg: 'agy', state: 'idle', pid: 9 });
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    expect(a.mode.l.bindings).toEqual({ agent_a: 'b-cl', agent_b: 'b-ag' });
+    expect(a.mode.l.preview.ok).toBe(true);
+  });
+
+  it('cancel at every launch step: nothing is written and Home stays', async () => {
+    gitRepo();
+    const { rex } = fakePanes();
+    const before = repoState();
+    const { a } = home({ opts: { detect: only('claude'), panes: rex } });
+    const toDiscuss = async () => {
+      await select(a, 'From template…');
+      await a.onKey(named('enter'));
+      await a.onKey(ch('3'));
+      await a.onKey(ch('1'));
+    };
+    await toDiscuss();
+    await a.onKey(named('esc')); // first picker
+    expect(a.mode.kind).toBe('normal');
+    expect(a.message.text).toBe('cancelled: nothing was started or written');
+    await toDiscuss();
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter'));
+    await a.onKey(ch('q')); // second picker
+    expect(a.mode.kind).toBe('normal');
+    await toDiscuss();
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter'));
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('input');
+    await a.onKey(named('esc')); // task prompt → back to the box
+    expect(a.mode.kind).toBe('launch');
+    await a.onKey(ch('w'));
+    await a.onKey(named('esc')); // save name prompt → back to the box
+    expect(a.mode.kind).toBe('launch');
+    await a.onKey(named('esc')); // the box
+    expect(a.mode.kind).toBe('normal');
+    // Esc while the preview is being built drops it.
+    const pending = a.act(() => a.openLaunch({ kind: 'template', name: 'solo', opts: {} }, 'solo'));
+    expect(a.mode.kind).toBe('busy');
+    await a.onKey(named('esc'));
+    await pending;
+    expect(a.mode.kind).toBe('normal');
+    expect(a.closed).toBe(false);
+    expect(repoState()).toBe(before);
   });
 
   it('Try demo flashes the M8 message', async () => {

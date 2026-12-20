@@ -1,0 +1,450 @@
+/**
+ * M5b launch preview: buildPreview over temp git repos with injected provider detection and a fake
+ * pane probe (no Rex server, no daemon, no agents), plus the shared preview/run flag parser.
+ */
+import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { generateWorkflow } from '../../src/cli/new.ts';
+import {
+  type PaneProbe,
+  buildPreview,
+  checkAttachSlots,
+  parseLaunchArgs,
+  previewArgs,
+  previewWithWorkflow,
+  refusalCode,
+  resolveSource,
+  runPreviewCli,
+} from '../../src/cli/preview.ts';
+import { readJson } from '../../src/engine/fsutil.ts';
+import { RunPaths } from '../../src/engine/paths.ts';
+import type { ProviderProbe } from '../../src/engine/providers/detect.ts';
+import { createRun } from '../../src/engine/reconciler.ts';
+import { PROVIDERS, type Provider } from '../../src/schema/agents.ts';
+import { validateWorkflow } from '../../src/schema/validate.ts';
+import { WorkflowSchema } from '../../src/schema/workflow.ts';
+
+const BIN = path.join(import.meta.dirname, '..', '..', 'bin', 'rex-wf');
+let tmp = '';
+let state = '';
+const savedState = process.env.REX_WF_STATE_DIR;
+
+beforeAll(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-preview-'));
+  state = path.join(tmp, 'state');
+  fs.mkdirSync(state);
+  process.env.REX_WF_STATE_DIR = state;
+});
+
+afterAll(() => {
+  if (savedState === undefined) delete process.env.REX_WF_STATE_DIR;
+  else process.env.REX_WF_STATE_DIR = savedState;
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+let seq = 0;
+function repo(opts: { commit?: boolean } = {}): string {
+  const dir = path.join(tmp, `repo-${++seq}`);
+  fs.mkdirSync(dir);
+  git(dir, 'init', '-q', '-b', 'main');
+  if (opts.commit !== false) {
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'hello\n');
+    git(dir, 'add', '-A');
+    git(dir, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init');
+  }
+  return fs.realpathSync(dir);
+}
+
+const only = (...ps: Provider[]) => (): ProviderProbe[] => PROVIDERS.map((provider) => ({ provider, installed: ps.includes(provider), path: null }));
+
+/** A pane probe that must not be used. */
+const noRex: PaneProbe = {
+  blockExists: async () => {
+    throw new Error('Rex was asked');
+  },
+  process: async () => {
+    throw new Error('Rex was asked');
+  },
+};
+
+function fakeRex(panes: Record<string, string | null>): PaneProbe & { calls: string[] } {
+  const calls: string[] = [];
+  return {
+    calls,
+    blockExists: async (b) => (calls.push(`exists ${b}`), b in panes),
+    process: async (b) => (calls.push(`process ${b}`), { foreground: panes[b] ? { name: panes[b]! } : null }),
+  };
+}
+
+/** Every file under `dir` (including .git) with its bytes hashed. */
+function tree(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else out[path.relative(dir, p)] = crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+const codes = (p: { diagnostics: { code: string; level: string }[] }, level?: string) => p.diagnostics.filter((d) => !level || d.level === level).map((d) => d.code);
+const template = (name: Parameters<typeof generateWorkflow>[0], opts = {}) => ({ kind: 'template' as const, name: name as never, opts });
+
+describe('buildPreview — templates', () => {
+  it('solo with only codex: summary, roles, tests, landing, workflow_json', async () => {
+    const r = repo();
+    const p = await buildPreview({ repo: r, source: template('solo'), detect: only('codex'), rex: noRex });
+    expect(p.ok).toBe(true);
+    expect(p.version).toBe(1);
+    expect(p.summary).toBe('Codex · new worktree · tests skipped · approval before merge to main');
+    expect(p.source).toEqual({ kind: 'template', name: 'solo', file: null });
+    expect(p.workflow).toEqual({ name: 'solo', lands_code: true });
+    expect(p.base).toEqual({ branch: 'main', sha: git(r, 'rev-parse', 'HEAD') });
+    expect(p.providers.used).toEqual(['codex']);
+    expect(p.providers.missing).toEqual([]);
+    expect(p.roles).toEqual([{ node: 'worker', provider: 'codex', agent: 'worker', placement: 'worktree', session: 'new', slot: null }]);
+    expect(p.attach).toEqual([]);
+    expect(p.tests).toMatchObject({ node: 'test', cmd: 'true', status: 'skipped' });
+    expect(codes(p)).toEqual(['tests_skipped']);
+    expect(p.diagnostics[0]!.message).toMatch(/^tests: SKIPPED, no test command \(test_cmd="true"\); .*--param test_cmd=/);
+    expect(p.landing).toEqual({ gate: 'land_gate', target_branch: 'main' });
+    expect(p.params).toEqual({ declared: { test_cmd: 'true' }, effective: { test_cmd: 'true' } });
+    expect(p.workflow_json).toStrictEqual(generateWorkflow('solo', { providers: ['codex'] }));
+    expect(p.args).toEqual(['template:solo']);
+  });
+
+  it('is side-effect free: the repo stays byte-identical and the state dir empty', async () => {
+    const r = repo();
+    const before = tree(r);
+    const exclude = fs.readFileSync(path.join(r, '.git', 'info', 'exclude'), 'utf8');
+    for (const name of ['solo', 'pair', 'team', 'race', 'lead', 'panel'] as const) {
+      await buildPreview({ repo: r, source: template(name), params: name === 'panel' ? {} : { test_cmd: 'make test' }, detect: only('codex'), rex: noRex });
+    }
+    await buildPreview({ repo: r, source: template('discuss', { attach: true }), detect: only('codex'), rex: noRex });
+    expect(tree(r)).toEqual(before);
+    expect(fs.existsSync(path.join(r, '.rex-wf'))).toBe(false);
+    expect(fs.readFileSync(path.join(r, '.git', 'info', 'exclude'), 'utf8')).toBe(exclude);
+    expect(fs.readdirSync(state)).toEqual([]);
+  });
+
+  it('fresh repo with no commits: no_commits error, sha null', async () => {
+    const r = repo({ commit: false });
+    const p = await buildPreview({ repo: r, source: template('solo'), detect: only('codex'), rex: noRex });
+    expect(p.ok).toBe(false);
+    expect(p.base).toEqual({ branch: 'main', sha: null });
+    expect(codes(p, 'error')).toEqual(['no_commits']);
+    expect(p.workflow_json).not.toBeNull();
+  });
+
+  it('outside a git repo: not_a_repo', async () => {
+    const dir = fs.mkdtempSync(path.join(tmp, 'plain-'));
+    const p = await buildPreview({ repo: dir, source: template('panel'), detect: only('codex'), rex: noRex });
+    expect(p.ok).toBe(false);
+    expect(codes(p, 'error')).toEqual(['not_a_repo']);
+    expect(p.base).toEqual({ branch: null, sha: null });
+  });
+
+  it('pair / panel / team / race / lead summaries', async () => {
+    const r = repo();
+    const s = async (name: Parameters<typeof generateWorkflow>[0], opts = {}, params = {}) =>
+      (await buildPreview({ repo: r, source: template(name, opts), params, detect: only('codex'), rex: noRex })).summary;
+    expect(await s('pair')).toBe('Codex coder + Codex reviewer · new worktree · tests skipped · approval before merge to main');
+    expect(await s('panel')).toBe('3 panelists + synthesis (Codex) · report only');
+    expect(await s('discuss')).toBe('Codex + Codex talk in new panes · report only');
+    expect(await s('team', {}, { test_cmd: 'pnpm test' })).toBe('planner (Codex) + 2 coders (Codex) + reviewer (Codex) · new worktrees · tests: pnpm test · approval before merge to main');
+    expect(await s('race', { coders: ['codex'] })).toBe('1 coder race (Codex) + judge (Codex) · new worktree · tests skipped · approval before merge to main');
+    expect(await s('lead')).toBe('lead (Codex) + researcher (Codex) + 2 helpers (Codex) · new worktrees · tests skipped · approval before merge to main');
+  });
+
+  it('discuss --attach with no bindings: unbound slots are errors, Rex is not asked', async () => {
+    const r = repo();
+    const p = await buildPreview({ repo: r, source: template('discuss', { attach: true }), detect: only('codex'), rex: noRex });
+    expect(p.ok).toBe(false);
+    expect(p.summary).toBe('2 agents talk in open panes · report only');
+    expect(p.attach).toEqual([
+      { slot: 'agent_a', nodes: ['agent_a', 'synthesize'], block_id: null, status: 'unbound', foreground: null },
+      { slot: 'agent_b', nodes: ['agent_b'], block_id: null, status: 'unbound', foreground: null },
+    ]);
+    expect(codes(p, 'error')).toEqual(['attach_unbound', 'attach_unbound']);
+    expect(p.diagnostics.map((d) => d.message).join('\n')).toMatch(/--bind agent_b=<block_id>/);
+    expect(p.roles.map((x) => x.placement)).toEqual(['attach', 'attach', 'attach']);
+    expect(p.providers.used).toEqual([]);
+    expect(p.tests.status).toBe('none');
+    expect(p.landing).toBeNull();
+    expect(refusalCode(p)).toBe(2);
+  });
+
+  it('discuss --attach checks each bound pane', async () => {
+    const r = repo();
+    const rex = fakeRex({ b1: 'codex', b2: 'zsh' });
+    const p = await buildPreview({ repo: r, source: template('discuss', { attach: true }), bindings: { agent_a: 'b1', agent_b: 'b2', ghost: 'b3' }, detect: only('codex'), rex });
+    expect(p.attach.map((a) => [a.slot, a.block_id, a.status, a.foreground])).toEqual([
+      ['agent_a', 'b1', 'ok', 'codex'],
+      ['agent_b', 'b2', 'shell', 'zsh'],
+    ]);
+    expect(codes(p, 'error').sort()).toEqual(['attach_not_agent', 'attach_unknown_slot']);
+    const two = fakeRex({ b1: 'codex', b2: 'zsh', b4: '/opt/bin/codex' });
+    const ok = await buildPreview({ repo: r, source: template('discuss', { attach: true }), bindings: { agent_a: 'b1', agent_b: 'b4' }, detect: only(), rex: two });
+    expect(ok.ok).toBe(true); // attached panes need no installed CLI
+    const gone = await buildPreview({ repo: r, source: template('discuss', { attach: true }), bindings: { agent_a: 'b9', agent_b: 'b1' }, detect: only('codex'), rex });
+    expect(gone.attach[0]!.status).toBe('missing');
+    expect(codes(gone, 'error')).toEqual(['attach_missing']);
+    expect(p.args).toEqual(['template:discuss', '--attach', '--bind=agent_a=b1', '--bind=agent_b=b2', '--bind=ghost=b3']);
+  });
+
+  it('one pane bound to both slots is an attach_duplicate error (run refuses it with exit 2)', async () => {
+    const r = repo();
+    const rex = fakeRex({ b1: 'claude' });
+    const p = await buildPreview({ repo: r, source: template('discuss', { attach: true }), bindings: { agent_a: 'b1', agent_b: 'b1' }, detect: only('claude'), rex });
+    expect(p.ok).toBe(false);
+    expect(p.attach.map((a) => [a.slot, a.status])).toEqual([
+      ['agent_a', 'ok'],
+      ['agent_b', 'duplicate'],
+    ]);
+    expect(p.diagnostics.filter((d) => d.level === 'error')).toEqual([
+      { level: 'error', code: 'attach_duplicate', message: '--bind agent_b=b1: that pane is already bound to slot agent_a; each slot needs its own pane', at: 'agent_b' },
+    ]);
+    expect(refusalCode(p)).toBe(2);
+    expect(rex.calls.filter((c) => c === 'process b1')).toHaveLength(1); // one Rex answer per block
+  });
+
+  it('a template slot follows the agent running in its pane; --role or a saved workflow that disagrees is attach_wrong_agent', async () => {
+    const r = repo();
+    const rex = fakeRex({ cx: 'codex', ag: '/usr/local/bin/agy', vim: 'vim' });
+    // All three installed: the template default would be claude + agy.
+    const p = await buildPreview({ repo: r, source: template('discuss', { attach: true }), bindings: { agent_a: 'cx', agent_b: 'ag' }, detect: only('claude', 'agy', 'codex'), rex });
+    expect(p.ok).toBe(true);
+    expect(p.roles.map((x) => [x.node, x.provider])).toEqual([
+      ['agent_a', 'codex'],
+      ['agent_b', 'agy'],
+      ['synthesize', 'codex'],
+    ]);
+    expect(p.args).toEqual(['template:discuss', '--attach', '--bind=agent_a=cx', '--bind=agent_b=ag']); // run derives the same
+    // An explicit --role wins, so the pane is checked against it.
+    const forced = await buildPreview({ repo: r, source: template('discuss', { attach: true, roles: { agent_a: 'claude' } }), bindings: { agent_a: 'cx', agent_b: 'ag' }, detect: only('claude', 'agy', 'codex'), rex });
+    expect(forced.attach.map((a) => a.status)).toEqual(['wrong_agent', 'ok']);
+    expect(forced.diagnostics.find((d) => d.code === 'attach_wrong_agent')).toMatchObject({
+      level: 'error',
+      at: 'agent_a',
+      message: '--bind agent_a=cx: that pane runs codex, not a claude agent (agent_a, synthesize are claude); pick a claude pane or change the agent',
+    });
+    expect(refusalCode(forced)).toBe(2);
+    // A pane running no known agent keeps the template's agent and is refused.
+    const other = await buildPreview({ repo: r, source: template('discuss', { attach: true }), bindings: { agent_a: 'vim', agent_b: 'ag' }, detect: only('claude', 'agy', 'codex'), rex });
+    expect(codes(other, 'error')).toEqual(['attach_wrong_agent']);
+    // A saved workflow stays as written.
+    const file = path.join(r, 'd.json');
+    fs.writeFileSync(file, JSON.stringify(generateWorkflow('discuss', { attach: true })));
+    const saved = await buildPreview({ repo: r, source: { kind: 'file', path: file }, bindings: { agent_a: 'cx', agent_b: 'ag' }, detect: only('claude', 'agy', 'codex'), rex });
+    expect(saved.attach.map((a) => a.status)).toEqual(['wrong_agent', 'ok']);
+  });
+
+  it('detached HEAD: a code-landing workflow is refused (it could never land); a report-only one is fine', async () => {
+    const r = repo();
+    git(r, 'checkout', '-q', '--detach');
+    const p = await buildPreview({ repo: r, source: template('solo'), detect: only('codex'), rex: noRex });
+    expect(p.ok).toBe(false);
+    expect(p.base.branch).toBeNull();
+    expect(codes(p, 'error')).toEqual(['detached_head']);
+    expect(p.diagnostics.find((d) => d.code === 'detached_head')!.message).toMatch(/detached HEAD .*check out that branch first/);
+    const panel = await buildPreview({ repo: r, source: template('panel'), detect: only('codex'), rex: noRex });
+    expect(panel.ok).toBe(true);
+  });
+
+  it('REX_WF_PROVIDERS (real detection only): unknown names warn; naming none says so instead of "on PATH"', async () => {
+    const r = repo();
+    const saved = process.env.REX_WF_PROVIDERS;
+    try {
+      process.env.REX_WF_PROVIDERS = 'Codex bogus';
+      const p = await buildPreview({ repo: r, source: template('solo'), rex: noRex });
+      expect(p.ok).toBe(true);
+      expect(p.providers.used).toEqual(['codex']);
+      expect(p.diagnostics.find((d) => d.code === 'providers_override')).toMatchObject({ level: 'warning', message: expect.stringMatching(/ignoring "bogus"/) });
+      process.env.REX_WF_PROVIDERS = 'bogus';
+      const none = await buildPreview({ repo: r, source: template('solo'), rex: noRex });
+      expect(none.diagnostics.find((d) => d.code === 'provider_not_installed')!.message).toMatch(/REX_WF_PROVIDERS="bogus" names no known agent CLI/);
+    } finally {
+      if (saved === undefined) delete process.env.REX_WF_PROVIDERS;
+      else process.env.REX_WF_PROVIDERS = saved;
+    }
+  });
+
+  it('--param: planned tests, baked into the template; unknown params are errors', async () => {
+    const r = repo();
+    const p = await buildPreview({ repo: r, source: template('solo'), params: { test_cmd: 'pnpm test' }, detect: only('codex'), rex: noRex });
+    expect(p.tests).toMatchObject({ status: 'planned', cmd: 'pnpm test' });
+    expect(codes(p)).toEqual([]);
+    expect((p.workflow_json as { params: unknown }).params).toEqual({ test_cmd: 'pnpm test' });
+    expect(p.params).toEqual({ declared: { test_cmd: 'true' }, effective: { test_cmd: 'pnpm test' } });
+    const bad = await buildPreview({ repo: r, source: template('panel'), params: { test_cmd: 'x' }, detect: only('codex'), rex: noRex });
+    expect(codes(bad, 'error')).toEqual(['unknown_param']);
+    expect(refusalCode(bad)).toBe(2);
+  });
+
+  it('provider_not_installed for an explicit uninstalled coder; no CLI at all keeps the defaults', async () => {
+    const r = repo();
+    const p = await buildPreview({ repo: r, source: template('race', { coders: ['codex', 'agy'] }), detect: only('codex'), rex: noRex });
+    expect(p.ok).toBe(false);
+    expect(p.providers).toMatchObject({ used: ['codex', 'agy'], missing: ['agy'] });
+    expect(p.diagnostics.find((d) => d.code === 'provider_not_installed')).toMatchObject({ level: 'error', at: 'coder_2' });
+    expect(refusalCode(p)).toBe(1);
+    const none = await buildPreview({ repo: r, source: template('solo'), detect: only(), rex: noRex });
+    expect(none.workflow_json).toStrictEqual(generateWorkflow('solo'));
+    expect(none.diagnostics.find((d) => d.code === 'provider_not_installed')!.message).toMatch(/no agent CLI found on PATH/);
+  });
+
+  it('bad template flags become a bad_options error', async () => {
+    const p = await buildPreview({ repo: repo(), source: template('pair', { plan: true }), detect: only('codex'), rex: noRex });
+    expect(codes(p, 'error')).toEqual(['bad_options']);
+    expect(p.workflow_json).toBeNull();
+  });
+});
+
+describe('buildPreview — saved workflows', () => {
+  it('previews a file as written (params are run-time), with --layout', async () => {
+    const r = repo();
+    const file = path.join(r, '.rex-wf', 'workflows', 'mine.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const wf = generateWorkflow('pair', { coders: ['codex'] });
+    fs.writeFileSync(file, JSON.stringify(wf));
+    const p = await buildPreview({ repo: r, source: { kind: 'file', path: file }, params: { test_cmd: 'npm test' }, layout: 'tabs', detect: only('codex'), rex: noRex });
+    expect(p.ok).toBe(true);
+    expect(p.source).toEqual({ kind: 'file', name: 'mine', file });
+    expect(p.summary).toBe('Codex coder + Codex reviewer · new worktree · tests: npm test · approval before merge to main');
+    expect(p.workflow_json).toStrictEqual({ ...wf, layout: 'tabs' });
+    expect(p.args).toEqual([file, '--param=test_cmd=npm test', '--layout=tabs']);
+  });
+
+  it('a non-template workflow gets a generic summary; bad JSON is an error', async () => {
+    const r = repo();
+    const file = path.join(r, 'x.json');
+    const wf = generateWorkflow('panel', { coders: ['codex', 'agy'] });
+    fs.writeFileSync(file, JSON.stringify({ ...wf, name: 'my review' }));
+    const p = await buildPreview({ repo: r, source: { kind: 'file', path: file }, detect: only('codex', 'agy', 'claude'), rex: noRex });
+    expect(p.summary).toBe('3 agents (Codex, Agy, Claude) · report only');
+    fs.writeFileSync(file, '{nope');
+    const bad = await buildPreview({ repo: r, source: { kind: 'file', path: file }, detect: only('codex'), rex: noRex });
+    expect(codes(bad, 'error')).toEqual(['invalid_json']);
+  });
+});
+
+describe('resolveSource', () => {
+  it('saved workflow first, then template; prefixes force the kind', () => {
+    const r = repo();
+    expect(resolveSource(r, 'solo')).toEqual({ kind: 'template', name: 'solo', opts: {} });
+    const file = path.join(r, '.rex-wf', 'workflows', 'solo.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{}');
+    expect(resolveSource(r, 'solo')).toEqual({ kind: 'file', path: file });
+    expect(resolveSource(r, 'workflow:solo')).toEqual({ kind: 'file', path: file });
+    expect(resolveSource(r, 'template:solo', { coders: ['codex'] })).toEqual({ kind: 'template', name: 'solo', opts: { coders: ['codex'] } });
+    expect(() => resolveSource(r, 'solo', { coders: ['codex'] })).toThrow(/template:solo/);
+    expect(() => resolveSource(r, 'template:nope')).toThrow(/unknown template/);
+    expect(() => resolveSource(r, 'nope')).toThrow(/not found/);
+  });
+
+  it('a file in the current folder named like a template never shadows it', () => {
+    const r = repo();
+    const cwd = process.cwd();
+    try {
+      process.chdir(r);
+      fs.writeFileSync(path.join(r, 'race'), 'not json');
+      fs.writeFileSync(path.join(r, 'mine'), '{}');
+      expect(resolveSource(r, 'race')).toEqual({ kind: 'template', name: 'race', opts: {} });
+      expect(() => resolveSource(r, 'workflow:race')).toThrow(/workflow "race" not found in/);
+      expect(resolveSource(r, './race')).toEqual({ kind: 'file', path: path.join(r, 'race') });
+      expect(resolveSource(r, 'mine')).toEqual({ kind: 'file', path: path.join(r, 'mine') }); // not a template name: a path
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+});
+
+describe('previewArgs / parseLaunchArgs', () => {
+  it('round-trips every source flag', () => {
+    const opts = { coders: ['codex', 'agy'], roles: { judge: 'claude' }, gates: ['plan'], plan: true, attach: true };
+    const args = previewArgs({ kind: 'template', name: 'race', opts }, undefined, { test_cmd: 'a=b c' }, { agent_a: 'blk-1' }, 'tabs');
+    expect(args[0]).toBe('template:race');
+    const a = parseLaunchArgs([...args, '--input', 'task', '--run-id=r1']);
+    expect(a).toEqual({ spec: 'template:race', opts, params: { test_cmd: 'a=b c' }, bindings: { agent_a: 'blk-1' }, layout: 'tabs', input: 'task', runId: 'r1', json: false, last: false });
+    expect(previewArgs('workflow:mine')).toEqual(['workflow:mine']);
+  });
+
+  it('rejects bad flags as usage errors', () => {
+    for (const bad of [['solo', '--nope'], ['a', 'b'], ['solo', '--layout', 'grid'], ['solo', '--param', 'x'], ['solo', '--coders', 'a,'], ['solo', '--gates', '']]) {
+      expect(() => parseLaunchArgs(bad), bad.join(' ')).toThrow(expect.objectContaining({ code: 2 }));
+    }
+  });
+});
+
+describe('checkAttachSlots', () => {
+  it('collects slots without asking Rex when nothing is bound', async () => {
+    const wf = WorkflowSchema.parse(generateWorkflow('discuss', { attach: true }));
+    const { attach, diagnostics } = await checkAttachSlots(wf, {}, () => noRex);
+    expect(attach.map((a) => a.status)).toEqual(['unbound', 'unbound']);
+    expect(diagnostics.map((d) => d.message)).toEqual([
+      'attach slot agent_a is not bound to a pane: --bind agent_a=<block_id>',
+      'attach slot agent_b is not bound to a pane: --bind agent_b=<block_id>',
+    ]);
+  });
+});
+
+describe('run starts exactly the preview', () => {
+  it('the frozen workflow is workflow_json, validated', async () => {
+    const r = repo();
+    const { preview, workflow, agents } = await previewWithWorkflow({ repo: r, source: template('team', { coders: ['codex'] }), params: { test_cmd: 'make check' }, detect: only('codex'), rex: noRex });
+    expect(preview.ok).toBe(true);
+    const v = validateWorkflow(preview.workflow_json);
+    expect(workflow).toStrictEqual(v.workflow);
+    await createRun({ repo: r, runId: 'pv-run-1', workflow: workflow!, agents, source: null, input: 'x', params: { test_cmd: 'make check' }, bindings: {}, worktreesRoot: path.join(tmp, 'wt') });
+    const frozen = readJson<{ workflow: unknown; source: unknown }>(new RunPaths(r, 'pv-run-1').frozenWorkflow)!;
+    expect(frozen.workflow).toStrictEqual(JSON.parse(JSON.stringify(v.workflow)));
+    expect(frozen.source).toBeNull();
+    fs.rmSync(path.join(state, 'runs.json'), { force: true });
+    fs.rmSync(path.join(state, 'runs.json.lock'), { force: true });
+  });
+});
+
+describe('rex-wf preview CLI', () => {
+  it('--json prints the preview; exit 1 when not ready', async () => {
+    const r = repo();
+    let out = '';
+    const code = await runPreviewCli(['template:solo', '--json'], { cwd: r, out: (s) => (out += s), detect: only('codex'), rex: noRex });
+    expect(code).toBe(0);
+    expect(JSON.parse(out)).toStrictEqual(JSON.parse(JSON.stringify(await buildPreview({ repo: r, source: template('solo'), detect: only('codex') }))));
+    out = '';
+    expect(await runPreviewCli(['discuss', '--attach'], { cwd: r, out: (s) => (out += s), detect: only('codex'), rex: noRex })).toBe(1);
+    expect(out).toMatch(/2 agents talk in open panes · report only/);
+    expect(out).toMatch(/attach agent_a \(agent_a, synthesize\): unbound/);
+    expect(out).toMatch(/not ready\n$/);
+  });
+
+  it('bin/rex-wf: preview and a refused run write nothing (REX_WF_PROVIDERS=codex)', () => {
+    const r = repo();
+    const before = tree(r);
+    const env: NodeJS.ProcessEnv = { ...process.env, REX_WF_PROVIDERS: 'codex', REX_WF_STATE_DIR: state, REX_WF_REX_BIN: '/nonexistent/rex' };
+    delete env.REX_WF_FAKE_AGENT;
+    delete env.REX_WF_NODE;
+    const pv = spawnSync(BIN, ['preview', 'pair', '--json'], { cwd: r, env, encoding: 'utf8' });
+    expect(pv.status).toBe(0);
+    expect(JSON.parse(pv.stdout).summary).toBe('Codex coder + Codex reviewer · new worktree · tests skipped · approval before merge to main');
+    const run = spawnSync(BIN, ['run', 'discuss', '--attach', '--bind', 'agent_a=blk', '--input', 'x'], { cwd: r, env, encoding: 'utf8' });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toMatch(/--bind agent_b=<block_id>/);
+    expect(run.stderr).toMatch(/not starting discuss/);
+    const unknown = spawnSync(BIN, ['run', 'template:solo', '--param', 'nope=1'], { cwd: r, env, encoding: 'utf8' });
+    expect(unknown.status).toBe(2);
+    expect(unknown.stderr).toMatch(/unknown param "nope"/);
+    expect(tree(r)).toEqual(before);
+    expect(fs.readdirSync(state)).toEqual([]);
+  });
+});

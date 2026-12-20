@@ -2051,6 +2051,10 @@ export class RunHost {
         if (def.type !== 'agent' || !this.isAttach(def)) throw new Error('rebind applies to attach nodes');
         if (!opts.block_id) throw new Error('rebind needs a block id');
         const slot = this.slotOf(def);
+        // Each slot needs its own pane: two slots typing into one agent would interleave their tasks.
+        for (const [other, b] of this.core.state.bindings) {
+          if (other !== slot && b === opts.block_id) throw new Error(`pane ${opts.block_id} is already bound to slot "${other}"; pick another pane`);
+        }
         if (!(await this.rex.blockExists(opts.block_id).catch(() => false))) throw new Error(`pane ${opts.block_id} does not exist`);
         const fg = (await this.rex.process(opts.block_id)).foreground;
         if (!fg || isShellName(fg.name)) throw new Error(`pane ${opts.block_id} has no agent running (foreground: ${fg?.name ?? 'none'})`);
@@ -2386,6 +2390,7 @@ export class RunHost {
       holds: [...s.holds.values()].map((h) => ({ id: h.id, node: h.node, reason: h.reason, detail: h.detail })),
       warnings: [...this.warnings],
       paused: s.paused,
+      ...(s.bindings.size ? { bindings: Object.fromEntries(s.bindings) } : {}),
       overrides: s.overrides.map((o) => `${o.kind} ${o.node}${o.note ? `: ${o.note}` : ''}`),
       generation: s.generation,
     };

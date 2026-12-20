@@ -5,11 +5,14 @@ import { type AgentDefinition, AgentDefinitionSchema, PROVIDERS, type Provider }
 import { formatDiagnostic, validateWorkflow } from '../schema/validate.ts';
 import { repoRoot } from '../engine/git.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
+import { availableProviders, noProviderReason, providerOverride, providerOverrideWarning } from '../engine/providers/detect.ts';
+import { CliError, kv } from './workflowFiles.ts';
 
 /**
  * `rex-wf new <template>`: builds the built-in topologies of docs/TEMPLATES.md in code, so
- * `--coders` can scale the parallel stages. With no flags every template reproduces
- * test/fixtures/templates/<name>.json exactly.
+ * `--coders` can scale the parallel stages. generateWorkflow with no options reproduces
+ * test/fixtures/templates/<name>.json exactly; `rex-wf new` also passes the installed agent CLIs
+ * (detectProviders), so its output depends on what this machine has.
  *
  * `--coders` entries are either a built-in provider (`claude`, `agy`, `codex`), which gets an
  * agent definition in the workflow, or any other name, which is taken as a reference to an agent
@@ -27,7 +30,26 @@ export interface NewOptions {
   gates?: string[];
   plan?: boolean;
   attach?: boolean;
+  /**
+   * Installed providers in preference order (detectProviders). Defaults that are not installed get
+   * replaced (see Picker); absent = every default as written (the fixtures).
+   */
+  providers?: readonly Provider[];
+  /** Explicit agent per role (TEMPLATE_ROLES of the template): a provider or a `.rex-wf/agents/` name. */
+  roles?: Record<string, string>;
 }
+
+/** Roles `--role <id>=<agent>` can set, per template (team/gated: resolve_conflicts follows reviewer). */
+export const TEMPLATE_ROLES: Record<TemplateName, readonly string[]> = {
+  solo: ['worker'],
+  pair: ['coder', 'reviewer'],
+  discuss: ['agent_a', 'agent_b'],
+  panel: ['synthesize'],
+  team: ['planner', 'reviewer'],
+  gated: ['planner', 'reviewer'],
+  race: ['judge'],
+  lead: ['lead', 'researcher'],
+};
 
 /** Bad template name, flag or `--coders` list (a usage error, exit code 2). */
 export class NewError extends Error {}
@@ -43,6 +65,43 @@ const isTemplate = (name: string): name is TemplateName => (TEMPLATE_NAMES as re
 /** codex takes effort through its profile only, so its definition carries none. */
 function agentDef(provider: Provider): Json {
   return provider === 'codex' ? { provider, mode: 'auto' } : { provider, effort: 'high', mode: 'auto' };
+}
+
+/**
+ * Agent choices for this machine. Without `providers` every default stays as written. With it, a
+ * default provider that is not installed becomes the first installed built-in provider named in
+ * `--coders`, else the first installed one (pair with only codex: codex, codex). Explicit `--coders`
+ * and `--role` values are kept as given, installed or not (the launch preview flags those).
+ */
+class Picker {
+  private readonly providers: readonly Provider[] | undefined;
+  private readonly fallback: Provider | undefined;
+  private readonly roles: Readonly<Record<string, string>>;
+
+  constructor(opts: NewOptions) {
+    this.providers = opts.providers;
+    this.roles = opts.roles ?? {};
+    const installed = (c: string): c is Provider => isProvider(c) && !!opts.providers?.includes(c);
+    this.fallback = opts.coders?.find(installed) ?? opts.providers?.[0];
+  }
+
+  avail(p: Provider): string {
+    return !this.providers || this.providers.includes(p) ? p : this.fallback!;
+  }
+
+  defaults(list: readonly Provider[]): string[] {
+    return list.map((p) => this.avail(p));
+  }
+
+  /** A fixed role's agent: `--role` override, else its default provider (made available). */
+  role(id: string, dflt: Provider): string {
+    return this.roles[id] ?? this.avail(dflt);
+  }
+
+  /** `--role` override for a role that `--coders` otherwise fills. */
+  override(id: string): string | undefined {
+    return this.roles[id];
+  }
 }
 
 /** Collects the workflow's `agents` map while templates pick an agent ref for each node. */
@@ -117,10 +176,10 @@ function scaledRoles(template: string, defaults: string[], coders: string[] | un
 // templates
 // ---------------------------------------------------------------------------
 
-function solo(coders: string[] | undefined): Json {
-  const [worker] = fixedRoles('solo', ['worker'], ['claude'], coders);
+function solo(coders: string[] | undefined, pk: Picker): Json {
+  const [worker] = fixedRoles('solo', ['worker'], pk.defaults(['claude']), coders);
   const r = new Roster();
-  const agent = r.role('worker', worker!);
+  const agent = r.role('worker', pk.override('worker') ?? worker!);
   return {
     version: 1,
     name: 'solo',
@@ -179,11 +238,11 @@ function solo(coders: string[] | undefined): Json {
   };
 }
 
-function pair(coders: string[] | undefined): Json {
-  const [coder, reviewer] = fixedRoles('pair', ['coder', 'reviewer'], ['claude', 'agy'], coders);
+function pair(coders: string[] | undefined, pk: Picker): Json {
+  const [coder, reviewer] = fixedRoles('pair', ['coder', 'reviewer'], pk.defaults(['claude', 'agy']), coders);
   const r = new Roster();
-  const coderAgent = r.role('coder', coder!);
-  const reviewerAgent = r.role('reviewer', reviewer!);
+  const coderAgent = r.role('coder', pk.override('coder') ?? coder!);
+  const reviewerAgent = r.role('reviewer', pk.override('reviewer') ?? reviewer!);
   return {
     version: 1,
     name: 'pair',
@@ -262,11 +321,11 @@ function pair(coders: string[] | undefined): Json {
  * `--attach` binds both debaters to already-running Rex panes (slots `agent_a` / `agent_b`).
  * Attach nodes take no `workspace` or `session`; `synthesize` reuses agent_a's pane through its slot.
  */
-function discuss(coders: string[] | undefined, attach: boolean): Json {
-  const [a, b] = fixedRoles('discuss', ['agent_a', 'agent_b'], ['claude', 'agy'], coders);
+function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Json {
+  const [a, b] = fixedRoles('discuss', ['agent_a', 'agent_b'], pk.defaults(['claude', 'agy']), coders);
   const r = new Roster();
-  const agentA = r.role('agent_a', a!);
-  const agentB = r.role('agent_b', b!);
+  const agentA = r.role('agent_a', pk.override('agent_a') ?? a!);
+  const agentB = r.role('agent_b', pk.override('agent_b') ?? b!);
   const placement = (slot: string): Json => (attach ? { target: 'attach', slot } : { workspace: 'scratch' });
   const verdicts = { reply: { exclusive: true }, agree: { exclusive: true } };
   return {
@@ -347,12 +406,12 @@ function discuss(coders: string[] | undefined, attach: boolean): Json {
 }
 
 /** Panelists stack 100 apart from y=40; the main row sits at the middle of the stack. */
-function panel(coders: string[] | undefined): Json {
-  const list = scaledRoles('panel', ['claude', 'agy', 'codex'], coders);
+function panel(coders: string[] | undefined, pk: Picker): Json {
+  const list = scaledRoles('panel', pk.defaults(['claude', 'agy', 'codex']), coders);
   const r = new Roster();
   const panelists = ids('panel', list.length);
   const agents = list.map((c) => r.shared(c));
-  const synth = r.shared('claude');
+  const synth = r.shared(pk.role('synthesize', 'claude'));
   const mid = 40 + (list.length - 1) * 50;
   return {
     version: 1,
@@ -405,8 +464,8 @@ function panel(coders: string[] | undefined): Json {
  * - `land`: a multi-choice `land_gate` (land / revise / replan / stop) instead of approve/reject.
  * Coders stack 160 apart from y=60; the main row sits at the middle of the stack.
  */
-function team(coders: string[] | undefined, gates: ReadonlySet<GateName>): Json {
-  const list = scaledRoles('team', ['claude', 'agy'], coders);
+function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Picker): Json {
+  const list = scaledRoles('team', pk.defaults(['claude', 'agy']), coders);
   const gated = gates.size > 0;
   const planGate = gates.has('plan');
   const escalate = gates.has('escalate');
@@ -417,9 +476,9 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>): Json 
   const subtasks = coderIds.map((c) => `subtasks/${c}.md`);
 
   const r = new Roster();
-  const plannerAgent = r.role('planner', 'claude');
+  const plannerAgent = r.role('planner', pk.role('planner', 'claude'));
   const coderAgents = list.map((c, i) => r.role(coderIds[i]!, c));
-  const reviewerAgent = r.role('reviewer', 'claude');
+  const reviewerAgent = r.role('reviewer', pk.role('reviewer', 'claude'));
 
   const mid = 60 + (n - 1) * 80;
   const tail = gated ? mid - 40 : mid;
@@ -627,12 +686,12 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>): Json 
  * `--plan` puts a scratch `planner` (writes brief.md) between start and the coders and
  * shifts everything after start one column (180) to the right.
  */
-function race(coders: string[] | undefined, plan: boolean): Json {
-  const list = scaledRoles('race', ['claude', 'agy', 'codex'], coders);
+function race(coders: string[] | undefined, plan: boolean, pk: Picker): Json {
+  const list = scaledRoles('race', pk.defaults(['claude', 'agy', 'codex']), coders);
   const r = new Roster();
   const coderIds = ids('coder', list.length);
   const agents = list.map((c) => r.shared(c));
-  const judge = r.shared('claude');
+  const judge = r.shared(pk.role('judge', 'claude'));
   const mid = 40 + (list.length - 1) * 60;
   const dx = plan ? 180 : 0;
   const planRef = plan ? 'Plan: {{nodes.planner.path}}\n' : '';
@@ -721,15 +780,16 @@ function race(coders: string[] | undefined, plan: boolean): Json {
 }
 
 /**
- * `--coders` sets the helper pool (`helper_1..N`); `lead` (claude) and `researcher` (agy) stay.
+ * `--coders` sets the helper pool (`helper_1..N`); `lead` (claude) and `researcher` (agy) keep their
+ * defaults unless `--role` names others.
  * The researcher and helpers stack 120 apart from y=40; the main row sits at the middle of the stack.
  */
-function lead(coders: string[] | undefined): Json {
-  const list = scaledRoles('lead', ['claude', 'agy'], coders);
+function lead(coders: string[] | undefined, pk: Picker): Json {
+  const list = scaledRoles('lead', pk.defaults(['claude', 'agy']), coders);
   const helpers = ids('helper', list.length);
   const r = new Roster();
-  const leadAgent = r.role('lead', 'claude');
-  const researcherAgent = r.role('researcher', 'agy');
+  const leadAgent = r.role('lead', pk.role('lead', 'claude'));
+  const researcherAgent = r.role('researcher', pk.role('researcher', 'agy'));
   const helperAgents = list.map((c, i) => r.role(helpers[i]!, c));
   const mid = 40 + list.length * 60;
   const dispatch = ['to_research', ...helpers.map((h) => `to_${h}`)];
@@ -862,6 +922,14 @@ function checkCoders(coders: string[] | undefined): void {
   }
 }
 
+function checkRoles(template: TemplateName, roles: Record<string, string> | undefined): void {
+  const allowed = TEMPLATE_ROLES[template];
+  for (const [k, v] of Object.entries(roles ?? {})) {
+    if (!allowed.includes(k)) throw new NewError(`--role: ${template} has no role "${k}" (roles: ${allowed.join(', ')})`);
+    if (!CODER_NAME_RE.test(v)) throw new NewError(`--role ${k}: "${v}" is not a provider (${PROVIDERS.join(', ')}) or a valid agent name`);
+  }
+}
+
 function checkGates(gates: string[]): Set<GateName> {
   const out = new Set<GateName>();
   for (const g of gates) {
@@ -886,30 +954,49 @@ export function generateWorkflow(template: string, opts: NewOptions = {}): Recor
     );
   }
   checkCoders(opts.coders);
+  checkRoles(template, opts.roles);
+  if (opts.providers && !opts.providers.length) throw new NewError(`no agent CLI found (${PROVIDERS.join(', ')}) on PATH`);
+  const pk = new Picker(opts);
   switch (template) {
     case 'solo':
-      return solo(opts.coders);
+      return solo(opts.coders, pk);
     case 'pair':
-      return pair(opts.coders);
+      return pair(opts.coders, pk);
     case 'discuss':
-      return discuss(opts.coders, opts.attach === true);
+      return discuss(opts.coders, opts.attach === true, pk);
     case 'panel':
-      return panel(opts.coders);
+      return panel(opts.coders, pk);
     case 'team':
-      return team(opts.coders, checkGates(opts.gates ?? []));
+      return team(opts.coders, checkGates(opts.gates ?? []), pk);
     case 'gated':
-      return team(opts.coders, new Set(GATE_NAMES));
+      return team(opts.coders, new Set(GATE_NAMES), pk);
     case 'race':
-      return race(opts.coders, opts.plan === true);
+      return race(opts.coders, opts.plan === true, pk);
     case 'lead':
-      return lead(opts.coders);
+      return lead(opts.coders, pk);
   }
 }
 
-export const NEW_USAGE = `usage: rex-wf new <${TEMPLATE_NAMES.join('|')}> [--coders claude,agy,...] [--gates plan,escalate,land] [--plan] [--attach] [--out <file>] [--force]
+/**
+ * `--param k=v`: set the workflow's param defaults (e.g. test_cmd). Returns the names the workflow
+ * does not declare (nothing is set then).
+ */
+export function setParamDefaults(wf: Record<string, unknown>, params: Readonly<Record<string, string>>): string[] {
+  const declared = (wf.params ?? {}) as Record<string, string>;
+  const unknown = Object.keys(params).filter((k) => !Object.hasOwn(declared, k));
+  if (!unknown.length && Object.keys(params).length) wf.params = { ...declared, ...params };
+  return unknown;
+}
+
+export const NEW_USAGE = `usage: rex-wf new <${TEMPLATE_NAMES.join('|')}> [--coders claude,agy,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach] [--param k=v]... [--out <file>] [--force]
 
   --coders  agents for the coder roles, in order: claude, agy, codex, or the name of an
             agent defined in .rex-wf/agents/<name>.json (panel/team/race/lead: 1..${MAX_CODERS})
+            (default: the template's agents, swapping in an installed CLI for a missing one)
+  --role    the agent for one role (repeatable): solo worker; pair coder, reviewer;
+            discuss agent_a, agent_b; panel synthesize; team/gated planner, reviewer;
+            race judge; lead lead, researcher
+  --param   default for a workflow param, e.g. --param test_cmd="pnpm test"
   --gates   team only: human gates to add (gated = team --gates plan,escalate,land)
   --plan    race only: add a planner before the competing coders
   --attach  discuss only: bind both debaters to already-running Rex panes
@@ -923,6 +1010,8 @@ export interface NewIO {
   cwd?: string;
   /** Repo whose `.rex-wf/agents/` resolves custom agent names (default: git root of cwd, else cwd). */
   repo?: string;
+  /** Environment for provider detection (default process.env; tests set REX_WF_PROVIDERS). */
+  env?: NodeJS.ProcessEnv;
 }
 
 const splitList = (s: string) => s.split(',').map((x) => x.trim());
@@ -958,7 +1047,7 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
     return code;
   };
 
-  let values: { coders?: string; gates?: string; plan?: boolean; attach?: boolean; out?: string; force?: boolean; help?: boolean };
+  let values: { coders?: string; role?: string[]; gates?: string; plan?: boolean; attach?: boolean; param?: string[]; out?: string; force?: boolean; help?: boolean };
   let positionals: string[];
   try {
     ({ values, positionals } = parseArgs({
@@ -967,9 +1056,11 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
       strict: true,
       options: {
         coders: { type: 'string' },
+        role: { type: 'string', multiple: true },
         gates: { type: 'string' },
         plan: { type: 'boolean' },
         attach: { type: 'boolean' },
+        param: { type: 'string', multiple: true },
         out: { type: 'string', short: 'o' },
         force: { type: 'boolean', short: 'f' },
         help: { type: 'boolean', short: 'h' },
@@ -988,6 +1079,22 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
     return fail(`--gates needs at least one of ${GATE_NAMES.join(', ')}`, 2);
   }
 
+  let roles: Record<string, string>;
+  let params: Record<string, string>;
+  try {
+    roles = kv(values.role, '--role');
+    params = kv(values.param, '--param');
+  } catch (e) {
+    if (e instanceof CliError) return fail(e.message, 2);
+    throw e;
+  }
+  const env = io.env ?? process.env;
+  const providers = availableProviders(env);
+  const override = providerOverride(env);
+  const overrideWarning = providerOverrideWarning(override);
+  if (overrideWarning) err(`warning: ${overrideWarning}\n`);
+  if (!providers.length) err(`warning: ${noProviderReason(override)}; using the template's default agents\n`);
+
   let wf: Record<string, unknown>;
   try {
     wf = generateWorkflow(template, {
@@ -995,10 +1102,17 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
       gates: values.gates === undefined ? undefined : splitList(values.gates),
       plan: values.plan,
       attach: values.attach,
+      ...(providers.length ? { providers } : {}),
+      ...(Object.keys(roles).length ? { roles } : {}),
     });
   } catch (e) {
     if (e instanceof NewError) return fail(e.message, 2);
     throw e;
+  }
+  const unknownParams = setParamDefaults(wf, params);
+  if (unknownParams.length) {
+    const declared = Object.keys((wf.params ?? {}) as object);
+    return fail(`unknown param ${unknownParams.map((k) => `"${k}"`).join(', ')} (${template} declares: ${declared.join(', ') || 'none'})`, 2);
   }
 
   const target = values.out === undefined ? null : path.resolve(cwd, values.out);

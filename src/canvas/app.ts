@@ -11,6 +11,7 @@ import { RexClient } from '../engine/rexClient.ts';
 import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
 import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
 import { PixelTier } from './pixels.ts';
+import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
 
 type MenuItem = { label: string; run: () => Promise<void> | void };
@@ -24,7 +25,8 @@ type Mode =
   | { kind: 'confirm'; node: string; iter: number; choice: string; note: string | null; info: ConfirmInfo; warn?: string }
   | { kind: 'menu'; title: string; items: MenuItem[] }
   | { kind: 'stop' }
-  | { kind: 'input'; title: string; buf: string; submit: (text: string) => Promise<void> };
+  | { kind: 'input'; title: string; buf: string; submit: (text: string) => Promise<void> }
+  | { kind: 'panes'; node: string; slot: string; picker: PanePicker };
 
 type Choice = NonNullable<NodeView['choices']>[number];
 
@@ -343,6 +345,7 @@ export class CanvasApp {
     if (this.mode.kind === 'help') this.drawHelp();
     if (this.mode.kind === 'menu') this.drawMenu(this.mode);
     if (this.mode.kind === 'confirm') this.drawConfirm(this.mode.info);
+    if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
     const spr = this.pixels.frame(this.pixelSnap(), this.scene, this.view, p, { cols: scr.cols, rows: Math.max(1, scr.rows - 3) }, this.overlayOpen());
     const out = scr.flush();
     // Sprites and text in one synchronized update (flush() already closes it with ?2026l).
@@ -357,7 +360,7 @@ export class CanvasApp {
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */
   private overlayOpen(): boolean {
     const k = this.mode.kind;
-    return k === 'help' || k === 'menu' || (k === 'confirm' && textWidth(`CONFIRM ${this.mode.info.text}   ${confirmKeys(this.mode.info)}`) > this.scr.cols - 2);
+    return k === 'help' || k === 'menu' || k === 'panes' || (k === 'confirm' && textWidth(`CONFIRM ${this.mode.info.text}   ${confirmKeys(this.mode.info)}`) > this.scr.cols - 2);
   }
 
   private drawInfo(row: number): void {
@@ -410,6 +413,9 @@ export class CanvasApp {
       const hints = `   ${confirmKeys(m.info)}`;
       text = fit(m.warn ?? `CONFIRM ${m.info.text}`, width - textWidth(hints)) + hints;
       style = { ...bar, fg: p.needs, bold: true };
+    } else if (m.kind === 'panes') {
+      text = `Rebind slot "${m.slot}" to the pane you pick`;
+      style = { ...bar, fg: p.accent, bold: true };
     } else if (m.kind === 'stop') {
       text = 'Stop this run? Running agents keep running; the run is marked ended (stopped).   [y] stop   [n] cancel';
       style = { ...bar, fg: p.needs, bold: true };
@@ -495,6 +501,15 @@ export class CanvasApp {
   }
 
   private onMouse(m: Mouse): void {
+    if (this.mode.kind === 'panes') {
+      const mode = this.mode;
+      this.touch();
+      void mode.picker
+        .mouse(m)
+        .then((r) => this.onPicked(mode, r))
+        .catch((e: Error) => this.flash(e.message, true));
+      return;
+    }
     if (!this.scene || m.release) return;
     this.touch();
     if (m.wheel) {
@@ -536,6 +551,7 @@ export class CanvasApp {
       }
       return this.render();
     }
+    if (m.kind === 'panes') return this.onPicked(m, await m.picker.key(k));
     if (m.kind === 'stop') {
       this.mode = { kind: 'normal' };
       if (k.kind === 'char' && k.ch === 'y') {
@@ -716,6 +732,27 @@ export class CanvasApp {
     }
   }
 
+  /**
+   * A pane picked for Rebind (already re-checked by the picker): the daemon validates it again and
+   * binds. Refused → the picker stays open with the reason. Results for a picker no longer shown are dropped.
+   */
+  private async onPicked(m: Extract<Mode, { kind: 'panes' }>, r: PickResult): Promise<void> {
+    if (this.mode !== m || !r) return this.render();
+    if (r.kind !== 'pick') {
+      this.mode = { kind: 'normal' };
+      return this.render();
+    }
+    let res;
+    try {
+      res = await this.ipc.call('recover', { run_id: this.runId, node: m.node, action: 'rebind', block_id: r.pane.block_id });
+    } catch (e) {
+      if (this.mode === m) await m.picker.fail(`${(e as Error).message.split('\n')[0]} — pick another`);
+      return;
+    }
+    if (this.mode === m) this.mode = { kind: 'normal' };
+    this.flash(res.detail ?? `slot "${m.slot}" rebound to ${r.pane.label}`);
+  }
+
   private recoverMenu(): void {
     const n = this.selected();
     if (!n) return;
@@ -728,18 +765,20 @@ export class CanvasApp {
     // Finished, but routing stopped (nothing went downstream): it may run again, even after its hold was cleared.
     const stopped = !!n.rerunnable;
     if (n.type === 'agent' && n.slot) {
+      const slot = n.slot;
       items.push({
-        label: `Rebind slot "${n.slot}" to another pane…`,
-        run: async () => {
-          this.mode = {
-            kind: 'input',
-            title: `Block id for slot "${n.slot}" (rex list-blocks)`,
-            buf: '',
-            submit: async (block) => {
-              const r = await this.ipc.call('recover', { run_id: this.runId, node: n.id, action: 'rebind', block_id: block });
-              this.flash(r.detail ?? 'rebound');
-            },
-          };
+        label: `Rebind slot "${slot}" to another pane…`,
+        run: () => {
+          // Panes bound to the run's other slots are not offered; the current one is (an agent restarted in it).
+          // The run's bindings, not the nodes' last delivery pane (unset before a node is reached, stale after
+          // a rebind); a daemon too old to report them falls back to the nodes.
+          const bound = this.snap?.bindings;
+          const taken = bound
+            ? Object.entries(bound).flatMap(([s, b]) => (s === slot ? [] : [b]))
+            : (this.snap?.nodes ?? []).filter((x) => x.slot && x.slot !== slot && x.block_id).map((x) => x.block_id!);
+          const picker = new PanePicker({ rex: this.rex, title: `Rebind slot "${slot}" (${n.label}) to a pane`, exclude: taken, onChange: () => this.render() });
+          this.mode = { kind: 'panes', node: n.id, slot, picker };
+          void picker.refresh();
         },
       });
       if (stopped) items.push({ label: 'Retry (run the same task again in the bound pane)', run: call('retry') });

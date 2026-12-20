@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runInitLua } from '../../src/cli/initLua.ts';
+import { launcherArgv } from '../../src/cli/launch.ts';
 
 /**
  * The Lua module is checked with Rex's own Lua 5.1: `rex config check <file>` loads a config file
@@ -31,7 +32,7 @@ function configCheck(file: string, env: Record<string, string> = {}) {
 
 describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check)', () => {
   it('passes the offline harness (fake rex API, real Lua 5.1)', () => {
-    for (const d of ['state-gates', 'state-run', 'state-idle']) fs.mkdirSync(path.join(tmp, d));
+    for (const d of ['state-gates', 'state-run', 'state-idle', 'state-last']) fs.mkdirSync(path.join(tmp, d));
     const r = spawnSync('rex', ['-S', path.join(tmp, 'no-server.sock'), '--autostart=false', 'config', 'check', HARNESS], {
       encoding: 'utf8',
       env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: tmp, HARNESS_MODULE: MODULE, HARNESS_DIR: tmp },
@@ -39,6 +40,14 @@ describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check
     });
     expect(r.stdout + r.stderr).toMatch(/harness: all \d+ passed/);
     expect(r.status).toBe(0);
+  });
+
+  it('workflow_run launches with the same auto-closing script as launcherArgv', () => {
+    // The harness checks the Lua argv against its own copy of the script; this ties both to launch.ts.
+    const script = launcherArgv('/bin/rex-wf', [])[2]!;
+    const lua = fs.readFileSync(MODULE, 'utf8');
+    expect(lua).toContain(`local LAUNCH_SCRIPT = [[${script}]]`);
+    expect(fs.readFileSync(HARNESS, 'utf8')).toContain(`local LAUNCHER = '${script}'`);
   });
 
   for (const keys of ['none', 'leader', 'direct'] as const) {

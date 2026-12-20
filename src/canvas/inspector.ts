@@ -4,8 +4,7 @@
  * except for the discovery helpers, which read the filesystem / ask Rex.
  */
 import { adapterFor } from '../engine/providers/index.ts';
-import { isShellName } from '../engine/procs.ts';
-import type { RexClient } from '../engine/rexClient.ts';
+import { type PaneRex, listPanes } from '../engine/panes.ts';
 import type { RawNode } from './editor.ts';
 
 export type FieldKind = 'text' | 'multiline' | 'enum' | 'bool' | 'int' | 'agent' | 'list' | 'json';
@@ -154,23 +153,13 @@ export function agentChoices(repo: string, workflowAgents: Record<string, { prov
   return out;
 }
 
-const AGENT_PROCS = /^(claude|codex|agy|gemini|antigravity|aider|node)$/i;
-
 export interface PaneChoice {
   block_id: string;
   label: string;
   foreground: string;
 }
 
-/** Rex panes an `attach` slot could bind to: a live non-shell foreground (an agent CLI, ideally). */
-export async function attachablePanes(rex: RexClient, session: string): Promise<PaneChoice[]> {
-  const blocks = await rex.listBlocks(session);
-  const out: PaneChoice[] = [];
-  for (const b of blocks) {
-    const fg = (await rex.process(b.block_id).catch(() => null))?.foreground;
-    if (!fg || isShellName(fg.name)) continue;
-    out.push({ block_id: b.block_id, label: b.label ?? b.block_id, foreground: fg.name });
-  }
-  // Agent CLIs first.
-  return out.sort((a, b) => Number(AGENT_PROCS.test(b.foreground)) - Number(AGENT_PROCS.test(a.foreground)));
+/** Rex panes of `session` an `attach` slot could bind to (live non-shell foreground, agents first). */
+export async function attachablePanes(rex: PaneRex, session: string): Promise<PaneChoice[]> {
+  return (await listPanes(rex, { session })).map((p) => ({ block_id: p.block_id, label: p.label, foreground: p.foreground }));
 }

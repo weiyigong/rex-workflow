@@ -15,7 +15,6 @@ import { RunPaths, defaultWorktreesRoot } from '../engine/paths.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { createRun, ensureRunsExcluded } from '../engine/reconciler.ts';
 import { RexClient } from '../engine/rexClient.ts';
-import { isShellName } from '../engine/procs.ts';
 import { findRunRepo, readRunsIndex } from '../engine/runsIndex.ts';
 import { DoneError, runDone } from './done.ts';
 import { runNew } from './new.ts';
@@ -23,14 +22,21 @@ import { runInitLua } from './initLua.ts';
 import { WorkflowSchema } from '../schema/workflow.ts';
 import { cleanTargets, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
 import { abandonRun } from './runStart.ts';
-import { CliError, WORKFLOW_NAME_RE, activeRuns, decideCanvasTarget, decideNoArgs, kv, loadRepoAgents, newRunId, resolveWorkflowFile, validateFile } from './workflowFiles.ts';
+import { choiceFor, expandLastArgs, rememberChoice } from './choices.ts';
+import { parseLaunchArgs, previewWithWorkflow, refusalCode, resolveSource, runPreviewCli } from './preview.ts';
+import { CliError, WORKFLOW_NAME_RE, activeRuns, decideCanvasTarget, decideNoArgs, loadRepoAgents, newRunId, resolveWorkflowFile, validateFile } from './workflowFiles.ts';
 
 const USAGE = `rex-wf — visual multi-agent workflows in Rex
 
   rex-wf                     Home: what needs you, runs, workflows, templates (in a terminal)
-  rex-wf run <workflow> [--input "..."] [--param k=v]... [--bind slot=block]... [--layout stage-splits|tabs] [--run-id id]
-  rex-wf new <template> [--coders a,b,...] [--gates plan,escalate,land] [--attach] [--plan] [--out file] [--force]
+  rex-wf preview <workflow|template> [template flags] [--param k=v]... [--bind slot=block]... [--json] | preview --last
+                             (what a run would do: agents, worktrees, tests, landing; writes nothing)
+  rex-wf run <workflow|template> [--input "..." | --input-file f] [template flags] [--param k=v]... [--bind slot=block]... [--layout stage-splits|tabs] [--run-id id] | run --last ...
+                             (a bare name is a saved workflow first; template:<name> / workflow:<name> force it;
+                              template flags: --coders, --role, --gates, --plan, --attach, as for new)
+  rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--attach] [--plan] [--param k=v]... [--out file] [--force]
   rex-wf validate <workflow.json>
+  rex-wf panes [--json] [--session S]   (open agent panes an attach slot can bind to)
   rex-wf status [--run <id>] [--json]
   rex-wf canvas [--run <id>] | canvas --edit <workflow>   (author a workflow; created if missing)
                              (no --run and not exactly one active run here: Home)
@@ -135,40 +141,27 @@ async function main(argv: string[]): Promise<number> {
       return r.ok ? 0 : 1;
     }
 
+    case 'preview': {
+      const repo = await repoRoot(process.cwd()).catch(() => process.cwd());
+      return runPreviewCli(expandLastArgs(repo, rest));
+    }
+
     case 'run': {
       if (process.env.REX_WF_NODE) throw new CliError('refusing to start a workflow run from inside a workflow node (REX_WF_NODE is set)', 2);
-      const { values, positionals } = parseArgs({
-        args: rest,
-        allowPositionals: true,
-        options: {
-          input: { type: 'string' },
-          param: { type: 'string', multiple: true },
-          bind: { type: 'string', multiple: true },
-          layout: { type: 'string' },
-          'run-id': { type: 'string' },
-          'input-file': { type: 'string' },
-        },
-      });
-      if (!positionals[0]) throw new CliError('usage: rex-wf run <workflow> --input "..."', 2);
       const repo = await repoRoot(process.cwd());
-      const file = resolveWorkflowFile(repo, positionals[0]);
-      const r = validateFile(repo, file);
-      for (const d of r.diagnostics) process.stderr.write(formatDiagnostic(d) + '\n');
-      if (!r.ok || !r.workflow) throw new CliError('workflow is invalid');
-      const wf = r.workflow;
-      if (values.layout) {
-        if (values.layout !== 'stage-splits' && values.layout !== 'tabs') throw new CliError('--layout must be stage-splits or tabs', 2);
-        wf.layout = values.layout;
-      }
-      const params = kv(values.param, '--param');
-      for (const k of Object.keys(params)) if (!(k in wf.params)) throw new CliError(`unknown param "${k}" (declared: ${Object.keys(wf.params).join(', ') || 'none'})`, 2);
-      const input = values['input-file'] ? fs.readFileSync(values['input-file'], 'utf8') : (values.input ?? '');
-      const runId = values['run-id'] ?? newRunId(wf.name);
+      const a = parseLaunchArgs(expandLastArgs(repo, rest));
+      if (a.json) throw new CliError('--json applies to rex-wf preview only', 2);
+      if (!a.spec) throw new CliError('usage: rex-wf run <workflow|template> --input "..."', 2);
+      // Through the launch preview, so the CLI, Home, the editor and Lua start the same workflow.
+      const source = resolveSource(repo, a.spec, a.opts);
+      const { preview, workflow: wf, agents } = await previewWithWorkflow({ repo, source, params: a.params, bindings: a.bindings, ...(a.layout ? { layout: a.layout } : {}) });
+      for (const d of preview.diagnostics) process.stderr.write((d.code === 'tests_skipped' ? d.message : formatDiagnostic(d)) + '\n');
+      if (!preview.ok || !wf) throw new CliError(`not starting ${preview.workflow.name}: fix the error(s) above`, refusalCode(preview));
+      const input = a.inputFile ? fs.readFileSync(a.inputFile, 'utf8') : (a.input ?? '');
+      const runId = a.runId ?? newRunId(wf.name);
       if (!RUN_ID_RE.test(runId)) throw new CliError(`invalid run id "${runId}"`, 2);
-      const bindings = kv(values.bind, '--bind');
-      await checkBindings(wf, bindings);
       await ensureRunsExcluded(repo);
-      await createRun({ repo, runId, workflow: wf, agents: r.agents, source: file, input, params, bindings, worktreesRoot: defaultWorktreesRoot(repo) });
+      await createRun({ repo, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo) });
       let c: Awaited<ReturnType<typeof connectDaemon>> | null = null;
       try {
         c = await connectDaemon();
@@ -188,6 +181,11 @@ async function main(argv: string[]): Promise<number> {
       // Run sessions are labelled "<workflow name> <run id>" (reconciler createSession).
       process.stdout.write(`started ${runId}${snap?.rex_session ? ` in Rex session "${wf.name} ${runId}" (${snap.rex_session})` : ''}\n`);
       process.stdout.write(`  open it: rex-wf canvas --run ${runId}\n`);
+      try {
+        rememberChoice(repo, choiceFor(repo, source, a.params, a.layout));
+      } catch {
+        /* a lost "last choice" must not fail a started run */
+      }
       return 0;
     }
 
@@ -343,6 +341,16 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
 
+    case 'panes': {
+      const { values } = parseArgs({ args: rest, options: { json: { type: 'boolean' }, session: { type: 'string' } } });
+      const { listPanes, paneAgent } = await import('../engine/panes.ts');
+      const panes = await listPanes(new RexClient({ autostart: false }), values.session ? { session: values.session } : {});
+      if (values.json) process.stdout.write(JSON.stringify(panes, null, 2) + '\n');
+      else if (!panes.length) process.stdout.write('no agent panes are open\n');
+      else for (const p of panes) process.stdout.write(`${p.block_id}  ${p.session_label ?? p.session_id} · ${p.label} · ${paneAgent(p)} · ${p.state}\n`);
+      return 0;
+    }
+
     case 'clean': {
       const { values } = parseArgs({ args: rest, options: { run: { type: 'string' }, yes: { type: 'boolean' } } });
       const { runId, repo } = await pickRun(values.run);
@@ -379,19 +387,3 @@ main(process.argv.slice(2)).then(
     process.exit(code);
   },
 );
-
-/** Every attach slot must be bound at run start to a live pane running an agent (SPEC §2.2). */
-async function checkBindings(wf: import('../schema/workflow.ts').Workflow, bindings: Record<string, string>): Promise<void> {
-  const slots = new Set<string>();
-  for (const n of wf.nodes) if (n.type === 'agent' && n.target === 'attach') slots.add(n.slot ?? n.id);
-  for (const k of Object.keys(bindings)) if (!slots.has(k)) throw new CliError(`--bind ${k}: the workflow has no attach slot "${k}" (slots: ${[...slots].join(', ') || 'none'})`, 2);
-  const missing = [...slots].filter((s) => !bindings[s]);
-  if (missing.length) throw new CliError(`bind every attach slot: ${missing.map((s) => `--bind ${s}=<block_id>`).join(' ')}`, 2);
-  if (!slots.size) return;
-  const rex = new RexClient();
-  for (const [slot, block] of Object.entries(bindings)) {
-    if (!(await rex.blockExists(block).catch(() => false))) throw new CliError(`--bind ${slot}=${block}: no such pane`, 2);
-    const fg = (await rex.process(block)).foreground;
-    if (!fg || isShellName(fg.name)) throw new CliError(`--bind ${slot}=${block}: no agent is running in that pane (foreground: ${fg?.name ?? 'none'}); start it first`, 2);
-  }
-}

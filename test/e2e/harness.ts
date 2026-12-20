@@ -219,3 +219,40 @@ export function attachedPanes(e: Env, labels: string[]): { session: string; bloc
     },
   };
 }
+
+/**
+ * Swap the isolated server's init.lua (REXWF_E2E_CONFIG) for `text` and reload it. Test files run
+ * in parallel and the server has one config, so this holds a lock (a directory) until the returned
+ * function restores the old config. Await the release in the test's cleanup.
+ */
+export async function useServerConfig(config: string, text: string): Promise<() => void> {
+  const lock = `${config}.lock`;
+  const end = Date.now() + 240_000;
+  for (;;) {
+    try {
+      fs.mkdirSync(lock);
+      break;
+    } catch {
+      if (Date.now() > end) throw new Error(`timed out waiting for ${lock}`);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  const reload = () => execFileSync('rex', ['-S', SERVER, '--autostart=false', 'config', 'reload'], { stdio: 'ignore', timeout: 20_000 });
+  const prev = fs.existsSync(config) ? fs.readFileSync(config, 'utf8') : '';
+  try {
+    fs.writeFileSync(config, text);
+    reload();
+  } catch (err) {
+    fs.writeFileSync(config, prev);
+    fs.rmdirSync(lock);
+    throw err;
+  }
+  return () => {
+    try {
+      fs.writeFileSync(config, prev);
+      reload();
+    } finally {
+      fs.rmdirSync(lock);
+    }
+  };
+}

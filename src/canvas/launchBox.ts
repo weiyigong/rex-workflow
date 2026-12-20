@@ -1,0 +1,91 @@
+/**
+ * What the launch confirmation (Home's Run / From template, the editor's R) shows for a preview,
+ * plus the small rules both share: which errors stop a launch before any pane is picked and which
+ * attach slots still need a pane. The run flags come from previewArgs (src/cli/preview.ts).
+ */
+import type { LaunchPreview } from '../cli/preview.ts';
+import type { Diagnostic } from '../schema/validate.ts';
+
+const NAMES: Record<string, string> = { claude: 'Claude', agy: 'Agy', codex: 'Codex' };
+
+/** Attach errors that picking (another) pane for the slot fixes. */
+const PICK_CODES = new Set(['attach_unbound', 'attach_missing', 'attach_not_agent', 'attach_wrong_agent', 'attach_duplicate']);
+
+/** Errors a pane pick cannot fix. */
+export function blockingErrors(p: LaunchPreview): Diagnostic[] {
+  return p.diagnostics.filter((d) => d.level === 'error' && !PICK_CODES.has(d.code));
+}
+
+/** Attach slots no pane is bound to yet, in workflow order. */
+export function unboundSlots(p: LaunchPreview): string[] {
+  return p.attach.filter((a) => a.status === 'unbound').map((a) => a.slot);
+}
+
+/**
+ * Attach slots that need a pane (again), in workflow order: unbound ones, and bound ones whose
+ * pane is gone, runs no agent or the wrong one, or serves an earlier slot. `error` says why a bound
+ * one must be re-picked (the preview's message), null for an unbound slot.
+ */
+export function slotsToPick(p: LaunchPreview): { slot: string; error: string | null }[] {
+  return p.attach
+    .filter((a) => a.status !== 'ok')
+    .map((a) => ({
+      slot: a.slot,
+      error: a.status === 'unbound' ? null : (p.diagnostics.find((d) => d.level === 'error' && PICK_CODES.has(d.code) && d.at === a.nodes[0])?.message ?? `pane ${a.block_id} cannot be used (${a.status})`),
+    }));
+}
+
+export function diagnosticLine(d: Diagnostic): string {
+  return `${d.level === 'error' ? '✗' : '!'} ${d.at ? `${d.at}: ` : ''}${d.message}`;
+}
+
+/** The first error, for a refused Start. */
+export function firstError(p: LaunchPreview): string {
+  const d = p.diagnostics.find((x) => x.level === 'error');
+  return d ? `${d.at ? `${d.at}: ` : ''}${d.message}` : 'the preview reported a problem';
+}
+
+/**
+ * The param a workflow's test step is made of (`{{params.test_cmd}}`), if exactly one: that is
+ * what "test command" in Edit settings sets.
+ */
+export function testParamOf(p: LaunchPreview): string | null {
+  const nodes = (p.workflow_json?.nodes ?? []) as { id?: unknown; type?: unknown; role?: unknown; cmd?: unknown }[];
+  const n = Array.isArray(nodes) ? nodes.find((x) => x?.id === p.tests.node && x.type === 'shell' && x.role === 'test') : undefined;
+  if (typeof n?.cmd !== 'string') return null;
+  const refs = new Set([...n.cmd.matchAll(/\{\{\s*params\.([A-Za-z0-9_]+)\s*\}\}/g)].map((m) => m[1]!));
+  return refs.size === 1 ? [...refs][0]! : null;
+}
+
+/**
+ * The body of the confirmation box: summary, one line per agent role (attach slots name the pane
+ * picked for them), the test plan and every diagnostic except the skipped-tests warning (the
+ * Tests line says it).
+ */
+export function previewLines(p: LaunchPreview, labels: Readonly<Record<string, string>> = {}): string[] {
+  const lines = [p.summary, ''];
+  if (p.roles.length) {
+    const w = Math.max(...p.roles.map((r) => r.node.length));
+    for (const r of p.roles) {
+      let where: string;
+      if (r.placement === 'attach') {
+        const a = p.attach.find((x) => x.slot === r.slot);
+        const pane = (r.slot && labels[r.slot]) || a?.block_id;
+        const who = r.provider ? ` · ${NAMES[r.provider] ?? r.provider}` : '';
+        where = pane ? `open pane "${pane}"${who}` : `open pane (slot ${r.slot}, not chosen yet)`;
+      } else {
+        const who = r.provider ? (NAMES[r.provider] ?? r.provider) : r.agent;
+        const missing = r.provider && p.providers.missing.includes(r.provider) ? ' (not installed)' : '';
+        where = `${who}${missing} · ${r.placement === 'worktree' ? 'new worktree' : r.placement}${r.session !== 'new' ? ` · session ${r.session}` : ''}`;
+      }
+      lines.push(`  ${r.node.padEnd(w)}  ${where}`);
+    }
+  }
+  if (p.tests.status === 'none') lines.push('Tests: none (no test step)');
+  else if (p.tests.status === 'skipped') lines.push(`Tests: SKIPPED, ${p.tests.reason}; landing asks you to acknowledge untested code`);
+  else lines.push(`Tests: ${p.tests.cmd}`);
+  if (p.base.branch || p.base.sha) lines.push(`Base: ${p.base.branch ?? 'HEAD'}${p.base.sha ? ` @ ${p.base.sha.slice(0, 10)}` : ''}`);
+  const diags = p.diagnostics.filter((d) => d.code !== 'tests_skipped');
+  if (diags.length) lines.push('', ...diags.map(diagnosticLine));
+  return lines;
+}

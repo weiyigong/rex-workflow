@@ -98,6 +98,8 @@ export interface RunSnapshot {
   warnings?: string[];
   /** Scheduling paused by the user (independent of the derived state, which stays "running" while nodes are active). */
   paused?: boolean;
+  /** Attach slot → the pane it is bound to now (absent when the run has no bound slot). */
+  bindings?: Record<string, string>;
   generation: number;
 }
 

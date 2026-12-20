@@ -73,14 +73,21 @@ export function shellBlock(b: BlockSpec): LayoutNode {
 export class RexClient {
   readonly bin: string;
   readonly server: string | null;
+  private readonly autostart: boolean;
 
-  constructor(opts: { bin?: string; server?: string | null } = {}) {
+  /**
+   * `autostart: false` never starts a missing local server, even without `server` (read-only
+   * callers such as the launch preview and `rex-wf panes`: no server simply means no panes).
+   */
+  constructor(opts: { bin?: string; server?: string | null; autostart?: boolean } = {}) {
     this.bin = opts.bin ?? process.env.REX_WF_REX_BIN ?? 'rex';
     this.server = opts.server ?? process.env.REX_WF_REX_SERVER ?? null;
+    this.autostart = opts.autostart ?? true;
   }
 
   private baseArgs(): string[] {
-    return this.server ? ['-S', this.server, '--autostart=false'] : [];
+    if (this.server) return ['-S', this.server, '--autostart=false'];
+    return this.autostart ? [] : ['--autostart=false'];
   }
 
   run(args: string[], input?: string, timeoutMs = 20_000): Promise<string> {
@@ -150,6 +157,12 @@ export class RexClient {
   async listBlocks(session: string): Promise<{ block_id: string; label?: string; placement?: string; window_id?: string }[]> {
     const r = await this.api<{ blocks: { block_id: string; label?: string; placement?: string; window_id?: string }[] | null }>('session.list_blocks', { session_id: session }, session);
     return r.blocks ?? [];
+  }
+
+  /** Every session on the server (`session.list` → `{sessions:[{session_id, label}]}`). */
+  async listSessions(): Promise<{ session_id: string; label?: string }[]> {
+    const r = await this.api<{ sessions?: { session_id: string; label?: string }[] | null }>('session.list', {});
+    return r?.sessions ?? [];
   }
 
   async sessionOf(blockId: string): Promise<string | null> {

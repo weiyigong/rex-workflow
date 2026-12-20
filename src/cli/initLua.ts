@@ -7,7 +7,9 @@ import { parseArgs } from 'node:util';
  *
  * It adds exactly two Lua lines (between marker comments) to Rex's init.lua:
  *   package.path = "<checkout>/rex/lua/?.lua;<checkout>/rex/lua/?/init.lua;" .. package.path
- *   require("rex_workflow").setup({ bin = "<checkout>/bin/rex-wf", node = "<node>" })
+ *   require("rex_workflow").setup({ bin = "<checkout>/bin/rex-wf", node = "<node>", path = "<dirs>" })
+ * `path` holds the folders of `rex` and the agent CLIs on the installer's PATH: a Rex server
+ * started by launchd has a bare PATH, so rex-wf launched from the palette would find neither.
  * Nothing is written without --yes or a y/N confirmation on a TTY. The file is backed up first.
  * It never reloads Rex; the user runs `rex config check` / `rex config reload` themselves.
  */
@@ -35,6 +37,9 @@ workflow_focus_blocked). Shows the lines and asks first.
                Rex may have been started without your shell's PATH, so it is recorded
   --server     a Rex server address (e.g. unix:///tmp/iso/rex.sock) that rex-wf and its panes
                must use; only for a non-default (isolated) server
+
+The folders of rex, claude, codex and agy on your PATH are recorded too (Rex may run with a bare
+PATH); after installing another agent CLI elsewhere, run init-lua --update.
   --update     replace an existing rex-wf block with the current lines
   --uninstall  remove the rex-wf block
 
@@ -82,6 +87,33 @@ export function stableNodePath(env: NodeJS.ProcessEnv = process.env, execPath: s
   return execPath;
 }
 
+/** Binaries rex-wf runs from a palette action: Rex itself (`rex-wf panes`, the daemon) and the agent CLIs. */
+const TOOLS = ['rex', 'claude', 'codex', 'agy'];
+/** Already on any Rex server's PATH. */
+const SYSTEM_DIRS = new Set(['/usr/bin', '/bin', '/usr/sbin', '/sbin']);
+
+/**
+ * The folders holding TOOLS on `env.PATH` (first hit each, PATH order, system folders left out), so
+ * the palette finds them even when the Rex server runs with launchd's bare PATH. '' when none.
+ */
+export function toolPath(env: NodeJS.ProcessEnv = process.env): string {
+  const out: string[] = [];
+  const dirs = (env.PATH ?? '').split(path.delimiter).filter((d) => d && path.isAbsolute(d));
+  for (const tool of TOOLS) {
+    const dir = dirs.find((d) => {
+      try {
+        fs.accessSync(path.join(d, tool), fs.constants.X_OK);
+        return fs.statSync(path.join(d, tool)).isFile();
+      } catch {
+        return false;
+      }
+    });
+    // ':' separates PATH entries; such a folder cannot be recorded.
+    if (dir && !SYSTEM_DIRS.has(dir) && !dir.includes(':') && !out.includes(dir)) out.push(dir);
+  }
+  return out.join(':');
+}
+
 export type KeysMode = 'none' | 'leader' | 'direct';
 
 /** Rex's init.lua location, as `rex config --help` documents it. */
@@ -113,6 +145,8 @@ export interface BlockOptions {
   keys: KeysMode;
   leader?: string;
   server?: string;
+  /** Folders put on PATH for rex-wf and its panes (after node's), `:`-separated. */
+  path?: string;
 }
 
 /** The two Lua lines (without markers). */
@@ -121,6 +155,7 @@ export function renderLines(o: BlockOptions): [string, string] {
   const lua = path.join(o.root, 'rex', 'lua');
   const pkg = `package.path = ${luaString(`${lua}/?.lua;${lua}/?/init.lua;`)} .. package.path`;
   const fields = [`bin = ${luaString(o.bin)}`, `node = ${luaString(o.node)}`];
+  if (o.path) fields.push(`path = ${luaString(o.path)}`);
   if (o.keys !== 'none') fields.push(`keys = ${luaString(o.keys)}`);
   if (o.keys === 'leader' && o.leader) fields.push(`leader = ${luaString(o.leader)}`);
   if (o.server) fields.push(`server = ${luaString(o.server)}`);
@@ -303,7 +338,8 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
   let block: string;
   try {
     const node = values.node ? path.resolve(values.node) : (io.nodePath ?? stableNodePath(env));
-    block = renderBlock({ root, bin, node, keys, leader: values.leader, server: values.server?.trim() });
+    const extra = toolPath(env);
+    block = renderBlock({ root, bin, node, keys, leader: values.leader, server: values.server?.trim(), ...(extra ? { path: extra } : {}) });
   } catch (e) {
     return fail((e as Error).message, 1);
   }

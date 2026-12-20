@@ -170,7 +170,7 @@ do
   local fake = new_fake()
   local m = load_module(fake)
   m.setup({ bin = BIN })
-  check("version is 0.5.0", m.VERSION == "0.5.0", m.VERSION)
+  check("version is 0.6.0", m.VERSION == "0.6.0", m.VERSION)
   local n = 0
   for _ in pairs(fake.actions) do n = n + 1 end
   check("setup registers 5 actions", n == 5, n)
@@ -307,12 +307,73 @@ do -- server option: rex-wf execs and panes talk to the configured Rex server
   check("server: pane REX_WF_REX_SERVER", penv.REX_WF_REX_SERVER == "unix:///tmp/iso/rex.sock", penv.REX_WF_REX_SERVER)
   check("server: pane PATH untouched without node", penv.PATH == nil, penv.PATH)
 
+  -- env option: extra variables for execs and panes; the module's own keys win.
+  fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  fake.exec_handler = function() return { ok = true, code = 0, stdout = status_json({}), stderr = "" } end
+  set_runs_index(state, { r1 = { run_id = "r1", status = "active" } })
+  load_module(fake).setup({ bin = BIN, state_dir = state, server = "unix:///tmp/iso/rex.sock",
+    env = { REX_WF_PROVIDERS = "codex", REX_SERVER = "unix:///elsewhere", BAD = 1 } })
+  fake.actions.workflow_gates.run(CTX, {})
+  local xenv = fake.execs[1] and fake.execs[1].opts.env or {}
+  check("env: exec gets extra var", xenv.REX_WF_PROVIDERS == "codex", xenv.REX_WF_PROVIDERS)
+  check("env: server option wins", xenv.REX_SERVER == "unix:///tmp/iso/rex.sock", xenv.REX_SERVER)
+  check("env: non-string values ignored", xenv.BAD == nil, xenv.BAD)
+  check("env: exec still drops REX_WF_RUN", xenv.REX_WF_RUN == false)
+  fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
+  local oenv = fake.windows[1] and fake.windows[1].layout.block.options.env or {}
+  check("env: pane gets extra var", oenv.REX_WF_PROVIDERS == "codex", oenv.REX_WF_PROVIDERS)
+
   fake = new_fake()
   fake.current_session = "session:mine"
   fixture_sessions(fake)
   load_module(fake).setup({ bin = BIN })
   fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
   check("server: unset → no pane env", fake.windows[1].layout.block.options.env == nil)
+end
+
+do -- PATH: node, then the recorded folders, the server's PATH, the usual install folders (never twice)
+  local fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  load_module(fake).setup({ bin = BIN, node = "/opt/node/bin/node", path = "/Users/me/.local/bin:/Applications/Rex Server.app/Contents/MacOS" })
+  fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
+  local path = fake.windows[1].layout.block.options.env.PATH
+  local want = "/opt/node/bin:/Users/me/.local/bin:/Applications/Rex Server.app/Contents/MacOS:"
+  check("path: node then recorded folders", path:sub(1, #want) == want, path)
+  local seen, dup = {}, nil
+  for dir in path:gmatch("[^:]+") do
+    if seen[dir] then dup = dir end
+    seen[dir] = true
+  end
+  check("path: no folder twice", dup == nil, dup)
+  local lost = nil
+  for dir in (os.getenv("PATH") or "/usr/bin"):gmatch("[^:]+") do
+    if not seen[dir] then lost = dir end
+  end
+  check("path: server PATH kept", lost == nil, lost)
+  check("path: install folders added", seen["/opt/homebrew/bin"] and seen["/usr/local/bin"], path)
+
+  fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  load_module(fake).setup({ bin = BIN, path = "/x/bin" })
+  fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
+  local p2 = fake.windows[1].layout.block.options.env.PATH
+  check("path: recorded folders alone also set PATH", p2:sub(1, #"/x/bin:") == "/x/bin:", p2)
+end
+
+do -- open and canvas refuse a session on another host (they would run a local binary there)
+  for _, action in ipairs({ "workflow_open", "workflow_canvas" }) do
+    local fake = new_fake()
+    fake.current_session = "session:mine"
+    fixture_sessions(fake)
+    load_module(fake).setup({ bin = BIN })
+    local res = fake.actions[action].run({ session_id = "session:mine", block_id = "block:me", server = "remote" }, { cwd = "/repo" })
+    check(action .. ": other host → refused", res.failed == true and res.message:find("another host", 1, true) ~= nil, res.message)
+    check(action .. ": other host → no window", #fake.windows == 0 and #fake.focused == 0 and #fake.execs == 0)
+  end
 end
 
 do -- two gates: pick, focus the run's canvas in its own session, switch app, decide nothing
@@ -457,115 +518,565 @@ do -- nothing to do
 end
 
 ---------------------------------------------------------------------------------------------------
--- workflow_run
+-- workflow_run (M5b: source → preview → agents / panes → task → confirmation → Start or Save)
 
-do
-  local state = DIR .. "/state-run"
-  set_runs_index(state, {})
+local REPO = "/Users/me/my repo"
+-- launcherArgv's script in src/cli/launch.ts, written out again so drift on either side fails.
+local LAUNCHER = '"$0" "$@"; s=$?; if [ "$s" -eq 0 ]; then exit 0; fi; echo; echo "rex-wf: run failed (exit $s). Close this pane when done."; exec "${SHELL:-/bin/zsh}" -l'
+
+local TEMPLATE_NODES = {
+  solo = { "worker" },
+  pair = { "coder", "reviewer" },
+  discuss = { "agent_a", "agent_b" },
+  panel = { "panel_1", "panel_2", "panel_3", "synthesize" },
+  team = { "planner", "coder_1", "coder_2", "reviewer" },
+  gated = { "planner", "coder_1", "coder_2", "reviewer" },
+  race = { "coder_1", "coder_2", "coder_3", "judge" },
+  lead = { "lead", "researcher", "helper_1", "helper_2" },
+}
+local HAS_TESTS = { solo = true, pair = true, team = true, gated = true, race = true, lead = true }
+
+-- A fake `rex-wf preview … --json` that reflects its flags: --coders in the summary, --attach and
+-- --bind in the attach slots (unbound → not ready), --param test_cmd in the tests.
+local function fake_preview(argv, o)
+  local spec = argv[3]
+  local coders, binds, params, attach = nil, {}, {}, false
+  for i = 4, #argv do
+    local a = argv[i]
+    coders = a:match("^%-%-coders=(.*)$") or coders
+    local bk, bv = a:match("^%-%-bind=([^=]+)=(.*)$")
+    if bk then binds[bk] = bv end
+    local pk, pv = a:match("^%-%-param=([^=]+)=(.*)$")
+    if pk then params[pk] = pv end
+    if a == "--attach" then attach = true end
+  end
+  local t = spec:match("^template:(.+)$")
+  local name = t or spec:match("^workflow:(.+)$") or spec
+  local nodes = TEMPLATE_NODES[t or "solo"]
+  local p = {
+    version = 1, ok = true, repo = REPO,
+    source = { kind = t and "template" or "file", name = name },
+    workflow = { name = name, lands_code = HAS_TESTS[t or "solo"] == true },
+    providers = {
+      detected = o.detected or {
+        { provider = "claude", installed = true, path = "/bin/claude" },
+        { provider = "agy", installed = false },
+        { provider = "codex", installed = true, path = "/bin/codex" },
+      },
+      used = { "claude" }, missing = {},
+    },
+    roles = {}, attach = {}, diagnostics = {}, args = {},
+    params = { declared = {}, effective = {} },
+    tests = { status = "none", reason = "no test step" },
+  }
+  for _, n in ipairs(nodes) do p.roles[#p.roles + 1] = { node = n, provider = "claude", agent = "claude", placement = "worktree", session = "new" } end
+  if HAS_TESTS[t or "solo"] then
+    local cmd = params.test_cmd or "true"
+    p.params.declared.test_cmd = "true"
+    p.params.effective.test_cmd = cmd
+    if cmd == "" or cmd == "true" then
+      p.tests = { node = "test", cmd = cmd, status = "skipped", reason = "no test command (test_cmd=\"" .. cmd .. "\")" }
+    else
+      p.tests = { node = "test", cmd = cmd, status = "planned", reason = "runs before landing" }
+    end
+  end
+  if attach then
+    for _, slot in ipairs({ "agent_a", "agent_b" }) do
+      p.attach[#p.attach + 1] = { slot = slot, nodes = { slot }, block_id = binds[slot], status = binds[slot] and "ok" or "unbound" }
+      if not binds[slot] then
+        p.ok = false
+        p.diagnostics[#p.diagnostics + 1] = { level = "error", code = "attach_unbound", message = "attach slot " .. slot .. " is not bound" }
+      end
+    end
+  end
+  p.summary = name .. " · " .. (coders or "default") .. (attach and " · open panes" or "") .. " · " .. p.tests.status
+  if o.mutate then o.mutate(p) end
+  return real_json.encode(p), p.ok and 0 or 1
+end
+
+local PANES = {
+  { block_id = "block:p1", session_id = "session:a", session_label = "work", label = "claude", foreground = "claude", provider = "claude", state = "idle" },
+  { block_id = "block:p2", session_id = "session:a", session_label = "work", label = "codex", foreground = "codex", provider = "codex", state = "working" },
+  { block_id = "block:p3", session_id = "session:x", label = "fake agent", foreground = "/usr/local/bin/node", app = "fake", state = "idle" },
+}
+
+-- A fake whose execs answer like git, ls and rex-wf (preview / panes / new). o: workflows (ls
+-- output; nil = no .rex-wf), repo, panes (list, or function(call n) → list), preview_error,
+-- new_result, detected, mutate, session_state (make the run's session appear on the 2nd sleep).
+local function run_fake(o)
+  o = o or {}
   local fake = new_fake()
-  fixture_sessions(fake)
-  fake.pwd = "file://myhost/Users/me/my%20repo/sub"
-  fake.pick_answers = { "2" }
-  fake.input_answers = { "fix the \"login\" bug; rm -rf $HOME" }
+  fake.ran = {}
+  local panes_calls = 0
   local sleeps = 0
-  fake.exec_handler = function(argv)
+  fake.exec_handler = function(argv, opts)
     if argv[1] == "git" then
-      return { ok = true, code = 0, stdout = "/Users/me/my repo\n", stderr = "" }
+      if o.not_repo then return { ok = false, code = 128, stdout = "", stderr = "fatal: not a git repository" } end
+      return { ok = true, code = 0, stdout = (o.repo or REPO) .. "\n", stderr = "" }
     elseif argv[1] == "/bin/ls" then
-      return { ok = true, code = 0, stdout = "pair.json\nsolo.json\nnotes.txt\n", stderr = "" }
+      if o.workflows == nil then return { ok = false, code = 1, stdout = "", stderr = "No such file or directory" } end
+      return { ok = true, code = 0, stdout = o.workflows, stderr = "" }
     elseif argv[1] == "/bin/sleep" then
       sleeps = sleeps + 1
-      if sleeps == 2 then
-        local cmd = fake.windows[1].layout.block.options.command
-        local id = cmd[6]
-        set_runs_index(state, { [id] = { run_id = id, status = "active", rex_session = "session:new" } })
+      if sleeps == 2 and o.session_state then
+        for _, a in ipairs(fake.windows[1].layout.block.options.command) do
+          local id = a:match("^%-%-run%-id=(.+)$")
+          if id then set_runs_index(o.session_state, { [id] = { run_id = id, status = "active", rex_session = "session:new" } }) end
+        end
       end
       return { ok = true, code = 0, stdout = "", stderr = "" }
+    elseif argv[1] == BIN then
+      fake.ran[#fake.ran + 1] = argv[2]
+      if argv[2] == "preview" then
+        if o.preview_error then return { ok = false, code = 2, stdout = "", stderr = o.preview_error } end
+        local text, code = fake_preview(argv, o)
+        return { ok = code == 0, code = code, stdout = text, stderr = "" }
+      elseif argv[2] == "panes" then
+        panes_calls = panes_calls + 1
+        local list = o.panes or {}
+        if type(list) == "function" then list = list(panes_calls) end
+        return { ok = true, code = 0, stdout = real_json.encode(list), stderr = "" }
+      elseif argv[2] == "new" then
+        return o.new_result or { ok = true, code = 0, stdout = "wrote it\n", stderr = "" }
+      end
     end
     return { ok = false, code = 127, stdout = "", stderr = "unexpected " .. argv_str(argv) }
   end
-  load_module(fake).setup({ bin = BIN, state_dir = state, node = "/opt/node/bin/node" })
-  local res = fake.actions.workflow_run.run(CTX, {})
-  check("run: pwd decoded and git root used", res.repo == "/Users/me/my repo", res.repo)
-  check("run: git ran in the decoded pwd", fake.execs[1].argv[3] == "/Users/me/my repo/sub", fake.execs[1].argv[3])
-  check("run: picker lists json files only", #fake.picks == 1 and #fake.picks[1].items == 2)
-  check("run: chose solo", res.workflow == "solo", res.workflow)
-  check("run: asked for the task", #fake.inputs == 1 and fake.inputs[1].title == "Task for solo")
-  check("run: one pane opened", #fake.windows == 1)
-  local opts = fake.windows[1].layout.block.options
-  local cmd = opts.command
-  check("run: via /bin/sh -c with positional args", cmd[1] == "/bin/sh" and cmd[2] == "-c" and cmd[4] == BIN)
-  check("run: workflow file", cmd[5] == "/Users/me/my repo/.rex-wf/workflows/solo.json", cmd[5])
-  check("run: task passed verbatim, never interpolated", cmd[7] == "fix the \"login\" bug; rm -rf $HOME" and cmd[3]:find("rm -rf", 1, true) == nil)
-  check("run: run id shape", cmd[6] == res.run_id and res.run_id:match("^solo%-%d%d%d%d%-%d%d%d%d%-[a-z0-9][a-z0-9][a-z0-9][a-z0-9]$") ~= nil, res.run_id)
-  check("run: pane cwd is the repo", opts.cwd == "/Users/me/my repo", opts.cwd)
-  check("run: pane stays open", opts.exit ~= nil and opts.exit.on_completion == false)
-  check("run: pane PATH has node", opts.env ~= nil and opts.env.PATH:find("/opt/node/bin:", 1, true) == 1)
-  check("run: waited for the session", res.rex_session == "session:new", res.rex_session)
-  check("run: switched to the run session", #fake.queued == 1 and fake.queued[1].name == "session.select" and fake.queued[1].args.session_id == "session:new")
-  check("run: --run-id and --input each one argv entry", cmd[3]:find('--run-id="$2"', 1, true) ~= nil and cmd[3]:find('--input="$3"', 1, true) ~= nil, cmd[3])
-  check("run: no detached option values", cmd[3]:find('--input "', 1, true) == nil and cmd[3]:find('--run-id "', 1, true) == nil, cmd[3])
+  return fake
 end
 
-do -- a task that starts with "-" (a markdown list) is passed verbatim as the --input= value
+-- rex-wf execs with this subcommand.
+local function cli_execs(fake, sub)
+  local out = {}
+  for _, e in ipairs(fake.execs) do
+    if e.argv[1] == BIN and e.argv[2] == sub then out[#out + 1] = e end
+  end
+  return out
+end
+
+local function ids(items)
+  local out = {}
+  for i, it in ipairs(items or {}) do out[i] = it.id end
+  return table.concat(out, ",")
+end
+
+local function started_nothing(fake)
+  return #fake.windows == 0 and #cli_execs(fake, "run") == 0 and #cli_execs(fake, "new") == 0
+end
+
+local function run_with(o, setup_opts, ctx, args)
+  local fake = run_fake(o)
+  if o.pwd then fake.pwd = o.pwd end
+  fake.pick_answers = o.picks or {}
+  fake.input_answers = o.inputs or {}
+  if o.pick_reason then fake.pick_reason = o.pick_reason end
+  if o.input_reason then fake.input_reason = o.input_reason end
+  local opts = { bin = BIN, state_dir = DIR .. "/state-run", switch_wait = 0 }
+  for k, v in pairs(setup_opts or {}) do opts[k] = v end
+  load_module(fake).setup(opts)
+  local res = fake.actions.workflow_run.run(ctx or CTX, args or { cwd = REPO })
+  return res, fake
+end
+
+do -- the action takes the scripted args of the design
   local fake = new_fake()
-  fake.input_answers = { "- fix the login bug\n- add tests" }
-  fake.exec_handler = function(argv)
-    if argv[1] == "/bin/ls" then return { ok = true, code = 0, stdout = "solo.json\n", stderr = "" } end
-    if argv[1] == "/bin/sleep" then return { ok = true, code = 0, stdout = "", stderr = "" } end
-    return { ok = true, code = 0, stdout = "/r\n", stderr = "" }
+  load_module(fake).setup({ bin = BIN })
+  local a = fake.actions.workflow_run.args or {}
+  for _, k in ipairs({ "cwd", "workflow", "preset", "coders", "test_cmd", "input", "confirm", "save_as", "attach", "bind_a", "bind_b" }) do
+    check("run: arg " .. k, a[k] == "string?", tostring(a[k]))
+  end
+end
+
+do -- host check: a session on another server is refused before any lookup or exec
+  local res, fake = run_with({ workflows = "solo.json\n" }, nil, { session_id = "session:mine", block_id = "block:me", server = "remote" }, {})
+  check("run: other host → message", res.message ~= nil and res.message:find("another host", 1, true) ~= nil and res.failed == true, res.message)
+  check("run: other host → no exec", #fake.execs == 0, #fake.execs)
+  check("run: other host → no pwd call", #fake.calls == 0, #fake.calls)
+  check("run: other host → nothing started", started_nothing(fake))
+end
+
+do -- fresh repo (no .rex-wf): presets are offered; nobody to answer the first pick → failed
+  local res, fake = run_with({ pick_reason = "no_client" }, nil, CTX, { cwd = REPO .. "/sub" })
+  check("run: fresh repo → presets", #fake.picks == 1 and ids(fake.picks[1].items) == "solo,pair,discuss,panel,more,sample", ids(fake.picks[1] and fake.picks[1].items))
+  check("run: preset titles", fake.picks[1].items[1].title == "Solo" and fake.picks[1].items[5].title == "More templates…" and fake.picks[1].items[6].title == "Try a sample run")
+  check("run: no_client first pick → failed", res.failed == true and res.cancelled == false and res.reason == "no_client", tostring(res.reason))
+  check("run: no_client first pick → no preview", #fake.ran == 0, #fake.ran)
+  check("run: no_client first pick → nothing started", started_nothing(fake))
+end
+
+do -- not a git repo: told so, nothing run
+  local res, fake = run_with({ not_repo = true }, nil, CTX, { cwd = "/tmp/x" })
+  check("run: not a repo → message", res.message ~= nil and res.message:find("not inside a git repository", 1, true) ~= nil, res.message)
+  check("run: not a repo → no rex-wf exec", #fake.ran == 0)
+  check("run: not a repo → nothing started", started_nothing(fake))
+end
+
+do -- Solo, interactively: provider pick, task, Start → launcher window that closes on success
+  local state = DIR .. "/state-run"
+  set_runs_index(state, {})
+  local task = "fix the \"login\" bug; rm -rf $HOME"
+  local res, fake = run_with({
+    workflows = "pair.json\nsolo.json\nnotes.txt\n",
+    pwd = "file://myhost/Users/me/my%20repo/sub",
+    picks = { "solo", "codex", "start" },
+    inputs = { task },
+    session_state = state,
+  }, { node = "/opt/node/bin/node", switch_wait = 12 }, CTX, {})
+  check("solo: pwd decoded and git root used", res.repo == REPO, res.repo)
+  check("solo: git ran in the decoded pwd", fake.execs[1].argv[3] == "/Users/me/my repo/sub", fake.execs[1].argv[3])
+  local first = fake.picks[1]
+  check("solo: saved workflows, then presets", ids(first.items) == "wf1,wf2,solo,pair,discuss,panel,more,sample", ids(first.items))
+  check("solo: saved workflow rows", first.items[1].title == "pair" and first.items[2].title == "solo")
+  local pv = cli_execs(fake, "preview")
+  check("solo: two previews (before and after the provider pick)", #pv == 2, #pv)
+  check("solo: first preview argv", argv_str(pv[1].argv) == BIN .. " preview template:solo --json", argv_str(pv[1].argv))
+  check("solo: preview runs in the repo", pv[1].opts.cwd == REPO, pv[1].opts.cwd)
+  check("solo: preview drops REX_WF_RUN", pv[1].opts.env.REX_WF_RUN == false)
+  check("solo: preview has a short timeout", pv[1].opts.timeout ~= nil and pv[1].opts.timeout <= 15, pv[1].opts.timeout)
+  check("solo: provider pick lists installed providers", ids(fake.picks[2].items) == "claude,codex", ids(fake.picks[2].items))
+  check("solo: second preview has --coders", argv_str(pv[2].argv) == BIN .. " preview template:solo --coders=codex --json", argv_str(pv[2].argv))
+  check("solo: asked for the task", #fake.inputs == 1 and fake.inputs[1].title == "Task for solo", fake.inputs[1] and fake.inputs[1].title)
+  local confirm = fake.picks[3]
+  check("solo: confirmation titled with the summary", confirm.title == "solo · codex · skipped", confirm.title)
+  check("solo: confirmation items", ids(confirm.items) == "start,edit,save,cancel", ids(confirm.items))
+  check("solo: Start shows the tests line", confirm.items[1].subtitle:find("tests: SKIPPED", 1, true) == 1, confirm.items[1].subtitle)
+  check("solo: one window", #fake.windows == 1)
+  local w = fake.windows[1]
+  local opts = w.layout.block.options
+  local cmd = opts.command
+  check("solo: launcher script", cmd[1] == "/bin/sh" and cmd[2] == "-c" and cmd[3] == LAUNCHER, cmd[3])
+  check("solo: launcher bin", cmd[4] == BIN, cmd[4])
+  check("solo: run argv", argv_str({ cmd[5], cmd[6], cmd[7] }) == "run template:solo --coders=codex", argv_str(cmd))
+  check("solo: --run-id one entry", cmd[8] == "--run-id=" .. tostring(res.run_id), cmd[8])
+  check("solo: task passed verbatim as --input=", cmd[9] == "--input=" .. task and #cmd == 9, cmd[9])
+  check("solo: task never in the script", cmd[3]:find("rm -rf", 1, true) == nil)
+  check("solo: run id shape", res.run_id:match("^solo%-%d%d%d%d%-%d%d%d%d%-[a-z0-9][a-z0-9][a-z0-9][a-z0-9]$") ~= nil, res.run_id)
+  check("solo: closes on success (keep_open false)", opts.exit == nil)
+  check("solo: window cwd is the repo", opts.cwd == REPO, opts.cwd)
+  check("solo: window labels", w.window_label == "rex-wf run" and w.layout.block.label == "rex-wf run " .. res.run_id)
+  check("solo: pane PATH has node", opts.env ~= nil and opts.env.PATH:find("/opt/node/bin:", 1, true) == 1)
+  check("solo: waited for the session", res.rex_session == "session:new", res.rex_session)
+  check("solo: switched to the run session", #fake.queued == 1 and fake.queued[1].name == "session.select" and fake.queued[1].args.session_id == "session:new")
+  check("solo: result", res.workflow == "solo" and res.source == "template:solo" and argv_str(res.args) == "template:solo --coders=codex", argv_str(res.args or {}))
+  check("solo: rex-wf ran only previews", argv_str(fake.ran) == "preview preview", argv_str(fake.ran))
+
+  -- Scripted from `rex do` (no client): started, but no session switch is queued (it would fail).
+  set_runs_index(state, {})
+  res, fake = run_with({ session_state = state }, { switch_wait = 12 },
+    { session_id = "session:mine", block_id = "block:me", client_id = "client:cli", origin = "api" },
+    { cwd = REPO, preset = "solo", coders = "codex", input = "t", confirm = "start" })
+  check("solo scripted: started", res.run_id ~= nil and res.rex_session == "session:new", res.rex_session)
+  check("solo scripted: rex do (origin api) → no session switch queued", #fake.queued == 0, #fake.queued)
+end
+
+do -- every prompt answered by args: no prompt, one preview; a task starting with "-" stays verbatim
+  local res, fake = run_with({}, nil, CTX, { cwd = REPO, preset = "solo", coders = "codex", test_cmd = "pnpm test", input = "- fix the login bug\n- add tests", confirm = "start" })
+  check("scripted: no prompts", #fake.picks == 0 and #fake.inputs == 0, #fake.picks .. "/" .. #fake.inputs)
+  check("scripted: one preview", argv_str(fake.ran) == "preview", argv_str(fake.ran))
+  local cmd = #fake.windows == 1 and fake.windows[1].layout.block.options.command or {}
+  check("scripted: run argv", argv_str({ cmd[5], cmd[6], cmd[7], cmd[8] }) == "run template:solo --coders=codex --param=test_cmd=pnpm test", argv_str(cmd))
+  check("scripted: dash task verbatim", cmd[10] == "--input=- fix the login bug\n- add tests", cmd[10])
+  check("scripted: started", res.run_id ~= nil)
+end
+
+do -- cancel (or Esc) at each step: no run, no new, no window
+  local steps = {
+    { "source pick", { picks = {} } },
+    { "more templates", { picks = { "more" } } },
+    { "discuss mode", { picks = { "discuss" } } },
+    { "provider pick", { picks = { "pair" } } },
+    { "pane pick", { picks = { "discuss", "open" }, panes = PANES } },
+    { "second pane pick", { picks = { "discuss", "open", "1" }, panes = PANES } },
+    { "task input", { picks = { "solo", "claude" } } },
+    { "confirmation", { picks = { "solo", "claude" }, inputs = { "t" } } },
+    { "Cancel item", { picks = { "solo", "claude", "cancel" }, inputs = { "t" } } },
+    { "edit settings", { picks = { "solo", "claude", "edit" }, inputs = { "t" } } },
+    { "edit test command", { picks = { "solo", "claude", "edit", "codex" }, inputs = { "t" } } },
+    { "save name", { picks = { "solo", "claude", "save" }, inputs = { "t" } } },
+    { "gone pane re-pick", { picks = { "discuss", "open", "1", "1", "start" }, inputs = { "t" }, panes = function(n) if n == 1 then return PANES end return { PANES[3] } end } },
+  }
+  for _, s in ipairs(steps) do
+    local res, fake = run_with(s[2])
+    check("cancel at " .. s[1] .. " → cancelled", res.cancelled == true and res.failed == nil, tostring(res.reason) .. " " .. tostring(res.message))
+    check("cancel at " .. s[1] .. " → nothing started", started_nothing(fake))
+  end
+  local res, fake = run_with({ picks = { "solo", "claude", "edit" }, inputs = { "t" } })
+  check("edit cancelled → back to the confirmation", #fake.picks == 5 and fake.picks[5].title == fake.picks[3].title, #fake.picks)
+  check("edit cancelled → no new preview", #cli_execs(fake, "preview") == 2)
+end
+
+do -- Save as workflow: `rex-wf new <template> <flags> --out <repo>/.rex-wf/workflows/<name>.json`
+  local res, fake = run_with({ picks = { "pair", "codex", "save" }, inputs = { "the task", "mypair" } })
+  local new = cli_execs(fake, "new")
+  local file = REPO .. "/.rex-wf/workflows/mypair.json"
+  check("save: one new exec", #new == 1, #new)
+  check("save: new argv", new[1] and argv_str(new[1].argv) == BIN .. " new pair --coders=codex --out " .. file, new[1] and argv_str(new[1].argv))
+  check("save: in the repo", new[1] and new[1].opts.cwd == REPO)
+  check("save: name prompt defaults to the template", fake.inputs[2].value == "pair", fake.inputs[2].value)
+  check("save: result", res.saved == file and res.workflow == "mypair" and res.message:find("saved", 1, true) ~= nil, res.message)
+  check("save: no window, no run", #fake.windows == 0 and #cli_execs(fake, "run") == 0)
+
+  res, fake = run_with({}, nil, CTX, { cwd = REPO, preset = "solo", coders = "claude", test_cmd = "make test", input = "x", confirm = "save", save_as = "s1" })
+  new = cli_execs(fake, "new")
+  check("save scripted: new argv", new[1] and argv_str(new[1].argv) == BIN .. " new solo --coders=claude --param=test_cmd=make test --out " .. REPO .. "/.rex-wf/workflows/s1.json", new[1] and argv_str(new[1].argv))
+  check("save scripted: only the inform pick", #fake.picks == 1 and res.saved ~= nil)
+
+  res, fake = run_with({ new_result = { ok = false, code = 1, stdout = "", stderr = "rex-wf new: x already exists (pass --force to overwrite)\n" } }, nil, CTX,
+    { cwd = REPO, preset = "solo", coders = "claude", input = "x", confirm = "save", save_as = "s1" })
+  check("save: refused overwrite → failed with stderr", res.failed == true and res.message:find("already exists", 1, true) ~= nil, res.message)
+  check("save: refused → no window", #fake.windows == 0)
+
+  res, fake = run_with({}, nil, CTX, { cwd = REPO, preset = "solo", coders = "claude", input = "x", confirm = "save", save_as = "../evil" })
+  check("save: bad name refused before exec", res.failed == true and #cli_execs(fake, "new") == 0, res.message)
+
+  res, fake = run_with({ workflows = "mine.json\n", picks = { "wf1" }, inputs = { "t" } })
+  check("save: not offered for a saved workflow", fake.picks[2] ~= nil and ids(fake.picks[2].items) == "start,edit,cancel", fake.picks[2] and ids(fake.picks[2].items))
+  check("save: saved workflow previewed by name", argv_str(cli_execs(fake, "preview")[1].argv) == BIN .. " preview workflow:mine --json")
+  check("save: no provider pick for a saved workflow", #fake.picks == 2)
+end
+
+do -- the repo's last choice comes first; picking it skips the provider pick
+  local state = DIR .. "/state-last"
+  write_file(state .. "/choices.json", real_json.encode({
+    [REPO] = { source = "template:solo", coders = { "codex" }, params = { test_cmd = "pnpm test" }, at = "2026-12-01T00:00:00Z" },
+    ["/other"] = { source = "template:panel", at = "2026-12-01T00:00:00Z" },
+  }))
+  local res, fake = run_with({ workflows = "mine.json\n", picks = { "last", "start" }, inputs = { "again" } }, { state_dir = state })
+  local items = fake.picks[1].items
+  check("last: listed first", items[1].id == "last" and ids(items) == "last,wf1,solo,pair,discuss,panel,more,sample", ids(items))
+  check("last: label", items[1].title == "Last: Solo (codex)", items[1].title)
+  local pv = cli_execs(fake, "preview")
+  check("last: previewed with its flags", #pv == 1 and argv_str(pv[1].argv) == BIN .. " preview template:solo --coders=codex --param=test_cmd=pnpm test --json", pv[1] and argv_str(pv[1].argv))
+  check("last: no provider pick", #fake.picks == 2, #fake.picks)
+  check("last: started with the same flags", argv_str(res.args or {}) == "template:solo --coders=codex --param=test_cmd=pnpm test", argv_str(res.args or {}))
+
+  res, fake = run_with({ repo = "/elsewhere", picks = {} }, { state_dir = state })
+  check("last: other repos' choices not offered", fake.picks[1].items[1].id == "solo", fake.picks[1].items[1].id)
+
+  -- Scripted: preset = "last" reuses the remembered choice with no prompts.
+  res, fake = run_with({}, { state_dir = state }, CTX, { cwd = REPO, preset = "last", input = "again", confirm = "start" })
+  check("last scripted: no prompts", #fake.picks == 0 and #fake.inputs == 0)
+  check("last scripted: same flags", argv_str(res.args or {}) == "template:solo --coders=codex --param=test_cmd=pnpm test", argv_str(res.args or {}))
+  res, fake = run_with({ repo = "/elsewhere" }, { state_dir = state }, CTX, { cwd = "/elsewhere", preset = "last", input = "x", confirm = "start" })
+  check("last scripted: none remembered → refused", res.failed == true and res.message:find("no last choice", 1, true) ~= nil, res.message)
+  check("last scripted: none remembered → nothing started", started_nothing(fake))
+end
+
+do -- Discuss with open agents: panes listed once, two distinct picks, re-preview with --bind
+  local res, fake = run_with({ picks = { "discuss", "open", "1", "1", "start" }, inputs = { "talk it over" }, panes = PANES })
+  check("discuss: mode pick", ids(fake.picks[2].items) == "open,new" and fake.picks[2].items[1].title == "Use open agents" and fake.picks[2].items[2].title == "Start new agents")
+  local a = fake.picks[3]
+  check("discuss: first pane pick lists every pane", #a.items == 3 and a.title:find("agent_a", 1, true) ~= nil, a.title)
+  check("discuss: pane row", a.items[1].title == "claude" and a.items[1].subtitle == "work · claude · idle", a.items[1].subtitle)
+  check("discuss: fake-agent row", a.items[3].title == "fake agent" and a.items[3].subtitle == "session:x · fake · idle", a.items[3].subtitle)
+  local b = fake.picks[4]
+  check("discuss: second pick excludes the first pane", #b.items == 2 and b.items[1].title == "codex" and b.title:find("agent_b", 1, true) ~= nil, b.title)
+  check("discuss: no provider pick with open agents", fake.picks[5].title:find("open panes", 1, true) ~= nil, fake.picks[5].title)
+  check("discuss: execs", argv_str(fake.ran) == "preview panes preview panes", argv_str(fake.ran))
+  local pv = cli_execs(fake, "preview")
+  check("discuss: re-preview binds both slots", argv_str(pv[2].argv) == BIN .. " preview template:discuss --attach --bind=agent_a=block:p1 --bind=agent_b=block:p2 --json", argv_str(pv[2].argv))
+  local cmd = #fake.windows == 1 and fake.windows[1].layout.block.options.command or {}
+  check("discuss: run argv binds", argv_str({ cmd[5], cmd[6], cmd[7], cmd[8], cmd[9] }) == "run template:discuss --attach --bind=agent_a=block:p1 --bind=agent_b=block:p2", argv_str(cmd))
+  check("discuss: started", res.run_id ~= nil and res.workflow == "discuss")
+
+  res, fake = run_with({ panes = {} , picks = { "discuss", "open" } })
+  check("discuss: no open panes → told how", res.message ~= nil and res.message:find("Start an agent", 1, true) ~= nil, res.message)
+  check("discuss: no open panes → nothing started", started_nothing(fake))
+
+  res, fake = run_with({ picks = { "discuss", "new", "codex", "start" }, inputs = { "t" } })
+  check("discuss: new agents → provider pick", ids(fake.picks[3].items) == "claude,codex,mix", ids(fake.picks[3].items))
+  check("discuss: new agents argv", argv_str(res.args or {}) == "template:discuss --coders=codex", argv_str(res.args or {}))
+  check("discuss: new agents → no panes exec", #cli_execs(fake, "panes") == 0)
+
+  res, fake = run_with({ panes = PANES }, nil, CTX, { cwd = REPO, preset = "discuss", attach = "open", bind_a = "block:p1", bind_b = "block:p1", input = "x", confirm = "start" })
+  check("discuss scripted: one pane for both slots → refused", res.failed == true and res.message:find("agent_a and agent_b are both bound to pane block:p1", 1, true) ~= nil, res.message)
+  check("discuss scripted: one pane for both slots → nothing started", started_nothing(fake) and argv_str(fake.ran) == "preview", argv_str(fake.ran))
+
+  res, fake = run_with({ panes = PANES }, nil, CTX, { cwd = REPO, preset = "discuss", attach = "open", bind_a = "block:p1", bind_b = "block:p2", input = "x", confirm = "start" })
+  check("discuss scripted: no prompts", #fake.picks == 0 and #fake.inputs == 0)
+  check("discuss scripted: binds from args", argv_str(res.args or {}) == "template:discuss --attach --bind=agent_a=block:p1 --bind=agent_b=block:p2", argv_str(res.args or {}))
+  check("discuss scripted: panes re-checked at Start", argv_str(fake.ran) == "preview preview panes", argv_str(fake.ran))
+end
+
+do -- a pane gone by Start is re-picked (never the pane bound to the other slot)
+  local panes = function(n)
+    if n == 1 then return PANES end
+    return { PANES[2], PANES[3] }
+  end
+  local res, fake = run_with({ picks = { "discuss", "open", "1", "1", "start", "1" }, inputs = { "t" }, panes = panes })
+  local again = fake.picks[6]
+  check("gone: re-pick asked", again ~= nil and again.title:find("gone", 1, true) ~= nil and again.title:find("claude", 1, true) ~= nil, again and again.title)
+  check("gone: re-pick excludes the other slot's pane", again ~= nil and #again.items == 1 and again.items[1].title == "fake agent")
+  check("gone: run binds the new pane", argv_str(res.args or {}) == "template:discuss --attach --bind=agent_a=block:p3 --bind=agent_b=block:p2", argv_str(res.args or {}))
+  check("gone: one window", #fake.windows == 1)
+  check("gone: the new pane is previewed again before the start", argv_str(fake.ran) == "preview panes preview panes preview", argv_str(fake.ran))
+
+  -- The new pane makes the preview refuse (e.g. it runs another agent): nothing starts.
+  local refuse_p3 = function(p)
+    for _, a in ipairs(p.attach) do
+      if a.block_id == "block:p3" then
+        p.ok = false
+        p.diagnostics[#p.diagnostics + 1] = { level = "error", code = "attach_wrong_agent", message = "--bind agent_a=block:p3: that pane runs node, not a claude agent" }
+      end
+    end
+  end
+  res, fake = run_with({ picks = { "discuss", "open", "1", "1", "start", "1" }, inputs = { "t" }, panes = panes, mutate = refuse_p3 })
+  check("gone: refused re-pick → failed", res.failed == true and res.message:find("not a claude agent", 1, true) ~= nil, res.message)
+  check("gone: refused re-pick → no window", #fake.windows == 0)
+end
+
+do -- Pick other panes: offered for open agents; picks both slots again and re-previews
+  local res, fake = run_with({ picks = { "discuss", "open", "1", "1", "repick", "2", "1", "start" }, inputs = { "t" }, panes = PANES })
+  local confirm = fake.picks[5]
+  check("repick: offered", confirm ~= nil and ids(confirm.items) == "start,repick,save,cancel", confirm and ids(confirm.items))
+  check("repick: picks again from every pane", #fake.picks[6].items == 3 and fake.picks[6].title:find("agent_a", 1, true) ~= nil, fake.picks[6] and fake.picks[6].title)
+  check("repick: re-previewed with the new panes", argv_str(cli_execs(fake, "preview")[3].argv) == BIN .. " preview template:discuss --attach --bind=agent_a=block:p2 --bind=agent_b=block:p1 --json", argv_str(cli_execs(fake, "preview")[3] and cli_execs(fake, "preview")[3].argv or {}))
+  check("repick: started with the new panes", argv_str(res.args or {}) == "template:discuss --attach --bind=agent_a=block:p2 --bind=agent_b=block:p1", argv_str(res.args or {}))
+
+  res, fake = run_with({ picks = { "discuss", "open", "1", "1", "repick" }, inputs = { "t" }, panes = PANES })
+  check("repick: cancelled picker → back to the confirmation with the old panes", #fake.picks == 7 and fake.picks[7].title == fake.picks[5].title, #fake.picks)
+  check("repick: cancelled → nothing started", res.cancelled == true and started_nothing(fake))
+
+  local wrong = function(p)
+    if p.attach[1] and p.attach[1].block_id ~= nil then
+      p.ok = false
+      p.diagnostics[#p.diagnostics + 1] = { level = "error", code = "attach_wrong_agent", message = "pane runs codex" }
+    end
+  end
+  res, fake = run_with({ picks = { "discuss", "open", "1", "1" }, inputs = { "t" }, panes = PANES, mutate = wrong })
+  local c = fake.picks[5]
+  check("repick: an attach error points at Pick other panes", c ~= nil and c.items[1].subtitle == "fix it with Pick other panes, or Cancel", c and c.items[1].subtitle)
+end
+
+do -- scripted arguments that are refused say failed = true (a script can tell them from success)
+  local cases = {
+    { "attach", { preset = "discuss", attach = "maybe" }, "attach must be open or new" },
+    { "confirm", { preset = "solo", coders = "codex", input = "x", confirm = "go" }, "confirm must be start" },
+    { "coders on a saved workflow", { workflow = "mine", coders = "codex" }, "coders applies to templates only" },
+    { "save on a saved workflow", { workflow = "mine", input = "x", confirm = "save" }, "already a saved workflow" },
+    { "unknown workflow", { workflow = "nope" }, "no workflow nope" },
+    { "unknown preset", { preset = "bogus" }, "unknown preset" },
+  }
+  for _, c in ipairs(cases) do
+    local args = { cwd = REPO }
+    for k, v in pairs(c[2]) do args[k] = v end
+    local res, fake = run_with({ workflows = "mine.json\n" }, nil, CTX, args)
+    check("refused " .. c[1] .. " → failed", res.failed == true and res.message ~= nil and res.message:find(c[3], 1, true) ~= nil, tostring(res.message))
+    check("refused " .. c[1] .. " → nothing started", started_nothing(fake))
+  end
+end
+
+do -- a malformed choices.json never breaks the source pick (and offers no "Last")
+  local state = DIR .. "/state-last" -- rewritten below; the "last" case above is done with it
+  local shapes = {
+    "garbage{", "[]", "\"str\"",
+    real_json.encode({ [REPO] = "x" }),
+    real_json.encode({ [REPO] = { source = 5 } }),
+    real_json.encode({ [REPO] = { source = "template:" } }),
+    real_json.encode({ [REPO] = { source = "template:bogus" } }),
+    real_json.encode({ [REPO] = { source = "workflow:" } }),
+    real_json.encode({ [REPO] = { source = "template:solo", coders = "codex", roles = { 1, 2 }, params = { test_cmd = { "x" } }, layout = 3 } }),
+  }
+  for i, text in ipairs(shapes) do
+    write_file(state .. "/choices.json", text)
+    local ok, res, fake = pcall(run_with, { picks = {} }, { state_dir = state })
+    check("bad choices #" .. i .. " → no crash", ok, tostring(res))
+    if ok then
+      local first = fake.picks[1] and fake.picks[1].items[1]
+      local tolerated = first ~= nil and (first.id ~= "last" or (i == #shapes and first.title == "Last: Solo"))
+      check("bad choices #" .. i .. " → picker shown", tolerated, first and first.id)
+    end
+  end
+end
+
+do -- More templates…, and a pool keeps its size when one provider runs everything
+  local res, fake = run_with({ picks = { "more", "race", "codex", "start" }, inputs = { "t" } })
+  check("more: second pick", ids(fake.picks[2].items) == "team,gated,race,lead", ids(fake.picks[2].items))
+  check("more: race on codex", argv_str(res.args or {}) == "template:race --coders=codex,codex,codex --role=judge=codex", argv_str(res.args or {}))
+
+  res, fake = run_with({ picks = { "panel", "mix", "start" }, inputs = { "t" } })
+  check("panel: template default keeps the mix", argv_str(res.args or {}) == "template:panel", argv_str(res.args or {}))
+  check("panel: mix needs no re-preview", #cli_execs(fake, "preview") == 1)
+  check("panel: no test command to edit", ids(fake.picks[3].items) == "start,edit,save,cancel" and fake.picks[3].items[2].subtitle == "change the agents", fake.picks[3].items[2].subtitle)
+end
+
+do -- Try a sample run: a message, nothing else
+  local res, fake = run_with({ picks = { "sample" } })
+  check("sample: informs", res.message ~= nil and res.message:find("planned for M8", 1, true) ~= nil, res.message)
+  check("sample: no rex-wf exec", #fake.ran == 0)
+  check("sample: nothing started", started_nothing(fake))
+end
+
+do -- rex-wf errors are shown with their stderr
+  local res, fake = run_with({ picks = { "solo" }, preview_error = "rex-wf: workflow \"x\" not found\n" })
+  check("preview error → stderr shown", res.message ~= nil and res.message:find("not found", 1, true) ~= nil and res.message:find("preview", 1, true) ~= nil, res.message)
+  check("preview error → nothing started", started_nothing(fake))
+
+  fake = run_fake({})
+  fake.pick_answers = { "discuss", "open" }
+  local inner = fake.exec_handler
+  fake.exec_handler = function(argv, opts)
+    if argv[1] == BIN and argv[2] == "panes" then return { ok = false, code = 1, stdout = "", stderr = "no Rex server is running" } end
+    return inner(argv, opts)
   end
   load_module(fake).setup({ bin = BIN, state_dir = DIR .. "/state-run", switch_wait = 0 })
-  fake.actions.workflow_run.run(CTX, { cwd = "/r" })
-  local cmd = #fake.windows == 1 and fake.windows[1].layout.block.options.command or {}
-  check("run: dash task passed verbatim", cmd[7] == "- fix the login bug\n- add tests", cmd[7])
-  check("run: dash task bound with --input=", type(cmd[3]) == "string" and cmd[3]:find('--input="$3"', 1, true) ~= nil, cmd[3])
+  res = fake.actions.workflow_run.run(CTX, { cwd = REPO })
+  check("panes error → stderr shown", res.message ~= nil and res.message:find("no Rex server is running", 1, true) ~= nil, res.message)
+  check("panes error → nothing started", started_nothing(fake))
 end
 
-do -- no workflows: tell the user how to make one; no pane
-  local fake = new_fake()
-  fake.exec_handler = function(argv)
-    if argv[1] == "git" then return { ok = false, code = 128, stdout = "", stderr = "not a git repo" } end
-    return { ok = false, code = 1, stdout = "", stderr = "No such file or directory" }
+do -- a preview that is not ready: errors listed, no Start; scripted start refused
+  local broken = function(p)
+    p.ok = false
+    p.diagnostics[#p.diagnostics + 1] = { level = "error", code = "provider_not_installed", message = "claude is not installed; used by worker" }
   end
-  load_module(fake).setup({ bin = BIN, state_dir = DIR .. "/state-run" })
-  local res = fake.actions.workflow_run.run(CTX, { cwd = "/tmp/x" })
-  check("run: no workflows → hint", res.message ~= nil and res.message:find("rex-wf new solo", 1, true) ~= nil, res.message)
-  check("run: no workflows → no pane", #fake.windows == 0)
+  local res, fake = run_with({ picks = { "solo", "claude" }, inputs = { "t" }, mutate = broken })
+  local confirm = fake.picks[3]
+  check("not ready: no Start", confirm ~= nil and ids(confirm.items) == "diag1,edit,save,cancel", confirm and ids(confirm.items))
+  check("not ready: error row", confirm.items[1].title == "Error: claude is not installed; used by worker", confirm.items[1].title)
+  check("not ready: cancelled", res.cancelled == true and started_nothing(fake))
+
+  res, fake = run_with({ mutate = broken }, nil, CTX, { cwd = REPO, preset = "solo", coders = "claude", input = "x", confirm = "start" })
+  check("not ready scripted: failed with the error", res.failed == true and res.message:find("not installed", 1, true) ~= nil, res.message)
+  check("not ready scripted: nothing started", started_nothing(fake))
 end
 
-do -- cancelling the task prompt starts nothing
-  local fake = new_fake()
-  fake.input_answers = {}
-  fake.exec_handler = function(argv)
-    if argv[1] == "/bin/ls" then return { ok = true, code = 0, stdout = "solo.json\n", stderr = "" } end
-    return { ok = true, code = 0, stdout = "/r\n", stderr = "" }
-  end
-  load_module(fake).setup({ bin = BIN, state_dir = DIR .. "/state-run" })
-  local res = fake.actions.workflow_run.run(CTX, { cwd = "/r" })
-  check("run: one workflow skips the picker", #fake.picks == 0)
-  check("run: cancel → cancelled", res.cancelled == true)
-  check("run: cancel → no pane", #fake.windows == 0)
+do -- Edit settings: provider and test command, then one re-preview and the confirmation again
+  local res, fake = run_with({ picks = { "solo", "claude", "edit", "codex", "start" }, inputs = { "t", "pnpm test" } })
+  check("edit: test prompt prefilled empty (skipped)", fake.inputs[2] ~= nil and fake.inputs[2].value == "", fake.inputs[2] and fake.inputs[2].value)
+  local pv = cli_execs(fake, "preview")
+  check("edit: re-previewed", #pv == 3 and argv_str(pv[3].argv) == BIN .. " preview template:solo --coders=codex --param=test_cmd=pnpm test --json", pv[3] and argv_str(pv[3].argv))
+  check("edit: confirmation shows the new summary", fake.picks[5].title == "solo · codex · planned", fake.picks[5].title)
+  check("edit: started with the edits", argv_str(res.args or {}) == "template:solo --coders=codex --param=test_cmd=pnpm test", argv_str(res.args or {}))
+
+  res, fake = run_with({ picks = { "solo", "claude", "edit", "claude", "cancel" }, inputs = { "t", "" } })
+  check("edit: unchanged → no re-preview", #cli_execs(fake, "preview") == 2, #cli_execs(fake, "preview"))
 end
 
-do -- task or workflow prompt with no app connected: failed (with the reason), nothing started
-  local function attempt(files)
-    local fake = new_fake()
-    fake.pick_reason = "no_client"
-    fake.input_reason = "no_client"
-    fake.exec_handler = function(argv)
-      if argv[1] == "/bin/ls" then return { ok = true, code = 0, stdout = files, stderr = "" } end
-      return { ok = true, code = 0, stdout = "/r\n", stderr = "" }
-    end
-    load_module(fake).setup({ bin = BIN, state_dir = DIR .. "/state-run" })
-    return fake.actions.workflow_run.run(CTX, { cwd = "/r" }), fake
-  end
-  local res, fake = attempt("solo.json\n")
+do -- task prompt with no app connected: failed, nothing started
+  local res, fake = run_with({ picks = { "solo", "claude" }, input_reason = "no_client" })
   check("run: no_client task input → failed", res.failed == true and res.cancelled == false and res.reason == "no_client", tostring(res.reason))
-  check("run: no_client task input → no pane", #fake.windows == 0)
-  res, fake = attempt("pair.json\nsolo.json\n")
-  check("run: no_client workflow pick → failed", res.failed == true and res.cancelled == false and res.reason == "no_client", tostring(res.reason))
-  check("run: no_client workflow pick → no pane", #fake.windows == 0)
+  check("run: no_client task input → nothing started", started_nothing(fake))
+end
+
+do -- scripted workflow / preset names that do not exist
+  local res, fake = run_with({ workflows = "mine.json\n" }, nil, CTX, { cwd = REPO, workflow = "nope" })
+  check("run: unknown workflow arg", res.message ~= nil and res.message:find("no workflow nope", 1, true) ~= nil and #fake.ran == 0, res.message)
+  res, fake = run_with({}, nil, CTX, { cwd = REPO, preset = "bogus" })
+  check("run: unknown preset arg", res.message ~= nil and res.message:find("unknown preset", 1, true) ~= nil and #fake.ran == 0, res.message)
+end
+
+do -- pure helpers
+  local fake = new_fake()
+  local m = load_module(fake)
+  m.setup({ bin = BIN })
+  local I = m._internal
+  check("launch_args order", argv_str(I.launch_args({ kind = "template", name = "team", spec = "template:team", coders = { "a", "b" }, roles = { reviewer = "x", planner = "y" }, gates = { "plan" }, plan = true, attach = true, params = { z = "1", a = "2" }, bindings = { s2 = "b2", s1 = "b1" }, layout = "tabs" }))
+    == "template:team --coders=a,b --role=planner=y --role=reviewer=x --gates=plan --plan --attach --param=a=2 --param=z=1 --bind=s1=b1 --bind=s2=b2 --layout=tabs")
+  check("launch_args: files take no template flags", argv_str(I.launch_args({ kind = "file", name = "w", spec = "workflow:w", coders = { "a" }, params = {}, bindings = {} })) == "workflow:w")
+  check("launcher_argv", argv_str(I.launcher_argv("/b", { "run", "x" })) == "/bin/sh -c " .. LAUNCHER .. " /b run x")
+  check("launch_label discuss", I.launch_label({ kind = "template", name = "discuss", attach = true }) == "Discuss (open agents)")
+  check("launch_label dedupes coders", I.launch_label({ kind = "template", name = "panel", coders = { "codex", "codex" } }) == "Panel (codex)")
 end
 
 ---------------------------------------------------------------------------------------------------

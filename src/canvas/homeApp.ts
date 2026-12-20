@@ -12,12 +12,18 @@ import path from 'node:path';
 import type { IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { RunPaths } from '../engine/paths.ts';
+import { type PaneRex, recheckPane } from '../engine/panes.ts';
+import type { ProviderProbe } from '../engine/providers/detect.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { type RunIndexEntry, readRunsIndex } from '../engine/runsIndex.ts';
-import { NewError, TEMPLATE_NAMES, type TemplateName, generateWorkflow } from '../cli/new.ts';
+import { PROVIDERS } from '../schema/agents.ts';
+import { TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName } from '../cli/new.ts';
+import { type LaunchPreview, type PreviewSource, buildPreview, previewArgs } from '../cli/preview.ts';
 import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId, validateFile } from '../cli/workflowFiles.ts';
 import { Screen, fit, fitTail, textWidth } from './buffer.ts';
+import { blockingErrors, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
+import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Palette, palette, statusStyle } from './renderer.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark } from './term.ts';
 import { type ListRow, type ListState, type Rect, clampList, drawBox, drawList, inputKey, listClick, listKey, listWheel, newList } from './widgets.ts';
@@ -48,6 +54,10 @@ export interface HomeOptions {
   pollMs?: number;
   /** Environment checked for REX_WF_NODE (default process.env). */
   env?: NodeJS.ProcessEnv;
+  /** Provider detection for launch previews (default: PATH scan). */
+  detect?: () => ProviderProbe[];
+  /** Rex for the pane picker and pane checks (default: a RexClient, made when first needed). */
+  panes?: PaneRex;
 }
 
 export interface WorkflowCheck {
@@ -60,7 +70,8 @@ export interface WorkflowCheck {
 
 type Section = 'needs' | 'running' | 'workflows' | 'create' | 'recent';
 
-type Act = () => HomeExit | void;
+type ActResult = HomeExit | void;
+type Act = () => ActResult | Promise<ActResult>;
 
 interface Row extends ListRow {
   kind: 'header' | 'blank' | 'info' | 'item';
@@ -80,12 +91,33 @@ interface Row extends ListRow {
 
 type MenuItem = ListRow & { label: string; hint: string; run: Act };
 
+/** `back`: where Esc goes (default: the list). */
 type Mode =
   | { kind: 'normal' }
   | { kind: 'help' }
-  | { kind: 'menu'; title: string; items: MenuItem[]; list: ListState }
+  | { kind: 'menu'; title: string; items: MenuItem[]; list: ListState; back?: () => void }
   /** `submit` returns 'stay' to keep the prompt open (the error is flashed above it). */
-  | { kind: 'input'; title: string; buf: string; required?: string; submit: (text: string) => HomeExit | 'stay' | void };
+  | { kind: 'input'; title: string; buf: string; required?: string; back?: () => void; submit: (text: string) => ActResult | 'stay' | Promise<ActResult | 'stay'> }
+  | { kind: 'busy'; text: string }
+  | { kind: 'panes'; picker: PanePicker; done: (r: Exclude<PickResult, null>) => ActResult | Promise<ActResult> }
+  | { kind: 'launch'; l: Launch };
+
+/**
+ * One Run / From template in progress. Nothing is written until Start (which execs `rex-wf run`
+ * with these flags) or Save as workflow (which writes `preview.workflow_json`).
+ */
+interface Launch {
+  /** A template's opts never carry `providers`: preview and run detect them. */
+  source: PreviewSource;
+  title: string;
+  params: Record<string, string>;
+  /** Attach slot → picked block (only ever passed as --bind; never saved). */
+  bindings: Record<string, string>;
+  labels: Record<string, string>;
+  preview: LaunchPreview;
+  /** Asked at Start, kept if a pane must be picked again. */
+  task: string | null;
+}
 
 interface WorkflowEntry extends WorkflowCheck {
   file: string;
@@ -108,6 +140,10 @@ const TEMPLATE_HINTS: Record<TemplateName, string> = {
 export const DEMO_MESSAGE = 'rex-wf demo is not available yet (planned for M8)';
 
 const firstLine = (s: string | null | undefined) => (s ?? '').split('\n')[0]!.trim();
+/** Templates whose parallel roles `--coders` sizes (the others take their coders through --role). */
+const SCALED = new Set<TemplateName>(['panel', 'team', 'gated', 'race', 'lead']);
+const CODER_NODE = /^(panel|coder|helper)_\d+$/;
+const CANCELLED = 'cancelled: nothing was started or written';
 
 export class HomeApp {
   private readonly o: HomeOptions;
@@ -138,6 +174,9 @@ export class HomeApp {
   private result: HomeExit = { kind: 'quit' };
   private resolveClosed: () => void = () => {};
   private closedP: Promise<void> = Promise.resolve();
+  private paneClient: PaneRex | null = null;
+  /** Bumped by Esc while a preview is being built: its result is then dropped. */
+  private launchSeq = 0;
 
   constructor(o: HomeOptions) {
     this.o = o;
@@ -502,23 +541,18 @@ export class HomeApp {
   // Actions
   // ---------------------------------------------------------------------------
 
-  private runFlow(w: WorkflowEntry): HomeExit | void {
+  private runFlow(w: WorkflowEntry): Promise<ActResult> | void {
     if (!w.ok) return this.flash(`${w.base} is invalid${w.error ? `: ${w.error}` : ''} (e edits it)`, true);
-    // Same refusal as `rex-wf run` (which still enforces it: exec keeps REX_WF_NODE), said before the task prompt.
+    // Same refusal as `rex-wf run` (which still enforces it: exec keeps REX_WF_NODE), said before the preview.
+    if (this.nested()) return;
+    return this.openLaunch({ kind: 'file', path: w.file }, w.base);
+  }
+
+  /** Flashes and returns true inside a workflow node pane (REX_WF_NODE): runs do not nest. */
+  private nested(): boolean {
     const node = (this.o.env ?? process.env).REX_WF_NODE;
-    if (node) return this.flash(`workflow runs do not nest: this terminal is workflow node "${node}" (REX_WF_NODE is set)`, true);
-    const repo = this.o.repo!;
-    this.mode = {
-      kind: 'input',
-      title: `Task for ${w.base}`,
-      buf: '',
-      required: 'type the task for the agents (Esc cancels)',
-      submit: (task) => {
-        const runId = newRunId(w.name ?? w.base);
-        return { kind: 'exec', argv: [this.o.bin, 'run', w.file, `--input=${task}`, `--run-id=${runId}`], cwd: repo, then: 'canvas', runId };
-      },
-    };
-    this.render();
+    if (node) this.flash(`workflow runs do not nest: this terminal is workflow node "${node}" (REX_WF_NODE is set)`, true);
+    return !!node;
   }
 
   /** A new file under .rex-wf/workflows/, or null (and an error) for a bad or taken name. */
@@ -551,27 +585,237 @@ export class HomeApp {
   }
 
   private templateMenu(): void {
-    const items: MenuItem[] = TEMPLATE_NAMES.map((t) => ({ selectable: true, label: t, hint: TEMPLATE_HINTS[t], run: () => this.templateName(t) }));
+    const items: MenuItem[] = TEMPLATE_NAMES.map((t) => ({ selectable: true, label: t, hint: TEMPLATE_HINTS[t], run: () => (t === 'discuss' ? this.discussMenu() : this.openLaunch({ kind: 'template', name: t, opts: {} }, t)) }));
     this.mode = { kind: 'menu', title: 'New workflow from a template', items, list: newList() };
     this.render();
   }
 
-  private templateName(t: TemplateName): void {
+  /** Discuss: borrow two agents already open in Rex panes (attach slots), or start two new ones. */
+  private discussMenu(): void {
+    const items: MenuItem[] = [
+      { selectable: true, label: 'Use open agents', hint: 'pick two agent panes already running in Rex', run: () => this.openLaunch({ kind: 'template', name: 'discuss', opts: { attach: true } }, 'discuss') },
+      { selectable: true, label: 'Start new agents', hint: 'rex-wf starts both agents in new panes', run: () => this.openLaunch({ kind: 'template', name: 'discuss', opts: {} }, 'discuss') },
+    ];
+    this.mode = { kind: 'menu', title: 'Discuss: which agents?', items, list: newList(), back: () => this.templateMenu() };
+    this.render();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Launch: preview → panes for attach slots → confirm (Start / Edit settings / Save as workflow)
+  // ---------------------------------------------------------------------------
+
+  private paneRex(): PaneRex {
+    return (this.paneClient ??= this.o.panes ?? new RexClient({ autostart: false }));
+  }
+
+  private openLaunch(source: PreviewSource, title: string): Promise<ActResult> {
+    const l = { source, title, params: {}, bindings: {}, labels: {}, preview: null as unknown as LaunchPreview, task: null };
+    return this.showLaunch(l);
+  }
+
+  /** Rebuild the preview (read-only); false when it failed or Esc cancelled it meanwhile. */
+  private async repreview(l: Launch): Promise<boolean> {
+    const seq = ++this.launchSeq;
+    this.mode = { kind: 'busy', text: `Checking what ${l.title} would do…` };
+    this.render();
+    let p: LaunchPreview;
+    try {
+      p = await buildPreview({ repo: this.o.repo!, source: l.source, params: l.params, bindings: l.bindings, rex: this.paneRex(), ...(this.o.detect ? { detect: this.o.detect } : {}) });
+    } catch (e) {
+      if (seq === this.launchSeq && this.mode.kind === 'busy' && !this.closed) {
+        this.mode = { kind: 'normal' };
+        this.flash(`preview failed: ${firstLine((e as Error).message)}`, true);
+      }
+      return false;
+    }
+    // Quit, or Esc while it ran: drop it.
+    if (seq !== this.launchSeq || this.mode.kind !== 'busy' || this.closed) return false;
+    l.preview = p;
+    return true;
+  }
+
+  /**
+   * Preview, then a picker per attach slot that needs a pane (unbound, or bound to one that is gone,
+   * runs no or the wrong agent, or serves another slot: that binding is dropped and its picker says
+   * why) when nothing else is wrong, then the confirm box.
+   */
+  private async showLaunch(l: Launch): Promise<ActResult> {
+    if (!(await this.repreview(l))) return;
+    const slots = slotsToPick(l.preview);
+    if (slots.length && !blockingErrors(l.preview).length) {
+      for (const { slot } of slots) {
+        delete l.bindings[slot];
+        delete l.labels[slot];
+      }
+      return this.pickSlots(l, slots, 0);
+    }
+    this.message = null;
+    this.mode = { kind: 'launch', l };
+    this.render();
+  }
+
+  private pickSlots(l: Launch, slots: { slot: string; error: string | null }[], i: number): Promise<ActResult> | void {
+    if (i >= slots.length) return this.showLaunch(l);
+    const { slot, error } = slots[i]!;
+    const step = slots.length > 1 ? ` (${i + 1} of ${slots.length})` : '';
+    this.pickSlot(l, slot, error ? { step, error: `${error} — pick another` } : { step }, () => this.pickSlots(l, slots, i + 1));
+  }
+
+  /** The shared pane picker for one slot; panes picked for the other slots are not offered. */
+  private pickSlot(l: Launch, slot: string, o: { step?: string; error?: string }, next: () => ActResult | Promise<ActResult>): void {
+    const exclude = Object.entries(l.bindings).flatMap(([s, b]) => (s === slot ? [] : [b]));
+    const picker = new PanePicker({ rex: this.paneRex(), title: `${l.title}: the agent pane for slot "${slot}"${o.step ?? ''}`, exclude, onChange: () => this.render() });
+    this.mode = {
+      kind: 'panes',
+      picker,
+      done: (r) => {
+        if (r.kind !== 'pick') return this.flash(CANCELLED);
+        l.bindings[slot] = r.pane.block_id;
+        l.labels[slot] = r.pane.label;
+        return next();
+      },
+    };
+    void (o.error ? picker.fail(o.error) : picker.refresh());
+    this.render();
+  }
+
+  private backToLaunch(l: Launch): void {
+    this.mode = { kind: 'launch', l };
+  }
+
+  private onLaunchKey(l: Launch, k: Key): Promise<void> | void {
+    if (k.kind === 'key' && k.name === 'esc') {
+      this.mode = { kind: 'normal' };
+      return this.render();
+    }
+    if (k.kind === 'key' && k.name === 'enter') return this.act(() => this.start(l));
+    if (k.kind !== 'char' || k.ctrl || k.alt) return;
+    const c = k.ch.toLowerCase();
+    if (c === 's') return this.act(() => this.start(l));
+    if (c === 'e') return this.settingsMenu(l);
+    if (c === 'w') return this.saveAs(l);
+    if (c === 'q' || c === 'n') {
+      this.mode = { kind: 'normal' };
+      return this.render();
+    }
+  }
+
+  /**
+   * Start: the task (asked once), a re-check of every picked pane (a gone one reopens its picker),
+   * then `rex-wf run <source flags> [--bind …] --input … --run-id …` in this terminal, then its canvas.
+   * The re-check shows a busy box: Esc there (as anywhere before the exec) starts nothing.
+   */
+  private async start(l: Launch): Promise<ActResult> {
+    if (!l.preview.ok) return this.flash(`cannot start: ${firstError(l.preview)}`, true);
+    if (this.nested()) return;
+    if (l.task === null) {
+      this.mode = { kind: 'input', title: `Task for ${l.title}`, buf: '', required: 'type the task for the agents (Esc cancels)', back: () => this.backToLaunch(l), submit: (t) => ((l.task = t), this.start(l)) };
+      return this.render();
+    }
+    if (Object.keys(l.bindings).length) {
+      const seq = ++this.launchSeq;
+      this.mode = { kind: 'busy', text: `Checking the panes for ${l.title}…` };
+      this.render();
+      const cancelled = () => seq !== this.launchSeq || this.mode.kind !== 'busy' || this.closed;
+      for (const [slot, block] of Object.entries(l.bindings)) {
+        const r = await recheckPane(this.paneRex(), block, { label: l.labels[slot] });
+        if (cancelled()) return;
+        if (!r.ok) return this.pickSlot(l, slot, { error: `${r.reason ?? `pane ${block} is not usable`} — pick another` }, () => this.start(l));
+      }
+    }
+    const opts = l.source.kind === 'template' ? l.source.opts : {};
+    const runId = newRunId(l.preview.workflow.name);
+    const argv = [this.o.bin, 'run', ...previewArgs(l.source, opts, l.params, l.bindings), `--input=${l.task}`, `--run-id=${runId}`];
+    return { kind: 'exec', argv, cwd: this.o.repo!, then: 'canvas', runId };
+  }
+
+  /** Edit settings: the agent per role (templates), the coders, the test command; each re-previews. */
+  private settingsMenu(l: Launch): void {
+    const p = l.preview;
+    const items: MenuItem[] = [];
+    const item = (label: string, hint: string, run: Act) => items.push({ selectable: true, label, hint, run });
+    if (l.source.kind === 'template') {
+      const src = l.source;
+      for (const role of TEMPLATE_ROLES[src.name]) {
+        const r = p.roles.find((x) => x.node === role);
+        if (r?.placement === 'attach') continue;
+        item(role, `${src.opts.roles?.[role] ?? r?.provider ?? r?.agent ?? '?'} (change the agent)`, () => this.providerMenu(l, role));
+      }
+      if (SCALED.has(src.name)) {
+        const coders = src.opts.coders ?? p.roles.filter((r) => CODER_NODE.test(r.node)).map((r) => r.provider ?? r.agent);
+        item('coders', `${coders.join(', ') || '?'} (the parallel agents)`, () => this.codersPrompt(l, coders));
+      }
+    }
+    const tp = testParamOf(p);
+    if (tp) item('test command', p.tests.status === 'skipped' ? '(none: tests are skipped)' : (p.tests.cmd ?? ''), () => this.testPrompt(l, tp));
+    if (!items.length) return this.flash(`${l.title} has nothing to set here: e edits the workflow itself`, true);
+    this.mode = { kind: 'menu', title: `Settings for ${l.title}`, items, list: newList(), back: () => this.backToLaunch(l) };
+    this.render();
+  }
+
+  private providerMenu(l: Launch, role: string): void {
+    if (l.source.kind !== 'template') return;
+    const opts = l.source.opts;
+    const installed = new Set(l.preview.providers.detected.filter((d) => d.installed).map((d) => d.provider));
+    const items: MenuItem[] = PROVIDERS.map((pv) => ({
+      selectable: true,
+      label: pv,
+      hint: installed.has(pv) ? 'installed' : 'not installed',
+      run: () => {
+        opts.roles = { ...opts.roles, [role]: pv };
+        return this.showLaunch(l);
+      },
+    }));
+    this.mode = { kind: 'menu', title: `Agent for ${role}`, items, list: newList(), back: () => this.settingsMenu(l) };
+    this.render();
+  }
+
+  private codersPrompt(l: Launch, current: string[]): void {
+    if (l.source.kind !== 'template') return;
+    const opts = l.source.opts;
     this.mode = {
       kind: 'input',
-      title: `Save ${t} as .rex-wf/workflows/<name>.json, name`,
-      buf: t,
+      title: `Coders (comma list: ${PROVIDERS.join(', ')} or agent names)`,
+      buf: current.join(', '),
+      required: 'name at least one agent (Esc cancels)',
+      back: () => this.settingsMenu(l),
+      submit: (t) => {
+        opts.coders = t.split(',').map((x) => x.trim()).filter(Boolean);
+        return this.showLaunch(l);
+      },
+    };
+    this.render();
+  }
+
+  private testPrompt(l: Launch, param: string): void {
+    const cur = l.preview.tests.status === 'skipped' ? '' : (l.preview.params.effective[param] ?? '');
+    this.mode = {
+      kind: 'input',
+      title: 'Test command (empty: no tests)',
+      buf: cur,
+      back: () => this.settingsMenu(l),
+      submit: (t) => {
+        l.params[param] = t;
+        return this.showLaunch(l);
+      },
+    };
+    this.render();
+  }
+
+  /** Save as workflow: writes exactly the previewed workflow_json (never over an existing file), then edits it. */
+  private saveAs(l: Launch): void {
+    if (l.source.kind !== 'template') return this.flash(`${l.title} is already a saved workflow (e edits it)`, true);
+    const wf = l.preview.workflow_json;
+    if (!wf) return this.flash(`nothing to save: ${firstError(l.preview)}`, true);
+    this.mode = {
+      kind: 'input',
+      title: 'Save as .rex-wf/workflows/<name>.json, name',
+      buf: l.source.name,
       required: 'type a name (Esc cancels)',
+      back: () => this.backToLaunch(l),
       submit: (name) => {
         const file = this.workflowTarget(name);
         if (!file) return 'stay';
-        let wf: Record<string, unknown>;
-        try {
-          wf = generateWorkflow(t, {});
-        } catch (e) {
-          if (e instanceof NewError) return void this.flash(e.message, true);
-          throw e;
-        }
         fs.mkdirSync(path.dirname(file), { recursive: true });
         try {
           // 'wx': never overwrite, even a file that appeared since the name was checked.
@@ -587,6 +831,14 @@ export class HomeApp {
     this.render();
   }
 
+  /** A picker result: the mode closes first (so `done` may open another), unless nothing was decided. */
+  private async onPicked(m: Extract<Mode, { kind: 'panes' }>, r: PickResult): Promise<void> {
+    if (this.mode !== m || !r) return this.render();
+    this.mode = { kind: 'normal' };
+    await this.act(() => m.done(r));
+    this.render();
+  }
+
   private viewRecent(e: RunIndexEntry): HomeExit | void {
     const paths = new RunPaths(e.repo, e.run_id, e.worktrees_root);
     const files = [paths.summaryFile, ...reportFiles(paths)].filter((f) => fs.existsSync(f));
@@ -594,9 +846,9 @@ export class HomeApp {
     return { kind: 'pager', files };
   }
 
-  private act(a: Act | undefined): void {
-    const r = a?.();
-    if (r) this.exit(r);
+  private async act(a: Act | undefined): Promise<void> {
+    const r = await a?.();
+    if (r && !this.closed) this.exit(r);
   }
 
   // ---------------------------------------------------------------------------
@@ -622,6 +874,9 @@ export class HomeApp {
     this.menuRect = null;
     if (this.mode.kind === 'help') drawBox(scr, p, HELP, { keepLast: true });
     if (this.mode.kind === 'menu') this.drawMenu(this.mode);
+    if (this.mode.kind === 'busy') drawBox(scr, p, [this.mode.text, '', 'Esc cancel'], { wrap: true });
+    if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
+    if (this.mode.kind === 'launch') this.drawLaunch(this.mode.l);
     const out = scr.flush();
     if (out) this.term.write(out);
   }
@@ -673,6 +928,14 @@ export class HomeApp {
       style = { ...bar, fg: this.message.error ? p.needs : p.ok, bold: true };
     } else if (m.kind === 'menu') {
       text = '↑↓ select  ·  Enter pick  ·  Esc cancel';
+    } else if (m.kind === 'busy') {
+      text = `${m.text}  ·  Esc cancel`;
+    } else if (m.kind === 'panes') {
+      text = m.picker.title;
+      style = { ...bar, fg: p.accent, bold: true };
+    } else if (m.kind === 'launch') {
+      text = launchKeys(m.l);
+      style = { ...bar, fg: p.accent, bold: true };
     } else {
       const row = this.selected();
       const hints = ['↑↓ select'];
@@ -701,6 +964,15 @@ export class HomeApp {
     this.menuRect = r;
   }
 
+  /** The confirmation box: what would run (the preview), the task once given, and the choices. */
+  private drawLaunch(l: Launch): void {
+    const kind = l.source.kind === 'template' ? `template ${l.source.name}` : 'workflow';
+    const lines = [`Run ${l.title} (${kind})`, '', ...previewLines(l.preview, l.labels)];
+    if (l.task !== null) lines.push(`Task: ${l.task}`);
+    lines.push('', launchKeys(l));
+    drawBox(this.scr, this.p, lines, { wrap: true, keepLast: true });
+  }
+
   // ---------------------------------------------------------------------------
   // Input
   // ---------------------------------------------------------------------------
@@ -726,10 +998,17 @@ export class HomeApp {
         if (hit === 'activate') {
           const it = mode.items[mode.list.cursor];
           this.mode = { kind: 'normal' };
-          return this.act(it?.run);
+          return void this.act(it?.run).catch((e: Error) => this.flash(e.message, true));
         }
       }
       return this.render();
+    }
+    if (mode.kind === 'panes') {
+      void mode.picker
+        .mouse(m)
+        .then((r) => this.onPicked(mode, r))
+        .catch((e: Error) => this.flash(e.message, true));
+      return;
     }
     if (mode.kind !== 'normal') return;
     const r = this.listRect();
@@ -741,7 +1020,7 @@ export class HomeApp {
     const hit = listClick(this.list, this.rows, r, m);
     if (!hit) return;
     this.remember();
-    if (hit === 'activate') return this.act(this.selected()?.enter);
+    if (hit === 'activate') return void this.act(this.selected()?.enter).catch((e: Error) => this.flash(e.message, true));
     this.render();
   }
 
@@ -756,8 +1035,10 @@ export class HomeApp {
       const digit = k.kind === 'char' && !k.ctrl && /^[1-9]$/.test(k.ch) && Number(k.ch) <= m.items.length ? Number(k.ch) : 0;
       if (digit) m.list.cursor = digit - 1;
       const r = digit ? 'enter' : listKey(m.list, m.items, k, this.menuRect?.h ?? m.items.length);
-      if (r === 'esc' || (k.kind === 'char' && k.ch === 'q')) this.mode = { kind: 'normal' };
-      else if (r === 'enter') {
+      if (r === 'esc' || (k.kind === 'char' && k.ch === 'q')) {
+        this.mode = { kind: 'normal' };
+        m.back?.();
+      } else if (r === 'enter') {
         const it = m.items[m.list.cursor];
         this.mode = { kind: 'normal' };
         return this.act(it?.run);
@@ -767,18 +1048,30 @@ export class HomeApp {
     if (m.kind === 'input') {
       const r = inputKey(m.buf, k);
       m.buf = r.buf;
-      if (r.action === 'cancel') this.mode = { kind: 'normal' };
-      else if (r.action === 'submit') {
+      if (r.action === 'cancel') {
+        this.mode = { kind: 'normal' };
+        m.back?.();
+      } else if (r.action === 'submit') {
         const text = m.buf.trim();
         if (!text && m.required) return this.flash(m.required, true);
         this.message = null;
-        const out = m.submit(text);
+        const out = await m.submit(text);
         if (out === 'stay') return this.render();
         if (this.mode === m) this.mode = { kind: 'normal' };
-        if (out) return this.exit(out);
+        if (out && !this.closed) return this.exit(out);
       }
       return this.render();
     }
+    if (m.kind === 'busy') {
+      if ((k.kind === 'key' && k.name === 'esc') || (k.kind === 'char' && k.ch === 'q')) {
+        this.launchSeq++;
+        this.mode = { kind: 'normal' };
+        this.flash(CANCELLED);
+      }
+      return;
+    }
+    if (m.kind === 'panes') return this.onPicked(m, await m.picker.key(k));
+    if (m.kind === 'launch') return this.onLaunchKey(m.l, k);
     // normal
     const rows = this.layout();
     const r = listKey(this.list, rows, k, this.listRect().h);
@@ -804,13 +1097,21 @@ const HELP = [
   '↑↓ / jk / PgUp PgDn / Home End   move (wheel scrolls)',
   'Enter / click a selected row       open it:',
   '   Needs you, Running              the run\'s canvas',
-  '   Workflows                       run it (asks for the task); e edits it',
-  '   Create                          new workflow · from a template · demo',
+  '   Workflows                       preview, then Start (asks for the task); e edits it',
+  '   Create                          new workflow · from a template (preview, then',
+  '                                   Start, Edit settings or Save as workflow) · demo',
   '   Recent                          the run\'s summary in $PAGER',
   'q / Esc                            quit (runs keep going)',
   '',
   'press any key',
 ];
+
+function launchKeys(l: Launch): string {
+  const keys = ['[S/Enter] Start', '[E] Edit settings'];
+  if (l.source.kind === 'template') keys.push('[W] Save as workflow');
+  keys.push('[Esc] cancel');
+  return keys.join(' · ');
+}
 
 /** `done/total` over the work nodes (start / end markers do not count). */
 function progress(s: RunSnapshot, p: Palette): string {

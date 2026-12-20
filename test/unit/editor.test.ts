@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,11 @@ import { EditorApp, parseMaxTraversals } from '../../src/canvas/editorApp.ts';
 import { History } from '../../src/canvas/history.ts';
 import { inspectorFields, parseFieldInput } from '../../src/canvas/inspector.ts';
 import { type Key, Term } from '../../src/canvas/term.ts';
+import { launcherArgv } from '../../src/cli/launch.ts';
+import { generateWorkflow } from '../../src/cli/new.ts';
+import type { ProviderProbe } from '../../src/engine/providers/detect.ts';
+import type { ProgramRecord } from '../../src/engine/rexClient.ts';
+import { PROVIDERS, type Provider } from '../../src/schema/agents.ts';
 
 const tmpFile = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-ed-')), '.rex-wf', 'workflows', 'mine.json');
 const opts = { forkProviders: ['claude'] as const };
@@ -648,5 +654,288 @@ describe('EditorApp.run (review fixes)', () => {
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).nodes[0].ui).toEqual({ x: 300, y: 300 });
     expect(log.join('')).toContain('\x1b[?1049l');
     for (const s of ['SIGTERM', 'SIGHUP', 'SIGINT'] as const) expect(listeners(s)).toEqual(before[s]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// EditorApp R: preview → a pane per attach slot → task → confirm → launcher split
+// ---------------------------------------------------------------------------
+
+describe('EditorApp R (launch preview + pane picker)', () => {
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const only = (...ps: Provider[]) => (): ProviderProbe[] => PROVIDERS.map((provider) => ({ provider, installed: ps.includes(provider), path: null }));
+  const BIN = '/abs/bin/rex-wf';
+  const prevBlock = process.env.REX_BLOCK;
+  let apps: any[] = [];
+  afterEach(() => {
+    for (const a of apps) a.closed = true;
+    apps = [];
+    if (prevBlock === undefined) delete process.env.REX_BLOCK;
+    else process.env.REX_BLOCK = prevBlock;
+  });
+
+  /** A git repo with one commit and `wf` saved as .rex-wf/workflows/<name>.json. */
+  function setup(wf: Record<string, unknown>, detect = only('claude', 'agy')) {
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-edr-')));
+    git(repo, 'init', '-q', '-b', 'main');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'hello\n');
+    git(repo, 'add', '-A');
+    git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init');
+    const file = path.join(repo, '.rex-wf', 'workflows', `${String(wf.name)}.json`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(wf, null, 2) + '\n');
+    const a = new EditorApp({ file, name: String(wf.name), repo, bin: BIN, vopts: opts, detect }) as any;
+    a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write: () => true, off() {} } as unknown as NodeJS.WriteStream);
+    a.scr.resize(120, 40);
+    a.rebuild();
+    apps.push(a);
+    const live = new Map([
+      ['b-cl', { session: 's1', label: 'Claude', fg: 'claude', pid: 11 }],
+      ['b-cx', { session: 's1', label: 'Codex', fg: 'codex', pid: 12 }],
+      ['b-sh', { session: 's1', label: 'zsh', fg: 'zsh', pid: 13 }],
+    ]);
+    const splits: { session: string; block: string; spec: any; dir: string }[] = [];
+    a.rex = {
+      listSessions: async () => [{ session_id: 's1', label: 'work' }],
+      listBlocks: async (s: string) => [...live].filter(([, p]) => p.session === s).map(([block_id, p]) => ({ block_id, label: p.label, placement: 'placed' })),
+      process: async (b: string) => {
+        const p = live.get(b);
+        if (!p) throw new Error('block not found');
+        return { foreground: { pid: p.pid, name: p.fg } };
+      },
+      programStatus: async (b: string) => {
+        const p = live.get(b);
+        return p ? [{ state: 'idle', updated_at: '', owner: { pid: p.pid, name: p.fg } } as ProgramRecord] : [];
+      },
+      blockExists: async (b: string) => live.has(b) || b === 'b-editor',
+      sessionOf: async (b: string) => (b === 'b-editor' ? 's1' : (live.get(b)?.session ?? null)),
+      newSplit: async (session: string, block: string, spec: any, dir: string) => (splits.push({ session, block, spec, dir }), { block_ids: ['b-run'] }),
+    };
+    const snapshot = () => {
+      const out: string[] = [];
+      const walk = (d: string) => {
+        for (const f of fs.readdirSync(d).sort()) {
+          const p = path.join(d, f);
+          if (fs.statSync(p).isDirectory()) walk(p);
+          else out.push(`${path.relative(repo, p)}:${fs.readFileSync(p, 'utf8').length}`);
+        }
+      };
+      walk(repo);
+      return out.join('\n');
+    };
+    return { a, repo, file, live, splits, snapshot };
+  }
+
+  const type = async (a: any, text: string) => {
+    for (const c of text) await a.onKey(ch(c));
+  };
+  const box = (a: any) => {
+    a.render();
+    return a.scr
+      .dump()
+      .split('\n')
+      .map((l: string) => l.replace(/^.*│ | *│$/g, ''))
+      .join(' ');
+  };
+
+  it('an attach workflow: a picker per slot (distinct panes), the task, the confirm box, then an auto-closing launcher split with --bind per slot', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    const { a, repo, file, splits, snapshot } = setup(generateWorkflow('discuss', { attach: true, coders: ['claude', 'codex'] }));
+    const before = snapshot();
+    await a.onKey(ch('R'));
+    expect(a.mode.kind).toBe('panes');
+    expect(a.mode.picker.title).toBe('Run discuss: the agent pane for slot "agent_a" (1 of 2)');
+    await a.mode.picker.refresh();
+    expect(a.mode.picker.rows().map((r: any) => r.pane.block_id)).toEqual(['b-cl', 'b-cx']);
+    await a.onKey(named('enter'));
+    expect(a.mode.picker.title).toBe('Run discuss: the agent pane for slot "agent_b" (2 of 2)');
+    await a.mode.picker.refresh();
+    expect(a.mode.picker.rows().map((r: any) => r.pane.block_id)).toEqual(['b-cx']);
+    await a.onKey(named('enter'));
+    expect(a.mode).toMatchObject({ kind: 'input', title: 'Run it: task input' });
+    await type(a, 'split the API?');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    const text = box(a);
+    expect(text).toContain('Run discuss?');
+    expect(text).toContain('2 agents talk in open panes · report only');
+    expect(text).toContain('open pane "Claude"');
+    expect(text).toContain('open pane "Codex"');
+    expect(text).toContain('Task: split the API?');
+    expect(text).toContain('[Enter/S] Start');
+    expect(splits).toEqual([]);
+    expect(snapshot()).toBe(before);
+    await a.onKey(named('enter'));
+    expect(splits).toHaveLength(1);
+    const { spec, dir, session, block } = splits[0]!;
+    expect([session, block, dir]).toEqual(['s1', 'b-editor', 'below']);
+    expect(spec.argv).toEqual(launcherArgv(BIN, ['run', file, '--bind=agent_a=b-cl', '--bind=agent_b=b-cx', '--input=split the API?']));
+    expect(spec.keepOpen).toBe(false);
+    expect(spec.cwd).toBe(repo);
+    expect(a.mode.kind).toBe('normal');
+    expect(a.message.text).toMatch(/^run started in the pane below/);
+  });
+
+  it('the launcher exits (closing the pane) when the run starts, and stays as a shell when it fails', () => {
+    const argv = launcherArgv('/usr/bin/true', ['run', 'x']);
+    expect(spawnSync(argv[0]!, argv.slice(1), { encoding: 'utf8' }).status).toBe(0);
+    const fail = launcherArgv('/usr/bin/false', ['run', 'x']);
+    // SHELL=echo stands in for the login shell the pane would keep.
+    const r = spawnSync(fail[0]!, fail.slice(1), { encoding: 'utf8', env: { ...process.env, SHELL: '/bin/echo' } });
+    expect(r.stdout).toContain('rex-wf: run failed (exit 1). Close this pane when done.');
+    expect(r.stdout.trim().endsWith('-l')).toBe(true);
+  });
+
+  it('cancel at every step (each picker, the task, the confirm box) starts and writes nothing', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    const { a, splits, snapshot } = setup(generateWorkflow('discuss', { attach: true, coders: ['claude', 'codex'] }));
+    const before = snapshot();
+    const toPicker = async (n: number) => {
+      await a.onKey(ch('R'));
+      for (let i = 0; i < n; i++) {
+        await a.mode.picker.refresh();
+        await a.onKey(named('enter'));
+      }
+    };
+    await toPicker(0);
+    await a.onKey(named('esc'));
+    expect(a.mode.kind).toBe('normal');
+    expect(a.message.text).toBe('run cancelled: nothing was started');
+    await toPicker(1);
+    await a.onKey(named('esc'));
+    expect(a.mode.kind).toBe('normal');
+    await toPicker(2);
+    expect(a.mode.kind).toBe('input');
+    await a.onKey(named('esc'));
+    expect(a.mode.kind).toBe('normal');
+    await toPicker(2);
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    await a.onKey(named('esc'));
+    expect(a.mode.kind).toBe('normal');
+    expect(a.message.text).toBe('run cancelled: nothing was started');
+    expect(splits).toEqual([]);
+    expect(snapshot()).toBe(before);
+  });
+
+  it('a pane that closed before Start reopens its picker with the reason; the run starts with the new pick', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    const { a, file, live, splits } = setup(generateWorkflow('discuss', { attach: true, coders: ['claude', 'codex'] }));
+    await a.onKey(ch('R'));
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter'));
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter'));
+    await a.onKey(named('enter')); // empty task is allowed in the editor
+    expect(a.mode.kind).toBe('launch');
+    live.delete('b-cl');
+    await a.onKey(ch('S'));
+    expect(splits).toEqual([]);
+    expect(a.mode.kind).toBe('panes');
+    await new Promise((r) => setImmediate(r));
+    expect(a.mode.picker.error).toBe('pane "Claude" is gone — pick another');
+    live.set('b-cl2', { session: 's1', label: 'Claude 2', fg: 'claude', pid: 20 });
+    await a.mode.picker.refresh();
+    expect(a.mode.picker.rows().map((r: any) => r.pane.block_id)).toEqual(['b-cl2']); // b-cx is agent_b's
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    await a.onKey(named('enter'));
+    expect(splits[0]!.spec.argv).toEqual(launcherArgv(BIN, ['run', file, '--bind=agent_a=b-cl2', '--bind=agent_b=b-cx', '--input=']));
+  });
+
+  it('Esc while Start re-checks the panes starts nothing (no split, no picker reopened later)', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    const { a, splits, live } = setup(generateWorkflow('discuss', { attach: true, coders: ['claude', 'codex'] }));
+    await a.onKey(ch('R'));
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter'));
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter'));
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const exists = a.rex.blockExists;
+    a.rex.blockExists = async (b: string) => (await gate, exists(b));
+    live.delete('b-cx'); // a failed re-check must not reopen a picker after the cancel either
+    const pending = a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('busy');
+    await a.onKey(ch('x')); // other keys do nothing while busy
+    expect(a.mode.kind).toBe('busy');
+    await a.onKey(named('esc'));
+    expect(a.mode.kind).toBe('normal');
+    expect(a.message.text).toBe('run cancelled: nothing was started');
+    release();
+    await pending;
+    expect(splits).toEqual([]);
+    expect(a.mode.kind).toBe('normal');
+  });
+
+  it('R: keys typed while the preview is built never reach the document; Esc drops the preview', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    const { a, splits } = setup(generateWorkflow('solo'), only('claude'));
+    const nodes = a.doc.json.nodes.length;
+    const pending = a.onKey(ch('R'));
+    expect(a.mode.kind).toBe('busy');
+    await a.onKey(ch('a'));
+    await a.onKey(ch('d'));
+    expect(a.mode.kind).toBe('busy');
+    await a.onKey(named('esc'));
+    await pending;
+    expect(a.mode.kind).toBe('normal');
+    expect(a.doc.json.nodes.length).toBe(nodes);
+    expect(splits).toEqual([]);
+  });
+
+  it('a picked pane running another agent than its slot is picked again, with the reason', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    const { a, file, splits } = setup(generateWorkflow('discuss', { attach: true })); // agent_a claude, agent_b agy
+    await a.onKey(ch('R'));
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter')); // b-cl for agent_a
+    await a.mode.picker.refresh();
+    await a.onKey(named('enter')); // b-cx (codex) for agent_b
+    await a.onKey(named('enter')); // task
+    expect(a.mode.kind).toBe('panes');
+    expect(a.mode.picker.title).toBe('Run discuss: the agent pane for slot "agent_b"');
+    await new Promise((r) => setImmediate(r));
+    expect(a.mode.picker.error).toBe('--bind agent_b=b-cx: that pane runs codex, not a agy agent (agent_b is agy); pick a agy pane or change the agent — pick another');
+    expect(splits).toEqual([]);
+    await a.onKey(named('esc'));
+    expect(a.mode.kind).toBe('normal');
+    expect(file).toBeTruthy();
+  });
+
+  it('a workflow without attach slots goes straight to the task; the split has no --bind', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    const { a, file, splits } = setup(generateWorkflow('solo'), only('claude'));
+    await a.onKey(ch('R'));
+    expect(a.mode).toMatchObject({ kind: 'input', title: 'Run it: task input' });
+    await type(a, '-v flag');
+    await a.onKey(named('enter'));
+    expect(box(a)).toContain('Claude · new worktree · tests skipped · approval before merge to main');
+    await a.onKey(ch('s'));
+    expect(splits[0]!.spec.argv).toEqual(launcherArgv(BIN, ['run', file, '--input=-v flag']));
+  });
+
+  it('errors a pane pick cannot fix open the problems menu; nothing is picked or started', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    const { a, splits } = setup(generateWorkflow('solo'), only('codex'));
+    await a.onKey(ch('R'));
+    expect(a.mode.kind).toBe('menu');
+    expect(a.mode.title).toBe('Cannot run solo: 1 problem(s)');
+    expect(a.mode.items[0].label).toMatch(/^✗ worker: claude is not installed/);
+    await a.onKey(ch('1'));
+    expect(a.view.selected).toBe('worker');
+    expect(splits).toEqual([]);
+  });
+
+  it('outside Rex it says the equivalent command, with a --bind per attach slot', async () => {
+    delete process.env.REX_BLOCK;
+    const { a, file, splits } = setup(generateWorkflow('discuss', { attach: true, coders: ['claude', 'codex'] }));
+    await a.onKey(ch('R'));
+    expect(a.message).toMatchObject({ error: true, text: `not in a Rex pane; run it yourself: rex-wf run ${file} --input="…" --bind agent_a=<block> --bind agent_b=<block>` });
+    expect(a.mode.kind).toBe('normal');
+    expect(splits).toEqual([]);
   });
 });

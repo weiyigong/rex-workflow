@@ -148,10 +148,12 @@ describe.skipIf(!ok)('M3a acceptance (isolated Rex server)', () => {
     typeKeys(ed, 'u');
     await waitFor('undo saved', () => JSON.stringify(saved().nodes.map((n) => [n.id, n.ui])) === pre, 5000);
 
-    // Run it from the editor (R → task input → a split runs `rex-wf run`).
+    // Run it from the editor (R → task input → preview confirmation (M5b) → a split runs `rex-wf run`).
     typeKeys(ed, 'R');
     await waitFor('run prompt', () => capture(ed).includes('Run it: task input'), 5000);
     typeKeys(ed, 'make it so');
+    press(ed, 'enter');
+    await waitFor('launch confirmation', () => capture(ed).includes('[Enter/S] start'), 10_000);
     press(ed, 'enter');
     const runsDir = path.join(e.repo, '.rex-wf', 'runs');
     const runId = await waitFor('run created', () => (fs.existsSync(runsDir) ? fs.readdirSync(runsDir)[0] : undefined), 30_000);

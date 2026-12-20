@@ -1,4 +1,4 @@
--- rex_workflow: plain-Lua Rex integration for rex-wf (M4, M5a).
+-- rex_workflow: plain-Lua Rex integration for rex-wf (M4, M5a, M5b).
 --
 -- Load it from your Rex init.lua with two lines (`rex-wf init-lua` shows and, with your consent,
 -- adds them):
@@ -8,7 +8,8 @@
 -- Palette actions (category "Workflow"):
 --   workflow_open           open the rex-wf home screen here (runs, gates, workflows), or focus it
 --   workflow_canvas         open the rex-wf canvas here, or focus it if it is already open
---   workflow_run            pick a workflow of this pane's repo, type the task, start the run
+--   workflow_run            pick a saved workflow or a template for this pane's repo, preview it,
+--                           type the task, then start it (or save it as a workflow)
 --   workflow_gates          jump to the canvas of a pending gate (never decides it)
 --   workflow_focus_blocked  focus the next pane that needs you (blocked agent, quiet agent, gate)
 --
@@ -23,7 +24,7 @@
 --     always called directly; rex.client.queue and rex.call may raise and stay wrapped in pcall.
 local M = {}
 
-M.VERSION = "0.5.0"
+M.VERSION = "0.6.0"
 
 local SHELL_FLAVOR = "com.superlogical.terminal.shell"
 
@@ -46,10 +47,14 @@ local DIRECT_KEYS = {
 local defaults = {
   bin = nil,              -- absolute path to bin/rex-wf (required)
   node = nil,             -- absolute path to node; its folder is put first on PATH for rex-wf
+  path = nil,             -- extra PATH folders (rex, agent CLIs), ":"-separated; init-lua records them
   state_dir = nil,        -- rex-wf state dir (default: $REX_WF_STATE_DIR or ~/.local/state/rex-wf)
   -- Rex server address (e.g. unix:///tmp/iso/rex.sock). When set, rex-wf and its panes get it as
   -- REX_SERVER and REX_WF_REX_SERVER, so they talk to this server rather than autostarting the default.
   server = nil,
+  -- Extra environment for rex-wf and the panes it opens, e.g. { REX_WF_PROVIDERS = "codex" } to
+  -- offer only some agent CLIs. Values must be strings; the keys above win over these.
+  env = nil,
   canvas_label = "rex-wf canvas",
   home_label = "rex-wf home",
   category = "Workflow",
@@ -60,6 +65,10 @@ local defaults = {
   keys = false,
   leader = "ctrl+alt+shift+w",
   exec_timeout = 20,      -- seconds for `rex-wf status --json`
+  -- workflow_run's execs, kept short: a Rex action has 30 s in all.
+  preview_timeout = 10,   -- seconds for `rex-wf preview --json`
+  panes_timeout = 8,      -- seconds for `rex-wf panes --json`
+  save_timeout = 10,      -- seconds for `rex-wf new … --out` (Save as workflow)
   switch_wait = 12,       -- seconds workflow_run waits for the new run's Rex session
 }
 
@@ -116,14 +125,67 @@ local function prompt_result(reason)
   return { cancelled = false, failed = true, reason = reason }
 end
 
--- Environment for panes the module opens. The Rex server may have been started by launchd with a
--- bare PATH, so put node's folder first when `node` is configured (bin/rex-wf runs `node`).
+-- A refused argument or request: the message, marked failed so a script can tell it from a
+-- message shown on success.
+local function refuse(msg)
+  local r = inform(msg)
+  r.failed = true
+  return r
+end
+
+-- Workflow actions run rex-wf on this machine, in the invoking pane's folder: a session served
+-- by another host has neither. Returns the refusal, or nil for a local session.
+local function remote_refusal(ctx)
+  if ctx ~= nil and ctx.server ~= nil then
+    return refuse("rex-wf: this session runs on another host; Workflow actions support sessions on this machine only")
+  end
+  return nil
+end
+
+-- PATH for rex-wf and its panes. The Rex server may have been started by launchd with a bare PATH
+-- (/usr/bin:/bin:/usr/sbin:/sbin), where neither `rex` nor the agent CLIs are: node's folder
+-- first (bin/rex-wf runs `node`), then the folders init-lua recorded (`path`), the server's PATH,
+-- and the usual install folders last (they never shadow anything). nil when neither node nor path
+-- is configured (the pane keeps Rex's own environment).
+local function search_path()
+  local cfg = M.config
+  local has_node = type(cfg.node) == "string" and cfg.node ~= ""
+  local has_path = type(cfg.path) == "string" and cfg.path ~= ""
+  if not has_node and not has_path then return nil end
+  local parts, seen = {}, {}
+  local function add(list)
+    for dir in tostring(list):gmatch("[^:]+") do
+      if not seen[dir] then
+        seen[dir] = true
+        parts[#parts + 1] = dir
+      end
+    end
+  end
+  if has_node then add(dirname(cfg.node)) end
+  if has_path then add(cfg.path) end
+  add(os.getenv("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin")
+  local home = os.getenv("HOME")
+  if home ~= nil and home ~= "" then add(home .. "/.local/bin") end
+  add("/opt/homebrew/bin:/usr/local/bin")
+  return table.concat(parts, ":")
+end
+
+-- Environment for panes the module opens.
 local function pane_env()
   local cfg = M.config
   local env = {}
   local any = false
-  if type(cfg.node) == "string" and cfg.node ~= "" then
-    env.PATH = dirname(cfg.node) .. ":" .. (os.getenv("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin")
+  if type(cfg.env) == "table" then
+    for k, v in pairs(cfg.env) do
+      if type(k) == "string" and type(v) == "string" then
+        env[k] = v
+        any = true
+      end
+    end
+  end
+  local p = search_path()
+  if p ~= nil then
+    env.PATH = p
     any = true
   end
   if type(cfg.state_dir) == "string" and cfg.state_dir ~= "" then
@@ -186,17 +248,29 @@ local function has_active_run()
   return false
 end
 
--- Run `rex-wf <args...>` and return its stdout, or nil and an error message.
-local function run_cli(args, timeout)
+-- Run `rex-wf <args...>` (in `cwd` when given) and return rex.exec's result, or nil and an error.
+local function exec_cli(args, timeout, cwd)
   local cfg = M.config
   local argv = { cfg.bin }
   for i = 1, #args do argv[#argv + 1] = args[i] end
-  local r, err = rex.exec(argv, { env = exec_env(), timeout = timeout or cfg.exec_timeout })
+  local opts = { env = exec_env(), timeout = timeout or cfg.exec_timeout }
+  if cwd ~= nil then opts.cwd = cwd end
+  local r, err = rex.exec(argv, opts)
   if r == nil then return nil, "could not run " .. cfg.bin .. ": " .. tostring(err) end
-  if not r.ok then
-    local why = r.timed_out and "timed out" or trim(r.stderr ~= "" and r.stderr or r.stdout)
-    return nil, "rex-wf " .. table.concat(args, " ") .. " failed: " .. why
-  end
+  return r
+end
+
+-- The error for a failed rex-wf exec, with what it printed (stderr first).
+local function cli_failure(args, r)
+  local why = r.timed_out and "timed out" or trim((r.stderr or "") ~= "" and r.stderr or r.stdout)
+  return "rex-wf " .. table.concat(args, " ") .. " failed: " .. why
+end
+
+-- Run `rex-wf <args...>` and return its stdout, or nil and an error message.
+local function run_cli(args, timeout, cwd)
+  local r, err = exec_cli(args, timeout, cwd)
+  if r == nil then return nil, err end
+  if not r.ok then return nil, cli_failure(args, r) end
   return r.stdout
 end
 
@@ -276,6 +350,8 @@ end
 local function open_canvas(ctx, args)
   local cfg = cfg_or_fail()
   args = args or {}
+  local remote = remote_refusal(ctx)
+  if remote ~= nil then return remote end
 
   local existing, ferr = find_placed(cfg.canvas_label)
   if ferr ~= nil then fail("listing blocks failed: " .. tostring(ferr)) end
@@ -435,6 +511,8 @@ end
 local function open_home(ctx, args)
   local cfg = cfg_or_fail()
   args = args or {}
+  local remote = remote_refusal(ctx)
+  if remote ~= nil then return remote end
 
   local existing, ferr = find_placed(cfg.home_label)
   if ferr ~= nil then fail("listing blocks failed: " .. tostring(ferr)) end
@@ -453,10 +531,11 @@ local function open_home(ctx, args)
   return { block_id = w.block_ids[1], window_id = w.window_id, opened = true, cwd = dir }
 end
 
+-- The git top level of dir (the key choices.json uses), or nil outside a git repository.
 local function repo_root(dir)
   local r = rex.exec({ "git", "-C", dir, "rev-parse", "--show-toplevel" }, { timeout = 10 })
   if r ~= nil and r.ok and trim(r.stdout) ~= "" then return trim(r.stdout) end
-  return dir
+  return nil
 end
 
 local function list_workflows(repo)
@@ -505,62 +584,735 @@ local function wait_for_session(run_id, seconds)
   return nil
 end
 
--- workflow_run: pick a workflow of the invoking pane's repo, ask for the task, and start the run
--- in a visible pane (so validation errors and progress stay readable). Then switch to the run's
--- Rex session once the engine has created it.
+---------------------------------------------------------------------------------------------------
+-- workflow_run: source → `rex-wf preview --json` → agents / open panes → task → confirmation →
+-- Start (a launcher window running `rex-wf run`) or Save as workflow (`rex-wf new … --out`).
+-- Nothing is written before Start or Save: preview and panes are read-only.
+
+local PRESETS = {
+  { id = "solo", title = "Solo", subtitle = "one agent in a new worktree; you approve the merge" },
+  { id = "pair", title = "Pair", subtitle = "a coder and a reviewer; you approve the merge" },
+  { id = "discuss", title = "Discuss", subtitle = "two agents talk it through; report only" },
+  { id = "panel", title = "Panel", subtitle = "several agents answer, one synthesizes; report only" },
+}
+local MORE_TEMPLATES = {
+  { id = "team", title = "Team", subtitle = "planner, parallel coders, reviewer; you approve the merge" },
+  { id = "gated", title = "Gated", subtitle = "team with plan, escalation and landing gates" },
+  { id = "race", title = "Race", subtitle = "coders race on the same task; a judge picks one" },
+  { id = "lead", title = "Lead", subtitle = "a lead agent with a researcher and helpers" },
+}
+local TEMPLATE_TITLES = {}
+for _, t in ipairs(PRESETS) do TEMPLATE_TITLES[t.id] = t.title end
+for _, t in ipairs(MORE_TEMPLATES) do TEMPLATE_TITLES[t.id] = t.title end
+local TEMPLATE_LIST = "solo, pair, discuss, panel, team, gated, race, lead"
+
+-- Templates whose --coders list is a pool (its length is how many agents run): the pool's node
+-- pattern, its default size, and the roles --coders does not fill (TEMPLATE_ROLES in src/cli/new.ts).
+local POOLS = {
+  panel = { pattern = "^panel_%d+$", size = 3, roles = { "synthesize" } },
+  team = { pattern = "^coder_%d+$", size = 2, roles = { "planner", "reviewer" } },
+  gated = { pattern = "^coder_%d+$", size = 2, roles = { "planner", "reviewer" } },
+  race = { pattern = "^coder_%d+$", size = 3, roles = { "judge" } },
+  lead = { pattern = "^helper_%d+$", size = 2, roles = { "lead", "researcher" } },
+}
+local PROVIDER_NAMES = { claude = "Claude", agy = "Agy", codex = "Codex" }
+
+-- launcherArgv's script (src/cli/launch.ts): with keep_open false the pane closes when the run
+-- starts, and stays open as a login shell when it fails. Arguments are positional parameters,
+-- never script text, so the task is never shell-parsed and a task starting with "-" stays the
+-- value of its --input= entry.
+local LAUNCH_SCRIPT = [["$0" "$@"; s=$?; if [ "$s" -eq 0 ]; then exit 0; fi; echo; echo "rex-wf: run failed (exit $s). Close this pane when done."; exec "${SHELL:-/bin/zsh}" -l]]
+
+local function launcher_argv(bin, args)
+  local argv = { "/bin/sh", "-c", LAUNCH_SCRIPT, bin }
+  for _, a in ipairs(args) do argv[#argv + 1] = a end
+  return argv
+end
+
+-- JSON null decodes to nil; treat "" the same.
+local function str(v)
+  if type(v) == "string" and v ~= "" then return v end
+  return nil
+end
+
+local function sorted_keys(t)
+  local keys = {}
+  for k in pairs(t or {}) do
+    if type(k) == "string" then keys[#keys + 1] = k end
+  end
+  table.sort(keys)
+  return keys
+end
+
+local function string_list(v)
+  if type(v) ~= "table" then return nil end
+  local out = {}
+  for _, x in ipairs(v) do
+    if type(x) == "string" then out[#out + 1] = x end
+  end
+  if #out == 0 then return nil end
+  return out
+end
+
+local function string_map(v)
+  if type(v) ~= "table" then return nil end
+  local out, any = {}, false
+  for k, x in pairs(v) do
+    if type(k) == "string" and type(x) == "string" then
+      out[k] = x
+      any = true
+    end
+  end
+  if not any then return nil end
+  return out
+end
+
+local function split_list(s)
+  local out = {}
+  for part in s:gmatch("[^,]+") do
+    local p = trim(part)
+    if p ~= "" then out[#out + 1] = p end
+  end
+  return out
+end
+
+-- A launch is what `rex-wf preview` / `rex-wf run` get: kind "template" (name = template) or
+-- "file" (name = saved workflow), spec = their first argument, then the flags below.
+local function template_launch(name)
+  return { kind = "template", name = name, spec = "template:" .. name, params = {}, bindings = {} }
+end
+
+local function workflow_launch(name)
+  return { kind = "file", name = name, spec = "workflow:" .. name, params = {}, bindings = {} }
+end
+
+-- Template flags, in previewArgs order (src/cli/preview.ts); maps sorted for a stable argv.
+local function template_flags(L)
+  local out = {}
+  if L.kind ~= "template" then return out end
+  if L.coders ~= nil and #L.coders > 0 then out[#out + 1] = "--coders=" .. table.concat(L.coders, ",") end
+  for _, k in ipairs(sorted_keys(L.roles)) do out[#out + 1] = "--role=" .. k .. "=" .. L.roles[k] end
+  if L.gates ~= nil and #L.gates > 0 then out[#out + 1] = "--gates=" .. table.concat(L.gates, ",") end
+  if L.plan then out[#out + 1] = "--plan" end
+  if L.attach then out[#out + 1] = "--attach" end
+  return out
+end
+
+local function param_flags(L)
+  local out = {}
+  for _, k in ipairs(sorted_keys(L.params)) do out[#out + 1] = "--param=" .. k .. "=" .. L.params[k] end
+  return out
+end
+
+-- `[spec, flags...]`, the same arguments previewArgs builds for `rex-wf preview` and `rex-wf run`.
+local function launch_args(L)
+  local out = { L.spec }
+  for _, a in ipairs(template_flags(L)) do out[#out + 1] = a end
+  for _, a in ipairs(param_flags(L)) do out[#out + 1] = a end
+  for _, k in ipairs(sorted_keys(L.bindings)) do out[#out + 1] = "--bind=" .. k .. "=" .. L.bindings[k] end
+  if L.layout ~= nil then out[#out + 1] = "--layout=" .. L.layout end
+  return out
+end
+
+local function launch_key(L)
+  return table.concat(launch_args(L), "\0")
+end
+
+-- The repo's last started choice (`<state>/choices.json`, written by `rex-wf run`; keyed by the
+-- git top level, never holding pane ids), as a launch; nil when there is none.
+local function last_launch(repo)
+  local text = read_file(state_dir() .. "/choices.json")
+  if text == nil then return nil end
+  local doc = decode_json(text)
+  if type(doc) ~= "table" then return nil end
+  local c = doc[repo]
+  if type(c) ~= "table" or str(c.source) == nil then return nil end
+  local L
+  local t = c.source:match("^template:(.+)$")
+  if t ~= nil then
+    if TEMPLATE_TITLES[t] == nil then return nil end
+    L = template_launch(t)
+    L.coders = string_list(c.coders)
+    L.roles = string_map(c.roles)
+    L.gates = string_list(c.gates)
+    L.plan = c.plan == true
+    L.attach = c.attach == true
+  else
+    local ref = c.source:match("^workflow:(.+)$")
+    if ref == nil then return nil end
+    -- workflow:<name> for .rex-wf/workflows/, workflow:<abs path> for any other file.
+    local name = ref:match("([^/]+)%.json$") or ref:match("([^/]+)$") or ref
+    L = { kind = "file", name = name, spec = c.source, params = {}, bindings = {} }
+  end
+  L.params = string_map(c.params) or {}
+  if c.layout == "stage-splits" or c.layout == "tabs" then L.layout = c.layout end
+  L.from_last = true
+  return L
+end
+
+-- "Solo (codex)", "Discuss (open agents)", or a saved workflow's name.
+local function launch_label(L)
+  local title = L.kind == "template" and (TEMPLATE_TITLES[L.name] or L.name) or L.name
+  local notes = {}
+  if L.attach then notes[#notes + 1] = "open agents" end
+  if L.coders ~= nil and #L.coders > 0 then
+    local seen, uniq = {}, {}
+    for _, c in ipairs(L.coders) do
+      if not seen[c] then
+        seen[c] = true
+        uniq[#uniq + 1] = c
+      end
+    end
+    notes[#notes + 1] = table.concat(uniq, ", ")
+  end
+  if #notes == 0 then return title end
+  return title .. " (" .. table.concat(notes, "; ") .. ")"
+end
+
+-- `rex-wf preview <launch> --json`, run in the repo. Exit 1 still prints the preview (it is just
+-- not ready); anything else is an error that carries rex-wf's stderr.
+local function run_preview(repo, L)
+  local args = { "preview" }
+  for _, a in ipairs(launch_args(L)) do args[#args + 1] = a end
+  args[#args + 1] = "--json"
+  local r, err = exec_cli(args, M.config.preview_timeout, repo)
+  if r == nil then return nil, err end
+  if r.ok or r.code == 1 then
+    local p = decode_json(r.stdout or "")
+    if type(p) == "table" and p.version == 1 then return p end
+    if r.ok then return nil, "rex-wf preview --json printed something that is not a launch preview" end
+  end
+  return nil, cli_failure(args, r)
+end
+
+local function workflow_name(p, L)
+  return (type(p.workflow) == "table" and str(p.workflow.name)) or L.name
+end
+
+local function installed_providers(p)
+  local out = {}
+  local providers = type(p.providers) == "table" and p.providers or {}
+  for _, d in ipairs(providers.detected or {}) do
+    if type(d) == "table" and d.installed == true and str(d.provider) ~= nil then out[#out + 1] = d.provider end
+  end
+  return out
+end
+
+local function provider_mix(p)
+  local names = {}
+  local providers = type(p.providers) == "table" and p.providers or {}
+  for _, prov in ipairs(providers.used or {}) do names[#names + 1] = PROVIDER_NAMES[prov] or tostring(prov) end
+  if #names == 0 then return nil end
+  return table.concat(names, " + ")
+end
+
+-- Run every agent of template launch L on one provider (a pool keeps its current size), or go
+-- back to the template's own mix ("mix").
+local function apply_provider(L, provider, p)
+  if provider == "mix" then
+    L.coders, L.roles = nil, nil
+    return
+  end
+  local pool = POOLS[L.name]
+  if pool == nil then
+    L.coders, L.roles = { provider }, nil
+    return
+  end
+  local n = 0
+  for _, r in ipairs(p.roles or {}) do
+    if type(r) == "table" and type(r.node) == "string" and r.node:match(pool.pattern) then n = n + 1 end
+  end
+  if n == 0 then n = (L.coders and #L.coders > 0) and #L.coders or pool.size end
+  L.coders, L.roles = {}, {}
+  for i = 1, n do L.coders[i] = provider end
+  for _, role in ipairs(pool.roles) do L.roles[role] = provider end
+end
+
+-- Which agent runs a template: one row per installed provider (the first detected is the
+-- default), plus the template's own mix when it has several roles. Returns the id, or nil and
+-- the prompt's reason.
+local function pick_provider(L, p, title)
+  local items = {}
+  for _, prov in ipairs(installed_providers(p)) do
+    items[#items + 1] = { id = prov, title = PROVIDER_NAMES[prov] or prov, subtitle = "every agent runs " .. prov }
+  end
+  if L.name ~= "solo" then
+    items[#items + 1] = {
+      id = "mix",
+      title = "Template default",
+      subtitle = L.default_mix and ("the template's mix: " .. L.default_mix) or "the template's own mix of installed agents",
+    }
+  end
+  local id, reason = rex.ui.pick({ title = title, items = items })
+  if id == nil then return nil, reason end
+  apply_provider(L, id, p)
+  return id
+end
+
+local function can_pick_provider(L, p)
+  if L.kind ~= "template" or L.attach then return false end
+  local n = #installed_providers(p)
+  local missing = type(p.providers) == "table" and p.providers.missing or nil
+  return n > 1 or (n == 1 and type(missing) == "table" and #missing > 0)
+end
+
+local function declared_test_cmd(p)
+  local params = type(p.params) == "table" and p.params or {}
+  local declared = type(params.declared) == "table" and params.declared or {}
+  return declared.test_cmd
+end
+
+-- Same rule as isNoopTestCmd (src/schema/template.ts).
+local function noop_test_cmd(s)
+  local c = trim(s)
+  return c == "" or c == "(none)" or c == "true" or c == ":"
+end
+
+local function tests_line(p)
+  local t = type(p.tests) == "table" and p.tests or {}
+  if t.status == "skipped" then return "tests: SKIPPED, " .. (str(t.reason) or "no test command") end
+  if t.status == "planned" then return "tests: " .. (str(t.cmd) or "?") end
+  return "tests: none (no test step)"
+end
+
+local function attach_slots(p)
+  local out = {}
+  for _, a in ipairs(p.attach or {}) do
+    if type(a) == "table" and str(a.slot) ~= nil then out[#out + 1] = a.slot end
+  end
+  return out
+end
+
+local function error_messages(p)
+  local out = {}
+  for _, d in ipairs(p.diagnostics or {}) do
+    if type(d) == "table" and d.level == "error" then out[#out + 1] = tostring(d.message) end
+  end
+  return out
+end
+
+-- `rex-wf panes --json`: open agent panes (never shells) in every session.
+local function list_panes(repo)
+  local out, err = run_cli({ "panes", "--json" }, M.config.panes_timeout, repo)
+  if out == nil then return nil, err end
+  local panes = decode_json(out)
+  if type(panes) ~= "table" then return nil, "rex-wf panes --json printed something that is not JSON" end
+  local list = {}
+  for _, p in ipairs(panes) do
+    if type(p) == "table" and str(p.block_id) ~= nil then list[#list + 1] = p end
+  end
+  return list
+end
+
+local function pane_listed(panes, block_id)
+  for _, p in ipairs(panes) do
+    if p.block_id == block_id then return true end
+  end
+  return false
+end
+
+-- Row: pane label, then "session · provider · state".
+local function pane_item(id, p)
+  local session = str(p.session_label) or str(p.session_id) or "?"
+  local fg = str(p.foreground)
+  local agent = str(p.provider) or str(p.app) or (fg and fg:match("([^/]+)$")) or "?"
+  return { id = id, title = str(p.label) or p.block_id, subtitle = session .. " · " .. agent .. " · " .. (str(p.state) or "unknown") }
+end
+
+-- Ask which open pane attach slot `slot` binds to; a pane bound to another slot is not offered.
+-- Returns the block id, or nil and the result the action returns.
+local function pick_pane(L, slot, panes, title)
+  local taken = {}
+  for s, b in pairs(L.bindings) do
+    if s ~= slot then taken[b] = true end
+  end
+  local items, choices = {}, {}
+  for _, p in ipairs(panes) do
+    if not taken[p.block_id] then
+      choices[#choices + 1] = p
+      items[#items + 1] = pane_item(tostring(#choices), p)
+    end
+  end
+  if #choices == 0 then
+    local other = next(taken) ~= nil and "other " or ""
+    return nil, inform("rex-wf: no " .. other .. "agent panes are open for " .. slot .. ". Start an agent (claude, codex, agy) in a Rex pane, then run this again")
+  end
+  local id, reason = rex.ui.pick({ title = title, items = items })
+  if id == nil then return nil, prompt_result(reason) end
+  local p = choices[tonumber(id)]
+  if p == nil then return nil, { cancelled = true } end
+  L.labels = L.labels or {}
+  L.labels[p.block_id] = str(p.label)
+  return p.block_id
+end
+
+-- Bind every attach slot of preview p: bind_a / bind_b name the first two slots' panes, the rest
+-- are picked from `rex-wf panes --json` (listed once). Returns nil, or a result to return.
+local function bind_slots(repo, L, p, args)
+  local slots = attach_slots(p)
+  local given = { args.bind_a, args.bind_b }
+  for i, slot in ipairs(slots) do
+    if L.bindings[slot] == nil and str(given[i]) ~= nil then L.bindings[slot] = given[i] end
+  end
+  -- Each slot needs its own pane (the pickers never offer a taken one; scripted args could).
+  local owner = {}
+  for _, slot in ipairs(slots) do
+    local b = L.bindings[slot]
+    if b ~= nil then
+      if owner[b] ~= nil then
+        return refuse("rex-wf: " .. owner[b] .. " and " .. slot .. " are both bound to pane " .. b .. "; each needs its own pane")
+      end
+      owner[b] = slot
+    end
+  end
+  local panes = nil
+  for i, slot in ipairs(slots) do
+    if L.bindings[slot] == nil then
+      if panes == nil then
+        local err
+        panes, err = list_panes(repo)
+        if panes == nil then return inform(err) end
+      end
+      local block, res = pick_pane(L, slot, panes, "Which open agent is " .. slot .. "? (" .. i .. " of " .. #slots .. ")")
+      if block == nil then return res end
+      L.bindings[slot] = block
+    end
+  end
+  return nil
+end
+
+-- The first pick: the last choice for this repo, saved workflows, presets, more templates, and
+-- the sample run. Returns a launch, or nil and the result the action returns.
+local function choose_source(repo, args)
+  local workflows, wdir = list_workflows(repo)
+  if str(args.workflow) ~= nil then
+    for _, w in ipairs(workflows) do
+      if w.name == args.workflow then return workflow_launch(w.name) end
+    end
+    return nil, refuse("rex-wf: no workflow " .. args.workflow .. " in " .. wdir)
+  end
+  if str(args.preset) ~= nil then
+    local t = args.preset:lower()
+    if t == "last" then
+      local last = last_launch(repo)
+      if last == nil then return nil, refuse("rex-wf: nothing has been run in " .. repo .. " yet, so there is no last choice") end
+      return last
+    end
+    if TEMPLATE_TITLES[t] == nil then
+      return nil, refuse("rex-wf: unknown preset " .. args.preset .. " (choose from " .. TEMPLATE_LIST .. ")")
+    end
+    return template_launch(t)
+  end
+
+  local last = last_launch(repo)
+  local items = {}
+  if last ~= nil then
+    items[1] = { id = "last", title = "Last: " .. launch_label(last), subtitle = table.concat(launch_args(last), " ") }
+  end
+  for i, w in ipairs(workflows) do
+    items[#items + 1] = { id = "wf" .. i, title = w.name, subtitle = "saved workflow · .rex-wf/workflows/" .. w.name .. ".json" }
+  end
+  for _, t in ipairs(PRESETS) do items[#items + 1] = { id = t.id, title = t.title, subtitle = t.subtitle } end
+  items[#items + 1] = { id = "more", title = "More templates…", subtitle = "team, gated, race, lead" }
+  items[#items + 1] = { id = "sample", title = "Try a sample run", subtitle = "a guided demo run (planned for M8)" }
+
+  local id, reason = rex.ui.pick({ title = "Run a workflow in " .. repo, items = items })
+  if id == nil then return nil, prompt_result(reason) end
+  if id == "last" and last ~= nil then return last end
+  if id == "sample" then return nil, inform("rex-wf: Try a sample run is not available yet (planned for M8)") end
+  if id == "more" then
+    local more = {}
+    for _, t in ipairs(MORE_TEMPLATES) do more[#more + 1] = { id = t.id, title = t.title, subtitle = t.subtitle } end
+    local mid, mreason = rex.ui.pick({ title = "More templates", items = more })
+    if mid == nil then return nil, prompt_result(mreason) end
+    id = mid
+  end
+  if TEMPLATE_TITLES[id] ~= nil then return template_launch(id) end
+  local wi = tonumber(id:match("^wf(%d+)$") or "")
+  if wi ~= nil and workflows[wi] ~= nil then return workflow_launch(workflows[wi].name) end
+  return nil, { cancelled = true }
+end
+
+-- The confirmation pick, titled with the preview's summary: Start (only when ready, with the
+-- tests line), errors and warnings, Edit settings, Save as workflow (templates), Cancel.
+local function confirm_items(L, p)
+  local items = {}
+  if p.ok == true then items[1] = { id = "start", title = "Start", subtitle = tests_line(p) } end
+  for i, d in ipairs(p.diagnostics or {}) do
+    if type(d) == "table" and d.code ~= "tests_skipped" then
+      local is_error = d.level == "error"
+      local fix = "fix it with Edit settings, or Cancel"
+      if type(d.code) == "string" and d.code:match("^attach_") then fix = "fix it with Pick other panes, or Cancel" end
+      items[#items + 1] = {
+        id = "diag" .. i,
+        title = (is_error and "Error: " or "Warning: ") .. tostring(d.message),
+        subtitle = is_error and fix or nil,
+      }
+    end
+  end
+  local edits = {}
+  if can_pick_provider(L, p) then edits[#edits + 1] = "agents" end
+  if declared_test_cmd(p) ~= nil then edits[#edits + 1] = "test command" end
+  if #edits > 0 then
+    local sub = "change the " .. table.concat(edits, " or the ")
+    if p.ok ~= true then sub = sub .. " · " .. tests_line(p) end
+    items[#items + 1] = { id = "edit", title = "Edit settings", subtitle = sub }
+  end
+  -- Open agents: always a way to change the panes (one may have closed or run the wrong agent).
+  if #attach_slots(p) > 0 then
+    items[#items + 1] = { id = "repick", title = "Pick other panes", subtitle = "choose the open agent panes again" }
+  end
+  if L.kind == "template" then
+    items[#items + 1] = { id = "save", title = "Save as workflow", subtitle = "write .rex-wf/workflows/<name>.json instead of starting" }
+  end
+  items[#items + 1] = { id = "cancel", title = "Cancel", subtitle = "start nothing, write nothing" }
+  return items
+end
+
+-- Edit settings: the agent (templates) and the test command (empty = skip tests). Returns true
+-- when the launch changed, false when the user backed out, or nil and a result when no one could
+-- be asked.
+local function edit_settings(L, p)
+  local saved = { coders = L.coders, roles = L.roles, params = {} }
+  for k, v in pairs(L.params) do saved.params[k] = v end
+  local before = launch_key(L)
+  local function back(reason)
+    L.coders, L.roles, L.params = saved.coders, saved.roles, saved.params
+    local r = prompt_result(reason)
+    if r.failed then return nil, r end
+    return false
+  end
+
+  if can_pick_provider(L, p) then
+    local id, reason = pick_provider(L, p, "Which agent runs " .. workflow_name(p, L) .. "?")
+    if id == nil then return back(reason) end
+  end
+  local declared = declared_test_cmd(p)
+  if declared ~= nil then
+    local current = L.params.test_cmd or declared
+    if noop_test_cmd(current) then current = "" end
+    local text, reason = rex.ui.input({ title = "Test command (empty: skip tests)", value = current, placeholder = "e.g. pnpm test" })
+    if text == nil then return back(reason) end
+    text = trim(text)
+    if text == trim(declared) or (text == "" and noop_test_cmd(declared)) then
+      L.params.test_cmd = nil
+    else
+      L.params.test_cmd = text
+    end
+  end
+  return launch_key(L) ~= before
+end
+
+-- Save as workflow: `rex-wf new <template> <flags> --out <repo>/.rex-wf/workflows/<name>.json`
+-- (it refuses to overwrite). Returns the result to return, or nil to go back to the confirmation.
+local function save_workflow(repo, L, args)
+  local scripted = args.confirm ~= nil
+  local name = args.save_as
+  if type(name) ~= "string" or name == "" then
+    local text, reason = rex.ui.input({ title = "Save as workflow: name (.rex-wf/workflows/<name>.json)", value = L.name, placeholder = L.name })
+    if text == nil then
+      local r = prompt_result(reason)
+      if r.failed or scripted then return r end
+      return nil
+    end
+    name = trim(text)
+  end
+  local function refuse(msg)
+    local r = inform(msg)
+    if scripted or args.save_as ~= nil then
+      r.failed = true
+      return r
+    end
+    return nil
+  end
+  if #name > 64 or name:match("^[A-Za-z0-9][A-Za-z0-9_.%-]*$") == nil then
+    return refuse("rex-wf: \"" .. name .. "\" is not a workflow name (letters, digits, . _ -)")
+  end
+  local file = repo .. "/.rex-wf/workflows/" .. name .. ".json"
+  local cli = { "new", L.name }
+  for _, a in ipairs(template_flags(L)) do cli[#cli + 1] = a end
+  for _, a in ipairs(param_flags(L)) do cli[#cli + 1] = a end
+  cli[#cli + 1] = "--out"
+  cli[#cli + 1] = file
+  local out, err = run_cli(cli, M.config.save_timeout, repo)
+  if out == nil then return refuse(err) end
+  local r = inform("rex-wf: saved " .. file .. " (run it with Workflow: Run… or rex-wf run " .. name .. ")")
+  r.saved = file
+  r.workflow = name
+  return r
+end
+
+-- Start: re-check the bound panes (re-pick any that is gone), then open the launcher window and
+-- switch to the run's session once the engine has made it.
+local function launch(ctx, repo, L, p, input)
+  local cfg = M.config
+  if next(L.bindings) ~= nil then
+    local panes, err = list_panes(repo)
+    if panes == nil then return inform(err) end
+    local repicked = false
+    for _, slot in ipairs(attach_slots(p)) do
+      local b = L.bindings[slot]
+      if b ~= nil and not pane_listed(panes, b) then
+        local label = (L.labels and L.labels[b]) or b
+        local block, res = pick_pane(L, slot, panes, "Pane \"" .. label .. "\" for " .. slot .. " is gone or has no agent; pick another")
+        if block == nil then return res end
+        L.bindings[slot] = block
+        repicked = true
+      end
+    end
+    -- A new pane can change the slot's agent: check again what would run (rex-wf run would refuse it anyway).
+    if repicked then
+      local again, perr = run_preview(repo, L)
+      if again == nil then return inform(perr) end
+      if again.ok ~= true then
+        return refuse("rex-wf: not starting " .. workflow_name(again, L) .. ": " .. table.concat(error_messages(again), "; "))
+      end
+      p = again
+    end
+  end
+
+  local name = workflow_name(p, L)
+  local run_id = new_run_id(name)
+  local args = launch_args(L)
+  local run_args = { "run" }
+  for _, a in ipairs(args) do run_args[#run_args + 1] = a end
+  run_args[#run_args + 1] = "--run-id=" .. run_id
+  run_args[#run_args + 1] = "--input=" .. input
+  local w, err = rex.session.new_window({
+    window_label = "rex-wf run",
+    layout = shell_layout("rex-wf run " .. run_id, launcher_argv(cfg.bin, run_args), repo, false),
+  })
+  if w == nil then fail("opening the run pane failed: " .. tostring(err)) end
+
+  local session_id = wait_for_session(run_id, cfg.switch_wait)
+  -- Only an app (palette or key) can switch sessions: a scripted `rex do` (origin "api") is a CLI
+  -- client, and the queued session.select would fail the whole action after the run started.
+  if session_id ~= nil and session_id ~= ctx.session_id and (ctx.origin == "palette" or ctx.origin == "key") then
+    pcall(rex.client.queue, "session.select", { session_id = session_id })
+  end
+  return {
+    run_id = run_id,
+    workflow = name,
+    source = L.spec,
+    args = args,
+    summary = p.summary,
+    repo = repo,
+    block_id = w.block_ids[1],
+    rex_session = session_id,
+  }
+end
+
+-- workflow_run. Every prompt can be answered by an action arg (cwd, workflow, preset (or "last"), coders,
+-- test_cmd, input, confirm, save_as, attach, bind_a, bind_b), for scripts and the e2e tests.
 local function start_run(ctx, args)
-  local cfg = cfg_or_fail()
+  cfg_or_fail()
+  ctx = ctx or {}
   args = args or {}
+  -- Before any lookup: the invoking pane's folder and repo would be on another machine.
+  local remote = remote_refusal(ctx)
+  if remote ~= nil then return remote end
   local dir = invoking_dir(ctx, args)
   if dir == nil then
     return inform("rex-wf: run this from a pane inside your repo (its folder is unknown), or pass cwd")
   end
   local repo = repo_root(dir)
+  if repo == nil then
+    return inform("rex-wf: " .. dir .. " is not inside a git repository; run workflows from a repo")
+  end
 
-  local workflows, wdir = list_workflows(repo)
-  local chosen = nil
-  if type(args.workflow) == "string" and args.workflow ~= "" then
-    for _, w in ipairs(workflows) do
-      if w.name == args.workflow then chosen = w end
+  local L, res = choose_source(repo, args)
+  if L == nil then return res end
+
+  if L.kind == "template" and L.name == "discuss" and not L.from_last then
+    local mode = args.attach
+    if mode == nil then
+      local id, reason = rex.ui.pick({
+        title = "Discuss: which agents?",
+        items = {
+          { id = "open", title = "Use open agents", subtitle = "two agents already running in Rex panes talk it through" },
+          { id = "new", title = "Start new agents", subtitle = "rex-wf opens two new agent panes" },
+        },
+      })
+      if id == nil then return prompt_result(reason) end
+      mode = id
     end
-    if chosen == nil then return inform("rex-wf: no workflow " .. args.workflow .. " in " .. wdir) end
-  elseif #workflows == 0 then
-    return inform("rex-wf: no workflows in " .. wdir .. " (create one: rex-wf new solo --out .rex-wf/workflows/solo.json)")
-  elseif #workflows == 1 then
-    chosen = workflows[1]
-  else
-    local items = {}
-    for i, w in ipairs(workflows) do items[i] = { id = tostring(i), title = w.name, subtitle = w.file } end
-    local id, reason = rex.ui.pick({ title = "Run which workflow? (" .. repo .. ")", items = items })
+    if mode ~= "open" and mode ~= "new" then return refuse("rex-wf: attach must be open or new, not " .. tostring(mode)) end
+    L.attach = mode == "open"
+  end
+  if str(args.coders) ~= nil then
+    if L.kind ~= "template" then return refuse("rex-wf: coders applies to templates only; " .. L.name .. " is a saved workflow") end
+    L.coders = split_list(args.coders)
+  end
+  if type(args.test_cmd) == "string" then L.params.test_cmd = args.test_cmd end
+
+  local p, perr = run_preview(repo, L)
+  if p == nil then return inform(perr) end
+  if L.kind == "template" and L.coders == nil and L.roles == nil then L.default_mix = provider_mix(p) end
+  local previewed = launch_key(L)
+
+  if L.kind == "template" and not L.attach and not L.from_last and str(args.coders) == nil and #installed_providers(p) > 1 then
+    local id, reason = pick_provider(L, p, "Which agent runs " .. workflow_name(p, L) .. "?")
     if id == nil then return prompt_result(reason) end
-    chosen = workflows[tonumber(id)]
-    if chosen == nil then return { cancelled = true } end
+  end
+  local bres = bind_slots(repo, L, p, args)
+  if bres ~= nil then return bres end
+  if launch_key(L) ~= previewed then
+    p, perr = run_preview(repo, L)
+    if p == nil then return inform(perr) end
   end
 
   local input = args.input
   if type(input) ~= "string" then
-    local text, reason = rex.ui.input({ title = "Task for " .. chosen.name, placeholder = "What should the agents do?" })
+    local text, reason = rex.ui.input({ title = "Task for " .. workflow_name(p, L), placeholder = "What should the agents do?" })
     if text == nil then return prompt_result(reason) end
     input = text
   end
 
-  local run_id = new_run_id(chosen.name)
-  -- Positional parameters keep the task text away from shell parsing; --opt="$n" keeps each value in
-  -- its option's argv entry, so a task starting with "-" is never read as an option.
-  local script = '"$0" run "$1" --run-id="$2" --input="$3"; s=$?; echo; '
-    .. 'if [ "$s" -eq 0 ]; then echo "rex-wf: run $2 started. You can close this pane."; '
-    .. 'else echo "rex-wf: run failed (exit $s). Close this pane when done."; fi'
-  local w, err = rex.session.new_window({
-    window_label = "rex-wf run",
-    layout = shell_layout("rex-wf run " .. run_id, { "/bin/sh", "-c", script, cfg.bin, chosen.file, run_id, input }, repo, true),
-  })
-  if w == nil then fail("opening the run pane failed: " .. tostring(err)) end
-
-  local session_id = wait_for_session(run_id, cfg.switch_wait)
-  if session_id ~= nil and session_id ~= ctx.session_id then
-    pcall(rex.client.queue, "session.select", { session_id = session_id })
+  local scripted = args.confirm
+  if scripted ~= nil and scripted ~= "start" and scripted ~= "save" and scripted ~= "cancel" then
+    return refuse("rex-wf: confirm must be start, save or cancel, not " .. tostring(scripted))
   end
-  return { run_id = run_id, workflow = chosen.name, repo = repo, block_id = w.block_ids[1], rex_session = session_id }
+  -- Each round is one pick and at most one preview exec (after Edit settings).
+  for _ = 1, 50 do
+    local choice = scripted
+    if choice == nil then
+      local id, reason = rex.ui.pick({ title = str(p.summary) or workflow_name(p, L), items = confirm_items(L, p) })
+      if id == nil then return prompt_result(reason) end
+      choice = id
+    end
+    if choice == "cancel" then return { cancelled = true } end
+    if choice == "start" then
+      if p.ok ~= true then
+        return refuse("rex-wf: not starting " .. workflow_name(p, L) .. ": " .. table.concat(error_messages(p), "; "))
+      end
+      return launch(ctx, repo, L, p, input)
+    elseif choice == "save" then
+      if L.kind ~= "template" then return refuse("rex-wf: " .. L.name .. " is already a saved workflow") end
+      local r = save_workflow(repo, L, args)
+      if r ~= nil then return r end
+      if scripted ~= nil then return { cancelled = true } end
+    elseif choice == "edit" then
+      local changed, r = edit_settings(L, p)
+      if changed == nil then return r end
+      if changed then
+        p, perr = run_preview(repo, L)
+        if p == nil then return inform(perr) end
+      end
+    elseif choice == "repick" then
+      local before = L.bindings
+      L.bindings, L.labels = {}, {}
+      local r = bind_slots(repo, L, p, {})
+      if r ~= nil then
+        if r.failed then return r end
+        L.bindings = before -- backed out of the picker: keep the panes and show the confirmation again
+      else
+        p, perr = run_preview(repo, L)
+        if p == nil then return inform(perr) end
+      end
+    end
+    -- An error or warning row: show the confirmation again.
+  end
+  return { cancelled = true }
 end
 
 local ACTIONS = {
@@ -583,9 +1335,21 @@ local ACTIONS = {
   {
     name = "workflow_run",
     title = "Workflow: Run…",
-    description = "Pick a workflow of this pane's repo, type the task, and start a rex-wf run.",
-    keywords = "rex-wf workflow run start launch task",
-    args = { ["cwd"] = "string?", ["workflow"] = "string?", ["input"] = "string?" },
+    description = "Pick a saved workflow or a template (Solo, Pair, Discuss, Panel…) for this pane's repo, check the preview, type the task, and start it.",
+    keywords = "rex-wf workflow run start launch task template solo pair discuss panel preview",
+    args = {
+      ["cwd"] = "string?",
+      ["workflow"] = "string?",
+      ["preset"] = "string?",
+      ["coders"] = "string?",
+      ["test_cmd"] = "string?",
+      ["input"] = "string?",
+      ["confirm"] = "string?",
+      ["save_as"] = "string?",
+      ["attach"] = "string?",
+      ["bind_a"] = "string?",
+      ["bind_b"] = "string?",
+    },
     run = start_run,
   },
   {
@@ -646,6 +1410,12 @@ M._internal = {
   new_run_id = new_run_id,
   key_map = key_map,
   invoking_dir = invoking_dir,
+  launch_args = launch_args,
+  launcher_argv = launcher_argv,
+  launch_label = launch_label,
+  last_launch = last_launch,
+  apply_provider = apply_provider,
+  LAUNCH_SCRIPT = LAUNCH_SCRIPT,
 }
 
 return M

@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { GATE_NAMES, NewError, TEMPLATE_NAMES, generateWorkflow, runNew } from '../../src/cli/new.ts';
-import { AgentDefinitionSchema } from '../../src/schema/agents.ts';
+import { execFileSync } from 'node:child_process';
+import { GATE_NAMES, NewError, TEMPLATE_NAMES, TEMPLATE_ROLES, generateWorkflow, runNew } from '../../src/cli/new.ts';
+import { AgentDefinitionSchema, PROVIDERS } from '../../src/schema/agents.ts';
 import { type ValidateOptions, formatDiagnostic, validateWorkflow } from '../../src/schema/validate.ts';
 
 const FIXTURES = path.join(import.meta.dirname, '..', 'fixtures', 'templates');
@@ -316,7 +317,9 @@ describe('runNew', () => {
   let dir: string;
   let out: string;
   let err: string;
-  const run = (...args: string[]) => runNew(args, { out: (s) => (out += s), err: (s) => (err += s), cwd: dir, repo: dir });
+  // Every provider "installed", so the defaults are the fixtures whatever this machine has on PATH.
+  const run = (...args: string[]) => runNew(args, { out: (s) => (out += s), err: (s) => (err += s), cwd: dir, repo: dir, env: { REX_WF_PROVIDERS: 'claude,agy,codex' } });
+  const runWith = (providers: string, ...args: string[]) => runNew(args, { out: (s) => (out += s), err: (s) => (err += s), cwd: dir, repo: dir, env: { REX_WF_PROVIDERS: providers } });
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rex-wf-new-'));
@@ -392,5 +395,162 @@ describe('runNew', () => {
     fs.writeFileSync(path.join(dir, '.rex-wf', 'agents', 'my_bot.json'), JSON.stringify({ provider: 'agy' }));
     expect(await run('team', '--coders', 'claude,my_bot', '--out', 'wf.json')).toBe(0);
     expect(node(JSON.parse(fs.readFileSync(path.join(dir, 'wf.json'), 'utf8')), 'coder_2')!.agent).toBe('my_bot');
+  });
+
+  it('only codex installed: no claude or agy agent in any template', async () => {
+    for (const t of ['panel', 'team', 'race', 'lead', 'pair', 'discuss', 'solo', 'gated']) {
+      out = '';
+      expect(await runWith('codex', t)).toBe(0);
+      const wf = JSON.parse(out);
+      expect(providersOf(wf), t).toEqual(['codex']);
+      expect(out, t).not.toMatch(/"(claude|agy)"/);
+    }
+    out = '';
+    expect(await runWith('codex', 'race', '--plan')).toBe(0);
+    expect(providersOf(JSON.parse(out))).toEqual(['codex']);
+  });
+
+  it('no agent CLI on PATH: warns and keeps the template defaults', async () => {
+    expect(await runWith('none', 'team')).toBe(0);
+    expect(JSON.parse(out)).toStrictEqual(fixture('team'));
+    expect(err).toMatch(/warning: REX_WF_PROVIDERS="none" names no known agent CLI \(claude, agy, codex\); using the template's default agents/);
+    err = '';
+    out = '';
+    expect(await runNew(['team'], { out: (s) => (out += s), err: (s) => (err += s), cwd: dir, repo: dir, env: { PATH: dir } })).toBe(0);
+    expect(err).toMatch(/warning: no agent CLI found on PATH: claude, agy, codex; using the template's default agents/);
+  });
+
+  it('REX_WF_PROVIDERS: names are case-insensitive, split on commas or spaces; unknown ones are warned about', async () => {
+    expect(await runWith('Codex', 'solo')).toBe(0);
+    expect(providersOf(JSON.parse(out))).toEqual(['codex']);
+    expect(err).toBe('');
+    out = '';
+    expect(await runWith('codex agy', 'pair')).toBe(0);
+    expect(providersOf(JSON.parse(out)).every((p) => p === 'codex' || p === 'agy')).toBe(true);
+    out = '';
+    expect(await runWith('bogus', 'solo')).toBe(0);
+    expect(err).toMatch(/warning: REX_WF_PROVIDERS="bogus": ignoring "bogus" \(known: claude, agy, codex, or none\)/);
+    expect(err).toMatch(/names no known agent CLI/);
+  });
+
+  it('--role sets one role; a bad role is a usage error', async () => {
+    expect(await run('panel', '--role', 'synthesize=codex')).toBe(0);
+    expect(node(JSON.parse(out), 'synthesize')!.agent).toBe('codex');
+    out = '';
+    expect(await run('team', '--role', 'planner=agy', '--role', 'reviewer=codex')).toBe(0);
+    const wf = JSON.parse(out);
+    expect([providerOf(wf, 'planner'), providerOf(wf, 'reviewer'), providerOf(wf, 'resolve_conflicts')]).toEqual(['agy', 'codex', 'codex']);
+    out = '';
+    expect(await run('team', '--role', 'judge=codex')).toBe(2);
+    expect(err).toMatch(/team has no role "judge" \(roles: planner, reviewer\)/);
+    expect(await run('team', '--role', 'planner')).toBe(2);
+    expect(err).toMatch(/--role must be KEY=VALUE/);
+    expect(out).toBe('');
+  });
+
+  it('--param sets workflow param defaults; unknown params are usage errors', async () => {
+    expect(await run('solo', '--param', 'test_cmd=pnpm test')).toBe(0);
+    expect(JSON.parse(out).params).toEqual({ test_cmd: 'pnpm test' });
+    out = '';
+    expect(await run('solo', '--param', 'nope=1')).toBe(2);
+    expect(err).toMatch(/unknown param "nope" \(solo declares: test_cmd\)/);
+    expect(await run('discuss', '--param', 'test_cmd=x')).toBe(2);
+    expect(err).toMatch(/discuss declares: none/);
+    expect(out).toBe('');
+  });
+
+  it('--out writes the --role / --param variant (Save as workflow)', async () => {
+    expect(await runWith('codex', 'pair', '--role', 'reviewer=claude', '--param', 'test_cmd=make test', '--out', 'wf.json')).toBe(0);
+    const wf = JSON.parse(fs.readFileSync(path.join(dir, 'wf.json'), 'utf8'));
+    expect([providerOf(wf, 'coder'), providerOf(wf, 'reviewer')]).toEqual(['codex', 'claude']);
+    expect(wf.params.test_cmd).toBe('make test');
+  });
+
+  it('the CLI detects providers from REX_WF_PROVIDERS', () => {
+    const bin = path.join(import.meta.dirname, '..', '..', 'bin', 'rex-wf');
+    const env: NodeJS.ProcessEnv = { ...process.env, REX_WF_PROVIDERS: 'codex' };
+    delete env.REX_WF_FAKE_AGENT;
+    const text = execFileSync(bin, ['new', 'panel'], { cwd: dir, env, encoding: 'utf8' });
+    expect(providersOf(JSON.parse(text))).toEqual(['codex']);
+  });
+});
+
+/** Every provider the workflow's agent nodes resolve to (through its own agents map). */
+const providersOf = (wf: Raw): string[] =>
+  [...new Set(wf.nodes.filter((n: Raw) => n.type === 'agent').map((n: Raw) => wf.agents[n.agent]?.provider ?? `custom:${n.agent}`))].sort() as string[];
+
+describe('generateWorkflow — providers (detection)', () => {
+  it('all providers installed: byte-identical to the fixtures', () => {
+    for (const name of TEMPLATE_NAMES) expect(generateWorkflow(name, { providers: [...PROVIDERS] })).toStrictEqual(fixture(name));
+  });
+
+  it('a missing default becomes the first installed provider', () => {
+    const pair = generateWorkflow('pair', { providers: ['claude', 'codex'] }) as Raw;
+    expect([providerOf(pair, 'coder'), providerOf(pair, 'reviewer')]).toEqual(['claude', 'claude']);
+    const panel = generateWorkflow('panel', { providers: ['agy', 'codex'] }) as Raw;
+    expect(['panel_1', 'panel_2', 'panel_3', 'synthesize'].map((id) => node(panel, id)!.agent)).toEqual(['agy', 'agy', 'codex', 'agy']);
+    const lead = generateWorkflow('lead', { providers: ['codex', 'agy'] }) as Raw;
+    expect(['lead', 'researcher', 'helper_1', 'helper_2'].map((id) => providerOf(lead, id))).toEqual(['codex', 'agy', 'codex', 'agy']);
+  });
+
+  it('installed defaults stay; fixed roles follow the first installed --coders provider', () => {
+    const race = generateWorkflow('race', { coders: ['codex', 'codex'], providers: ['claude', 'codex'] }) as Raw;
+    expect(node(race, 'judge')!.agent).toBe('claude');
+    const panel = generateWorkflow('panel', { coders: ['agy'], providers: ['codex', 'agy'] }) as Raw;
+    expect(node(panel, 'synthesize')!.agent).toBe('agy');
+    const team = generateWorkflow('team', { coders: ['my_bot', 'codex'], providers: ['agy', 'codex'] }) as Raw;
+    expect([providerOf(team, 'planner'), providerOf(team, 'reviewer')]).toEqual(['codex', 'codex']);
+  });
+
+  it('explicit --coders and --role are kept even when not installed', () => {
+    const solo = generateWorkflow('solo', { coders: ['claude'], providers: ['codex'] }) as Raw;
+    expect(providerOf(solo, 'worker')).toBe('claude');
+    const panel = generateWorkflow('panel', { providers: ['codex'], roles: { synthesize: 'claude' } }) as Raw;
+    expect(node(panel, 'synthesize')!.agent).toBe('claude');
+    expect(['panel_1', 'panel_2', 'panel_3'].map((id) => node(panel, id)!.agent)).toEqual(['codex', 'codex', 'codex']);
+  });
+
+  it('only codex: every template uses codex alone and validates', () => {
+    for (const name of TEMPLATE_NAMES) {
+      const wf = generateWorkflow(name, { providers: ['codex'] }) as Raw;
+      expect(providersOf(wf), name).toEqual(['codex']);
+      expect(errorsOf(wf), name).toEqual([]);
+    }
+    expect(providersOf(generateWorkflow('discuss', { attach: true, providers: ['codex'] }) as Raw)).toEqual(['codex']);
+  });
+
+  it('no provider installed is an error', () => {
+    expect(() => generateWorkflow('solo', { providers: [] })).toThrow(/no agent CLI found \(claude, agy, codex\) on PATH/);
+  });
+});
+
+describe('generateWorkflow — roles', () => {
+  it('each template accepts its own roles', () => {
+    for (const name of TEMPLATE_NAMES) {
+      const roles = Object.fromEntries(TEMPLATE_ROLES[name].map((r) => [r, 'codex']));
+      const wf = generateWorkflow(name, { roles }) as Raw;
+      for (const r of TEMPLATE_ROLES[name]) expect(providerOf(wf, r), `${name} ${r}`).toBe('codex');
+      expect(errorsOf(wf), name).toEqual([]);
+    }
+  });
+
+  it('a role beats --coders for that role; discuss synthesize follows agent_a', () => {
+    const pair = generateWorkflow('pair', { coders: ['agy'], roles: { reviewer: 'codex' } }) as Raw;
+    expect([providerOf(pair, 'coder'), providerOf(pair, 'reviewer')]).toEqual(['agy', 'codex']);
+    const discuss = generateWorkflow('discuss', { roles: { agent_a: 'codex' } }) as Raw;
+    expect(providerOf(discuss, 'synthesize')).toBe('codex');
+    const race = generateWorkflow('race', { plan: true, roles: { judge: 'agy' } }) as Raw;
+    expect([node(race, 'judge')!.agent, node(race, 'planner')!.agent]).toEqual(['agy', 'agy']);
+  });
+
+  it('a role may name a .rex-wf/agents/ definition', () => {
+    const wf = generateWorkflow('lead', { roles: { researcher: 'my_bot' } }) as Raw;
+    expect(node(wf, 'researcher')!.agent).toBe('my_bot');
+    expect(wf.agents.researcher).toBeUndefined();
+  });
+
+  it('rejects unknown roles and malformed names', () => {
+    expect(() => generateWorkflow('solo', { roles: { coder: 'codex' } })).toThrow(/solo has no role "coder" \(roles: worker\)/);
+    expect(() => generateWorkflow('race', { roles: { judge: 'bad name' } })).toThrow(NewError);
   });
 });

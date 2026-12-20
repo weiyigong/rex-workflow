@@ -12,7 +12,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { BIN, ROOT, SERVER, type Env, cli, isolatedServerOk, linear, makeEnv, teardown, waitFor } from './harness.ts';
+import { BIN, ROOT, SERVER, type Env, cli, isolatedServerOk, linear, makeEnv, teardown, useServerConfig, waitFor } from './harness.ts';
 
 const ok = isolatedServerOk();
 const CONFIG = process.env.REXWF_E2E_CONFIG ?? '';
@@ -61,9 +61,8 @@ async function startHangingRun(e: Env, id: string): Promise<void> {
 describe.skipIf(!ok)('M5a acceptance (isolated Rex)', () => {
   it.skipIf(!CONFIG)('1. empty-state palette actions show real messages', async () => {
     const state = fs.mkdtempSync(path.join(process.env.REXWF_E2E_DIR ?? path.join(ROOT, '.e2e'), 'lua-state-'));
-    const prev = fs.existsSync(CONFIG) ? fs.readFileSync(CONFIG, 'utf8') : '';
     const lua = (s: string) => JSON.stringify(s);
-    fs.writeFileSync(
+    const release = await useServerConfig(
       CONFIG,
       [
         `package.path = ${lua(`${ROOT}/rex/lua/?.lua;${ROOT}/rex/lua/?/init.lua;`)} .. package.path`,
@@ -72,11 +71,9 @@ describe.skipIf(!ok)('M5a acceptance (isolated Rex)', () => {
       ].join('\n'),
     );
     cleanups.push(() => {
-      fs.writeFileSync(CONFIG, prev);
-      rex(['config', 'reload']);
+      release();
       fs.rmSync(state, { recursive: true, force: true });
     });
-    rex(['config', 'reload']);
     const actions = rex(['actions', '--json']);
     expect(actions).toContain('workflow_open');
 

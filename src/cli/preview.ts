@@ -1,0 +1,698 @@
+/**
+ * Launch preview (M5b): what a run would do, before anything is written. The single source of truth
+ * for `rex-wf preview`, `rex-wf run`, Home, the editor's Run and the Lua palette: `run` starts exactly
+ * `workflow_json` of the preview it builds. Strictly read-only: no files, no daemon, no runs.json, no
+ * .git/info/exclude, no worktrees, no panes (Rex is only asked about panes named by `--bind`).
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { type AgentDefinition, type Provider, agentRefName, resolveAgent } from '../schema/agents.ts';
+import { Graph } from '../schema/graph.ts';
+import { isNoopTestCmd, parseTemplate, renderParamsOnly } from '../schema/template.ts';
+import { type Diagnostic, formatDiagnostic, validateWorkflow } from '../schema/validate.ts';
+import { type Workflow, agentWorkspace } from '../schema/workflow.ts';
+import { currentBranch, repoRoot, revParse } from '../engine/git.ts';
+import { type ProviderProbe, detectProviders, noProviderReason, providerOverride, providerOverrideWarning } from '../engine/providers/detect.ts';
+import { FORK_PROVIDERS, adapterFor } from '../engine/providers/index.ts';
+import { providerOfProcess } from '../engine/panes.ts';
+import { isShellName } from '../engine/procs.ts';
+import { RexClient } from '../engine/rexClient.ts';
+import { NewError, type NewOptions, TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName, generateWorkflow, setParamDefaults } from './new.ts';
+import { CliError, kv, loadRepoAgents, resolveWorkflowFile } from './workflowFiles.ts';
+
+export type PreviewSource =
+  | { kind: 'template'; name: TemplateName; opts: NewOptions } // opts.providers is filled by buildPreview
+  | { kind: 'file'; path: string };
+
+/** The Rex calls the attach check needs (RexClient fits; tests pass a fake). */
+export interface PaneProbe {
+  blockExists(blockId: string): Promise<boolean>;
+  process(blockId: string): Promise<{ foreground?: { name: string } | null }>;
+}
+
+export type Layout = 'stage-splits' | 'tabs';
+
+export interface PreviewInput {
+  repo: string;
+  source: PreviewSource;
+  params?: Record<string, string>;
+  bindings?: Record<string, string>;
+  /** `--layout` override (a run flag; shown so the preview is what run starts). */
+  layout?: Layout;
+  detect?: () => ProviderProbe[];
+  rex?: PaneProbe;
+}
+
+export type Placement = 'worktree' | 'scratch' | 'integration' | 'shared' | 'attach';
+
+export interface PreviewRole {
+  node: string;
+  provider: Provider | null;
+  agent: string;
+  placement: Placement;
+  session: string;
+  slot: string | null;
+}
+
+/**
+ * `wrong_agent`: the pane runs something other than the slot's agent (the engine would not type into
+ * it); `duplicate`: the pane is already bound to an earlier slot (each slot needs its own pane).
+ */
+export type AttachStatus = 'unbound' | 'ok' | 'missing' | 'shell' | 'wrong_agent' | 'duplicate';
+
+export interface PreviewAttach {
+  slot: string;
+  nodes: string[];
+  block_id: string | null;
+  status: AttachStatus;
+  foreground: string | null;
+}
+
+export interface PreviewTests {
+  node: string | null;
+  cmd: string | null;
+  status: 'skipped' | 'planned' | 'none';
+  reason: string;
+}
+
+export interface LaunchPreview {
+  version: 1;
+  ok: boolean;
+  repo: string;
+  source: { kind: 'template' | 'file'; name: string; file: string | null };
+  workflow: { name: string; lands_code: boolean };
+  base: { branch: string | null; sha: string | null };
+  providers: { detected: ProviderProbe[]; used: Provider[]; missing: Provider[] };
+  roles: PreviewRole[];
+  attach: PreviewAttach[];
+  tests: PreviewTests;
+  landing: { gate: string; target_branch: string } | null;
+  params: { declared: Record<string, string>; effective: Record<string, string> };
+  summary: string;
+  diagnostics: Diagnostic[];
+  /** Source flags reproducing this preview: `rex-wf run <args…> --input …` starts exactly workflow_json. */
+  args: string[];
+  workflow_json: Record<string, unknown> | null;
+}
+
+const NAMES: Record<Provider, string> = { claude: 'Claude', agy: 'Agy', codex: 'Codex' };
+
+// ---------------------------------------------------------------------------
+// flags shared by `rex-wf preview` and `rex-wf run`
+// ---------------------------------------------------------------------------
+
+const LAUNCH_OPTIONS = {
+  coders: { type: 'string' },
+  role: { type: 'string', multiple: true },
+  gates: { type: 'string' },
+  plan: { type: 'boolean' },
+  attach: { type: 'boolean' },
+  param: { type: 'string', multiple: true },
+  bind: { type: 'string', multiple: true },
+  layout: { type: 'string' },
+  input: { type: 'string' },
+  'input-file': { type: 'string' },
+  'run-id': { type: 'string' },
+  json: { type: 'boolean' },
+  last: { type: 'boolean' },
+} as const;
+
+export interface LaunchArgs {
+  /** `template:<name>`, `workflow:<name>`, a bare name or a path; null when only `--last` was given. */
+  spec: string | null;
+  /** Template flags only (coders, roles, gates, plan, attach). */
+  opts: NewOptions;
+  params: Record<string, string>;
+  bindings: Record<string, string>;
+  layout?: Layout;
+  input?: string;
+  inputFile?: string;
+  runId?: string;
+  json: boolean;
+  last: boolean;
+}
+
+const splitList = (s: string) => s.split(',').map((x) => x.trim());
+
+/** Parse `preview` / `run` arguments (one parser, so both accept the same flags). Usage errors exit 2. */
+export function parseLaunchArgs(args: readonly string[]): LaunchArgs {
+  let parsed;
+  try {
+    parsed = parseArgs({ args: [...args], allowPositionals: true, strict: true, options: LAUNCH_OPTIONS });
+  } catch (e) {
+    throw new CliError((e as Error).message, 2);
+  }
+  const { values: v, positionals } = parsed;
+  if (positionals.length > 1) throw new CliError(`expected one workflow or template, got ${positionals.join(' ')}`, 2);
+  if (v.layout !== undefined && v.layout !== 'stage-splits' && v.layout !== 'tabs') throw new CliError('--layout must be stage-splits or tabs', 2);
+  if (v.coders !== undefined && !splitList(v.coders).every(Boolean)) throw new CliError('--coders needs a comma-separated list of agents', 2);
+  if (v.gates !== undefined && !splitList(v.gates).some(Boolean)) throw new CliError('--gates needs at least one of plan, escalate, land', 2);
+  const roles = kv(v.role, '--role');
+  const opts: NewOptions = {
+    ...(v.coders !== undefined ? { coders: splitList(v.coders) } : {}),
+    ...(Object.keys(roles).length ? { roles } : {}),
+    ...(v.gates !== undefined ? { gates: splitList(v.gates).filter(Boolean) } : {}),
+    ...(v.plan ? { plan: true } : {}),
+    ...(v.attach ? { attach: true } : {}),
+  };
+  return {
+    spec: positionals[0] ?? null,
+    opts,
+    params: kv(v.param, '--param'),
+    bindings: kv(v.bind, '--bind'),
+    ...(v.layout ? { layout: v.layout as Layout } : {}),
+    ...(v.input !== undefined ? { input: v.input } : {}),
+    ...(v['input-file'] !== undefined ? { inputFile: v['input-file'] } : {}),
+    ...(v['run-id'] !== undefined ? { runId: v['run-id'] } : {}),
+    json: !!v.json,
+    last: !!v.last,
+  };
+}
+
+const hasTemplateFlags = (o: NewOptions) => o.coders !== undefined || !!o.roles || o.gates !== undefined || !!o.plan || !!o.attach;
+const isTemplateName = (s: string): s is TemplateName => (TEMPLATE_NAMES as readonly string[]).includes(s);
+
+/**
+ * What a spec names: `template:<t>` / `workflow:<name>` force one kind; a bare name is a saved
+ * workflow (`.rex-wf/workflows/<name>.json` or a path) first, else a template.
+ */
+export function resolveSource(repo: string, spec: string, opts: NewOptions = {}): PreviewSource {
+  const template = (name: string): PreviewSource => {
+    if (!isTemplateName(name)) throw new CliError(`unknown template "${name}" (choose from ${TEMPLATE_NAMES.join(', ')})`, 2);
+    return { kind: 'template', name, opts };
+  };
+  const file = (p: string): PreviewSource => {
+    if (hasTemplateFlags(opts)) throw new CliError(`--coders, --role, --gates, --plan and --attach apply to templates only; ${spec} is a saved workflow${isTemplateName(spec) ? ` (use template:${spec} for the template)` : ''}`, 2);
+    return { kind: 'file', path: p };
+  };
+  // A plain name means .rex-wf/workflows/<name>(.json) only: a stray file called `race` in the
+  // current folder must not shadow the template. Paths (a "/" or ".json") are files as given.
+  const dir = path.join(repo, '.rex-wf', 'workflows');
+  const saved = (name: string) => [path.join(dir, `${name}.json`), path.join(dir, name)].find((f) => fs.statSync(f, { throwIfNoEntry: false })?.isFile()) ?? null;
+  const isPath = (s: string) => s.includes('/') || s.endsWith('.json');
+  if (spec.startsWith('template:')) return template(spec.slice('template:'.length));
+  if (spec.startsWith('workflow:')) {
+    const name = spec.slice('workflow:'.length);
+    if (isPath(name)) return file(resolveWorkflowFile(repo, name));
+    const found = saved(name);
+    if (!found) throw new CliError(`workflow "${name}" not found in ${dir}`);
+    return file(found);
+  }
+  if (isTemplateName(spec)) {
+    const found = saved(spec);
+    return found ? file(found) : template(spec);
+  }
+  let found: string | null = null;
+  try {
+    found = resolveWorkflowFile(repo, spec);
+  } catch {
+    /* not a saved workflow */
+  }
+  if (found) return file(found);
+  throw new CliError(`workflow "${spec}" not found: not a saved workflow (.rex-wf/workflows/) or a template (${TEMPLATE_NAMES.join(', ')})`);
+}
+
+/** The spec that names a source unambiguously: `template:<t>` or the workflow file's absolute path. */
+export function sourceSpec(source: PreviewSource): string {
+  return source.kind === 'template' ? `template:${source.name}` : path.resolve(source.path);
+}
+
+/**
+ * CLI flags for a source, in the form parseLaunchArgs reads back: `[spec, ...flags]`. Home, the
+ * editor and Lua start `rex-wf run <these> --input …` to run exactly what was previewed. A string
+ * source is used as the spec verbatim; `opts` defaults to a template source's own options.
+ * Provider detection is not a flag: run detects again.
+ */
+export function previewArgs(
+  source: PreviewSource | string,
+  opts: NewOptions = typeof source !== 'string' && source.kind === 'template' ? source.opts : {},
+  params: Readonly<Record<string, string>> = {},
+  bindings: Readonly<Record<string, string>> = {},
+  layout?: Layout,
+): string[] {
+  const out = [typeof source === 'string' ? source : sourceSpec(source)];
+  if (opts.coders !== undefined) out.push(`--coders=${opts.coders.join(',')}`);
+  for (const [k, v] of Object.entries(opts.roles ?? {})) out.push(`--role=${k}=${v}`);
+  if (opts.gates !== undefined) out.push(`--gates=${opts.gates.join(',')}`);
+  if (opts.plan) out.push('--plan');
+  if (opts.attach) out.push('--attach');
+  for (const [k, v] of Object.entries(params)) out.push(`--param=${k}=${v}`);
+  for (const [k, v] of Object.entries(bindings)) out.push(`--bind=${k}=${v}`);
+  if (layout) out.push(`--layout=${layout}`);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// attach slots
+// ---------------------------------------------------------------------------
+
+/**
+ * Non-throwing `--bind` check: every attach slot (`slot ?? id` of attach nodes) with its binding
+ * status, plus diagnostics for unknown, unbound, gone or shell-only panes, a pane running another
+ * agent than the slot's (`providerOf` its nodes; the engine's own rule, so it would never type
+ * there), and one pane bound to two slots. Rex is only asked when a slot is bound.
+ */
+export async function checkAttachSlots(
+  wf: Pick<Workflow, 'nodes'>,
+  bindings: Readonly<Record<string, string>>,
+  rex: () => PaneProbe,
+  providerOf: (node: string) => Provider | null = () => null,
+): Promise<{ attach: PreviewAttach[]; diagnostics: Diagnostic[] }> {
+  const slots = new Map<string, string[]>();
+  for (const n of wf.nodes) {
+    if (n.type !== 'agent' || n.target !== 'attach') continue;
+    const s = n.slot ?? n.id;
+    slots.set(s, [...(slots.get(s) ?? []), n.id]);
+  }
+  const diagnostics: Diagnostic[] = [];
+  for (const k of Object.keys(bindings)) {
+    if (!slots.has(k)) {
+      diagnostics.push({ level: 'error', code: 'attach_unknown_slot', message: `--bind ${k}: the workflow has no attach slot "${k}" (slots: ${[...slots.keys()].join(', ') || 'none'})` });
+    }
+  }
+  let probe: PaneProbe | null = null;
+  const attach = await Promise.all(
+    [...slots].map(async ([slot, nodes]): Promise<PreviewAttach> => {
+      const block = bindings[slot] || null;
+      const row = (status: AttachStatus, foreground: string | null = null): PreviewAttach => ({ slot, nodes, block_id: block, status, foreground });
+      const fail = (code: string, message: string) => diagnostics.push({ level: 'error', code, message, at: nodes[0] });
+      if (!block) {
+        fail('attach_unbound', `attach slot ${slot} is not bound to a pane: --bind ${slot}=<block_id>`);
+        return row('unbound');
+      }
+      probe ??= rex();
+      try {
+        if (!(await probe.blockExists(block))) {
+          fail('attach_missing', `--bind ${slot}=${block}: no such pane`);
+          return row('missing');
+        }
+        const fg = (await probe.process(block)).foreground ?? null;
+        if (!fg || isShellName(fg.name)) {
+          fail('attach_not_agent', `--bind ${slot}=${block}: no agent is running in that pane (foreground: ${fg?.name ?? 'none'}); start it first`);
+          return row('shell', fg?.name ?? null);
+        }
+        const name = fg.name.slice(fg.name.lastIndexOf('/') + 1);
+        const wrong = [...new Set(nodes.map(providerOf))].find((p): p is Provider => !!p && !adapterFor(p).processNames.includes(name));
+        if (wrong) {
+          fail('attach_wrong_agent', `--bind ${slot}=${block}: that pane runs ${name}, not a ${wrong} agent (${nodes.join(', ')} ${nodes.length === 1 ? 'is' : 'are'} ${wrong}); pick a ${wrong} pane or change the agent`);
+          return row('wrong_agent', fg.name);
+        }
+        return row('ok', fg.name);
+      } catch (e) {
+        fail('attach_missing', `--bind ${slot}=${block}: cannot check the pane (${(e as Error).message.split('\n')[0]})`);
+        return row('missing');
+      }
+    }),
+  );
+  const owner = new Map<string, string>();
+  for (const a of attach) {
+    if (!a.block_id) continue;
+    const first = owner.get(a.block_id);
+    if (first === undefined) {
+      owner.set(a.block_id, a.slot);
+      continue;
+    }
+    diagnostics.push({ level: 'error', code: 'attach_duplicate', message: `--bind ${a.slot}=${a.block_id}: that pane is already bound to slot ${first}; each slot needs its own pane`, at: a.nodes[0]! });
+    a.status = 'duplicate';
+  }
+  return { attach, diagnostics };
+}
+
+/** One Rex answer per block for a whole preview (the template's pane agents, then the slot check). */
+function memoProbe(make: () => PaneProbe): PaneProbe {
+  let base: PaneProbe | null = null;
+  const get = () => (base ??= make());
+  const exists = new Map<string, Promise<boolean>>();
+  const procs = new Map<string, ReturnType<PaneProbe['process']>>();
+  return {
+    blockExists: (b) => {
+      if (!exists.has(b)) exists.set(b, get().blockExists(b));
+      return exists.get(b)!;
+    },
+    process: (b) => {
+      if (!procs.has(b)) procs.set(b, get().process(b));
+      return procs.get(b)!;
+    },
+  };
+}
+
+/**
+ * A template's attach slots follow the agent already running in the pane picked for them (a codex
+ * pane makes that debater codex), unless `--role` names the agent: the engine only types into a
+ * pane whose foreground is the slot's own provider.
+ */
+async function paneRoles(name: TemplateName, opts: NewOptions, bindings: Readonly<Record<string, string>>, probe: PaneProbe): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  if (!opts.attach) return out;
+  for (const [slot, block] of Object.entries(bindings)) {
+    if (!block || !TEMPLATE_ROLES[name].includes(slot) || opts.roles?.[slot]) continue;
+    const fg = await probe.process(block).then(
+      (r) => r.foreground?.name ?? null,
+      () => null,
+    );
+    const p = fg ? providerOfProcess(fg) : null;
+    if (p) out[slot] = p;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// the preview
+// ---------------------------------------------------------------------------
+
+/** buildPreview plus the validated workflow and agent map that `run` hands to createRun. */
+export interface PreviewResult {
+  preview: LaunchPreview;
+  workflow?: Workflow;
+  agents: Record<string, AgentDefinition>;
+}
+
+export async function buildPreview(i: PreviewInput): Promise<LaunchPreview> {
+  return (await previewWithWorkflow(i)).preview;
+}
+
+export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResult> {
+  const diagnostics: Diagnostic[] = [];
+  const err = (code: string, message: string, at?: string) => diagnostics.push({ level: 'error', code, message, ...(at ? { at } : {}) });
+  const params = i.params ?? {};
+  const bindings = i.bindings ?? {};
+
+  const detected = (i.detect ?? (() => detectProviders()))();
+  const available = detected.filter((p) => p.installed).map((p) => p.provider);
+  // Only real detection reads REX_WF_PROVIDERS (an injected detect is the whole truth).
+  const override = i.detect ? null : providerOverride();
+  const overrideWarning = providerOverrideWarning(override);
+  if (overrideWarning) diagnostics.push({ level: 'warning', code: 'providers_override', message: overrideWarning });
+  // Read-only: never start a Rex server just to look at panes.
+  const probe = memoProbe(() => i.rex ?? new RexClient({ autostart: false }));
+
+  // Base commit (read-only git queries).
+  let repo = i.repo;
+  let branch: string | null = null;
+  let sha: string | null = null;
+  try {
+    repo = await repoRoot(i.repo);
+    branch = await currentBranch(repo);
+    sha = await revParse(repo, 'HEAD');
+    if (!sha) err('no_commits', `${repo} has no commits yet; commit something first (runs start from a commit)`);
+  } catch {
+    err('not_a_repo', `${i.repo} is not inside a git repository`);
+  }
+
+  // The workflow JSON that Start would run / Save would write.
+  let raw: Record<string, unknown> | null = null;
+  let declared: Record<string, string> = {};
+  if (i.source.kind === 'template') {
+    const fromPanes = await paneRoles(i.source.name, i.source.opts, bindings, probe);
+    const roles = { ...fromPanes, ...i.source.opts.roles };
+    try {
+      raw = generateWorkflow(i.source.name, {
+        ...i.source.opts,
+        ...(Object.keys(roles).length ? { roles } : {}),
+        ...(available.length ? { providers: available } : { providers: undefined }),
+      });
+    } catch (e) {
+      if (!(e instanceof NewError)) throw e;
+      err('bad_options', e.message);
+    }
+  } else {
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(i.source.path, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) raw = parsed as Record<string, unknown>;
+      else err('invalid_json', `${i.source.path}: not a JSON object`);
+    } catch (e) {
+      err('invalid_json', `${i.source.path}: ${(e as Error).message}`);
+    }
+  }
+  if (raw) {
+    declared = { ...((raw.params ?? {}) as Record<string, string>) };
+    const unknown = Object.keys(params).filter((k) => !Object.hasOwn(declared, k));
+    for (const k of unknown) err('unknown_param', `unknown param "${k}" (declared: ${Object.keys(declared).join(', ') || 'none'})`);
+    // A template is generated for this launch, so --param becomes its default (what Save writes too);
+    // a saved workflow stays as written and gets the params at run time.
+    if (i.source.kind === 'template' && !unknown.length) setParamDefaults(raw, params);
+    if (i.layout) raw.layout = i.layout;
+  }
+  const effective = { ...declared, ...params };
+
+  let workflow: Workflow | undefined;
+  let agents: Record<string, AgentDefinition> = {};
+  if (raw) {
+    let repoAgents: Record<string, AgentDefinition> = {};
+    try {
+      repoAgents = loadRepoAgents(repo);
+    } catch (e) {
+      err('repo_agents', (e as Error).message);
+    }
+    const cache = new Map<Provider, string[] | null>();
+    const v = validateWorkflow(raw, {
+      repoAgents,
+      forkProviders: FORK_PROVIDERS,
+      // Only workflows that name a native agent get here. An uninstalled CLI cannot list any, and one
+      // that only an override (REX_WF_PROVIDERS, the fake agent) calls installed is not run: true = cannot tell.
+      nativeAgentExists: (provider, name) => {
+        if (!detected.find((d) => d.provider === provider && d.installed && d.path)) return true;
+        if (!cache.has(provider)) cache.set(provider, adapterFor(provider).nativeAgents(repo));
+        const list = cache.get(provider);
+        return list == null ? true : list.includes(name);
+      },
+    });
+    diagnostics.push(...v.diagnostics);
+    workflow = v.ok ? v.workflow : undefined;
+    agents = v.agents;
+  }
+
+  const roles: PreviewRole[] = [];
+  for (const n of workflow?.nodes ?? []) {
+    if (n.type !== 'agent') continue;
+    const attach = n.target === 'attach';
+    roles.push({
+      node: n.id,
+      provider: resolveAgent(n.agent, agents)?.provider ?? null,
+      agent: agentRefName(n.agent),
+      placement: attach ? 'attach' : (agentWorkspace(n) ?? 'worktree'),
+      session: n.session ?? 'new',
+      slot: attach ? (n.slot ?? n.id) : null,
+    });
+  }
+
+  // Providers that must be launched here (attached panes already run theirs).
+  const used: Provider[] = [];
+  const usedBy = new Map<Provider, string[]>();
+  for (const r of roles) {
+    if (r.placement === 'attach' || !r.provider) continue;
+    if (!usedBy.has(r.provider)) used.push(r.provider);
+    usedBy.set(r.provider, [...(usedBy.get(r.provider) ?? []), r.node]);
+  }
+  const missing = used.filter((p) => !available.includes(p));
+  for (const p of missing) {
+    const nodes = usedBy.get(p)!;
+    const fix = i.source.kind === 'template' ? 'install it or pick another agent with --coders / --role' : 'install it or change the agent in the workflow';
+    const none = available.length ? '' : ` (${noProviderReason(override)})`;
+    err('provider_not_installed', `${p} is not installed${none}; used by ${nodes.join(', ')}: ${fix}`, nodes[0]);
+  }
+
+  const providerOf = (node: string) => roles.find((r) => r.node === node)?.provider ?? null;
+  const { attach, diagnostics: attachDiags } = workflow ? await checkAttachSlots(workflow, bindings, () => probe, providerOf) : { attach: [], diagnostics: [] };
+  diagnostics.push(...attachDiags);
+
+  const tests = testPlan(workflow, effective);
+  if (tests.status === 'skipped') {
+    diagnostics.push({ level: 'warning', code: 'tests_skipped', message: skippedTestsNote(tests, workflow), ...(tests.node ? { at: tests.node } : {}) });
+  }
+
+  const target = branch ?? 'HEAD';
+  let landing: LaunchPreview['landing'] = null;
+  let landsCode = false;
+  if (workflow) {
+    const g = new Graph(workflow);
+    const gate = workflow.nodes.find((n) => n.type === 'gate' && g.landingChoices(n).length);
+    if (gate) landing = { gate: gate.id, target_branch: target };
+    landsCode = !!gate || workflow.nodes.some((n) => n.type === 'shell' && n.role === 'land');
+  }
+  // The run would record "HEAD" as the branch to land on, and its land step could never pass.
+  if (landsCode && sha && branch === null) {
+    err('detached_head', `${repo} is on a detached HEAD (${sha.slice(0, 10)}); this workflow lands code on a branch: check out that branch first (git switch <branch>)`);
+  }
+
+  const name = workflow?.name ?? (typeof raw?.name === 'string' ? raw.name : i.source.kind === 'template' ? i.source.name : path.basename(i.source.path, '.json'));
+  const source = i.source.kind === 'template' ? { kind: 'template' as const, name: i.source.name, file: null } : { kind: 'file' as const, name: path.basename(i.source.path, '.json'), file: path.resolve(i.source.path) };
+  const preview: LaunchPreview = {
+    version: 1,
+    ok: !diagnostics.some((d) => d.level === 'error'),
+    repo,
+    source,
+    workflow: { name, lands_code: landsCode },
+    base: { branch, sha },
+    providers: { detected, used, missing },
+    roles,
+    attach,
+    tests,
+    landing,
+    params: { declared, effective },
+    summary: summarize({ template: i.source.kind === 'template' ? i.source.name : name, roles, attach, tests, landing, landsCode, target }),
+    diagnostics,
+    args: previewArgs(i.source, i.source.kind === 'template' ? stripProviders(i.source.opts) : {}, params, bindings, i.layout),
+    workflow_json: raw,
+  };
+  return { preview, ...(workflow ? { workflow } : {}), agents };
+}
+
+function stripProviders(o: NewOptions): NewOptions {
+  const { providers: _, ...rest } = o;
+  return rest;
+}
+
+function testPlan(wf: Workflow | undefined, params: Record<string, string>): PreviewTests {
+  const n = wf?.nodes.find((x) => x.type === 'shell' && x.role === 'test');
+  if (!n || n.type !== 'shell') return { node: null, cmd: null, status: 'none', reason: 'no test step' };
+  const rendered = renderParamsOnly(n.cmd, params);
+  if (rendered === null) return { node: n.id, cmd: n.cmd, status: 'planned', reason: 'runs at the integrated commit before landing' };
+  if (!isNoopTestCmd(rendered)) return { node: n.id, cmd: rendered, status: 'planned', reason: 'runs at the integrated commit before landing' };
+  const p = testParam(n.cmd);
+  return { node: n.id, cmd: rendered, status: 'skipped', reason: `no test command (${p ? `${p}=` : ''}${JSON.stringify(rendered)})` };
+}
+
+/** The param a test command is made of (`{{params.test_cmd}}`), if exactly one. */
+function testParam(cmd: string): string | null {
+  const refs = parseTemplate(cmd).flatMap((r) => (r.ok && r.ref.kind === 'param' ? [r.ref.key] : []));
+  return refs.length === 1 ? refs[0]! : null;
+}
+
+/** What to say about skipped tests (the preview warning and `run`'s stderr line). */
+export function skippedTestsNote(t: PreviewTests, wf?: Pick<Workflow, 'nodes'>): string {
+  const n = wf?.nodes.find((x) => x.id === t.node);
+  const p = n?.type === 'shell' ? testParam(n.cmd) : null;
+  return `tests: SKIPPED, ${t.reason}; landing will ask you to acknowledge untested code${p ? ` (pass --param ${p}="<command>" to run tests)` : ''}`;
+}
+
+// ---------------------------------------------------------------------------
+// summary line
+// ---------------------------------------------------------------------------
+
+function summarize(s: {
+  template: string;
+  roles: PreviewRole[];
+  attach: PreviewAttach[];
+  tests: PreviewTests;
+  landing: LaunchPreview['landing'];
+  landsCode: boolean;
+  target: string;
+}): string {
+  const by = new Map(s.roles.map((r) => [r.node, r]));
+  const label = (r: PreviewRole | undefined) => (r ? (r.provider ? NAMES[r.provider] : r.agent) : '?');
+  const group = (rs: PreviewRole[]) => [...new Set(rs.map(label))].join(', ');
+  const many = (re: RegExp) => s.roles.filter((r) => re.test(r.node));
+  const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const has = (...ids: string[]) => ids.every((id) => by.has(id));
+
+  let who: string | null = null;
+  let placed = false;
+  switch (s.template) {
+    case 'solo':
+      if (has('worker')) who = label(by.get('worker'));
+      break;
+    case 'pair':
+      if (has('coder', 'reviewer')) who = `${label(by.get('coder'))} coder + ${label(by.get('reviewer'))} reviewer`;
+      break;
+    case 'discuss':
+      if (has('agent_a', 'agent_b')) {
+        placed = true;
+        who = by.get('agent_a')!.placement === 'attach' ? '2 agents talk in open panes' : `${label(by.get('agent_a'))} + ${label(by.get('agent_b'))} talk in new panes`;
+      }
+      break;
+    case 'panel': {
+      const p = many(/^panel_\d+$/);
+      if (p.length && has('synthesize')) who = `${plural(p.length, 'panelist')} + synthesis (${label(by.get('synthesize'))})`;
+      break;
+    }
+    case 'team':
+    case 'gated': {
+      const c = many(/^coder_\d+$/);
+      if (c.length && has('planner', 'reviewer')) who = `planner (${label(by.get('planner'))}) + ${plural(c.length, 'coder')} (${group(c)}) + reviewer (${label(by.get('reviewer'))})`;
+      break;
+    }
+    case 'race': {
+      const c = many(/^coder_\d+$/);
+      if (c.length && has('judge')) who = `${plural(c.length, 'coder')} race (${group(c)}) + judge (${label(by.get('judge'))})`;
+      break;
+    }
+    case 'lead': {
+      const h = many(/^helper_\d+$/);
+      if (has('lead', 'researcher')) who = `lead (${label(by.get('lead'))}) + researcher (${label(by.get('researcher'))}) + ${plural(h.length, 'helper')} (${group(h)})`;
+      break;
+    }
+  }
+  if (who === null) who = s.roles.length === 1 ? label(s.roles[0]) : s.roles.length ? `${plural(s.roles.length, 'agent')} (${group(s.roles)})` : 'no agents';
+
+  const parts = [who];
+  if (!placed) {
+    const wt = s.roles.filter((r) => r.placement === 'worktree').length;
+    if (wt) parts.push(wt === 1 ? 'new worktree' : 'new worktrees');
+    if (s.attach.length) parts.push(`${plural(s.attach.length, 'open pane')}`);
+  }
+  if (s.tests.status === 'skipped') parts.push('tests skipped');
+  else if (s.tests.status === 'planned') parts.push(`tests: ${s.tests.cmd && s.tests.cmd.length > 40 ? `${s.tests.cmd.slice(0, 39)}…` : s.tests.cmd}`);
+  if (s.landing) parts.push(`approval before merge to ${s.landing.target_branch}`);
+  else if (s.landsCode) parts.push(`merges to ${s.target}`);
+  else parts.push('report only');
+  return parts.join(' · ');
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+/** Error codes that mean "bad command line" (exit 2 for `run`, as before the preview existed). */
+const USAGE_CODES = new Set(['bad_options', 'unknown_param', 'attach_unknown_slot', 'attach_unbound', 'attach_missing', 'attach_not_agent', 'attach_wrong_agent', 'attach_duplicate']);
+
+/** Exit code for a run refused by its preview: 2 for flag/binding problems, else 1. */
+export function refusalCode(p: LaunchPreview): number {
+  return p.diagnostics.some((d) => d.level === 'error' && USAGE_CODES.has(d.code)) ? 2 : 1;
+}
+
+/** Human-readable preview (summary, roles, tests, attach slots, diagnostics). */
+export function formatPreview(p: LaunchPreview): string {
+  const short = p.base.sha ? p.base.sha.slice(0, 10) : 'no commits';
+  const lines = [`${p.workflow.name} (${p.source.kind === 'template' ? 'template' : p.source.file}) in ${p.repo}, base ${p.base.branch ?? 'HEAD'} @ ${short}`, `  ${p.summary}`];
+  if (p.roles.length) {
+    lines.push('roles:');
+    const w = Math.max(...p.roles.map((r) => r.node.length));
+    for (const r of p.roles) {
+      const where = r.placement === 'attach' ? `attach ${r.slot}` : r.placement;
+      lines.push(`  ${r.node.padEnd(w)}  ${(r.provider ?? r.agent).padEnd(6)}  ${where}${r.session !== 'new' ? `  session ${r.session}` : ''}${r.provider && p.providers.missing.includes(r.provider) && r.placement !== 'attach' ? '  (not installed)' : ''}`);
+    }
+  }
+  for (const a of p.attach) lines.push(`attach ${a.slot} (${a.nodes.join(', ')}): ${a.status}${a.block_id ? ` ${a.block_id}` : ''}${a.foreground ? ` (${a.foreground})` : ''}`);
+  if (p.tests.status === 'none') lines.push('tests: none (no test step)');
+  else if (p.tests.status === 'skipped') lines.push(`tests: SKIPPED, ${p.tests.reason}`);
+  else lines.push(`tests: ${p.tests.cmd}`);
+  for (const [k, v] of Object.entries(p.params.effective)) if (p.params.declared[k] !== v) lines.push(`param ${k}=${v}`);
+  for (const d of p.diagnostics) lines.push(formatDiagnostic(d));
+  lines.push(p.ok ? 'ready' : 'not ready');
+  return lines.join('\n') + '\n';
+}
+
+export interface PreviewIO {
+  out?: (s: string) => void;
+  cwd?: string;
+  detect?: () => ProviderProbe[];
+  rex?: PaneProbe;
+}
+
+/**
+ * `rex-wf preview <workflow|template> [flags] [--json]`: exit 0 when ready, 1 when not (the JSON is
+ * printed either way). `args` must already have `--last` expanded (expandLastArgs).
+ */
+export async function runPreviewCli(args: readonly string[], io: PreviewIO = {}): Promise<number> {
+  const out = io.out ?? ((s: string) => void process.stdout.write(s));
+  const cwd = io.cwd ?? process.cwd();
+  const a = parseLaunchArgs(args);
+  if (!a.spec) throw new CliError('usage: rex-wf preview <workflow|template> [--coders a,b] [--role k=p]... [--param k=v]... [--bind slot=block]... [--json] | preview --last', 2);
+  const repo = await repoRoot(cwd).catch(() => cwd);
+  const source = resolveSource(repo, a.spec, a.opts);
+  const p = await buildPreview({ repo, source, params: a.params, bindings: a.bindings, ...(a.layout ? { layout: a.layout } : {}), ...(io.detect ? { detect: io.detect } : {}), ...(io.rex ? { rex: io.rex } : {}) });
+  out(a.json ? JSON.stringify(p, null, 2) + '\n' : formatPreview(p));
+  return p.ok ? 0 : 1;
+}

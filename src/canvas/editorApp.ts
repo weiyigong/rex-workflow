@@ -10,16 +10,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
-import type { ValidateOptions } from '../schema/validate.ts';
+import type { Diagnostic, ValidateOptions } from '../schema/validate.ts';
 import { type NodeType, edgeId, parseEdgeFrom } from '../schema/workflow.ts';
 import { RexClient } from '../engine/rexClient.ts';
-import { runEnv } from '../cli/launch.ts';
+import { recheckPane } from '../engine/panes.ts';
+import type { ProviderProbe } from '../engine/providers/detect.ts';
+import { launcherArgv, runEnv } from '../cli/launch.ts';
+import { type LaunchPreview, buildPreview, previewArgs } from '../cli/preview.ts';
 import { Screen, fit, fitTail, textWidth, wrap } from './buffer.ts';
+import { blockingErrors, diagnosticLine, firstError, previewLines, slotsToPick } from './launchBox.ts';
+import { drawBox } from './widgets.ts';
 import { DEFAULT_MAX_TRAVERSALS, type RawNode, WorkflowDoc } from './editor.ts';
-import { type Field, agentChoices, attachablePanes, formatValue, inspectorFields, parseFieldInput } from './inspector.ts';
+import { type Field, agentChoices, formatValue, inspectorFields, parseFieldInput } from './inspector.ts';
 import { PX_PER_COL, PX_PER_ROW } from './autoLayout.ts';
 import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, hitTest, neighbour, palette } from './renderer.ts';
 import { PixelTier } from './pixels.ts';
+import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
 
 type MenuItem = { label: string; run: () => Promise<void> | void };
@@ -32,7 +38,22 @@ type Mode =
   | { kind: 'confirm'; text: string; run: () => void }
   | { kind: 'inspect'; node: string; field: number }
   | { kind: 'target'; from: string; port: string; cursor: string | null }
-  | { kind: 'conflict' };
+  | { kind: 'conflict' }
+  | { kind: 'panes'; picker: PanePicker; done: (r: PickResult) => Promise<void> | void }
+  | { kind: 'launch'; l: Launch }
+  /** `R` waiting on a preview or pane check: keys do not reach the document; Esc cancels unless `locked`. */
+  | { kind: 'busy'; text: string; locked?: boolean };
+
+/** One `R` in progress: what the preview said, the panes picked for attach slots, the task. */
+interface Launch {
+  preview: LaunchPreview;
+  bindings: Record<string, string>;
+  /** Pane label per slot, for the confirmation box and recheck messages. */
+  labels: Record<string, string>;
+  task: string;
+  session: string;
+  block: string;
+}
 
 type Drag = { kind: 'move'; node: string; offX: number; offY: number; moved: boolean } | { kind: 'link'; from: string; x: number; y: number };
 
@@ -48,6 +69,8 @@ export interface EditorOptions {
   vopts: ValidateOptions;
   /** Where the quit-time note about unsaved edits goes, after the terminal is restored (default: stderr). */
   stderr?: (s: string) => void;
+  /** Provider detection for R's preview (default: PATH scan). */
+  detect?: () => ProviderProbe[];
 }
 
 /** Loop bound typed into a prompt: a whole number ≥ 1 (the schema's positive integer). */
@@ -68,6 +91,8 @@ export class EditorApp {
   private snap: RunSnapshot | null = null;
   private view: ViewState = { ox: 0, oy: 0, selected: null };
   private mode: Mode = { kind: 'normal' };
+  /** Bumped by Esc on a busy `R` step: whatever that step was waiting for is then dropped. */
+  private launchSeq = 0;
   private drag: Drag | null = null;
   private message: { text: string; error: boolean; at: number } | null = null;
   private p: Palette = palette(true);
@@ -288,6 +313,13 @@ export class EditorApp {
     this.drawBar();
     if (this.mode.kind === 'help') this.box(HELP);
     if (this.mode.kind === 'menu') this.box([this.mode.title, '', ...this.mode.items.map((it, i) => `[${i + 1}] ${it.label}`), '', 'Esc to cancel']);
+    if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
+    if (this.mode.kind === 'busy') drawBox(scr, p, [this.mode.text, '', this.mode.locked ? '' : 'Esc cancel'], { wrap: true });
+    if (this.mode.kind === 'launch') {
+      const l = this.mode.l;
+      const lines = [`Run ${this.doc.json.name}?`, '', ...previewLines(l.preview, l.labels), `Task: ${l.task || '(empty)'}`, '', '[Enter/S] Start (in a pane below; it closes once the run is up)   [Esc] cancel'];
+      drawBox(scr, p, lines, { wrap: true, keepLast: true });
+    }
     if (this.mode.kind === 'conflict')
       this.box([
         'The workflow file changed on disk while you had unsaved edits (or it is not a valid workflow now).',
@@ -310,7 +342,7 @@ export class EditorApp {
 
   private overlayOpen(): boolean {
     const k = this.mode.kind;
-    return k === 'help' || k === 'menu' || k === 'conflict';
+    return k === 'help' || k === 'menu' || k === 'conflict' || k === 'panes' || k === 'launch' || k === 'busy';
   }
 
   private outline(id: string, color: string): void {
@@ -379,6 +411,15 @@ export class EditorApp {
     } else if (m.kind === 'target') {
       text = `Connect ${m.from}.${m.port} → ${m.cursor ?? '?'}   arrows/Tab pick target · Enter connect · Esc cancel`;
       style = { ...bar, fg: p.gate, bold: true };
+    } else if (m.kind === 'panes') {
+      text = m.picker.title;
+      style = { ...bar, fg: p.accent, bold: true };
+    } else if (m.kind === 'busy') {
+      text = m.locked ? m.text : `${m.text}  ·  Esc cancel`;
+      style = { ...bar, fg: p.accent, bold: true };
+    } else if (m.kind === 'launch' && !this.message) {
+      text = `Run ${this.doc.json.name}: [Enter/S] start   [Esc] cancel`;
+      style = { ...bar, fg: p.accent, bold: true };
     } else if (this.message) {
       text = this.message.text;
       style = { ...bar, fg: this.message.error ? p.needs : p.ok, bold: true };
@@ -431,6 +472,14 @@ export class EditorApp {
   }
 
   private onMouse(m: Mouse): void {
+    if (this.mode.kind === 'panes') {
+      const mode = this.mode;
+      void mode.picker
+        .mouse(m)
+        .then((r) => this.onPicked(mode, r))
+        .catch((e: Error) => this.flash(e.message, true));
+      return;
+    }
     if (!this.scene || this.mode.kind !== 'normal') return;
     if (m.wheel) {
       this.view.oy = Math.max(0, this.view.oy + m.wheel * 2);
@@ -520,6 +569,16 @@ export class EditorApp {
       else if (k.kind === 'char' && !k.ctrl && isPrintable(k.ch)) m.buf += k.ch;
       return this.render();
     }
+    if (m.kind === 'busy') {
+      if (!m.locked && ((k.kind === 'key' && k.name === 'esc') || (k.kind === 'char' && k.ch === 'q'))) {
+        this.launchSeq++;
+        this.mode = { kind: 'normal' };
+        return this.flash('run cancelled: nothing was started');
+      }
+      return;
+    }
+    if (m.kind === 'panes') return this.onPicked(m, await m.picker.key(k));
+    if (m.kind === 'launch') return this.onLaunchKey(m, k);
     if (m.kind === 'inspect') return this.onInspectKey(m, k);
     if (m.kind === 'target') return this.onTargetKey(m, k);
     return this.onNormalKey(k);
@@ -559,7 +618,7 @@ export class EditorApp {
       else if (this.doc.saveIfUnchanged() === 'conflict') this.enterConflict();
       else this.flash(`saved ${this.o.file}`);
     } else if (k.ch === 'V') this.validateMenu();
-    else if (k.ch === 'R') this.runPrompt();
+    else if (k.ch === 'R') await this.runPrompt();
     this.render();
   }
 
@@ -751,8 +810,13 @@ export class EditorApp {
     };
   }
 
-  /** `R`: validate, ask for the task input, then start the run in a Rex split next to the canvas. */
-  private runPrompt(): void {
+  /**
+   * `R`: preview the saved file (read-only, the same check `rex-wf run` makes) → a pane for each
+   * unbound attach slot → task input → confirmation → re-check the panes → a launcher split that
+   * closes itself once the run has started (and stays open on failure). Nothing is started or
+   * written before Start; outside Rex it says the equivalent command instead.
+   */
+  private async runPrompt(): Promise<void> {
     const v = this.doc.validate();
     if (!v.ok) return this.validateMenu();
     if (this.conflict) {
@@ -764,25 +828,175 @@ export class EditorApp {
       this.enterConflict();
       return this.flash('the file changed on disk; resolve the conflict, then R again', true);
     }
+    const block = process.env.REX_BLOCK;
+    const r = await this.whileBusy('checking what the run would do…', async () => {
+      const session = block ? await this.rex.sessionOf(block).catch(() => null) : null;
+      return { session, preview: session ? await this.preview({}) : null };
+    });
+    if (!r) return;
+    this.mode = { kind: 'normal' };
+    const { session, preview } = r;
+    if (!block || !session || !preview) {
+      const binds = [...new Set(this.doc.json.nodes.filter((n) => n.type === 'agent' && n.target === 'attach').map((n) => String(n.slot ?? n.id)))];
+      return this.flash(`not in a Rex pane; run it yourself: rex-wf run ${this.o.file} --input="…"${binds.map((s) => ` --bind ${s}=<block>`).join('')}`, true);
+    }
+    const bad = blockingErrors(preview);
+    if (bad.length) return this.problemsMenu(bad);
+    const l: Launch = { preview, bindings: {}, labels: {}, task: '', session, block };
+    this.pickSlots(l, slotsToPick(preview), 0);
+  }
+
+  private preview(bindings: Record<string, string>): Promise<LaunchPreview> {
+    return buildPreview({ repo: this.o.repo, source: { kind: 'file', path: this.o.file }, bindings, rex: this.rex, ...(this.o.detect ? { detect: this.o.detect } : {}) });
+  }
+
+  /**
+   * Run `f` behind a busy box. Null when Esc cancelled it meanwhile (its result is dropped); on
+   * success the box stays up until the caller moves on.
+   */
+  private async whileBusy<T>(text: string, f: () => Promise<T>): Promise<T | null> {
+    const seq = ++this.launchSeq;
+    const m: Mode = { kind: 'busy', text };
+    this.message = null;
+    this.mode = m;
+    this.render();
+    try {
+      const v = await f();
+      return seq === this.launchSeq && this.mode === m && !this.closed ? v : null;
+    } catch (e) {
+      if (this.mode === m) this.mode = { kind: 'normal' };
+      throw e;
+    }
+  }
+
+  /** What stops the run (the same refusal `rex-wf run` would print); picking one selects its node. */
+  private problemsMenu(diags: Diagnostic[]): void {
+    this.message = null;
+    this.mode = {
+      kind: 'menu',
+      title: `Cannot run ${this.doc.json.name}: ${diags.length} problem(s)`,
+      items: diags.slice(0, 9).map((d) => ({
+        label: diagnosticLine(d),
+        run: () => {
+          if (d.at && this.doc.node(d.at)) this.view.selected = d.at;
+        },
+      })),
+    };
+  }
+
+  /** One picker per attach slot that needs a pane, in order; each excludes the panes already picked. */
+  private pickSlots(l: Launch, slots: { slot: string; error: string | null }[], i: number, then: () => Promise<void> | void = () => this.askTask(l)): void {
+    if (i >= slots.length) return void then();
+    const { slot, error } = slots[i]!;
+    const step = slots.length > 1 ? ` (${i + 1} of ${slots.length})` : '';
+    this.pickSlot(l, slot, error ? { step, error: `${error} — pick another` } : { step }, () => this.pickSlots(l, slots, i + 1, then));
+  }
+
+  private pickSlot(l: Launch, slot: string, o: { step?: string; error?: string }, next: () => Promise<void> | void): void {
+    const exclude = Object.entries(l.bindings).flatMap(([s, b]) => (s === slot ? [] : [b]));
+    const picker = new PanePicker({ rex: this.rex, title: `Run ${this.doc.json.name}: the agent pane for slot "${slot}"${o.step ?? ''}`, exclude, onChange: () => this.render() });
+    this.mode = {
+      kind: 'panes',
+      picker,
+      done: (r) => {
+        if (!r || r.kind !== 'pick') return this.flash('run cancelled: nothing was started');
+        l.bindings[slot] = r.pane.block_id;
+        l.labels[slot] = r.pane.label;
+        return next();
+      },
+    };
+    void (o.error ? picker.fail(o.error) : picker.refresh());
+  }
+
+  private askTask(l: Launch): void {
     this.mode = {
       kind: 'input',
       title: 'Run it: task input',
-      buf: '',
-      submit: async (input) => {
-        const block = process.env.REX_BLOCK;
-        const session = block ? await this.rex.sessionOf(block) : null;
-        if (!block || !session) throw new Error(`not in a Rex pane; run it yourself: rex-wf run ${this.o.file} --input="…"`);
-        await this.rex.newSplit(session, block, {
-          label: `run ${this.doc.json.name}`,
-          // --input=… in one argv entry: a task that starts with "-" must not read as an option.
-          argv: ['/bin/sh', '-c', '"$0" run "$1" --input="$2"; exec "${SHELL:-/bin/zsh}" -l', this.o.bin, this.o.file, input],
-          cwd: this.o.repo,
-          env: runEnv(),
-          keepOpen: true,
-        }, 'below');
-        this.flash('run started in the pane below');
+      buf: l.task,
+      submit: async (t) => {
+        l.task = t;
+        await this.confirmLaunch(l);
       },
     };
+  }
+
+  /**
+   * The confirmation box; with panes bound, the preview is rebuilt so it checks them too, and a
+   * slot whose pane it refuses (gone, no or the wrong agent, taken) is picked again first.
+   */
+  private async confirmLaunch(l: Launch): Promise<void> {
+    if (Object.keys(l.bindings).length) {
+      const p = await this.whileBusy('checking the picked panes…', () => this.preview(l.bindings));
+      if (!p) return;
+      l.preview = p;
+      const again = slotsToPick(p);
+      if (again.length && !blockingErrors(p).length) {
+        for (const { slot } of again) {
+          delete l.bindings[slot];
+          delete l.labels[slot];
+        }
+        return this.pickSlots(l, again, 0, () => this.confirmLaunch(l));
+      }
+    }
+    this.message = null;
+    this.mode = { kind: 'launch', l };
+  }
+
+  private async onLaunchKey(m: Extract<Mode, { kind: 'launch' }>, k: Key): Promise<void> {
+    if ((k.kind === 'key' && k.name === 'esc') || (k.kind === 'char' && (k.ch === 'n' || k.ch === 'q'))) {
+      this.mode = { kind: 'normal' };
+      return this.flash('run cancelled: nothing was started');
+    }
+    if ((k.kind === 'key' && k.name === 'enter') || (k.kind === 'char' && (k.ch === 'S' || k.ch === 's'))) await this.startLaunch(m.l);
+    this.render();
+  }
+
+  /**
+   * Start: re-check each picked pane behind a busy box (a gone one reopens its picker; Esc there
+   * starts nothing), then the launcher split.
+   */
+  private async startLaunch(l: Launch): Promise<void> {
+    if (this.conflict) {
+      this.mode = { kind: 'conflict' };
+      return this.flash('the file changed on disk; resolve the conflict, then R again', true);
+    }
+    if (!l.preview.ok) return this.flash(`cannot start: ${firstError(l.preview)}`, true);
+    const seq = ++this.launchSeq;
+    const m: Extract<Mode, { kind: 'busy' }> = { kind: 'busy', text: 'checking the picked panes…' };
+    this.mode = m;
+    this.render();
+    for (const [slot, block] of Object.entries(l.bindings)) {
+      const r = await recheckPane(this.rex, block, { label: l.labels[slot] });
+      if (seq !== this.launchSeq || this.mode !== m || this.closed) return;
+      if (!r.ok) return this.pickSlot(l, slot, { error: `${r.reason ?? `pane ${block} is not usable`} — pick another` }, () => this.confirmLaunch(l));
+    }
+    // From here the split opens: too late to cancel.
+    m.text = 'opening the run pane…';
+    m.locked = true;
+    this.render();
+    try {
+      await this.startSplit(l);
+    } finally {
+      if (this.mode === m) this.mode = { kind: 'normal' };
+    }
+    this.flash('run started in the pane below; it closes once the run is up (stays open if it fails)');
+  }
+
+  private async startSplit(l: Launch): Promise<void> {
+    await this.rex.newSplit(
+      l.session,
+      l.block,
+      {
+        label: `run ${this.doc.json.name}`,
+        // previewArgs: the same flags Home and Lua pass. --input=… in one argv entry: a task that
+        // starts with "-" must not read as an option.
+        argv: launcherArgv(this.o.bin, ['run', ...previewArgs({ kind: 'file', path: this.o.file }, {}, {}, l.bindings), `--input=${l.task}`]),
+        cwd: this.o.repo,
+        env: runEnv(),
+        keepOpen: false,
+      },
+      'below',
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -856,29 +1070,42 @@ export class EditorApp {
     };
   }
 
-  /** Attach slots: offer the live agent panes of this Rex session (bound at run time with --bind). */
+  /**
+   * Attach slots: name the slot after a live agent pane (any Rex session), or type a name. Only the
+   * name is saved; the pane is bound when the run starts (--bind), so no block id reaches the file.
+   */
   private async slotPicker(n: RawNode, set: (v: unknown) => void): Promise<void> {
-    const block = process.env.REX_BLOCK;
-    const session = block ? await this.rex.sessionOf(block).catch(() => null) : null;
-    const panes = session ? await attachablePanes(this.rex, session).catch(() => []) : [];
     const typed = () => {
       this.mode = { kind: 'input', title: `${n.id}.slot (a name; bind a pane at run: --bind <slot>=<block>)`, buf: String(n.slot ?? n.id), submit: (t) => set(t.trim() || undefined) };
     };
-    if (!panes.length) return typed();
+    // Outside Rex there are no panes to name it after.
+    if (!process.env.REX_BLOCK) return typed();
+    const picker = new PanePicker({ rex: this.rex, title: `Slot for ${n.id}: name it after a live pane (bound at run time)`, actions: [{ key: 't', hint: 'type a name' }], onChange: () => this.render() });
     this.mode = {
-      kind: 'menu',
-      title: `Slot for ${n.id}: name it after a live pane (bind at run time)`,
-      items: [
-        ...panes.slice(0, 8).map((p) => ({
-          label: `${p.label} — ${p.foreground}`,
-          run: () => {
-            set((p.label ?? n.id).toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '') || n.id);
-            this.flash(`run with --bind ${String(this.doc.node(n.id)?.slot)}=${p.block_id}`);
-          },
-        })),
-        { label: 'Type a slot name…', run: typed },
-      ],
+      kind: 'panes',
+      picker,
+      done: (r) => {
+        if (!r || r.kind === 'cancel') return;
+        if (r.kind === 'action') return typed();
+        set(r.pane.label.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '') || n.id);
+        this.flash(`run with --bind ${String(this.doc.node(n.id)?.slot)}=${r.pane.block_id}`);
+      },
     };
+    void picker.refresh();
+  }
+
+  /** A picker result: the mode closes first (so `done` may open another), unless nothing was decided. */
+  private async onPicked(m: Extract<Mode, { kind: 'panes' }>, r: PickResult): Promise<void> {
+    if (this.mode !== m) return;
+    if (r) {
+      this.mode = { kind: 'normal' };
+      try {
+        await m.done(r);
+      } catch (e) {
+        this.flash((e as Error).message, true);
+      }
+    }
+    this.render();
   }
 
   /** Multiline fields open `$EDITOR` in a Rex split next to the canvas; the value is read back when it closes. */
@@ -956,7 +1183,7 @@ const HELP = [
   'L         auto-layout (u undoes)',
   'u / U     undo / redo',
   'V         validate (errors show on the nodes too)',
-  'R         run it (asks for the task input)',
+  'R         run it: preview, a pane per attach slot, the task, then confirm',
   's         save now (edits autosave); after a conflict with the file on disk: choose again',
   'q         quit',
   '',

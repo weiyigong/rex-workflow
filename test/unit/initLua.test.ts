@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { MARK_BEGIN, MARK_END, defaultConfigPath, findBlock, luaString, renderBlock, runInitLua, stableNodePath } from '../../src/cli/initLua.ts';
+import { MARK_BEGIN, MARK_END, defaultConfigPath, findBlock, luaString, renderBlock, runInitLua, stableNodePath, toolPath } from '../../src/cli/initLua.ts';
 
 const ROOT = fs.realpathSync(path.resolve(import.meta.dirname, '..', '..'));
 const NODE = '/opt/node/bin/node';
@@ -76,6 +76,22 @@ describe('rendering', () => {
   it('adds server only when asked', () => {
     const block = renderBlock({ root: ROOT, bin: '/b', node: NODE, keys: 'none', server: 'unix:///tmp/iso/rex.sock' });
     expect(block).toContain('setup({ bin = "/b", node = "/opt/node/bin/node", server = "unix:///tmp/iso/rex.sock" })');
+  });
+
+  it('records the folders of rex and the agent CLIs found on PATH (Rex may run with a bare PATH)', () => {
+    const a = path.join(tmp, 'tools-a');
+    const b = path.join(tmp, 'Rex Server.app');
+    fs.mkdirSync(a, { recursive: true });
+    fs.mkdirSync(b, { recursive: true });
+    for (const [dir, name] of [[a, 'claude'], [a, 'codex'], [b, 'rex']] as const) {
+      fs.writeFileSync(path.join(dir, name), '#!/bin/sh\n');
+      fs.chmodSync(path.join(dir, name), 0o755);
+    }
+    fs.writeFileSync(path.join(a, 'agy'), ''); // not executable: not a hit
+    expect(toolPath({ PATH: ['/usr/bin', b, 'relative', a].join(path.delimiter) })).toBe(`${b}:${a}`);
+    expect(toolPath({})).toBe('');
+    const block = renderBlock({ root: ROOT, bin: '/b', node: NODE, keys: 'none', path: `${b}:${a}` });
+    expect(block).toContain(`setup({ bin = "/b", node = "/opt/node/bin/node", path = "${b}:${a}" })`);
   });
 
   it('escapes Lua strings', () => {

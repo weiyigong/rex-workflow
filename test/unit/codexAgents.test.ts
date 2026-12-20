@@ -415,6 +415,35 @@ describe('P2: Rebind re-delivers an unfinished task to the new pane', () => {
     await until(host, 'ended', () => host.ended);
   });
 
+  it('a pane bound to another slot of the run is refused, even before that slot\'s node is reached; the snapshot lists the bindings', async () => {
+    const rex = new FakeRex();
+    const mine = rex.addPane('mine', { pid: 4310, name: 'claude' }, rex.idle(4310));
+    const theirs = rex.addPane('theirs', { pid: 4311, name: 'claude' }, rex.idle(4311));
+    const wf = {
+      version: 1,
+      name: 'two-slots',
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: 'helper', type: 'agent', agent: 'claude', target: 'attach', pack: false, prompt: 'Help with {{run.input}}' },
+        { id: 'checker', type: 'agent', agent: 'claude', target: 'attach', pack: false, prompt: 'Check it' },
+        { id: 'done', type: 'end' },
+      ],
+      edges: [
+        { from: 'start.out', to: 'helper' },
+        { from: 'helper.done', to: 'checker' },
+        { from: 'checker.done', to: 'done' },
+      ],
+    };
+    const { host } = await setup(wf, { rex, bindings: { helper: mine, checker: theirs } });
+    await until(host, 'delivered', () => host.core.node('helper').send === 'done');
+    expect(host.snapshot().bindings).toEqual({ helper: mine, checker: theirs });
+    expect(host.snapshot().nodes.find((n) => n.id === 'checker')!.block_id).toBeNull(); // not reached: no delivery pane yet
+    await expect(host.recover('helper', 'rebind', { block_id: theirs })).rejects.toThrow(`pane ${theirs} is already bound to slot "checker"; pick another pane`);
+    expect(host.snapshot().bindings).toEqual({ helper: mine, checker: theirs });
+    // Its own pane again is fine (an agent restarted in it).
+    await host.recover('helper', 'rebind', { block_id: mine });
+  });
+
   it('a result already written before the rebind is consumed, not re-delivered', async () => {
     const rex = new FakeRex();
     const old = rex.addPane('mine', { pid: 4303, name: 'claude' }, rex.idle(4303));
