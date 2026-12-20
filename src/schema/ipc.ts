@@ -3,6 +3,8 @@
  * Request:  { id, method, params }      Response: { id, ok: true, result } | { id, ok: false, error }
  * Events (subscriptions): { event: 'run_update', run_id, snapshot }
  */
+import type { TestStatus } from './events.ts';
+
 export const PROTOCOL_VERSION = 1;
 
 export interface RunRef {
@@ -18,7 +20,8 @@ export type IpcMethods = {
   resume: { params: RunRef; result: { ok: true } };
   stop: { params: RunRef; result: { ok: true } };
   gate_decide: {
-    params: RunRef & { node: string; iter: number; choice: string; note?: string | null; confirm_sha?: string | null };
+    /** `ack_untested`: the SHA whose skipped tests the user acknowledged (ConfirmInfo.ack_required). */
+    params: RunRef & { node: string; iter: number; choice: string; note?: string | null; confirm_sha?: string | null; ack_untested?: string | null };
     result: { ok: true } | { ok: false; needs_confirm: ConfirmInfo };
   };
   recover: {
@@ -47,6 +50,9 @@ export interface ConfirmInfo {
   tests: string;
   overrides: string[];
   text: string;
+  test_status?: TestStatus | 'not run' | 'n/a';
+  /** Tests were skipped at this SHA: landing needs `ack_untested` = approved_sha, not just confirm_sha. */
+  ack_required?: boolean;
 }
 
 export type NodeView = {

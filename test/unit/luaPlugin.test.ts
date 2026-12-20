@@ -50,9 +50,21 @@ describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check
       expect(r.status).toBe(0);
       const report = JSON.parse(r.stdout) as { actions: { name: string; category: string }[]; bindings: number; diagnostics: unknown[] };
       expect(report.diagnostics).toEqual([]);
-      expect(report.actions.map((a) => a.name).sort()).toEqual(['workflow_canvas', 'workflow_focus_blocked', 'workflow_gates', 'workflow_run']);
+      expect(report.actions.map((a) => a.name).sort()).toEqual(['workflow_canvas', 'workflow_focus_blocked', 'workflow_gates', 'workflow_open', 'workflow_run']);
       expect(report.actions.every((a) => a.category === 'Workflow')).toBe(true);
-      expect(report.bindings).toBe(keys === 'none' ? 0 : 4);
+      expect(report.bindings).toBe(keys === 'none' ? 0 : 5);
     });
   }
+
+  it('an init.lua with server = … loads cleanly', async () => {
+    const config = path.join(tmp, 'init.lua');
+    const code = await runInitLua(['--yes', '--config', config, '--server', 'unix:///tmp/iso/rex.sock'], { out: () => {}, err: () => {}, env: { HOME: tmp }, root: ROOT, nodePath: process.execPath });
+    expect(code).toBe(0);
+    expect(fs.readFileSync(config, 'utf8')).toContain('server = "unix:///tmp/iso/rex.sock"');
+    const r = configCheck(config);
+    expect(r.status).toBe(0);
+    const report = JSON.parse(r.stdout) as { actions: { name: string }[]; diagnostics: unknown[] };
+    expect(report.diagnostics).toEqual([]);
+    expect(report.actions).toHaveLength(5);
+  });
 });

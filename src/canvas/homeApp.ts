@@ -1,0 +1,999 @@
+/**
+ * `rex-wf` (no args) and `rex-wf canvas` with no single active run: the Home screen. One scrollable
+ * list of what needs you, active runs, this repo's workflows, ways to create one, and recent runs.
+ *
+ * Home never acts in place: `run()` resolves to a HomeExit and the CLI (runHome) performs that step
+ * in the same terminal (canvas, editor, pager, `rex-wf run`), then shows Home again. So it works the
+ * same inside or outside Rex. The daemon is contacted only while an active run exists.
+ */
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
+import { RunPaths } from '../engine/paths.ts';
+import { FORK_PROVIDERS } from '../engine/providers/index.ts';
+import { RexClient } from '../engine/rexClient.ts';
+import { type RunIndexEntry, readRunsIndex } from '../engine/runsIndex.ts';
+import { NewError, TEMPLATE_NAMES, type TemplateName, generateWorkflow } from '../cli/new.ts';
+import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId, validateFile } from '../cli/workflowFiles.ts';
+import { Screen, fit, fitTail, textWidth } from './buffer.ts';
+import { type Palette, palette, statusStyle } from './renderer.ts';
+import { type Key, type Mouse, Term, cleanPaste, isDark } from './term.ts';
+import { type ListRow, type ListState, type Rect, clampList, drawBox, drawList, inputKey, listClick, listKey, listWheel, newList } from './widgets.ts';
+
+export type HomeExit =
+  | { kind: 'quit' }
+  | { kind: 'canvas'; runId: string }
+  | { kind: 'edit'; file: string }
+  | { kind: 'pager'; files: string[] }
+  /** `runId`: the id passed to `rex-wf run --run-id`, so `then: 'canvas'` knows which canvas to open. */
+  | { kind: 'exec'; argv: string[]; cwd: string; then?: 'canvas'; runId?: string };
+
+export type HomeIpc = Pick<IpcClient, 'call' | 'onEvent' | 'close'>;
+
+export interface HomeOptions {
+  /** Git root of the cwd, or null outside a repo (Home then lists runs of every repo). */
+  repo: string | null;
+  branch?: string | null;
+  bin: string;
+  connect?: () => Promise<HomeIpc>;
+  rex?: { blockExists(block: string): Promise<boolean> };
+  readIndex?: () => Record<string, RunIndexEntry>;
+  now?: () => number;
+  term?: Term;
+  /** ✓/✗ for a saved workflow (default: the CLI's validateFile). */
+  validate?: (file: string) => WorkflowCheck;
+  /** runs.json re-poll interval (ms). */
+  pollMs?: number;
+  /** Environment checked for REX_WF_NODE (default process.env). */
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface WorkflowCheck {
+  ok: boolean;
+  /** The workflow's `name` (for the run id), when it parsed. */
+  name?: string;
+  /** First error, for a ✗ row. */
+  error?: string;
+}
+
+type Section = 'needs' | 'running' | 'workflows' | 'create' | 'recent';
+
+type Act = () => HomeExit | void;
+
+interface Row extends ListRow {
+  kind: 'header' | 'blank' | 'info' | 'item';
+  /** Stable identity, so the selection survives a refresh that reorders or inserts rows. */
+  key: string;
+  section?: Section;
+  text: string;
+  count?: number;
+  badge?: { text: string; color: string };
+  sub?: string;
+  note?: string;
+  noteColor?: string;
+  enter?: Act;
+  run?: Act;
+  edit?: Act;
+}
+
+type MenuItem = ListRow & { label: string; hint: string; run: Act };
+
+type Mode =
+  | { kind: 'normal' }
+  | { kind: 'help' }
+  | { kind: 'menu'; title: string; items: MenuItem[]; list: ListState }
+  /** `submit` returns 'stay' to keep the prompt open (the error is flashed above it). */
+  | { kind: 'input'; title: string; buf: string; required?: string; submit: (text: string) => HomeExit | 'stay' | void };
+
+interface WorkflowEntry extends WorkflowCheck {
+  file: string;
+  base: string;
+}
+
+const URGENT = new Set(['waiting on you', 'needs you']);
+const RECENT_MAX = 10;
+const CLOSED = Symbol('home closed');
+const TEMPLATE_HINTS: Record<TemplateName, string> = {
+  solo: 'one agent in a worktree → checks → land gate',
+  pair: 'coder + reviewer on another model → land gate',
+  discuss: 'two agents trade rounds → synthesis report',
+  panel: 'several agents in parallel → synthesized report',
+  team: 'planner → parallel coders → reviewer → land',
+  race: 'several models race; a judge picks the winner',
+  lead: 'a lead agent dispatches a helper pool each round',
+  gated: 'team with plan, escalation and land gates',
+};
+export const DEMO_MESSAGE = 'rex-wf demo is not available yet (planned for M8)';
+
+const firstLine = (s: string | null | undefined) => (s ?? '').split('\n')[0]!.trim();
+
+export class HomeApp {
+  private readonly o: HomeOptions;
+  private readonly term: Term;
+  private readonly scr = new Screen(80, 24);
+  private readonly connect: () => Promise<HomeIpc>;
+  private readonly rex: { blockExists(block: string): Promise<boolean> };
+  private readonly readIndex: () => Record<string, RunIndexEntry>;
+  private readonly now: () => number;
+  private readonly validate: (file: string) => WorkflowCheck;
+  private p: Palette = palette(true);
+  private themed = false;
+  private mode: Mode = { kind: 'normal' };
+  private message: { text: string; error: boolean; at: number } | null = null;
+  private list: ListState = newList();
+  private selKey: string | null = null;
+  private rows: Row[] = [];
+  private index: Record<string, RunIndexEntry> = Object.create(null);
+  private snaps = new Map<string, RunSnapshot>();
+  private workflows: WorkflowEntry[] = [];
+  private readonly checked = new Map<string, { stamp: string; check: WorkflowCheck }>();
+  private ipc: HomeIpc | null = null;
+  private connecting = false;
+  private daemonError: string | null = null;
+  private menuRect: Rect | null = null;
+  private closed = true;
+  private fatal: unknown = null;
+  private result: HomeExit = { kind: 'quit' };
+  private resolveClosed: () => void = () => {};
+  private closedP: Promise<void> = Promise.resolve();
+
+  constructor(o: HomeOptions) {
+    this.o = o;
+    this.term = o.term ?? new Term();
+    this.connect = o.connect ?? (() => connectDaemon());
+    this.rex = o.rex ?? new RexClient();
+    this.readIndex = o.readIndex ?? readRunsIndex;
+    this.now = o.now ?? Date.now;
+    this.validate = o.validate ?? ((file) => defaultCheck(o.repo ?? path.dirname(file), file));
+  }
+
+  /** Show a message the next time Home is drawn (a sub-step that failed reports here). */
+  notify(text: string, error = false): void {
+    this.message = { text, error, at: this.now() };
+  }
+
+  /**
+   * Runs until the user quits or picks something to open; may be called again afterwards (the
+   * selection is kept). Whatever ends it leaves the terminal restored.
+   */
+  async run(): Promise<HomeExit> {
+    this.closed = false;
+    this.fatal = null;
+    this.result = { kind: 'quit' };
+    this.mode = { kind: 'normal' };
+    this.closedP = new Promise<void>((r) => (this.resolveClosed = r));
+    const onExit = () => this.quit();
+    const signals = ['SIGTERM', 'SIGHUP', 'SIGINT'] as const;
+    process.on('exit', onExit);
+    for (const sig of signals) process.on(sig, onExit);
+    const timers: NodeJS.Timeout[] = [];
+    const term = this.term;
+    const onKey = (k: Key) => void this.onKey(k).catch((e: Error) => this.flash(e.message, true));
+    const onMouse = (m: Mouse) => this.guard(() => this.onMouse(m));
+    const onPaste = (t: string) => this.guard(() => this.onPaste(t));
+    const onResize = ({ cols, rows }: { cols: number; rows: number }) => this.guard(() => (this.scr.resize(cols, rows), this.render()));
+    const onHangup = () => this.quit();
+    try {
+      term.enter();
+      if (!this.themed) {
+        const theme = await this.untilClosed(term.probeTheme());
+        this.p = palette(isDark(theme.bg));
+        this.themed = true;
+      }
+      this.scr.resize(term.cols, term.rows);
+      term.on('key', onKey);
+      term.on('mouse', onMouse);
+      term.on('paste', onPaste);
+      term.on('resize', onResize);
+      term.on('hangup', onHangup);
+      this.refresh();
+      this.render();
+      this.maybeConnect();
+      timers.push(setInterval(() => void this.tick().catch((e: Error) => this.flash(e.message, true)), this.o.pollMs ?? 2000));
+      timers.push(
+        setInterval(
+          () =>
+            this.guard(() => {
+              if (this.message && this.now() - this.message.at > 6000) {
+                this.message = null;
+                this.render();
+              }
+            }),
+          1000,
+        ),
+      );
+      await this.closedP;
+    } catch (e) {
+      if (e !== CLOSED) this.fatal ??= e;
+    } finally {
+      for (const t of timers) clearInterval(t);
+      this.quit();
+      this.ipc?.close();
+      this.ipc = null;
+      term.off('key', onKey);
+      term.off('mouse', onMouse);
+      term.off('paste', onPaste);
+      term.off('resize', onResize);
+      term.off('hangup', onHangup);
+      process.off('exit', onExit);
+      for (const sig of signals) process.off(sig, onExit);
+    }
+    if (this.fatal) throw this.fatal;
+    return this.result;
+  }
+
+  private async untilClosed<T>(p: Promise<T>): Promise<T> {
+    const r = await Promise.race([p, this.closedP.then(() => CLOSED)]);
+    if (r === CLOSED) throw CLOSED;
+    return r as T;
+  }
+
+  private guard(fn: () => unknown): void {
+    try {
+      fn();
+    } catch (e) {
+      this.flash((e as Error)?.message ?? String(e), true);
+    }
+  }
+
+  /** Restore the terminal and end run(). Synchronous and idempotent. */
+  private quit(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.term.leave();
+    this.resolveClosed();
+  }
+
+  private exit(e: HomeExit): void {
+    this.result = e;
+    this.quit();
+  }
+
+  private flash(text: string, error = false): void {
+    this.message = { text, error, at: this.now() };
+    this.render();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Data
+  // ---------------------------------------------------------------------------
+
+  private active(): RunIndexEntry[] {
+    return activeRuns(this.index, this.o.repo).sort((a, b) => b.started_at.localeCompare(a.started_at));
+  }
+
+  /** Re-read runs.json and the workflows folder (validation is cached per file version). */
+  private refresh(): void {
+    this.index = this.readIndex();
+    const live = new Set(this.active().map((e) => e.run_id));
+    for (const id of [...this.snaps.keys()]) if (!live.has(id)) this.snaps.delete(id);
+    this.workflows = this.scanWorkflows();
+  }
+
+  private scanWorkflows(): WorkflowEntry[] {
+    if (!this.o.repo) return [];
+    const dir = path.join(this.o.repo, '.rex-wf', 'workflows');
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
+    } catch {
+      return [];
+    }
+    const out: WorkflowEntry[] = [];
+    for (const f of names) {
+      const file = path.join(dir, f);
+      let stamp: string;
+      try {
+        const st = fs.statSync(file);
+        if (!st.isFile()) continue;
+        stamp = `${st.mtimeMs}:${st.size}`;
+      } catch {
+        continue;
+      }
+      let c = this.checked.get(file);
+      if (!c || c.stamp !== stamp) {
+        let check: WorkflowCheck;
+        try {
+          check = this.validate(file);
+        } catch (e) {
+          // validateFile prefixes parse errors with the path; the row already names the file.
+          check = { ok: false, error: firstLine((e as Error).message).replace(`${file}: `, '') };
+        }
+        c = { stamp, check };
+        this.checked.set(file, c);
+      }
+      out.push({ file, base: f.slice(0, -5), ...c.check });
+    }
+    return out;
+  }
+
+  /** Connect to the daemon in the background, only while an active run exists (never autostart it otherwise). */
+  private maybeConnect(): void {
+    if (this.closed || this.ipc || this.connecting || !this.active().length) return;
+    this.connecting = true;
+    void (async () => {
+      const p = this.connect();
+      let c: HomeIpc | null = null;
+      try {
+        c = await this.untilClosed(p);
+        c.onEvent((e) => this.guard(() => this.onIpcEvent(e)));
+        const st = await this.untilClosed(c.call('status', this.scope()));
+        await this.untilClosed(c.call('subscribe', {}));
+        this.ipc = c;
+        this.daemonError = null;
+        this.setSnaps(st.runs);
+      } catch (e) {
+        if (e === CLOSED) {
+          if (c) c.close();
+          else p.then((x) => x.close(), () => undefined);
+          return;
+        }
+        c?.close();
+        this.daemonError = firstLine((e as Error).message);
+      } finally {
+        this.connecting = false;
+      }
+      this.render();
+    })();
+  }
+
+  private scope(): { repo?: string } {
+    return this.o.repo ? { repo: this.o.repo } : {};
+  }
+
+  private setSnaps(runs: RunSnapshot[]): void {
+    for (const s of runs) if (!this.o.repo || s.repo === this.o.repo) this.snaps.set(s.run_id, s);
+  }
+
+  private onIpcEvent(e: IpcEvent): void {
+    if (this.closed || e.event !== 'run_update') return;
+    if (this.o.repo && e.snapshot.repo !== this.o.repo) return;
+    this.snaps.set(e.run_id, e.snapshot);
+    this.render();
+  }
+
+  /** The 2 s poll: new / ended runs, workflow edits, a daemon that went away, our pane closing. */
+  private async tick(): Promise<void> {
+    if (this.closed) return;
+    const self = process.env.REX_BLOCK;
+    if (self && !(await this.rex.blockExists(self).catch(() => true))) return this.quit();
+    if (this.closed) return;
+    this.refresh();
+    if (this.ipc && this.active().length) {
+      try {
+        this.setSnaps((await this.ipc.call('status', this.scope(), 3000)).runs);
+      } catch (e) {
+        this.ipc.close();
+        this.ipc = null;
+        this.daemonError = firstLine((e as Error).message);
+      }
+    }
+    this.maybeConnect();
+    this.render();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rows
+  // ---------------------------------------------------------------------------
+
+  private buildRows(): Row[] {
+    const rows: Row[] = [];
+    const p = this.p;
+    const header = (section: Section, text: string, count?: number) => {
+      if (rows.length) rows.push({ kind: 'blank', key: `blank:${section}`, text: '', selectable: false });
+      rows.push({ kind: 'header', key: `header:${section}`, section, text, count, selectable: false });
+    };
+    const info = (section: Section, text: string) => rows.push({ kind: 'info', key: `info:${section}:${text}`, section, text, selectable: false });
+    const item = (r: Omit<Row, 'kind' | 'selectable'>) => rows.push({ kind: 'item', selectable: true, ...r });
+    const active = this.active();
+    const repoName = (r: string) => path.basename(r);
+
+    // 1. Needs you
+    const needs: Omit<Row, 'kind' | 'selectable'>[] = [];
+    for (const e of active) {
+      const s = this.snaps.get(e.run_id);
+      if (!s) continue;
+      const where = `${s.workflow} · ${s.run_id}`;
+      const open = () => ({ kind: 'canvas', runId: s.run_id }) as HomeExit;
+      if (s.state === 'paused' && s.detail === 'stalled') {
+        needs.push({ key: `needs:${s.run_id}:stalled`, section: 'needs', text: 'run stalled', badge: { text: '⚠ stalled', color: p.needs }, sub: where, note: 'nothing can run; open the canvas to recover', noteColor: p.needs, enter: open });
+      }
+      for (const n of s.nodes) {
+        const held = !!n.holds?.length;
+        if (!URGENT.has(n.status) && !held) continue;
+        const st = URGENT.has(n.status) ? statusStyle(n, p) : { color: p.needs, badge: '⚠ held' };
+        const h = n.holds?.[0];
+        const reason = h ? `${h.reason.replace(/_/g, ' ')}: ${firstLine(h.detail)}` : firstLine(n.detail);
+        needs.push({ key: `needs:${s.run_id}:${n.id}`, section: 'needs', text: n.label, badge: { text: st.badge, color: st.color }, sub: where, note: reason, noteColor: held ? p.needs : p.dim, enter: open });
+      }
+    }
+    header('needs', 'Needs you', needs.length);
+    for (const r of needs) item(r);
+    if (!needs.length) {
+      if (!active.length) info('needs', 'Nothing needs you.');
+      else if (this.daemonError && !this.ipc && !this.snaps.size) info('needs', `daemon not reachable (${this.daemonError}); retrying…`);
+      else if (!this.snaps.size) info('needs', 'checking the active runs…');
+      else info('needs', 'Nothing needs you right now.');
+    }
+
+    // 2. Running
+    header('running', 'Running', active.length);
+    for (const e of active) {
+      const s = this.snaps.get(e.run_id);
+      const color = !s ? p.dim : s.state === 'paused' ? (s.detail === 'you paused' ? p.quiet : p.needs) : s.state === 'ended' ? p.ok : p.working;
+      const sub = [e.run_id, repoName(e.repo), s ? progress(s, p) : null].filter(Boolean).join(' · ');
+      const note = s?.detail ? s.detail : undefined;
+      item({ key: `run:${e.run_id}`, section: 'running', text: e.workflow, badge: { text: `● ${s?.state ?? 'active'}`, color }, sub, note, noteColor: color, enter: () => ({ kind: 'canvas', runId: e.run_id }) });
+    }
+    if (!active.length) info('running', this.o.repo ? 'No active runs. Pick a workflow below and press Enter to run it.' : 'No active runs.');
+
+    // 3. Workflows
+    const repo = this.o.repo;
+    header('workflows', 'Workflows', repo ? this.workflows.length : undefined);
+    if (!repo) info('workflows', 'Not in a git repo: cd into one and run rex-wf to see and run its workflows.');
+    else {
+      for (const w of this.workflows) {
+        item({
+          key: `wf:${w.file}`,
+          section: 'workflows',
+          text: w.base,
+          badge: w.ok ? { text: '✓', color: p.ok } : { text: '✗', color: p.error },
+          sub: w.ok ? undefined : 'invalid',
+          note: w.ok ? undefined : w.error,
+          noteColor: p.error,
+          enter: () => this.runFlow(w),
+          run: () => this.runFlow(w),
+          edit: () => ({ kind: 'edit', file: w.file }),
+        });
+      }
+      if (!this.workflows.length) info('workflows', 'No workflows yet. Create one below, or press Enter on From template…');
+    }
+
+    // 4. Create
+    header('create', 'Create');
+    if (repo) {
+      item({ key: 'create:new', section: 'create', text: '+ New workflow', sub: 'name it, then draw it on the canvas editor', enter: () => this.newWorkflow() });
+      item({ key: 'create:template', section: 'create', text: 'From template…', sub: TEMPLATE_NAMES.join(', '), enter: () => this.templateMenu() });
+    } else info('create', 'Creating workflows needs a git repo: cd into one first.');
+    item({ key: 'create:demo', section: 'create', text: 'Try demo', sub: 'a sample run with fake agents', enter: () => this.flash(DEMO_MESSAGE) });
+
+    // 5. Recent
+    const recent = Object.values(this.index)
+      .filter((e) => e.status === 'ended' && (!repo || e.repo === repo))
+      .sort((a, b) => b.started_at.localeCompare(a.started_at))
+      .slice(0, RECENT_MAX);
+    header('recent', 'Recent', recent.length);
+    for (const e of recent) {
+      const sub = [e.run_id, repo ? null : repoName(e.repo), age(this.now() - Date.parse(e.started_at))].filter(Boolean).join(' · ');
+      item({ key: `recent:${e.run_id}`, section: 'recent', text: e.workflow, badge: { text: '■ ended', color: p.dim }, sub, enter: () => this.viewRecent(e) });
+    }
+    if (!recent.length) info('recent', 'No finished runs yet.');
+    return rows;
+  }
+
+  /** Rebuild the rows, keeping the selection on the same item when it still exists. */
+  private layout(): Row[] {
+    const rows = this.buildRows();
+    const i = this.selKey ? rows.findIndex((r) => r.selectable && r.key === this.selKey) : -1;
+    if (i >= 0) this.list.cursor = i;
+    clampList(this.list, rows, this.listRect().h);
+    this.rows = rows;
+    this.remember();
+    return rows;
+  }
+
+  private remember(): void {
+    const r = this.rows[this.list.cursor];
+    this.selKey = r?.selectable ? r.key : null;
+  }
+
+  private listRect(): Rect {
+    return { x: 0, y: 2, w: this.scr.cols, h: Math.max(1, this.scr.rows - 3) };
+  }
+
+  private selected(): Row | null {
+    const r = this.rows[this.list.cursor];
+    return r?.selectable ? r : null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Actions
+  // ---------------------------------------------------------------------------
+
+  private runFlow(w: WorkflowEntry): HomeExit | void {
+    if (!w.ok) return this.flash(`${w.base} is invalid${w.error ? `: ${w.error}` : ''} (e edits it)`, true);
+    // Same refusal as `rex-wf run` (which still enforces it: exec keeps REX_WF_NODE), said before the task prompt.
+    const node = (this.o.env ?? process.env).REX_WF_NODE;
+    if (node) return this.flash(`workflow runs do not nest: this terminal is workflow node "${node}" (REX_WF_NODE is set)`, true);
+    const repo = this.o.repo!;
+    this.mode = {
+      kind: 'input',
+      title: `Task for ${w.base}`,
+      buf: '',
+      required: 'type the task for the agents (Esc cancels)',
+      submit: (task) => {
+        const runId = newRunId(w.name ?? w.base);
+        return { kind: 'exec', argv: [this.o.bin, 'run', w.file, `--input=${task}`, `--run-id=${runId}`], cwd: repo, then: 'canvas', runId };
+      },
+    };
+    this.render();
+  }
+
+  /** A new file under .rex-wf/workflows/, or null (and an error) for a bad or taken name. */
+  private workflowTarget(raw: string): string | null {
+    const name = raw.trim().replace(/\.json$/, '');
+    if (!WORKFLOW_NAME_RE.test(name)) {
+      this.flash('a name is letters, digits, "_", "." or "-" (up to 64), starting with a letter or digit', true);
+      return null;
+    }
+    const file = path.join(this.o.repo!, '.rex-wf', 'workflows', `${name}.json`);
+    if (fs.existsSync(file)) {
+      this.flash(`.rex-wf/workflows/${name}.json already exists: pick another name (or Esc, then e on it to edit)`, true);
+      return null;
+    }
+    return file;
+  }
+
+  private newWorkflow(): void {
+    this.mode = {
+      kind: 'input',
+      title: 'New workflow name',
+      buf: '',
+      required: 'type a name (Esc cancels)',
+      submit: (name) => {
+        const file = this.workflowTarget(name);
+        return file ? { kind: 'edit', file } : 'stay';
+      },
+    };
+    this.render();
+  }
+
+  private templateMenu(): void {
+    const items: MenuItem[] = TEMPLATE_NAMES.map((t) => ({ selectable: true, label: t, hint: TEMPLATE_HINTS[t], run: () => this.templateName(t) }));
+    this.mode = { kind: 'menu', title: 'New workflow from a template', items, list: newList() };
+    this.render();
+  }
+
+  private templateName(t: TemplateName): void {
+    this.mode = {
+      kind: 'input',
+      title: `Save ${t} as .rex-wf/workflows/<name>.json, name`,
+      buf: t,
+      required: 'type a name (Esc cancels)',
+      submit: (name) => {
+        const file = this.workflowTarget(name);
+        if (!file) return 'stay';
+        let wf: Record<string, unknown>;
+        try {
+          wf = generateWorkflow(t, {});
+        } catch (e) {
+          if (e instanceof NewError) return void this.flash(e.message, true);
+          throw e;
+        }
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        try {
+          // 'wx': never overwrite, even a file that appeared since the name was checked.
+          fs.writeFileSync(file, JSON.stringify(wf, null, 2) + '\n', { flag: 'wx' });
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+          this.flash(`${path.basename(file)} already exists: pick another name`, true);
+          return 'stay';
+        }
+        return { kind: 'edit', file };
+      },
+    };
+    this.render();
+  }
+
+  private viewRecent(e: RunIndexEntry): HomeExit | void {
+    const paths = new RunPaths(e.repo, e.run_id, e.worktrees_root);
+    const files = [paths.summaryFile, ...reportFiles(paths)].filter((f) => fs.existsSync(f));
+    if (!files.length) return this.flash(`${e.run_id}: no summary yet (${path.relative(e.repo, paths.summaryFile)})`, true);
+    return { kind: 'pager', files };
+  }
+
+  private act(a: Act | undefined): void {
+    const r = a?.();
+    if (r) this.exit(r);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering
+  // ---------------------------------------------------------------------------
+
+  private render(): void {
+    if (this.closed) return;
+    const scr = this.scr;
+    const p = this.p;
+    scr.clear();
+    const rows = this.layout();
+    const repo = this.o.repo;
+    const head = repo ? `rex-wf · ${path.basename(repo)}${this.o.branch ? ` (${this.o.branch})` : ''}` : 'rex-wf · not in a git repo';
+    scr.text(1, 0, fit(head, scr.cols - 2), { bold: true, fg: p.accent });
+    if (this.ipc) {
+      const live = '● live';
+      scr.text(Math.max(0, scr.cols - textWidth(live) - 1), 0, live, { fg: p.ok });
+    }
+    const r = this.listRect();
+    drawList(scr, p, r, this.list, rows, (row, y, sel) => this.drawRow(row, y, sel, r), { focused: this.mode.kind === 'normal' || this.mode.kind === 'input' });
+    this.drawBar();
+    this.menuRect = null;
+    if (this.mode.kind === 'help') drawBox(scr, p, HELP, { keepLast: true });
+    if (this.mode.kind === 'menu') this.drawMenu(this.mode);
+    const out = scr.flush();
+    if (out) this.term.write(out);
+  }
+
+  private drawRow(row: Row, y: number, sel: boolean, r: Rect): void {
+    const scr = this.scr;
+    const p = this.p;
+    const bg = sel ? { bg: p.selBg } : {};
+    const end = r.x + r.w - 1; // the last column holds the scroll marks
+    if (row.kind === 'header') {
+      const x = scr.text(r.x + 1, y, row.text, { bold: true, fg: p.accent });
+      if (row.count !== undefined) scr.text(x + 1, y, `(${row.count})`, { fg: p.dim });
+      return;
+    }
+    if (row.kind === 'info') {
+      scr.text(r.x + 3, y, fit(row.text, end - r.x - 3), { fg: p.dim });
+      return;
+    }
+    if (row.kind !== 'item') return;
+    let x = r.x + 3;
+    if (row.badge) {
+      scr.text(x, y, fit(row.badge.text, 15), { ...bg, fg: row.badge.color, bold: sel });
+      x += row.section === 'workflows' ? 2 : 16;
+    }
+    x = scr.text(x, y, fit(row.text, Math.max(1, end - x)), { ...bg, fg: p.fg, bold: true });
+    if (row.sub && x + 2 < end) x = scr.text(x + 2, y, fit(row.sub, end - x - 2), { ...bg, fg: p.dim });
+    if (row.note && x + 2 < end) scr.text(x + 2, y, fit(row.note, end - x - 2), { ...bg, fg: row.noteColor ?? p.dim });
+  }
+
+  private drawBar(): void {
+    const scr = this.scr;
+    const p = this.p;
+    const y = scr.rows - 1;
+    const bar = { bg: p.barBg };
+    scr.fill(0, y, scr.cols, 1, ' ', bar);
+    const m = this.mode;
+    const width = scr.cols - 2;
+    let text: string;
+    let style: { bg: string; fg: string | null; bold?: boolean } = { ...bar, fg: p.dim };
+    if (m.kind === 'input') {
+      const head = `${m.title}: `;
+      const tail = '█   [Enter] ok  [Esc] cancel';
+      text = head + fitTail(m.buf, width - textWidth(head) - textWidth(tail)) + tail;
+      style = { ...bar, fg: p.accent, bold: true };
+      // The prompt owns the bar: an error about the typed text goes on the row above it.
+      if (this.message) scr.text(1, y - 1, fit(this.message.text, width), { fg: this.message.error ? p.needs : p.ok, bold: true });
+    } else if (this.message) {
+      text = this.message.text;
+      style = { ...bar, fg: this.message.error ? p.needs : p.ok, bold: true };
+    } else if (m.kind === 'menu') {
+      text = '↑↓ select  ·  Enter pick  ·  Esc cancel';
+    } else {
+      const row = this.selected();
+      const hints = ['↑↓ select'];
+      if (row?.section === 'workflows') hints.push('Enter/r run', 'e edit');
+      else if (row?.section === 'needs' || row?.section === 'running') hints.push('Enter open canvas');
+      else if (row?.section === 'recent') hints.push('Enter view summary');
+      else if (row) hints.push('Enter choose');
+      hints.push('? help', 'q quit');
+      text = hints.join('  ·  ');
+    }
+    scr.text(1, y, fit(text, width), style);
+  }
+
+  private drawMenu(m: Extract<Mode, { kind: 'menu' }>): void {
+    const scr = this.scr;
+    const p = this.p;
+    const labelW = Math.max(...m.items.map((it) => textWidth(it.label)));
+    const line = (it: MenuItem) => `${it.label.padEnd(labelW)}   ${it.hint}`;
+    const shown = Math.max(1, Math.min(m.items.length, scr.rows - 8));
+    const lines = [m.title, '', ...Array<string>(shown).fill(''), '', 'Enter pick · Esc cancel'];
+    const box = drawBox(scr, p, lines, { minWidth: Math.max(...m.items.map((it) => textWidth(line(it)))) });
+    if (!box) return;
+    const r: Rect = { x: box.inner.x, y: box.inner.y + 2, w: box.inner.w, h: Math.min(shown, Math.max(1, box.inner.h - 4)) };
+    clampList(m.list, m.items, r.h);
+    drawList(scr, p, r, m.list, m.items, (it, y, sel) => scr.text(r.x, y, fit(line(it), r.w - 1), { bg: sel ? p.selBg : p.barBg, fg: p.fg, bold: sel }), { bg: p.barBg });
+    this.menuRect = r;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Input
+  // ---------------------------------------------------------------------------
+
+  private onPaste(text: string): void {
+    if (this.mode.kind !== 'input') return this.flash('paste ignored: only a text prompt takes pasted text', true);
+    this.mode.buf += cleanPaste(text, false);
+    this.render();
+  }
+
+  private onMouse(m: Mouse): void {
+    const mode = this.mode;
+    if (mode.kind === 'help') {
+      if (!m.release && !m.wheel) this.mode = { kind: 'normal' };
+      return this.render();
+    }
+    if (mode.kind === 'menu') {
+      const r = this.menuRect;
+      if (!r) return;
+      if (m.wheel) listWheel(mode.list, mode.items, r.h, m.wheel);
+      else {
+        const hit = listClick(mode.list, mode.items, r, m);
+        if (hit === 'activate') {
+          const it = mode.items[mode.list.cursor];
+          this.mode = { kind: 'normal' };
+          return this.act(it?.run);
+        }
+      }
+      return this.render();
+    }
+    if (mode.kind !== 'normal') return;
+    const r = this.listRect();
+    if (m.wheel) {
+      listWheel(this.list, this.rows, r.h, m.wheel);
+      this.remember();
+      return this.render();
+    }
+    const hit = listClick(this.list, this.rows, r, m);
+    if (!hit) return;
+    this.remember();
+    if (hit === 'activate') return this.act(this.selected()?.enter);
+    this.render();
+  }
+
+  private async onKey(k: Key): Promise<void> {
+    const m = this.mode;
+    if (k.kind === 'char' && k.ctrl && k.ch === 'c') return this.quit();
+    if (m.kind === 'help') {
+      this.mode = { kind: 'normal' };
+      return this.render();
+    }
+    if (m.kind === 'menu') {
+      const digit = k.kind === 'char' && !k.ctrl && /^[1-9]$/.test(k.ch) && Number(k.ch) <= m.items.length ? Number(k.ch) : 0;
+      if (digit) m.list.cursor = digit - 1;
+      const r = digit ? 'enter' : listKey(m.list, m.items, k, this.menuRect?.h ?? m.items.length);
+      if (r === 'esc' || (k.kind === 'char' && k.ch === 'q')) this.mode = { kind: 'normal' };
+      else if (r === 'enter') {
+        const it = m.items[m.list.cursor];
+        this.mode = { kind: 'normal' };
+        return this.act(it?.run);
+      }
+      return this.render();
+    }
+    if (m.kind === 'input') {
+      const r = inputKey(m.buf, k);
+      m.buf = r.buf;
+      if (r.action === 'cancel') this.mode = { kind: 'normal' };
+      else if (r.action === 'submit') {
+        const text = m.buf.trim();
+        if (!text && m.required) return this.flash(m.required, true);
+        this.message = null;
+        const out = m.submit(text);
+        if (out === 'stay') return this.render();
+        if (this.mode === m) this.mode = { kind: 'normal' };
+        if (out) return this.exit(out);
+      }
+      return this.render();
+    }
+    // normal
+    const rows = this.layout();
+    const r = listKey(this.list, rows, k, this.listRect().h);
+    this.remember();
+    if (r === 'esc') return this.quit();
+    if (r === 'enter') return this.act(this.selected()?.enter);
+    if (r === 'moved') return this.render();
+    if (k.kind !== 'char' || k.ctrl || k.alt) return;
+    if (k.ch === 'q') return this.quit();
+    if (k.ch === '?') {
+      this.mode = { kind: 'help' };
+      return this.render();
+    }
+    const row = this.selected();
+    if (k.ch === 'r' && row?.run) return this.act(row.run);
+    if (k.ch === 'e' && row?.edit) return this.act(row.edit);
+  }
+}
+
+const HELP = [
+  'rex-wf Home',
+  '',
+  '↑↓ / jk / PgUp PgDn / Home End   move (wheel scrolls)',
+  'Enter / click a selected row       open it:',
+  '   Needs you, Running              the run\'s canvas',
+  '   Workflows                       run it (asks for the task); e edits it',
+  '   Create                          new workflow · from a template · demo',
+  '   Recent                          the run\'s summary in $PAGER',
+  'q / Esc                            quit (runs keep going)',
+  '',
+  'press any key',
+];
+
+/** `done/total` over the work nodes (start / end markers do not count). */
+function progress(s: RunSnapshot, p: Palette): string {
+  const work = s.nodes.filter((n: NodeView) => n.type !== 'start' && n.type !== 'end');
+  const done = work.filter((n) => statusStyle(n, p).badge.startsWith('✓')).length;
+  return `${done}/${work.length} done`;
+}
+
+function age(ms: number): string {
+  if (!Number.isFinite(ms)) return '';
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+
+/** The latest report.md of every report node of a run. */
+function reportFiles(paths: RunPaths): string[] {
+  const out: string[] = [];
+  let nodes: string[];
+  try {
+    nodes = fs.readdirSync(paths.nodesDir).filter((n) => !n.startsWith('_')).sort();
+  } catch {
+    return out;
+  }
+  for (const n of nodes) {
+    let iters: number[];
+    try {
+      iters = fs
+        .readdirSync(paths.nodeDir(n))
+        .map((d) => /^iter-(\d+)$/.exec(d)?.[1])
+        .filter((d): d is string => d !== undefined)
+        .map(Number)
+        .sort((a, b) => b - a);
+    } catch {
+      continue;
+    }
+    for (const i of iters) {
+      const f = path.join(paths.iterDir(n, i), 'report.md');
+      if (fs.existsSync(f)) {
+        out.push(f);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function defaultCheck(repo: string, file: string): WorkflowCheck {
+  const r = validateFile(repo, file);
+  const err = r.diagnostics.find((d) => d.level === 'error');
+  return { ok: r.ok, name: r.workflow?.name, error: err ? `${err.at ? `${err.at}: ` : ''}${err.message}` : undefined };
+}
+
+// ---------------------------------------------------------------------------
+// The CLI loop: Home, then the step it asked for, then Home again.
+// ---------------------------------------------------------------------------
+
+export interface HomeSteps {
+  canvas(runId: string): Promise<void>;
+  edit(file: string): Promise<void>;
+  pager(files: string[]): Promise<void> | void;
+  /** Runs argv with the terminal; returns its exit status. */
+  exec(argv: string[], cwd: string): Promise<number> | number;
+  /** Print `text` and wait for a key (so the output of exec can be read); `stop` ends the wait early. */
+  pause(text: string, stop: AbortSignal): Promise<void>;
+}
+
+/** Where runHome listens for the signals that end it (process; a fake in tests). */
+export interface SignalSource {
+  on(sig: NodeJS.Signals, fn: () => void): unknown;
+  off(sig: NodeJS.Signals, fn: () => void): unknown;
+}
+
+const STOP_SIGNALS = ['SIGTERM', 'SIGHUP'] as const;
+
+/**
+ * Home, then the step it asked for, then Home again, until the user quits Home (null) or a SIGTERM /
+ * SIGHUP arrives (that signal: the CLI exits 128+n). The canvas and editor quit on such a signal just
+ * as on `q`, so without this loop-wide check a closed pane or a kill would bring Home back.
+ */
+export async function runHome(app: Pick<HomeApp, 'run' | 'notify'>, steps: HomeSteps, signals: SignalSource = process): Promise<NodeJS.Signals | null> {
+  let stopped: NodeJS.Signals | null = null;
+  const stop = new AbortController();
+  const handlers = STOP_SIGNALS.map((sig) => {
+    const fn = () => {
+      stopped ??= sig;
+      stop.abort();
+    };
+    signals.on(sig, fn);
+    return [sig, fn] as const;
+  });
+  try {
+    for (;;) {
+      if (stopped) return stopped;
+      const exit = await app.run();
+      if (stopped) return stopped;
+      if (exit.kind === 'quit') return null;
+      try {
+        if (exit.kind === 'canvas') await steps.canvas(exit.runId);
+        else if (exit.kind === 'edit') await steps.edit(exit.file);
+        else if (exit.kind === 'pager') await steps.pager(exit.files);
+        else {
+          const code = await steps.exec(exit.argv, exit.cwd);
+          if (stopped) return stopped;
+          const runId = code === 0 && exit.then === 'canvas' ? exit.runId : undefined;
+          // Always pause: what the command printed (the started line, validation warnings) stays readable.
+          const said = code === 0 ? '\n' : `\nrex-wf: the command failed (exit ${code}).\n`;
+          await steps.pause(`${said}press any key to ${runId ? "open the run's canvas" : 'return to rex-wf Home'}…`, stop.signal);
+          if (stopped) return stopped;
+          if (runId) await steps.canvas(runId);
+          if (code !== 0) app.notify(`${path.basename(exit.argv[0] ?? 'command')} ${exit.argv[1] ?? ''} failed (exit ${code})`, true);
+        }
+      } catch (e) {
+        app.notify(`${exit.kind} failed: ${firstLine((e as Error)?.message ?? String(e))}`, true);
+      }
+    }
+  } finally {
+    for (const [sig, fn] of handlers) signals.off(sig, fn);
+  }
+}
+
+/**
+ * A child run in the foreground with inherited stdio gets the terminal's Ctrl-C itself; Home, in the
+ * same process group, must not die of it (that would orphan e.g. `less`, which survives SIGINT).
+ */
+function foreground<T>(fn: () => T): T {
+  const ignore = () => {};
+  process.on('SIGINT', ignore);
+  process.on('SIGQUIT', ignore);
+  try {
+    return fn();
+  } finally {
+    process.off('SIGINT', ignore);
+    process.off('SIGQUIT', ignore);
+  }
+}
+
+/** The real steps: the canvas and editor in this terminal, $PAGER and `rex-wf run` with inherited stdio. */
+export function defaultHomeSteps(o: { repo: string | null; bin: string; stdin?: NodeJS.ReadStream; stdout?: NodeJS.WriteStream }): HomeSteps {
+  return {
+    async canvas(runId) {
+      const { CanvasApp } = await import('./app.ts');
+      await new CanvasApp(runId).run();
+    },
+    async edit(file) {
+      const repo = o.repo ?? path.dirname(path.dirname(path.dirname(file)));
+      const { EditorApp } = await import('./editorApp.ts');
+      const vopts = { repoAgents: loadRepoAgents(repo), forkProviders: FORK_PROVIDERS };
+      await new EditorApp({ file, name: path.basename(file, '.json'), repo, bin: o.bin, vopts }).run();
+    },
+    pager(files) {
+      const pager = process.env.PAGER || 'less -R';
+      foreground(() => spawnSync('/bin/sh', ['-c', `${pager} "$@"`, 'sh', ...files], { stdio: 'inherit' }));
+    },
+    exec(argv, cwd) {
+      // REX_WF_NODE stays: `rex-wf run` refuses inside a workflow node pane (no nested runs).
+      const env = { ...process.env };
+      delete env.REX_WF_RUN;
+      const r = foreground(() => spawnSync(argv[0]!, argv.slice(1), { stdio: 'inherit', cwd, env }));
+      return r.status ?? 1;
+    },
+    pause(text, stop) {
+      const input = o.stdin ?? process.stdin;
+      const output = o.stdout ?? process.stdout;
+      output.write(text);
+      if (!input.isTTY || stop.aborted) return Promise.resolve();
+      input.setRawMode(true);
+      input.resume();
+      return new Promise((resolve) => {
+        // A key, or a signal that ends Home: either way the terminal leaves raw mode first.
+        const done = () => {
+          input.off('data', done);
+          stop.removeEventListener('abort', done);
+          input.setRawMode(false);
+          input.pause();
+          output.write('\n');
+          resolve();
+        };
+        input.on('data', done);
+        stop.addEventListener('abort', done);
+      });
+    },
+  };
+}

@@ -5,7 +5,8 @@
  * loop traversal accounting, partial invalidation and superseding are derived here, so replaying
  * `events.jsonl` always reproduces identical state. No I/O happens in this module.
  */
-import type { Arrival, EventOf, HoldReason, RunEvent, RunMeta, Usage } from '../schema/events.ts';
+import type { Arrival, EventOf, HoldReason, RunEvent, RunMeta, TestStatus, Usage } from '../schema/events.ts';
+import { isNoopTestCmd, renderParamsOnly } from '../schema/template.ts';
 import { Graph, type GraphEdge } from '../schema/graph.ts';
 import { type Workflow, type WorkflowNode, gateChoices, nodePorts, parseSession } from '../schema/workflow.ts';
 
@@ -91,7 +92,7 @@ export interface JoinInput {
 }
 
 export interface Override {
-  kind: 'test_override' | 'manual_complete' | 'gate_override';
+  kind: 'test_override' | 'manual_complete' | 'gate_override' | 'untested_ack';
   node: string;
   sha: string | null;
   note: string | null;
@@ -110,8 +111,10 @@ export interface RunState {
   dispatch: Map<string, { generation: number; expected: string[] }>;
   holds: Map<string, Hold>;
   overrides: Override[];
-  /** Test outcome keyed by integration HEAD SHA. */
-  tests: Map<string, 'passed' | 'failed'>;
+  /** Test outcome keyed by integration HEAD SHA, merged over every test node (see mergeTestStatus). */
+  tests: Map<string, TestStatus>;
+  /** Per-SHA outcome of each test node (its latest run there), the input of `tests`. */
+  testsByNode: Map<string, Map<string, TestStatus>>;
   approvedSha: string | null;
   /** Attach slot → bound block (run start `--bind`, then Rebind). */
   bindings: Map<string, string>;
@@ -134,6 +137,13 @@ export type DerivedRunState =
   | { state: 'ended'; outcome: 'completed' | 'stopped' | 'failed' }
   | { state: 'running'; waitingOnYou: number }
   | { state: 'paused'; reason: 'gate' | 'needs you' | 'you paused' | 'stalled' };
+
+/** One SHA's status over several test nodes: any failure fails it, else any real pass passes it, else SKIPPED. */
+export function mergeTestStatus(statuses: readonly TestStatus[]): TestStatus {
+  if (statuses.includes('failed')) return 'failed';
+  if (statuses.includes('passed')) return 'passed';
+  return 'skipped';
+}
 
 function newNodeRun(n: WorkflowNode): NodeRun {
   return {
@@ -184,6 +194,7 @@ export class RunCore {
       holds: new Map(),
       overrides: [],
       tests: new Map(),
+      testsByNode: new Map(),
       approvedSha: null,
       bindings: new Map(),
       clearedHolds: new Set(),
@@ -334,7 +345,17 @@ export class RunCore {
         this.dropHolds(n.id); // resolved in the pane: the agent finished after all
         const def = this.def(ev.node);
         if (def.type === 'shell' && def.role === 'test' && ev.test_sha) {
-          s.tests.set(ev.test_sha, ev.verdicts.includes('ok') ? 'passed' : 'failed');
+          // Logs from before test_status existed: derive it from the frozen params (deterministic), and
+          // by outcome as the live path does (a no-op that was killed or timed out failed).
+          const ok = ev.verdicts.includes('ok');
+          const rendered = renderParamsOnly(def.cmd, s.meta?.params ?? {});
+          const derived: TestStatus = !ok ? 'failed' : rendered !== null && isNoopTestCmd(rendered) ? 'skipped' : 'passed';
+          // A SHA's status merges every test node's latest run there: a no-op test finishing last must not
+          // turn another node's pass into SKIPPED, nor hide its failure. A node's re-run replaces its own result.
+          const byNode = s.testsByNode.get(ev.test_sha) ?? new Map<string, TestStatus>();
+          byNode.set(ev.node, ev.test_status ?? derived);
+          s.testsByNode.set(ev.test_sha, byNode);
+          s.tests.set(ev.test_sha, mergeTestStatus([...byNode.values()]));
         }
         this.complete(ev.node, {
           iter: ev.iter,

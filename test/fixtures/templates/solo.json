@@ -51,7 +51,7 @@
     {
       "id": "report",
       "type": "report",
-      "template": "# Solo Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Deliverable:** {{nodes.worker.path}}\n- **Diff:** {{run.integration_diff}}\n",
+      "template": "# Solo Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Deliverable:** {{nodes.worker.path}}\n- **Diff:** {{run.integration_diff}}\n",
       "ui": { "x": 1020, "y": 100 }
     },
     { "id": "done", "type": "end", "outcome": "completed", "ui": { "x": 1180, "y": 100 } }

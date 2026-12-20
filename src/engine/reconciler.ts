@@ -10,9 +10,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { type AgentDefinition, resolveAgent } from '../schema/agents.ts';
-import type { Arrival, HoldReason, NewEvent, RunEvent, Usage } from '../schema/events.ts';
+import type { Arrival, HoldReason, NewEvent, RunEvent, TestStatus, Usage } from '../schema/events.ts';
 import { type InputJson, ResultJsonSchema, formatTicket } from '../schema/io.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import { isNoopTestCmd, renderParamsOnly } from '../schema/template.ts';
 import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, parseSession } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
@@ -27,7 +28,7 @@ import { buildPrompt, nudgeText, pointer, roleHeader } from './prompt.ts';
 import { findAgyConversations } from './providers/agy.ts';
 import { findCodexThreads } from './providers/codex.ts';
 import { adapterFor } from './providers/index.ts';
-import { flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
+import { approvedTestStatus, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
 import { reserveRunId, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { killGroup, readShellExit, startShell } from './shellRunner.ts';
@@ -106,6 +107,8 @@ const isDeliveryHold = (id: string) => id.includes(UNCONFIRMED) || id.includes(N
 const START_SHA_FILE = 'start-sha';
 /** The integration commit a `role: test` iteration runs against (written before the command starts). */
 const TEST_SHA_FILE = 'test-sha';
+/** Written (with the rendered command) when a `role: test` command is a no-op: tests are SKIPPED, not passed. */
+const TEST_SKIPPED_FILE = 'test-skipped';
 /** Author of the engine's own commits (Re-integrate merges). */
 const ENGINE_GIT_IDENTITY = { GIT_AUTHOR_NAME: 'rex-wf', GIT_AUTHOR_EMAIL: 'rex-wf@localhost', GIT_COMMITTER_NAME: 'rex-wf', GIT_COMMITTER_EMAIL: 'rex-wf@localhost' };
 
@@ -1502,6 +1505,11 @@ export class RunHost {
           this.hold(node.id, iter, 'gate_stale_sha', 'no approved SHA: landing requires an approval at a landing gate');
           return;
         }
+        const untested = this.untestedLanding(this.core.state.approvedSha);
+        if (untested) {
+          this.hold(node.id, iter, 'gate_stale_sha', untested);
+          return;
+        }
         if (!(await this.checkBase(node.id, iter))) return;
       }
       fs.mkdirSync(iterDir, { recursive: true });
@@ -1520,7 +1528,14 @@ export class RunHost {
           return;
         }
       }
-      const cmd = render(node.cmd, { core: this.core, paths: this.paths, node, iter, arrivals: n.arrivals });
+      let cmd = render(node.cmd, { core: this.core, paths: this.paths, node, iter, arrivals: n.arrivals });
+      // A no-op test command (`true`, unset/empty param) proves nothing: record SKIPPED, never "passed".
+      // Only for params-only commands, so an unresolved {{nodes…}} ref is not misread as unset.
+      if (node.role === 'test' && node.cwd === 'integration' && renderParamsOnly(node.cmd, this.meta().params) !== null && isNoopTestCmd(cmd)) {
+        const shown = cmd.trim();
+        writeFileAtomic(path.join(iterDir, TEST_SKIPPED_FILE), shown + '\n');
+        cmd = `printf 'rex-wf: no test command configured (test_cmd=%s): tests SKIPPED\\n' ${shellQuote(shown)}`;
+      }
       this.emit({ t: 'shell_intent', node: node.id, iter });
       const h = startShell({ cmd, cwd, env: this.shellEnv(node, iter), iterDir, timeoutSec: node.timeout_sec });
       this.ownShells.add(key);
@@ -1566,6 +1581,7 @@ export class RunHost {
     this.finishing.add(key);
     void (async () => {
       let testSha: string | null = null;
+      let testStatus: TestStatus | undefined;
       let note = '';
       if (node.role === 'test' && node.cwd !== 'integration') {
         note = ' (not run in the integration checkout: outcome not recorded for any SHA)';
@@ -1586,6 +1602,7 @@ export class RunHost {
             (await gitOut(this.paths.integrationDir, ['rev-parse', 'HEAD^{tree}']).catch(() => ''));
         if (tested && head === tested && clean) testSha = tested;
         else note = ' (checkout changed during the test run: outcome not recorded for any SHA)';
+        testStatus = ok && exists(path.join(this.paths.iterDir(node.id, iter), TEST_SKIPPED_FILE)) ? 'skipped' : ok ? 'passed' : 'failed';
       }
       // Verified on role: land (ARCH §5.4): a zero exit is not enough, the base branch must now be
       // exactly the approved SHA (a no-op or wrong-ref command must never be recorded as landed).
@@ -1617,8 +1634,9 @@ export class RunHost {
         status: 'ok',
         verdicts: [ok ? 'ok' : 'fail'],
         data: {},
-        summary: (exit.timedOut ? `timed out after ${node.timeout_sec}s` : `exit ${exit.exitCode ?? 'killed'}`) + note,
+        summary: (testStatus === 'skipped' ? 'skipped: no test command' : exit.timedOut ? `timed out after ${node.timeout_sec}s` : `exit ${exit.exitCode ?? 'killed'}`) + note,
         test_sha: testSha,
+        ...(testStatus ? { test_status: testStatus } : {}),
       });
       void this.kick();
     })()
@@ -1670,7 +1688,8 @@ export class RunHost {
       writeFileAtomic(this.paths.integrationDiff, diff);
       const count = await commitCount(this.paths.repo, this.baseSha(), sha).catch(() => null);
       lines.push(`Integration: \`${sha}\` (${count ?? '?'} commits over ${this.meta().base_branch})`);
-      lines.push(`Tests at this SHA: ${this.core.state.tests.get(sha) ?? 'not run'}`);
+      const t = this.core.state.tests.get(sha);
+      lines.push(`Tests at this SHA: ${t === 'skipped' ? 'SKIPPED (no test command ran at this commit)' : (t ?? 'not run')}`);
       for (const o of this.core.state.overrides) lines.push(`Override: ${o.kind} ${o.node}${o.sha ? ` @ ${o.sha.slice(0, 10)}` : ''}${o.note ? ` (${o.note})` : ''}`);
       lines.push('');
     }
@@ -1707,10 +1726,32 @@ export class RunHost {
     const s = this.core.state;
     // Landing on through a failed test is itself the override path (recorded once confirmed), only for the SHA that failed.
     const overriding = overrideSha === sha;
-    if (hasTests && s.tests.get(sha) !== 'passed' && !overriding && !s.overrides.some((o) => o.sha === sha)) {
-      const t = s.tests.get(sha);
+    // Skipped tests are not refused here: decideGate asks for an explicit acknowledgment instead.
+    const t = s.tests.get(sha);
+    if (hasTests && t !== 'passed' && t !== 'skipped' && !overriding && !s.overrides.some((o) => o.sha === sha)) {
       throw new Error(`integration ${sha.slice(0, 10)} ${t === 'failed' ? 'failed its tests' : 'was never tested'} and no override path was taken for it: re-run the tests first`);
     }
+  }
+
+  /**
+   * Backstop at the land step for what the gate could not check: a gate whose route re-runs the tests
+   * before landing (gate → test → land) decides before the outcome exists. The approved SHA must have
+   * passed, or carry the override the gate would have required (an `untested_ack` for skipped tests).
+   * Returns the hold detail, or null when landing may go on.
+   */
+  private untestedLanding(sha: string): string | null {
+    if (!this.wf.nodes.some((x) => x.type === 'shell' && x.role === 'test')) return null;
+    const s = this.core.state;
+    const t = s.tests.get(sha);
+    const short = sha.slice(0, 10);
+    const manual = `land it yourself (git merge --ff-only ${sha}) and Complete, or Stop the run`;
+    if (t === 'passed') return null;
+    if (t === 'skipped') {
+      if (s.overrides.some((o) => o.kind === 'untested_ack' && o.sha === sha)) return null;
+      return `tests were skipped at ${short} (no test command ran) and nobody acknowledged landing untested code (the landing gate decided before the tests ran): ${manual}`;
+    }
+    if (s.overrides.some((o) => o.sha === sha)) return null;
+    return `the approved ${short} ${t === 'failed' ? 'failed its tests' : 'was never tested'} and no override was recorded for it: ${manual}`;
   }
 
   /**
@@ -1741,13 +1782,20 @@ export class RunHost {
   private decisions: Promise<unknown> = Promise.resolve();
 
   /** Landing choices need a 2-step confirm pinned to the integration HEAD (SPEC §2.3 gate rule). */
-  gateDecide(nodeId: string, iter: number, choice: string, note: string | null, confirmSha: string | null): Promise<{ ok: true } | { ok: false; needs_confirm: ConfirmInfo }> {
-    const run = this.decisions.then(() => this.decideGate(nodeId, iter, choice, note, confirmSha));
+  gateDecide(
+    nodeId: string,
+    iter: number,
+    choice: string,
+    note: string | null,
+    confirmSha: string | null,
+    ackUntested: string | null = null,
+  ): Promise<{ ok: true } | { ok: false; needs_confirm: ConfirmInfo }> {
+    const run = this.decisions.then(() => this.decideGate(nodeId, iter, choice, note, confirmSha, ackUntested));
     this.decisions = run.catch(() => undefined);
     return run;
   }
 
-  private async decideGate(nodeId: string, iter: number, choice: string, note: string | null, confirmSha: string | null): Promise<{ ok: true } | { ok: false; needs_confirm: ConfirmInfo }> {
+  private async decideGate(nodeId: string, iter: number, choice: string, note: string | null, confirmSha: string | null, ackUntested: string | null): Promise<{ ok: true } | { ok: false; needs_confirm: ConfirmInfo }> {
     const def = this.core.def(nodeId);
     if (def.type !== 'gate') throw new Error(`${nodeId} is not a gate`);
     const assertPending = () => {
@@ -1782,12 +1830,18 @@ export class RunHost {
       overrideSha = pinned;
     }
     let approved: string | null = null;
+    const hasTests = this.wf.nodes.some((x) => x.type === 'shell' && x.role === 'test');
+    // Landing a commit whose tests were skipped needs an explicit acknowledgment pinned to that SHA
+    // (a new commit has no test outcome at all, so the hard refusal applies to it).
+    let untested = false;
     if (landing || c.confirm) {
       const sha = head;
       if (landing) await this.landingPrecheck(def, iter, sha, overrideSha, landsNow);
-      if (!confirmSha || confirmSha !== (sha ?? 'none')) {
+      const status = sha ? this.core.state.tests.get(sha) : undefined;
+      untested = landsNow && hasTests && !!sha && status === 'skipped' && !overriding;
+      if (!confirmSha || confirmSha !== (sha ?? 'none') || (untested && ackUntested !== sha)) {
         const count = sha ? await commitCount(this.paths.repo, this.baseSha(), sha).catch(() => null) : null;
-        const tests = sha ? (this.core.state.tests.get(sha) ?? 'not run') : 'n/a';
+        const tests = sha ? (status === 'skipped' ? 'SKIPPED' : (status ?? 'not run')) : 'n/a';
         const confirmLabel = def.confirm_label ? render(def.confirm_label, { core: this.core, paths: this.paths, node: def, iter, arrivals: n.arrivals }) : c.label;
         const overrides = this.core.state.overrides.filter((o) => !o.sha || o.sha === sha).map((o) => `${o.kind} ${o.node}${o.sha ? ` @ ${o.sha.slice(0, 10)}` : ''}${o.note ? `: ${o.note}` : ''}`);
         return {
@@ -1800,8 +1854,10 @@ export class RunHost {
             tests,
             overrides,
             text: landing || sha
-              ? `${confirmLabel}: ${sha ? `${sha.slice(0, 10)} (${count ?? '?'} commits over ${this.meta().base_branch})` : 'no integration branch'}; tests: ${tests}${overrides.length ? `; overrides: ${overrides.join('; ')}` : ''}`
+              ? `${confirmLabel}: ${sha ? `${sha.slice(0, 10)} (${count ?? '?'} commits over ${this.meta().base_branch})` : 'no integration branch'}; tests: ${untested ? 'SKIPPED (no test command ran)' : tests}${overrides.length ? `; overrides: ${overrides.join('; ')}` : ''}${untested ? '; press A to land untested code' : ''}`
               : `${confirmLabel.replace(/\?$/, '')}?${overrides.length ? ` overrides: ${overrides.join('; ')}` : ''}`,
+            test_status: !sha || !hasTests ? 'n/a' : (status ?? 'not run'),
+            ...(untested ? { ack_required: true } : {}),
           },
         };
       }
@@ -1814,6 +1870,9 @@ export class RunHost {
     if (now !== head) throw new Error(`the integration branch moved while deciding (now ${now?.slice(0, 10) ?? 'none'}): review it, then decide again`);
     if ((failed.length > 0 && this.routesToLandNow(nodeId, choice, false) !== overriding) || (landing && this.routesToLandNow(nodeId, choice, true) !== landsNow)) throw new Error('the routing of this choice changed while deciding (a loop was reset or exhausted): decide again');
     if (overriding) this.emit({ t: 'override', kind: 'test_override', node: nodeId, sha: overrideSha, note: note?.trim() || `tests failed; "${c.label}" chosen anyway` });
+    if (untested && !this.core.state.overrides.some((o) => o.kind === 'untested_ack' && o.sha === head)) {
+      this.emit({ t: 'override', kind: 'untested_ack', node: nodeId, sha: head, note: note?.trim() || 'landed without tests: no test command ran' });
+    }
     const iterDir = this.paths.iterDir(nodeId, iter);
     fs.mkdirSync(iterDir, { recursive: true });
     writeFileAtomic(path.join(iterDir, ITER_FILES.feedback), `# ${def.id}: ${c.label}\n\n${note?.trim() || '(no note)'}\n`);
@@ -2218,7 +2277,7 @@ export class RunHost {
       `- started: ${s.startedAt}`,
       `- ended: ${s.ended?.at ?? '-'}`,
       ...(s.startedAt && s.ended ? [`- duration: ${fmt(Date.parse(s.ended.at) - Date.parse(s.startedAt))}`] : []),
-      ...(s.approvedSha ? [`- approved SHA: ${s.approvedSha}`] : []),
+      ...(s.approvedSha ? [`- approved SHA: ${s.approvedSha}`, `- tests at approved SHA: ${approvedTestStatus(this.core)}`] : []),
       `- input: ${meta.input.split('\n')[0]?.slice(0, 200)}`,
       '',
       '| node | type | iter | status | time | input | cache read | cache write | output |',
@@ -2389,6 +2448,10 @@ function fileIdentity(file: string): string | null {
 
 function baseName(name: string): string {
   return name.slice(name.lastIndexOf('/') + 1);
+}
+
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
 function pidAliveSafe(pid: number): boolean {

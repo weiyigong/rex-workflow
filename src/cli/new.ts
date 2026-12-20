@@ -160,7 +160,7 @@ function solo(coders: string[] | undefined): Json {
         id: 'report',
         type: 'report',
         template:
-          '# Solo Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Deliverable:** {{nodes.worker.path}}\n- **Diff:** {{run.integration_diff}}\n',
+          '# Solo Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Deliverable:** {{nodes.worker.path}}\n- **Diff:** {{run.integration_diff}}\n',
         ui: ui(1020, 100),
       },
       done(1180, 100),
@@ -237,7 +237,7 @@ function pair(coders: string[] | undefined): Json {
         id: 'report',
         type: 'report',
         template:
-          '# Pair Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n',
+          '# Pair Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n',
         ui: ui(1200, 100),
       },
       done(1360, 100),
@@ -563,8 +563,8 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>): Json 
       id: 'report',
       type: 'report',
       template: gated
-        ? `# Gated Run Complete ({{run.id}})\n\n- **Landed:** \`{{run.approved_sha}}\` on \`{{run.base_branch}}\`\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n- **Coder branches:** ${branches}\n`
-        : `# Team Run Complete ({{run.id}})\n\n- **Landed:** \`{{run.approved_sha}}\` onto \`{{run.base_branch}}\`\n- **Review:** {{nodes.reviewer.path}}\n- **Integrated diff:** {{run.integration_diff}}\n- **Coder branches:** ${branches}\n`,
+        ? `# Gated Run Complete ({{run.id}})\n\n- **Landed:** \`{{run.approved_sha}}\` on \`{{run.base_branch}}\`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n- **Coder branches:** ${branches}\n`
+        : `# Team Run Complete ({{run.id}})\n\n- **Landed:** \`{{run.approved_sha}}\` onto \`{{run.base_branch}}\`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Integrated diff:** {{run.integration_diff}}\n- **Coder branches:** ${branches}\n`,
       ui: ui(X.report, tail),
     },
     done(X.done, tail),
@@ -692,7 +692,7 @@ function race(coders: string[] | undefined, plan: boolean): Json {
     {
       id: 'report',
       type: 'report',
-      template: `# Race Complete ({{run.id}})\n\n- **Winner:** \`{{nodes.judge.data.winner}}\` (landed \`{{run.approved_sha}}\` on \`{{run.base_branch}}\`)\n- **Judge matrix:** {{nodes.judge.path}}\n- **Diff:** {{run.integration_diff}}\n- **Preserved candidates:** ${coderIds.map((c) => `\`{{nodes.${c}.branch}}\``).join(', ')}\n`,
+      template: `# Race Complete ({{run.id}})\n\n- **Winner:** \`{{nodes.judge.data.winner}}\` (landed \`{{run.approved_sha}}\` on \`{{run.base_branch}}\`)\n- **Tests:** {{run.test_status}}\n- **Judge matrix:** {{nodes.judge.path}}\n- **Diff:** {{run.integration_diff}}\n- **Preserved candidates:** ${coderIds.map((c) => `\`{{nodes.${c}.branch}}\``).join(', ')}\n`,
       ui: ui(1440 + dx, mid - 40),
     },
     done(1600 + dx, mid - 40),
@@ -819,7 +819,7 @@ function lead(coders: string[] | undefined): Json {
         id: 'report',
         type: 'report',
         template:
-          '# Lead Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Lead summary:** {{nodes.lead.path}}\n- **Diff:** {{run.integration_diff}}\n',
+          '# Lead Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Lead summary:** {{nodes.lead.path}}\n- **Diff:** {{run.integration_diff}}\n',
         ui: ui(1588, mid - 40),
       },
       done(1748, mid - 40),

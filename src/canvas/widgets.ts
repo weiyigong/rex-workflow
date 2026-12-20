@@ -1,0 +1,191 @@
+/**
+ * Small widgets shared by the full-screen apps: a scrollable list with non-selectable header rows,
+ * a centred modal box, and single-line text input. Pure state + drawing; the apps own the modes.
+ */
+import { type Screen, type Style, fit, graphemes, textWidth, wrap } from './buffer.ts';
+import type { Palette } from './renderer.ts';
+import { type Key, type Mouse, isPrintable } from './term.ts';
+
+export interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** Rows are anything with a `selectable` flag (headers, blank lines and guidance text are not). */
+export interface ListRow {
+  selectable: boolean;
+}
+
+/** `cursor` indexes rows (always a selectable one when any exists); `scroll` is the first row shown. */
+export interface ListState {
+  cursor: number;
+  scroll: number;
+}
+
+export function newList(): ListState {
+  return { cursor: 0, scroll: 0 };
+}
+
+function step(rows: readonly ListRow[], from: number, d: 1 | -1): number {
+  for (let i = from + d; i >= 0 && i < rows.length; i += d) if (rows[i]!.selectable) return i;
+  return -1;
+}
+
+/** The selectable row nearest to `i` (looking down first), or -1 when none is. */
+function nearest(rows: readonly ListRow[], i: number): number {
+  const at = Math.max(0, Math.min(rows.length - 1, i));
+  if (rows[at]?.selectable) return at;
+  const down = step(rows, at, 1);
+  return down >= 0 ? down : step(rows, at, -1);
+}
+
+/**
+ * Keep the cursor on a selectable row and on screen in a viewport `h` rows high. When the cursor is
+ * the first item under a header, the header (and the blank rows over it) scroll into view with it.
+ */
+export function clampList(st: ListState, rows: readonly ListRow[], h: number): void {
+  const c = nearest(rows, st.cursor);
+  st.cursor = c < 0 ? 0 : c;
+  h = Math.max(1, h);
+  if (c >= 0) {
+    if (st.cursor < st.scroll) st.scroll = st.cursor;
+    if (st.cursor >= st.scroll + h) st.scroll = st.cursor - h + 1;
+    if (st.cursor === st.scroll) while (st.scroll > 0 && !rows[st.scroll - 1]!.selectable && st.cursor - (st.scroll - 1) < h) st.scroll--;
+  }
+  st.scroll = Math.max(0, Math.min(st.scroll, rows.length - h));
+}
+
+/**
+ * Navigation keys: ↑↓ (and j/k with `vi`), PgUp/PgDn, Home/End. Returns 'enter' / 'esc' for the
+ * caller to act on, 'moved' when the key was a navigation key, null for anything else.
+ */
+export function listKey(st: ListState, rows: readonly ListRow[], k: Key, h: number, o: { vi?: boolean } = {}): 'enter' | 'esc' | 'moved' | null {
+  const vi = o.vi ?? true;
+  const page = Math.max(1, h - 1);
+  // A page jump that lands on a header goes on to the next item in the direction of travel.
+  const land = (i: number, d: 1 | -1) => {
+    const at = Math.max(0, Math.min(rows.length - 1, i));
+    if (rows[at]?.selectable) return at;
+    const s = step(rows, at, d);
+    return s >= 0 ? s : nearest(rows, at);
+  };
+  let to: number;
+  if (k.kind === 'key') {
+    if (k.name === 'enter') return 'enter';
+    if (k.name === 'esc') return 'esc';
+    if (k.name === 'up') to = step(rows, st.cursor, -1);
+    else if (k.name === 'down') to = step(rows, st.cursor, 1);
+    else if (k.name === 'home') to = step(rows, -1, 1);
+    else if (k.name === 'end') to = step(rows, rows.length, -1);
+    else if (k.name === 'pgup') to = land(st.cursor - page, -1);
+    else if (k.name === 'pgdn') to = land(st.cursor + page, 1);
+    else return null;
+  } else if (vi && !k.ctrl && !k.alt && (k.ch === 'j' || k.ch === 'k')) {
+    to = step(rows, st.cursor, k.ch === 'j' ? 1 : -1);
+  } else return null;
+  if (to >= 0) st.cursor = to;
+  clampList(st, rows, h);
+  return 'moved';
+}
+
+/** Mouse wheel: scroll the viewport by 3 rows, dragging the cursor along if it would leave it. */
+export function listWheel(st: ListState, rows: readonly ListRow[], h: number, wheel: -1 | 0 | 1): void {
+  if (!wheel) return;
+  st.scroll = Math.max(0, Math.min(Math.max(0, rows.length - h), st.scroll + wheel * 3));
+  if (st.cursor < st.scroll || st.cursor >= st.scroll + h) {
+    const inView = wheel > 0 ? step(rows, st.scroll - 1, 1) : step(rows, Math.min(rows.length, st.scroll + h), -1);
+    if (inView >= st.scroll && inView < st.scroll + h) st.cursor = inView;
+  }
+}
+
+/** The row index under a mouse event inside `r`, or null (outside, or past the last row). */
+export function listHit(st: ListState, rows: readonly ListRow[], r: Rect, m: Pick<Mouse, 'x' | 'y'>): number | null {
+  if (m.x < r.x || m.x >= r.x + r.w || m.y < r.y || m.y >= r.y + r.h) return null;
+  const i = st.scroll + (m.y - r.y);
+  return i < rows.length ? i : null;
+}
+
+/**
+ * A click on a list: selects a selectable row; a click on the row that is already selected
+ * activates it ('activate'). Returns null when the click hit nothing selectable.
+ */
+export function listClick(st: ListState, rows: readonly ListRow[], r: Rect, m: Mouse): 'select' | 'activate' | null {
+  if (m.release || m.drag || m.wheel || m.button !== 0) return null;
+  const i = listHit(st, rows, r, m);
+  if (i === null || !rows[i]!.selectable) return null;
+  if (i === st.cursor) return 'activate';
+  st.cursor = i;
+  clampList(st, rows, r.h);
+  return 'select';
+}
+
+/**
+ * Draw rows `scroll…` into `r`. The cursor row gets `selBg` across the full width before `draw`
+ * paints it; ↑ / ↓ in the right column mark rows hidden above / below.
+ */
+export function drawList<T extends ListRow>(scr: Screen, p: Palette, r: Rect, st: ListState, rows: readonly T[], draw: (row: T, y: number, selected: boolean, index: number) => void, o: { focused?: boolean; bg?: string } = {}): void {
+  for (let i = 0; i < r.h; i++) {
+    const idx = st.scroll + i;
+    const row = rows[idx];
+    if (!row) break;
+    const sel = idx === st.cursor && row.selectable && o.focused !== false;
+    if (sel) scr.fill(r.x, r.y + i, r.w, 1, ' ', { bg: p.selBg });
+    draw(row, r.y + i, sel, idx);
+  }
+  const mark: Style = { fg: p.dim, ...(o.bg ? { bg: o.bg } : {}) };
+  if (st.scroll > 0) scr.put(r.x + r.w - 1, r.y, '↑', mark);
+  if (st.scroll + r.h < rows.length) scr.put(r.x + r.w - 1, r.y + r.h - 1, '↓', mark);
+}
+
+/**
+ * A centred rounded box on `barBg` with `lines` (the first is bold unless `plainTitle`). With
+ * `wrap`, long lines wrap to the box instead of being cut; with `keepLast`, an overflowing box keeps
+ * its last line (the key hints) and marks the cut with '…'. Returns the box and the inner text area.
+ */
+export function drawBox(scr: Screen, p: Palette, lines: readonly string[], o: { wrap?: boolean; keepLast?: boolean; plainTitle?: boolean; minWidth?: number } = {}): { box: Rect; inner: Rect } | null {
+  const maxInner = Math.max(1, scr.cols - 8);
+  const body = o.wrap ? lines.flatMap((l) => (l ? wrap(l, maxInner) : [''])) : [...lines];
+  const w = Math.min(scr.cols - 4, Math.max(o.minWidth ?? 0, ...body.map(textWidth)) + 4);
+  const h = Math.min(scr.rows - 2, body.length + 2);
+  if (w < 4 || h < 3) return null;
+  const x = Math.floor((scr.cols - w) / 2);
+  const y = Math.floor((scr.rows - h) / 2);
+  const st = { bg: p.barBg, fg: p.fg };
+  scr.fill(x, y, w, h, ' ', st);
+  scr.text(x, y, '╭' + '─'.repeat(w - 2) + '╮', { ...st, fg: p.accent });
+  scr.text(x, y + h - 1, '╰' + '─'.repeat(w - 2) + '╯', { ...st, fg: p.accent });
+  for (let i = 1; i < h - 1; i++) {
+    scr.put(x, y + i, '│', { ...st, fg: p.accent });
+    scr.put(x + w - 1, y + i, '│', { ...st, fg: p.accent });
+  }
+  let shown = body.slice(0, h - 2);
+  if (o.keepLast && body.length > h - 2 && h - 2 >= 2) shown = [...body.slice(0, h - 4), '…', body.at(-1)!];
+  shown.forEach((l, i) => scr.text(x + 2, y + 1 + i, fit(l, w - 4), { ...st, bold: i === 0 && !o.plainTitle }));
+  return { box: { x, y, w, h }, inner: { x: x + 2, y: y + 1, w: w - 4, h: h - 2 } };
+}
+
+/** Remove the last grapheme (one Backspace). */
+export function dropLast(s: string): string {
+  const gs = graphemes(s);
+  gs.pop();
+  return gs.join('');
+}
+
+/**
+ * One key for a single-line text field: Backspace deletes a grapheme, printable characters are
+ * appended, Enter submits and Esc cancels. `buf` is the new text either way.
+ */
+export function inputKey(buf: string, k: Key): { buf: string; action: 'submit' | 'cancel' | null } {
+  if (k.kind === 'key') {
+    if (k.name === 'enter') return { buf, action: 'submit' };
+    if (k.name === 'esc') return { buf, action: 'cancel' };
+    if (k.name === 'backspace') return { buf: dropLast(buf), action: null };
+    return { buf, action: null };
+  }
+  if (!k.ctrl && isPrintable(k.ch)) return { buf: buf + k.ch, action: null };
+  // Ctrl-U clears the field, as in a shell.
+  if (k.ctrl && k.ch === 'u') return { buf: '', action: null };
+  return { buf, action: null };
+}

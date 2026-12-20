@@ -73,6 +73,11 @@ describe('rendering', () => {
     expect(block).toContain('setup({ bin = "/b", node = "/opt/node/bin/node", keys = "leader", leader = "ctrl+b" })');
   });
 
+  it('adds server only when asked', () => {
+    const block = renderBlock({ root: ROOT, bin: '/b', node: NODE, keys: 'none', server: 'unix:///tmp/iso/rex.sock' });
+    expect(block).toContain('setup({ bin = "/b", node = "/opt/node/bin/node", server = "unix:///tmp/iso/rex.sock" })');
+  });
+
   it('escapes Lua strings', () => {
     expect(luaString('a"b\\c\nd\x01')).toBe('"a\\"b\\\\c\\nd\\001"');
   });
@@ -240,11 +245,25 @@ describe('rex-wf init-lua', () => {
     expect(r.out).toContain('node = "/usr/local/bin/node"');
   });
 
+  it('--server records the Rex server address', async () => {
+    const r = await run(['--print', '--server', 'unix:///tmp/iso/rex.sock']);
+    expect(r.out).toContain('server = "unix:///tmp/iso/rex.sock"');
+    expect((await run(['--print'])).out).not.toContain('server =');
+  });
+
+  it('usage lists the five actions, workflow_open first', async () => {
+    const r = await run(['--help']);
+    expect(r.code).toBe(0);
+    for (const a of ['workflow_open', 'workflow_canvas', 'workflow_run', 'workflow_gates', 'workflow_focus_blocked']) expect(r.out).toContain(a);
+    expect(r.out).toContain('Workflow: Open');
+  });
+
   it('validates flags', async () => {
     expect((await run(['--keys', 'bogus', '--config', config])).code).toBe(2);
     expect((await run(['--leader', 'ctrl+b', '--config', config])).code).toBe(2);
     expect((await run(['--update', '--uninstall', '--config', config])).code).toBe(2);
     expect((await run(['extra'])).code).toBe(2);
+    expect((await run(['--server', ' ', '--config', config])).code).toBe(2);
   });
 
   it('writes through a symlinked init.lua: the link stays, the real file gets the block and the backup', async () => {

@@ -30,6 +30,9 @@ export interface Usage {
   output: number;
 }
 
+/** Outcome of a `role: test` shell: `skipped` when its command was a no-op (see isNoopTestCmd). */
+export type TestStatus = 'passed' | 'failed' | 'skipped';
+
 export type HoldReason =
   | 'unconnected_port'
   | 'loop_exhausted'
@@ -95,6 +98,8 @@ export type RunEvent = At &
         session_id?: string | null;
         snapshot?: { sha: string; ref: string } | null;
         test_sha?: string | null;
+        /** Absent in logs written before M5a: derived on replay (core.ts). */
+        test_status?: TestStatus;
         usage?: Usage | null;
         manual?: boolean;
       }
@@ -108,7 +113,7 @@ export type RunEvent = At &
     | { t: 'loop_reset'; edge: string }
     | { t: 'node_reactivate'; node: string; reason: 'retry' | 'restart' }
     | { t: 'node_cancelled'; node: string; iter: number; reason: string }
-    | { t: 'override'; kind: 'test_override' | 'manual_complete' | 'gate_override'; node: string; sha: string | null; note: string | null }
+    | { t: 'override'; kind: 'test_override' | 'manual_complete' | 'gate_override' | 'untested_ack'; node: string; sha: string | null; note: string | null }
     | { t: 'session_changed'; node: string; session_id: string | null; block_id: string | null }
     | { t: 'brief_published'; node: string; iter: number; sha: string | null }
     | { t: 'run_paused' }

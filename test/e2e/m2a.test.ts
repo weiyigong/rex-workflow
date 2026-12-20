@@ -36,9 +36,11 @@ describe.skipIf(!ok)('M2a acceptance (isolated Rex server)', () => {
     expect(stale.ok).toBe(false);
     const gateMd = fs.readFileSync(path.join(runDir(e, runId), 'nodes', 'land_gate', 'iter-1', 'gate.md'), 'utf8');
     expect(gateMd).toMatch(/Integration: `[0-9a-f]{40}` \(2 commits over main\)/);
-    expect(gateMd).toContain('Tests at this SHA: passed');
+    // The solo default test_cmd "true" runs no tests: SKIPPED, and landing needs the untested acknowledgment.
+    expect(gateMd).toContain('Tests at this SHA: SKIPPED (no test command ran at this commit)');
     const c = decideLanding(e, runId, 'land_gate', 'approved');
-    expect(c.text).toMatch(/^Land changes onto main\?: [0-9a-f]{10} \(2 commits over main\); tests: passed$/);
+    expect(c.ack_required).toBe(true);
+    expect(c.text).toMatch(/^Land changes onto main\?: [0-9a-f]{10} \(2 commits over main\); tests: SKIPPED \(no test command ran\); press A to land untested code$/);
     await ended(e, runId);
     expect(git(e, 'rev-parse', 'main')).toBe(c.approved_sha);
     expect(fs.readFileSync(path.join(e.repo, 'greet.txt'), 'utf8')).toBe('edit by solo-run:worker:1\n');
@@ -47,6 +49,8 @@ describe.skipIf(!ok)('M2a acceptance (isolated Rex server)', () => {
     const report = fs.readFileSync(path.join(runDir(e, runId), 'nodes', 'report', 'iter-1', 'report.md'), 'utf8');
     expect(report).toContain(`\`${c.approved_sha}\` on \`main\``);
     expect(report).toMatch(/\*\*Diff:\*\* \S+integration\.diff/);
+    expect(report).toContain('- **Tests:** SKIPPED (acknowledged untested)');
+    expect(events(e, runId).find((x) => x.t === 'override')).toMatchObject({ kind: 'untested_ack', sha: c.approved_sha });
     expect(fs.readFileSync(path.join(runDir(e, runId), 'engine', 'integration.diff'), 'utf8')).toContain('+edit by solo-run:worker:1');
     expect(events(e, runId).find((x) => x.t === 'gate_decided')).toMatchObject({ approved_sha: c.approved_sha, confirmed: true });
   }, 90_000);

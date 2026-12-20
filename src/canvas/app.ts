@@ -21,7 +21,7 @@ type Mode =
   | { kind: 'help' }
   | { kind: 'gate'; node: string; iter: number }
   | { kind: 'note'; node: string; iter: number; choice: string; required: boolean; buf: string }
-  | { kind: 'confirm'; node: string; iter: number; choice: string; note: string | null; info: ConfirmInfo }
+  | { kind: 'confirm'; node: string; iter: number; choice: string; note: string | null; info: ConfirmInfo; warn?: string }
   | { kind: 'menu'; title: string; items: MenuItem[] }
   | { kind: 'stop' }
   | { kind: 'input'; title: string; buf: string; submit: (text: string) => Promise<void> };
@@ -357,7 +357,7 @@ export class CanvasApp {
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */
   private overlayOpen(): boolean {
     const k = this.mode.kind;
-    return k === 'help' || k === 'menu' || (k === 'confirm' && textWidth(`CONFIRM ${this.mode.info.text}   [y] confirm   [n/Esc] cancel`) > this.scr.cols - 2);
+    return k === 'help' || k === 'menu' || (k === 'confirm' && textWidth(`CONFIRM ${this.mode.info.text}   ${confirmKeys(this.mode.info)}`) > this.scr.cols - 2);
   }
 
   private drawInfo(row: number): void {
@@ -407,8 +407,8 @@ export class CanvasApp {
       style = { ...bar, fg: p.gate, bold: true };
     } else if (m.kind === 'confirm') {
       // The key hints always fit; the facts are cut here but shown in full in the box above.
-      const hints = '   [y] confirm   [n/Esc] cancel';
-      text = fit(`CONFIRM ${m.info.text}`, width - textWidth(hints)) + hints;
+      const hints = `   ${confirmKeys(m.info)}`;
+      text = fit(m.warn ?? `CONFIRM ${m.info.text}`, width - textWidth(hints)) + hints;
       style = { ...bar, fg: p.needs, bold: true };
     } else if (m.kind === 'stop') {
       text = 'Stop this run? Running agents keep running; the run is marked ended (stopped).   [y] stop   [n] cancel';
@@ -436,6 +436,7 @@ export class CanvasApp {
       '1-9, y/n             decide a pending gate (landing choices ask to confirm)',
       '                     in the decide bar (Enter) every choice key works; on a',
       '                     selected gate, q ? hjkl v r p S stay canvas keys',
+      'A                    land untested code (the confirm shows tests SKIPPED at that commit)',
       'v                    view output / log / report / diff in a floating pager',
       'r                    recovery: resume · restart fresh · retry · complete manually · clear',
       'p / S                pause-resume scheduling / stop the run',
@@ -454,11 +455,11 @@ export class CanvasApp {
 
   /** The engine's confirm facts in full (SHA, tests, override trace), wrapped, when the bar cuts them. */
   private drawConfirm(info: ConfirmInfo): void {
-    if (textWidth(`CONFIRM ${info.text}   [y] confirm   [n/Esc] cancel`) <= this.scr.cols - 2) return;
+    if (textWidth(`CONFIRM ${info.text}   ${confirmKeys(info)}`) <= this.scr.cols - 2) return;
     const inner = Math.max(10, this.scr.cols - 8);
     // One engine fact per line (label + SHA, tests, each override), wrapped to the box.
     const facts = `CONFIRM ${info.text}`.split('; ').flatMap((part) => wrap(part, inner));
-    this.box([...facts, '', '[y] confirm   [n/Esc] cancel'], true);
+    this.box([...facts, '', confirmKeys(info)], true);
   }
 
   private box(lines: string[], keepLast = false): void {
@@ -564,8 +565,12 @@ export class CanvasApp {
       return this.render();
     }
     if (m.kind === 'confirm') {
-      if (k.kind === 'char' && k.ch === 'y') await this.decide(m.node, m.iter, m.choice, m.note, m.info.approved_sha ?? 'none');
-      else if ((k.kind === 'char' && k.ch === 'n') || (k.kind === 'key' && k.name === 'esc')) {
+      // Skipped tests: only the explicit A acknowledges landing untested code (pinned to the shown SHA).
+      if (k.kind === 'char' && k.ch === 'y' && m.info.ack_required) m.warn = 'tests were skipped: press A to land untested code';
+      else if (k.kind === 'char' && k.ch === 'y') await this.decide(m.node, m.iter, m.choice, m.note, m.info.approved_sha ?? 'none');
+      else if (k.kind === 'char' && k.ch === 'A' && m.info.ack_required) {
+        await this.decide(m.node, m.iter, m.choice, m.note, m.info.approved_sha ?? 'none', m.info.approved_sha);
+      } else if ((k.kind === 'char' && k.ch === 'n') || (k.kind === 'key' && k.name === 'esc')) {
         this.mode = { kind: 'normal' };
         this.flash('cancelled');
       }
@@ -672,12 +677,12 @@ export class CanvasApp {
   }
 
   /** Decide the gate iteration the prompt was opened for (the engine refuses it if that iter is gone). */
-  private async decide(node: string, iter: number, choice: string, note: string | null, confirmSha: string | null): Promise<void> {
+  private async decide(node: string, iter: number, choice: string, note: string | null, confirmSha: string | null, ackUntested: string | null = null): Promise<void> {
     const label = this.node(node)?.label ?? node;
     this.deciding = node;
     let r;
     try {
-      r = await this.ipc.call('gate_decide', { run_id: this.runId, node, iter, choice, note, confirm_sha: confirmSha });
+      r = await this.ipc.call('gate_decide', { run_id: this.runId, node, iter, choice, note, confirm_sha: confirmSha, ...(ackUntested ? { ack_untested: ackUntested } : {}) });
     } finally {
       this.deciding = null;
     }
@@ -777,6 +782,11 @@ export class CanvasApp {
     this.mode = { kind: 'menu', title: `Recover ${n.label}`, items };
     this.render();
   }
+}
+
+/** Key hints of the landing confirm: skipped tests need the explicit untested acknowledgment. */
+function confirmKeys(info: ConfirmInfo): string {
+  return info.ack_required ? '[A] land untested   [n/Esc] cancel' : '[y] confirm   [n/Esc] cancel';
 }
 
 /** The pid an attach delivery-safety hold is about (`<node>:<iter>:<reason>:unconfirmed@<block>/<pid>`), else null. */

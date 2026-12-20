@@ -32,6 +32,9 @@ local function new_fake()
   local fake = { calls = {}, actions = {}, binds = {}, picks = {}, inputs = {}, queued = {}, windows = {}, focused = {}, execs = {} }
   fake.pick_answers = {}
   fake.input_answers = {}
+  -- Why a prompt returns nil once its answers run out: "cancelled", or e.g. "no_client" (no app).
+  fake.pick_reason = "cancelled"
+  fake.input_reason = "cancelled"
   fake.exec_handler = function() return { ok = true, code = 0, stdout = "", stderr = "" } end
   fake.sessions = {}          -- session_id -> list of blocks
   fake.pwd = nil
@@ -45,17 +48,30 @@ local function new_fake()
     return fake.exec_handler(argv, opts)
   end
   r.layout = { block = function(spec) return { block = spec } end }
+  -- Like Rex, a prompt called through pcall/xpcall asks no one and returns nil, "failed". Matched by
+  -- function identity on the stack, not by name: a traceback names the call site's alias (`local pc = pcall`).
+  local function under_pcall()
+    local lvl = 2
+    while true do
+      local info = debug.getinfo(lvl, "f")
+      if info == nil then return false end
+      if info.func == pcall or info.func == xpcall then return true end
+      lvl = lvl + 1
+    end
+  end
   r.ui = {
     pick = function(spec)
       fake.picks[#fake.picks + 1] = spec
+      if under_pcall() then return nil, "failed" end
       local a = table.remove(fake.pick_answers, 1)
-      if a == nil then return nil, "cancelled" end
+      if a == nil then return nil, fake.pick_reason end
       return a
     end,
     input = function(spec)
       fake.inputs[#fake.inputs + 1] = spec
+      if under_pcall() then return nil, "failed" end
       local a = table.remove(fake.input_answers, 1)
-      if a == nil then return nil, "cancelled" end
+      if a == nil then return nil, fake.input_reason end
       return a
     end,
   }
@@ -154,7 +170,11 @@ do
   local fake = new_fake()
   local m = load_module(fake)
   m.setup({ bin = BIN })
-  for _, name in ipairs({ "workflow_canvas", "workflow_run", "workflow_gates", "workflow_focus_blocked" }) do
+  check("version is 0.5.0", m.VERSION == "0.5.0", m.VERSION)
+  local n = 0
+  for _ in pairs(fake.actions) do n = n + 1 end
+  check("setup registers 5 actions", n == 5, n)
+  for _, name in ipairs({ "workflow_open", "workflow_canvas", "workflow_run", "workflow_gates", "workflow_focus_blocked" }) do
     check("setup registers " .. name, fake.actions[name] ~= nil)
     check(name .. " is a valid action name", name:match("^[a-z0-9_]+$") ~= nil)
   end
@@ -162,6 +182,9 @@ do
   check("category is Workflow", fake.actions.workflow_gates.category == "Workflow")
   check("workflow_gates takes no arguments (no decision arg)", fake.actions.workflow_gates.args == nil)
   check("workflow_focus_blocked takes no arguments", fake.actions.workflow_focus_blocked.args == nil)
+  check("workflow_open title", fake.actions.workflow_open.title == "Workflow: Open", fake.actions.workflow_open.title)
+  check("workflow_open category", fake.actions.workflow_open.category == "Workflow")
+  check("workflow_open keywords mention home", fake.actions.workflow_open.keywords:find("home", 1, true) ~= nil)
 end
 
 do
@@ -169,9 +192,18 @@ do
   load_module(fake).setup({ bin = BIN, keys = "leader" })
   local keys = {}
   for _, b in ipairs(fake.binds) do keys[b.action] = b.key end
-  check("leader binds 4 keys", #fake.binds == 4, #fake.binds)
+  check("leader binds 5 keys", #fake.binds == 5, #fake.binds)
+  check("leader open key", keys.workflow_open == "ctrl+alt+shift+w>o", keys.workflow_open)
   check("leader canvas key", keys.workflow_canvas == "ctrl+alt+shift+w>c", keys.workflow_canvas)
   check("leader gates key", keys.workflow_gates == "ctrl+alt+shift+w>g", keys.workflow_gates)
+
+  fake = new_fake()
+  load_module(fake).setup({ bin = BIN, keys = "direct" })
+  keys = {}
+  for _, b in ipairs(fake.binds) do keys[b.action] = b.key end
+  check("direct binds 5 keys", #fake.binds == 5, #fake.binds)
+  check("direct open key", keys.workflow_open == "ctrl+alt+shift+o", keys.workflow_open)
+  check("direct canvas key", keys.workflow_canvas == "ctrl+alt+shift+w", keys.workflow_canvas)
 
   fake = new_fake()
   load_module(fake).setup({ bin = BIN, keys = "leader", leader = "ctrl+b" })
@@ -207,6 +239,80 @@ do -- no runs.json: nothing executed, the user is told
   check("gates: no runs → no exec (no daemon start)", #fake.execs == 0, #fake.execs)
   check("gates: no runs → message", res.message ~= nil and res.message:find("no gate", 1, true) ~= nil, res.message)
   check("gates: message shown in palette", #fake.picks == 1)
+  check("gates: dismissed message counts as shown", res.shown == true and res.reason == "cancelled", tostring(res.shown) .. " " .. tostring(res.reason))
+end
+
+do -- the fake models Rex: a prompt under pcall asks no one (so inform must call pick directly)
+  local fake = new_fake()
+  local ok, id, reason = pcall(fake.rex.ui.pick, { title = "x", items = { "ok" } })
+  check("fake: pick under pcall → failed", ok and id == nil and reason == "failed", tostring(reason))
+  local pc = pcall
+  local ok3, id3, reason3 = pc(function() return fake.rex.ui.input({ title = "x" }) end)
+  check("fake: aliased pcall is still pcall", ok3 and id3 == nil and reason3 == "failed", tostring(reason3))
+  local ok4, id4, reason4 = xpcall(function() return fake.rex.ui.pick({ title = "x", items = { "ok" } }) end, debug.traceback)
+  check("fake: pick under xpcall → failed", ok4 and id4 == nil and reason4 == "failed", tostring(reason4))
+  local id2, reason2 = fake.rex.ui.pick({ title = "x", items = { "ok" } })
+  check("fake: direct pick → cancelled", id2 == nil and reason2 == "cancelled", tostring(reason2))
+end
+
+do -- no app connected (e.g. `rex do workflow_gates`): the message and the reason come back
+  local fake = new_fake()
+  fake.pick_reason = "no_client"
+  load_module(fake).setup({ bin = BIN, state_dir = DIR .. "/state-empty" })
+  local res = fake.actions.workflow_gates.run(CTX, {})
+  check("inform: pick called directly", #fake.picks == 1 and fake.picks[1].title == res.message)
+  check("inform: no_client → reason surfaced", res.reason == "no_client", res.reason)
+  check("inform: no_client → not shown", res.shown == false, tostring(res.shown))
+  check("inform: no_client → message kept", res.message ~= nil and res.message:find("no gate", 1, true) ~= nil, res.message)
+
+  fake = new_fake()
+  fake.pick_reason = "no_client"
+  load_module(fake).setup({ bin = BIN, state_dir = DIR .. "/state-empty" })
+  res = fake.actions.workflow_focus_blocked.run(CTX, {})
+  check("inform: focus no_client", res.reason == "no_client" and res.shown == false and res.message:find("nothing", 1, true) ~= nil, res.reason)
+
+  fake = new_fake()
+  fake.pick_answers = { "ok" }
+  load_module(fake).setup({ bin = BIN, state_dir = DIR .. "/state-empty" })
+  res = fake.actions.workflow_gates.run(CTX, {})
+  check("inform: OK pressed → shown, no reason", res.shown == true and res.reason == nil, tostring(res.reason))
+
+  fake = new_fake()
+  fake.pick_reason = "timeout"
+  load_module(fake).setup({ bin = BIN, state_dir = DIR .. "/state-empty" })
+  res = fake.actions.workflow_gates.run(CTX, {})
+  check("inform: timeout → shown", res.shown == true and res.reason == "timeout", tostring(res.reason))
+end
+
+do -- server option: rex-wf execs and panes talk to the configured Rex server
+  local state = DIR .. "/state-gates"
+  set_runs_index(state, { r1 = { run_id = "r1", status = "active" }, r2 = { run_id = "r2", status = "active" } })
+  local fake = new_fake()
+  fixture_sessions(fake)
+  fake.exec_handler = function() return { ok = true, code = 0, stdout = status_json({}), stderr = "" } end
+  load_module(fake).setup({ bin = BIN, state_dir = state, server = "unix:///tmp/iso/rex.sock" })
+  fake.actions.workflow_gates.run(CTX, {})
+  local env = fake.execs[1] and fake.execs[1].opts.env or {}
+  check("server: exec REX_SERVER", env.REX_SERVER == "unix:///tmp/iso/rex.sock", env.REX_SERVER)
+  check("server: exec REX_WF_REX_SERVER", env.REX_WF_REX_SERVER == "unix:///tmp/iso/rex.sock", env.REX_WF_REX_SERVER)
+  check("server: exec still drops REX_WF_RUN", env.REX_WF_RUN == false)
+
+  fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  load_module(fake).setup({ bin = BIN, server = "unix:///tmp/iso/rex.sock" })
+  fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
+  local penv = fake.windows[1] and fake.windows[1].layout.block.options.env or {}
+  check("server: pane REX_SERVER", penv.REX_SERVER == "unix:///tmp/iso/rex.sock", penv.REX_SERVER)
+  check("server: pane REX_WF_REX_SERVER", penv.REX_WF_REX_SERVER == "unix:///tmp/iso/rex.sock", penv.REX_WF_REX_SERVER)
+  check("server: pane PATH untouched without node", penv.PATH == nil, penv.PATH)
+
+  fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  load_module(fake).setup({ bin = BIN })
+  fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
+  check("server: unset → no pane env", fake.windows[1].layout.block.options.env == nil)
 end
 
 do -- two gates: pick, focus the run's canvas in its own session, switch app, decide nothing
@@ -246,6 +352,26 @@ do -- cancelled pick does nothing
   local res = fake.actions.workflow_gates.run(CTX, {})
   check("gates: cancel → cancelled", res.cancelled == true)
   check("gates: cancel → no focus", #fake.focused == 0 and #fake.queued == 0)
+end
+
+do -- a pick nobody could answer (no app connected) is a failure, never a user cancel
+  local state = DIR .. "/state-gates"
+  local fake = new_fake()
+  fake.pick_reason = "no_client"
+  fixture_sessions(fake)
+  fake.exec_handler = function() return { ok = true, code = 0, stdout = status_json(fixture_runs()), stderr = "" } end
+  load_module(fake).setup({ bin = BIN, state_dir = state })
+  local res = fake.actions.workflow_gates.run(CTX, {})
+  check("gates: no_client pick → failed, not cancelled", res.failed == true and res.cancelled == false and res.reason == "no_client", tostring(res.cancelled) .. " " .. tostring(res.reason))
+  check("gates: no_client pick → no focus", #fake.focused == 0 and #fake.queued == 0)
+
+  fake = new_fake()
+  fake.pick_reason = "timeout"
+  fixture_sessions(fake)
+  fake.exec_handler = function() return { ok = true, code = 0, stdout = status_json(fixture_runs()), stderr = "" } end
+  load_module(fake).setup({ bin = BIN, state_dir = state })
+  res = fake.actions.workflow_gates.run(CTX, {})
+  check("gates: timeout pick → cancelled", res.cancelled == true and res.failed == nil and res.reason == "timeout", tostring(res.reason))
 end
 
 do -- canvas pane gone: open a canvas for that run in this session
@@ -422,6 +548,26 @@ do -- cancelling the task prompt starts nothing
   check("run: cancel → no pane", #fake.windows == 0)
 end
 
+do -- task or workflow prompt with no app connected: failed (with the reason), nothing started
+  local function attempt(files)
+    local fake = new_fake()
+    fake.pick_reason = "no_client"
+    fake.input_reason = "no_client"
+    fake.exec_handler = function(argv)
+      if argv[1] == "/bin/ls" then return { ok = true, code = 0, stdout = files, stderr = "" } end
+      return { ok = true, code = 0, stdout = "/r\n", stderr = "" }
+    end
+    load_module(fake).setup({ bin = BIN, state_dir = DIR .. "/state-run" })
+    return fake.actions.workflow_run.run(CTX, { cwd = "/r" }), fake
+  end
+  local res, fake = attempt("solo.json\n")
+  check("run: no_client task input → failed", res.failed == true and res.cancelled == false and res.reason == "no_client", tostring(res.reason))
+  check("run: no_client task input → no pane", #fake.windows == 0)
+  res, fake = attempt("pair.json\nsolo.json\n")
+  check("run: no_client workflow pick → failed", res.failed == true and res.cancelled == false and res.reason == "no_client", tostring(res.reason))
+  check("run: no_client workflow pick → no pane", #fake.windows == 0)
+end
+
 ---------------------------------------------------------------------------------------------------
 -- workflow_canvas (M1b behaviour kept)
 
@@ -442,6 +588,72 @@ do
   local o = fake.windows[1].layout.block.options
   check("canvas: argv and cwd", argv_str(o.command) == BIN .. " canvas" and o.cwd == "/repo")
   check("canvas: label", fake.windows[1].layout.block.label == "rex-wf canvas")
+end
+
+---------------------------------------------------------------------------------------------------
+-- workflow_open (home screen)
+
+do -- focus the home screen already placed in this session
+  local fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  table.insert(fake.sessions["session:mine"], { block_id = "block:home", label = "rex-wf home", placement = "placed", window_id = "window:h" })
+  load_module(fake).setup({ bin = BIN })
+  local res = fake.actions.workflow_open.run(CTX, {})
+  check("open: focuses the open home", res.opened == false and res.block_id == "block:home", res.block_id)
+  check("open: focus call", #fake.focused == 1 and fake.focused[1].block_id == "block:home")
+  check("open: no new window", #fake.windows == 0)
+  check("open: no exec (no daemon start)", #fake.execs == 0)
+end
+
+do -- an unplaced home block, or one in another session, does not count: open a new window
+  local fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  table.insert(fake.sessions["session:mine"], { block_id = "block:hidden", label = "rex-wf home", placement = "detached" })
+  fake.sessions["session:other"][2] = { block_id = "block:home2", label = "rex-wf home", placement = "placed", window_id = "window:o" }
+  fake.pwd = "file://myhost/Users/me/my%20repo"
+  load_module(fake).setup({ bin = BIN, node = "/opt/node/bin/node" })
+  local res = fake.actions.workflow_open.run(CTX, {})
+  check("open: opens a new window", res.opened == true and #fake.windows == 1 and #fake.focused == 0)
+  local w = fake.windows[1]
+  local spec = w.layout.block
+  check("open: window label", w.window_label == "workflow", w.window_label)
+  check("open: block label", spec.label == "rex-wf home", spec.label)
+  check("open: shell flavor", spec.flavor == "com.superlogical.terminal.shell", spec.flavor)
+  check("open: argv is the bare binary", #spec.options.command == 1 and spec.options.command[1] == BIN, argv_str(spec.options.command))
+  check("open: cwd from the invoking pane", spec.options.cwd == "/Users/me/my repo" and res.cwd == "/Users/me/my repo", spec.options.cwd)
+  check("open: closes on exit (keep_open false)", spec.options.exit == nil)
+  check("open: PATH has node", spec.options.env ~= nil and spec.options.env.PATH:find("/opt/node/bin:", 1, true) == 1)
+  check("open: block id returned", res.block_id == "block:new1" and res.window_id == "window:new1")
+  check("open: no exec", #fake.execs == 0)
+end
+
+do -- cwd arg wins; unknown folder → no cwd option
+  local fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  fake.pwd = "/elsewhere"
+  load_module(fake).setup({ bin = BIN })
+  fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
+  check("open: cwd arg", fake.windows[1].layout.block.options.cwd == "/repo", fake.windows[1].layout.block.options.cwd)
+
+  fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  load_module(fake).setup({ bin = BIN })
+  local res = fake.actions.workflow_open.run(CTX, {})
+  check("open: no known folder → no cwd", res.opened == true and fake.windows[1].layout.block.options.cwd == nil)
+end
+
+do -- the canvas label and the home label are distinct: canvas does not focus the home screen
+  local fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  table.insert(fake.sessions["session:mine"], { block_id = "block:home", label = "rex-wf home", placement = "placed", window_id = "window:h" })
+  load_module(fake).setup({ bin = BIN })
+  local res = fake.actions.workflow_canvas.run(CTX, {})
+  check("canvas: home block is not the canvas", res.opened == true and argv_str(fake.windows[1].layout.block.options.command) == BIN .. " canvas")
 end
 
 ---------------------------------------------------------------------------------------------------

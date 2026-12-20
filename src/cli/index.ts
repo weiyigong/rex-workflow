@@ -1,18 +1,18 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { type AgentDefinition, AgentDefinitionSchema } from '../schema/agents.ts';
 import { RUN_ID_RE } from '../schema/io.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
-import { formatDiagnostic, validateWorkflow } from '../schema/validate.ts';
+import { formatDiagnostic } from '../schema/validate.ts';
 import { replay } from '../engine/core.ts';
 import { readEvents } from '../engine/eventLog.ts';
 import { readJson } from '../engine/fsutil.ts';
-import { repoRoot } from '../engine/git.ts';
+import { currentBranch, repoRoot } from '../engine/git.ts';
 import { binPath, connectDaemon } from '../engine/ipcClient.ts';
 import { RunPaths, defaultWorktreesRoot } from '../engine/paths.ts';
-import { FORK_PROVIDERS, adapterFor } from '../engine/providers/index.ts';
+import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { createRun, ensureRunsExcluded } from '../engine/reconciler.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { isShellName } from '../engine/procs.ts';
@@ -23,14 +23,17 @@ import { runInitLua } from './initLua.ts';
 import { WorkflowSchema } from '../schema/workflow.ts';
 import { cleanTargets, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
 import { abandonRun } from './runStart.ts';
+import { CliError, WORKFLOW_NAME_RE, activeRuns, decideCanvasTarget, decideNoArgs, kv, loadRepoAgents, newRunId, resolveWorkflowFile, validateFile } from './workflowFiles.ts';
 
 const USAGE = `rex-wf — visual multi-agent workflows in Rex
 
+  rex-wf                     Home: what needs you, runs, workflows, templates (in a terminal)
   rex-wf run <workflow> [--input "..."] [--param k=v]... [--bind slot=block]... [--layout stage-splits|tabs] [--run-id id]
   rex-wf new <template> [--coders a,b,...] [--gates plan,escalate,land] [--attach] [--plan] [--out file] [--force]
   rex-wf validate <workflow.json>
   rex-wf status [--run <id>] [--json]
   rex-wf canvas [--run <id>] | canvas --edit <workflow>   (author a workflow; created if missing)
+                             (no --run and not exactly one active run here: Home)
   rex-wf pause|resume|stop [--run <id>]
   rex-wf recover --run <id> <node> <resume|restart|retry|complete|clear|reintegrate|rebind> [--port P] [--block B]
   rex-wf done <ticket> [--verdict V]... [--data K=V]... [--summary "..."] [--output-stdin] [--error "..."] [--amend]
@@ -40,14 +43,6 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf daemon
 `;
 
-class CliError extends Error {
-  readonly code: number;
-  constructor(msg: string, code = 1) {
-    super(msg);
-    this.code = code;
-  }
-}
-
 function readStdin(): Promise<string> {
   return new Promise((resolve, reject) => {
     let s = '';
@@ -56,68 +51,6 @@ function readStdin(): Promise<string> {
     process.stdin.on('end', () => resolve(s));
     process.stdin.on('error', reject);
   });
-}
-
-function kv(list: string[] | undefined, what: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const item of list ?? []) {
-    const i = item.indexOf('=');
-    if (i <= 0) throw new CliError(`${what} must be KEY=VALUE (got "${item}")`, 2);
-    out[item.slice(0, i)] = item.slice(i + 1);
-  }
-  return out;
-}
-
-function loadRepoAgents(repo: string): Record<string, AgentDefinition> {
-  const dir = path.join(repo, '.rex-wf', 'agents');
-  const out: Record<string, AgentDefinition> = {};
-  let files: string[] = [];
-  try {
-    files = fs.readdirSync(dir).filter((f) => f.endsWith('.json'));
-  } catch {
-    return out;
-  }
-  for (const f of files) {
-    const parsed = AgentDefinitionSchema.safeParse(readJson(path.join(dir, f)));
-    if (!parsed.success) throw new CliError(`.rex-wf/agents/${f}: ${parsed.error.issues.map((i) => i.message).join('; ')}`);
-    out[f.slice(0, -5)] = parsed.data;
-  }
-  return out;
-}
-
-function resolveWorkflowFile(repo: string, arg: string): string {
-  const candidates = [arg, path.join(repo, '.rex-wf', 'workflows', arg), path.join(repo, '.rex-wf', 'workflows', `${arg}.json`)];
-  for (const c of candidates) if (fs.existsSync(c) && fs.statSync(c).isFile()) return path.resolve(c);
-  throw new CliError(`workflow "${arg}" not found (tried ${candidates.join(', ')})`);
-}
-
-function validateFile(repo: string, file: string) {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch (e) {
-    throw new CliError(`${file}: ${(e as Error).message}`);
-  }
-  const cache = new Map<string, string[] | null>();
-  return validateWorkflow(raw, {
-    repoAgents: loadRepoAgents(repo),
-    forkProviders: FORK_PROVIDERS,
-    nativeAgentExists: (provider, name) => {
-      if (!cache.has(provider)) cache.set(provider, adapterFor(provider).nativeAgents(repo));
-      const list = cache.get(provider);
-      return list === null || list === undefined ? true : list.includes(name);
-    },
-  });
-}
-
-function newRunId(name: string): string {
-  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 20) || 'run';
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const stamp = `${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
-  const rand = Math.random().toString(36).slice(2, 6);
-  const id = `${slug}-${stamp}-${rand}`.replace(/^-/, 'r');
-  return RUN_ID_RE.test(id) ? id : `run-${stamp}-${rand}`;
 }
 
 /** Resolve `--run`, REX_WF_RUN, or the single active run of this repo. */
@@ -138,6 +71,18 @@ async function pickRun(explicit: string | undefined): Promise<{ runId: string; r
   if (active.length === 1) return { runId: active[0]!.run_id, repo: active[0]!.repo };
   if (!active.length) throw new CliError('no active run here (pass --run <id>)');
   throw new CliError(`several active runs (pass --run): ${active.map((e) => e.run_id).join(', ')}`);
+}
+
+const isTty = () => !!(process.stdout.isTTY && process.stdin.isTTY);
+
+/** The Home screen and whatever it opens, in this terminal, until the user quits Home. */
+async function openHome(): Promise<number> {
+  const repo = await repoRoot(process.cwd()).catch(() => null);
+  const branch = repo ? await currentBranch(repo).catch(() => null) : null;
+  const { HomeApp, defaultHomeSteps, runHome } = await import('../canvas/homeApp.ts');
+  const bin = binPath();
+  const sig = await runHome(new HomeApp({ repo, branch, bin }), defaultHomeSteps({ repo, bin }));
+  return sig ? 128 + (os.constants.signals[sig] ?? 0) : 0;
 }
 
 function loadCore(repo: string, runId: string) {
@@ -164,6 +109,10 @@ async function main(argv: string[]): Promise<number> {
   const rest = argv.slice(1);
   switch (cmd) {
     case undefined:
+      if (decideNoArgs(isTty()) === 'home') return openHome();
+      process.stdout.write(USAGE);
+      return 0;
+
     case '-h':
     case '--help':
     case 'help':
@@ -236,8 +185,9 @@ async function main(argv: string[]): Promise<number> {
       const st = await c.call('status', { run_id: runId });
       c.close();
       const snap = st.runs[0];
-      process.stdout.write(`started ${runId}${snap?.rex_session ? ` in Rex session ${snap.rex_session}` : ''}\n`);
-      if (snap?.rex_session) process.stdout.write(`  open it: rex attach ${snap.rex_session}   (or: rex-wf canvas --run ${runId})\n`);
+      // Run sessions are labelled "<workflow name> <run id>" (reconciler createSession).
+      process.stdout.write(`started ${runId}${snap?.rex_session ? ` in Rex session "${wf.name} ${runId}" (${snap.rex_session})` : ''}\n`);
+      process.stdout.write(`  open it: rex-wf canvas --run ${runId}\n`);
       return 0;
     }
 
@@ -299,7 +249,7 @@ async function main(argv: string[]): Promise<number> {
         try {
           file = resolveWorkflowFile(repo, values.edit);
         } catch {
-          if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(values.edit)) throw new CliError(`workflow "${values.edit}" not found`);
+          if (!WORKFLOW_NAME_RE.test(values.edit)) throw new CliError(`workflow "${values.edit}" not found`);
           file = path.join(repo, '.rex-wf', 'workflows', `${values.edit.replace(/\.json$/, '')}.json`);
         }
         if (file.includes(`${path.sep}.rex-wf${path.sep}runs${path.sep}`)) throw new CliError("a run's frozen workflow is read-only; edit the workflow under .rex-wf/workflows/ instead", 2);
@@ -308,8 +258,13 @@ async function main(argv: string[]): Promise<number> {
         await new EditorApp({ file, name: path.basename(file, '.json'), repo, bin: binPath(), vopts }).run();
         process.exit(0);
       }
-      const { runId } = await pickRun(values.run ?? positionals[0]);
-      if (process.stdout.isTTY && process.stdin.isTTY && !values.once && !values.text) {
+      const interactive = isTty() && !values.once && !values.text;
+      const here = await repoRoot(process.cwd()).catch(() => null);
+      const target = decideCanvasTarget({ explicit: values.run ?? positionals[0], envRun: process.env.REX_WF_RUN, interactive, active: activeRuns(readRunsIndex(), here) });
+      if (target.kind === 'home') process.exit(await openHome());
+      if (target.kind === 'error') throw new CliError(target.message);
+      const { runId } = target.kind === 'explicit' ? await pickRun(target.id) : target;
+      if (interactive) {
         const { CanvasApp } = await import('../canvas/app.ts');
         await new CanvasApp(runId).run();
         process.exit(0);

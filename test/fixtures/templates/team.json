@@ -98,7 +98,7 @@
     {
       "id": "report",
       "type": "report",
-      "template": "# Team Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` onto `{{run.base_branch}}`\n- **Review:** {{nodes.reviewer.path}}\n- **Integrated diff:** {{run.integration_diff}}\n- **Coder branches:** `{{nodes.coder_1.branch}}`, `{{nodes.coder_2.branch}}`\n",
+      "template": "# Team Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` onto `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Integrated diff:** {{run.integration_diff}}\n- **Coder branches:** `{{nodes.coder_1.branch}}`, `{{nodes.coder_2.branch}}`\n",
       "ui": { "x": 1640, "y": 140 }
     },
     { "id": "done", "type": "end", "outcome": "completed", "ui": { "x": 1800, "y": 140 } }

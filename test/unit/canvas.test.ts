@@ -179,6 +179,19 @@ describe('Term input parser', () => {
     expect(isPrintable('é')).toBe(true);
     for (const c of ['\r', '\x1b', '\x7f', '\x85', '']) expect(isPrintable(c)).toBe(false);
   });
+
+  it('enter/leave cycles leave no listeners behind (Home re-enters terms in one process)', async () => {
+    const { PassThrough } = await import('node:stream');
+    const input = new PassThrough() as unknown as NodeJS.ReadStream;
+    const output = new PassThrough() as unknown as NodeJS.WriteStream;
+    for (let i = 0; i < 12; i++) {
+      const t = new Term(input, output);
+      t.enter();
+      t.leave();
+    }
+    for (const ev of ['error', 'resize']) expect(output.listenerCount(ev)).toBe(0);
+    for (const ev of ['data', 'end', 'close']) expect(input.listenerCount(ev)).toBe(0);
+  });
 });
 
 describe('charWidth / textWidth', () => {

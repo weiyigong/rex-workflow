@@ -67,7 +67,7 @@
     {
       "id": "report",
       "type": "report",
-      "template": "# Pair Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n",
+      "template": "# Pair Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n",
       "ui": { "x": 1200, "y": 100 }
     },
     { "id": "done", "type": "end", "outcome": "completed", "ui": { "x": 1360, "y": 100 } }

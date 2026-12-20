@@ -56,16 +56,24 @@ rex-wf run solo --input "Add a --verbose flag to the CLI" --param test_cmd="npm 
 ```
 
 `run` freezes a copy of the workflow and creates a Rex session for the run, with the canvas in the
-first tab. Then it starts scheduling. It prints the run id and the session:
+first tab. Then it starts scheduling. It prints the run id, the Rex session's name and id, and how
+to open the canvas:
 
 ```text
-started solo-1219-0930-ab12 in Rex session session:…
-  open it: rex attach session:…   (or: rex-wf canvas --run solo-1219-0930-ab12)
+started solo-1219-0930-ab12 in Rex session "solo solo-1219-0930-ab12" (session:…)
+  open it: rex-wf canvas --run solo-1219-0930-ab12
 ```
+
+Or run `rex-wf` with no arguments for Home, which lists what needs you, running and recent runs,
+this repo's workflows and the templates, and opens any of them in the same terminal.
 
 Other run options:
 - `--param k=v`, repeatable. It sets a declared param; the code-landing templates declare
-  `test_cmd`, which defaults to `true`.
+  `test_cmd`. Its default `true` runs no tests: the run records them as SKIPPED (also for an
+  empty value), and the land gate then asks you to acknowledge landing untested code for that
+  exact commit (`A` in the canvas). A new commit is refused as never tested until the test step
+  runs on it again; only then can you acknowledge it. If the test step runs after the land gate,
+  the gate cannot ask, so the land step holds instead of landing skipped tests.
 - `--input-file <path>` instead of `--input`.
 - `--bind slot=<block_id>`. See [attach slots](#attach-slots-borrowing-panes-you-already-have).
 - `--layout stage-splits|tabs`.
@@ -84,8 +92,9 @@ Where things live:
 Day-to-day commands:
 
 ```sh
+rex-wf                                   # Home: needs you, running, workflows, create, recent (in a terminal)
 rex-wf status [--run <id>] [--json]      # runs, node states, holds, token usage
-rex-wf canvas [--run <id>]               # open the canvas (text mode with --once / --text)
+rex-wf canvas [--run <id>]               # open the canvas (text mode with --once / --text); Home unless exactly one run is active
 rex-wf canvas --edit <workflow>          # author a workflow on the canvas (created if missing)
 rex-wf pause|resume|stop [--run <id>]    # stop never kills running agents
 rex-wf clean [--run <id>] [--yes]        # close the run's spawned panes; keeps branches, worktrees, attached panes
@@ -250,12 +259,13 @@ From a shell, run `rex-wf recover --run <id> <node> <resume|restart|retry|comple
 ## Optional: Rex palette actions (plain Lua)
 
 `rex/lua/rex_workflow/init.lua` is a single plain-Lua module. It has no plugin manager and no
-background process, and it changes no Rex settings. It adds four palette actions in the
-**Workflow** category:
+background process, and it changes no Rex settings. It adds five palette actions in the
+**Workflow** category. Start with **Workflow: Open**:
 
 | Action | What it does |
 |---|---|
-| `workflow_canvas` | Opens `rex-wf canvas` in this session, or focuses it if it is already open. |
+| `workflow_open` (**Workflow: Open**) | The main entry point. Opens the rex-wf home screen (`rex-wf` with no arguments) in a new window, in the focused pane's folder, or focuses the Home pane an earlier `workflow_open` placed in this session (a `workflow_canvas` pane that fell back to Home is not reused). Home lists what needs you, running runs, this repo's workflows, templates and recent runs. |
+| `workflow_canvas` | Opens `rex-wf canvas` in this session, or focuses it if it is already open. Unless exactly one run is active, that shows Home. |
 | `workflow_run` | Lists `.rex-wf/workflows/*.json` of the focused pane's repo, asks for the task, and starts `rex-wf run` in a new pane, which stays open so you can read errors. Once the engine has created the run's session, it switches you to it. |
 | `workflow_gates` | Picks a gate that is waiting on you and jumps to that run's canvas. It **never decides**, and it takes no decision argument. |
 | `workflow_focus_blocked` | Focuses the next pane that needs you: first blocked or held agents, then quiet agents, then the canvas for pending gates. Press it again to cycle. Attached panes in other sessions work too. |
@@ -266,7 +276,7 @@ your `init.lua` first:
 ```sh
 rex-wf init-lua --print            # show the lines only
 rex-wf init-lua                    # show them, then ask y/N (refuses without a TTY unless --yes)
-rex-wf init-lua --yes --keys leader            # also bind ctrl+alt+shift+w then c / r / g / b
+rex-wf init-lua --yes --keys leader            # also bind ctrl+alt+shift+w then o / c / r / g / b
 rex-wf init-lua --update           # replace the block after moving the checkout or node
 rex-wf init-lua --uninstall        # remove the block (backup kept as init.lua.bak-<timestamp>)
 rex config check && rex config reload          # you load it; rex-wf never reloads Rex
@@ -285,13 +295,20 @@ require("rex_workflow").setup({ bin = "/abs/rex-workflow/bin/rex-wf", node = "/o
 `--node <path>`.
 
 `setup` also accepts these options:
-- `keys`: `false` (palette only, the default), `"leader"`, `"direct"` (`ctrl+alt+shift+w/r/g/b`),
-  or a table that maps each action to a key.
+- `keys`: `false` (palette only, the default), `"leader"` (`o` home, `c` canvas, `r`, `g`, `b`),
+  `"direct"` (`ctrl+alt+shift+o` home, `ctrl+alt+shift+w` canvas, `ctrl+alt+shift+r/g/b`), or a
+  table that maps each action to a key.
 - `leader`: the leader key, `ctrl+alt+shift+w` by default.
 - `state_dir`: the rex-wf state folder.
+- `server`: a Rex server address, for an isolated server only. rex-wf and the panes the actions
+  open get it as `REX_SERVER` and `REX_WF_REX_SERVER`. `rex-wf init-lua --server <addr>` writes it.
 
 Limits of the Rex Lua API (Rex 1.0.2-preview.3):
-- There is no notification call, so messages appear as a one-item palette list.
+- There is no notification call, so messages appear as a one-item palette list. Empty states
+  ("no gate is waiting on you", "nothing needs you right now") are shown in the palette when an
+  app is connected. The
+  action also returns `{ message, shown, reason }`, so `rex do workflow_gates` run without a
+  connected app prints the message with `reason: "no_client"` instead of succeeding silently.
 - Config files have no `rex.sleep`, so `workflow_run` waits for the new session by running `sleep`
   through `rex.exec` (12 seconds at most).
 - `workflow_gates` brings the run's canvas forward, but it cannot move the canvas' selection. The
@@ -370,7 +387,7 @@ whole run holds. In the canvas recovery menu, choose:
 - **Stop the run.**
 
 **The palette actions are missing or fail.**
-- Run `rex config check`. It must list `workflow_canvas` and the other three actions with no
+- Run `rex config check`. It must list `workflow_open` and the other four actions with no
   errors.
 - Then run `rex config reload`.
 - "could not run …/rex-wf" or a missing `node` usually means the path recorded in `init.lua` is

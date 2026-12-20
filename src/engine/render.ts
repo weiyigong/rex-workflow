@@ -123,6 +123,27 @@ export interface RenderContext {
   integrationBranch?: string;
 }
 
+/**
+ * Test status at the approved SHA, worded for reports (`{{run.test_status}}`, summary.md). "overridden" /
+ * "acknowledged" only when that override is actually recorded for this SHA: an approval that never
+ * landed (or a status that changed after the gate) has none.
+ */
+export function approvedTestStatus(core: RunCore): string | null {
+  const sha = core.state.approvedSha;
+  if (!sha) return null;
+  const has = (kind: string) => core.state.overrides.some((o) => o.kind === kind && o.sha === sha);
+  switch (core.state.tests.get(sha)) {
+    case 'passed':
+      return 'passed';
+    case 'failed':
+      return has('test_override') ? 'failed (overridden)' : 'failed';
+    case 'skipped':
+      return has('untested_ack') ? 'SKIPPED (acknowledged untested)' : 'SKIPPED';
+    default:
+      return 'not run';
+  }
+}
+
 /** Template resolver bound to one activation (SPEC §2.4). */
 export function resolver(ctx: RenderContext): (ref: TemplateRef) => string | null {
   const { core, paths } = ctx;
@@ -145,6 +166,8 @@ export function resolver(ctx: RenderContext): (ref: TemplateRef) => string | nul
             return fs.existsSync(paths.integrationDiff) ? paths.integrationDiff : null;
           case 'approved_sha':
             return core.state.approvedSha;
+          case 'test_status':
+            return approvedTestStatus(core);
         }
         return null;
       case 'param':

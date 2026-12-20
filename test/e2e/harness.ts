@@ -174,12 +174,16 @@ export function template(name: string): Record<string, unknown> {
   return JSON.parse(fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'templates', `${name}.json`), 'utf8'));
 }
 
-/** Two-step landing decision: first call must ask for confirmation, second (with the SHA) decides. */
-export function decideLanding(e: Env, runId: string, node: string, choice: string): { approved_sha: string; text: string } {
-  const r1 = ipc<{ ok: boolean; needs_confirm?: { approved_sha: string; text: string } }>(e, 'gate_decide', { run_id: runId, node, iter: 1, choice, note: null, confirm_sha: null });
+/**
+ * Two-step landing decision: first call must ask for confirmation, second (with the SHA) decides.
+ * Skipped tests (`ack_required`) are acknowledged for that SHA, as the canvas `A` key does.
+ */
+export function decideLanding(e: Env, runId: string, node: string, choice: string): { approved_sha: string; text: string; ack_required?: boolean } {
+  const r1 = ipc<{ ok: boolean; needs_confirm?: { approved_sha: string; text: string; ack_required?: boolean } }>(e, 'gate_decide', { run_id: runId, node, iter: 1, choice, note: null, confirm_sha: null });
   if (r1.ok || !r1.needs_confirm) throw new Error('landing choice did not ask for confirmation');
   // A confirm with no integration SHA yet is acknowledged with the token "none" (as the canvas does).
-  const r2 = ipc<{ ok: boolean }>(e, 'gate_decide', { run_id: runId, node, iter: 1, choice, note: null, confirm_sha: r1.needs_confirm.approved_sha ?? 'none' });
+  const ack = r1.needs_confirm.ack_required ? { ack_untested: r1.needs_confirm.approved_sha } : {};
+  const r2 = ipc<{ ok: boolean }>(e, 'gate_decide', { run_id: runId, node, iter: 1, choice, note: null, confirm_sha: r1.needs_confirm.approved_sha ?? 'none', ...ack });
   if (!r2.ok) throw new Error('confirmation was refused');
   return r1.needs_confirm;
 }

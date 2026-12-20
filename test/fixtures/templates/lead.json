@@ -120,7 +120,7 @@
     {
       "id": "report",
       "type": "report",
-      "template": "# Lead Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Lead summary:** {{nodes.lead.path}}\n- **Diff:** {{run.integration_diff}}\n",
+      "template": "# Lead Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Lead summary:** {{nodes.lead.path}}\n- **Diff:** {{run.integration_diff}}\n",
       "ui": { "x": 1588, "y": 120 }
     },
     { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 1748, "y": 120 } },

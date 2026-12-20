@@ -1,4 +1,4 @@
--- rex_workflow: plain-Lua Rex integration for rex-wf (M4).
+-- rex_workflow: plain-Lua Rex integration for rex-wf (M4, M5a).
 --
 -- Load it from your Rex init.lua with two lines (`rex-wf init-lua` shows and, with your consent,
 -- adds them):
@@ -6,6 +6,7 @@
 --   require("rex_workflow").setup({ bin = "/path/to/rex-workflow/bin/rex-wf", node = "/path/to/node" })
 --
 -- Palette actions (category "Workflow"):
+--   workflow_open           open the rex-wf home screen here (runs, gates, workflows), or focus it
 --   workflow_canvas         open the rex-wf canvas here, or focus it if it is already open
 --   workflow_run            pick a workflow of this pane's repo, type the task, start the run
 --   workflow_gates          jump to the canvas of a pending gate (never decides it)
@@ -18,20 +19,24 @@
 --   * rex.ui.pick / rex.ui.input work only inside an action's run.
 --   * rex.client.queue(name, args) runs a client action (session.select) after run returns.
 --   * There is no notification API, so messages are shown as a one-item palette pick.
+--   * A prompt called through pcall returns nil, "failed" without asking anyone, so prompts are
+--     always called directly; rex.client.queue and rex.call may raise and stay wrapped in pcall.
 local M = {}
 
-M.VERSION = "0.4.0"
+M.VERSION = "0.5.0"
 
 local SHELL_FLAVOR = "com.superlogical.terminal.shell"
 
 -- Keys used by `keys = "leader"` (after the leader) and `keys = "direct"`.
 local LEADER_KEYS = {
+  workflow_open = "o",
   workflow_canvas = "c",
   workflow_run = "r",
   workflow_gates = "g",
   workflow_focus_blocked = "b",
 }
 local DIRECT_KEYS = {
+  workflow_open = "ctrl+alt+shift+o",
   workflow_canvas = "ctrl+alt+shift+w",
   workflow_run = "ctrl+alt+shift+r",
   workflow_gates = "ctrl+alt+shift+g",
@@ -42,11 +47,15 @@ local defaults = {
   bin = nil,              -- absolute path to bin/rex-wf (required)
   node = nil,             -- absolute path to node; its folder is put first on PATH for rex-wf
   state_dir = nil,        -- rex-wf state dir (default: $REX_WF_STATE_DIR or ~/.local/state/rex-wf)
+  -- Rex server address (e.g. unix:///tmp/iso/rex.sock). When set, rex-wf and its panes get it as
+  -- REX_SERVER and REX_WF_REX_SERVER, so they talk to this server rather than autostarting the default.
+  server = nil,
   canvas_label = "rex-wf canvas",
+  home_label = "rex-wf home",
   category = "Workflow",
   -- false: palette only (default).
-  -- "leader": <leader>>c canvas, >r run, >g gates, >b focus blocked.
-  -- "direct": ctrl+alt+shift+w / r / g / b.
+  -- "leader": <leader>>o home, >c canvas, >r run, >g gates, >b focus blocked.
+  -- "direct": ctrl+alt+shift+o (home) / w (canvas) / r / g / b.
   -- a table: action name -> key, e.g. { workflow_canvas = "ctrl+alt+shift+w" }.
   keys = false,
   leader = "ctrl+alt+shift+w",
@@ -85,12 +94,26 @@ local function dirname(p)
   return (p:gsub("/+$", ""):match("^(.*)/[^/]*$")) or "."
 end
 
--- Rex has no toast API: show the message as the title of a one-item palette pick.
+-- Rex has no toast API: show the message as the title of a one-item palette pick. Called directly
+-- (never through pcall, where Rex refuses prompts). The result says whether anyone saw it, so a
+-- scripted `rex do` (no app connected: reason "no_client") still gets the message.
 local function inform(msg)
-  if rex.ui ~= nil and rex.ui.pick ~= nil then
-    pcall(rex.ui.pick, { title = msg, items = { { id = "ok", title = "OK" } } })
+  local id, reason = rex.ui.pick({ title = msg, items = { { id = "ok", title = "OK" } } })
+  return {
+    message = msg,
+    shown = id ~= nil or reason == "cancelled" or reason == "timeout",
+    reason = reason,
+  }
+end
+
+-- A choice prompt that returned nothing. Only the user's cancel (or a timeout) is "cancelled"; any
+-- other reason (no_client, busy, failed, unsupported) means nobody was asked, which a script reading
+-- `rex do` output must not mistake for the user declining.
+local function prompt_result(reason)
+  if reason == nil or reason == "cancelled" or reason == "timeout" then
+    return { cancelled = true, reason = reason }
   end
-  return { message = msg }
+  return { cancelled = false, failed = true, reason = reason }
 end
 
 -- Environment for panes the module opens. The Rex server may have been started by launchd with a
@@ -105,6 +128,11 @@ local function pane_env()
   end
   if type(cfg.state_dir) == "string" and cfg.state_dir ~= "" then
     env.REX_WF_STATE_DIR = cfg.state_dir
+    any = true
+  end
+  if type(cfg.server) == "string" and cfg.server ~= "" then
+    env.REX_SERVER = cfg.server
+    env.REX_WF_REX_SERVER = cfg.server
     any = true
   end
   if any then return env end
@@ -225,8 +253,8 @@ local function focus_anywhere(ctx, block_id, hint_session)
   return true
 end
 
--- Returns the placed block whose label is the canvas label, or nil.
-local function find_canvas(label)
+-- Returns the placed block of the invoking session with this label, or nil.
+local function find_placed(label)
   local res, err = rex.session.list_blocks({})
   if res == nil then return nil, err end
   for _, b in ipairs(res.blocks or {}) do
@@ -249,7 +277,7 @@ local function open_canvas(ctx, args)
   local cfg = cfg_or_fail()
   args = args or {}
 
-  local existing, ferr = find_canvas(cfg.canvas_label)
+  local existing, ferr = find_placed(cfg.canvas_label)
   if ferr ~= nil then fail("listing blocks failed: " .. tostring(ferr)) end
   if existing ~= nil then
     local _, err = rex.session.focus_block({ block_id = existing.block_id })
@@ -306,7 +334,7 @@ local function jump_to_gate(ctx, args)
       }
     end
     local id, reason = rex.ui.pick({ title = "Jump to a pending gate (opens the canvas; decides nothing)", items = items })
-    if id == nil then return { cancelled = true, reason = reason } end
+    if id == nil then return prompt_result(reason) end
     chosen = gates[tonumber(id)]
     if chosen == nil then return { cancelled = true } end
   end
@@ -402,6 +430,29 @@ local function invoking_dir(ctx, args)
   return p
 end
 
+-- workflow_open: focus the home screen of this session, or open `rex-wf` (no args: the home
+-- screen) in a new window, in the invoking pane's folder so it shows that repo.
+local function open_home(ctx, args)
+  local cfg = cfg_or_fail()
+  args = args or {}
+
+  local existing, ferr = find_placed(cfg.home_label)
+  if ferr ~= nil then fail("listing blocks failed: " .. tostring(ferr)) end
+  if existing ~= nil then
+    local _, err = rex.session.focus_block({ block_id = existing.block_id })
+    if err ~= nil then fail("focusing the home screen failed: " .. tostring(err)) end
+    return { block_id = existing.block_id, opened = false }
+  end
+
+  local dir = invoking_dir(ctx, args)
+  local w, err = rex.session.new_window({
+    window_label = "workflow",
+    layout = shell_layout(cfg.home_label, { cfg.bin }, dir, false),
+  })
+  if w == nil then fail("opening the home screen failed: " .. tostring(err)) end
+  return { block_id = w.block_ids[1], window_id = w.window_id, opened = true, cwd = dir }
+end
+
 local function repo_root(dir)
   local r = rex.exec({ "git", "-C", dir, "rev-parse", "--show-toplevel" }, { timeout = 10 })
   if r ~= nil and r.ok and trim(r.stdout) ~= "" then return trim(r.stdout) end
@@ -481,7 +532,7 @@ local function start_run(ctx, args)
     local items = {}
     for i, w in ipairs(workflows) do items[i] = { id = tostring(i), title = w.name, subtitle = w.file } end
     local id, reason = rex.ui.pick({ title = "Run which workflow? (" .. repo .. ")", items = items })
-    if id == nil then return { cancelled = true, reason = reason } end
+    if id == nil then return prompt_result(reason) end
     chosen = workflows[tonumber(id)]
     if chosen == nil then return { cancelled = true } end
   end
@@ -489,7 +540,7 @@ local function start_run(ctx, args)
   local input = args.input
   if type(input) ~= "string" then
     local text, reason = rex.ui.input({ title = "Task for " .. chosen.name, placeholder = "What should the agents do?" })
-    if text == nil then return { cancelled = true, reason = reason } end
+    if text == nil then return prompt_result(reason) end
     input = text
   end
 
@@ -513,6 +564,14 @@ local function start_run(ctx, args)
 end
 
 local ACTIONS = {
+  {
+    name = "workflow_open",
+    title = "Workflow: Open",
+    description = "Open the rex-wf home screen: what needs you, running runs, this repo's workflows, templates and recent runs.",
+    keywords = "rex-wf workflow open home start runs dashboard new template",
+    args = { ["cwd"] = "string?" },
+    run = open_home,
+  },
   {
     name = "workflow_canvas",
     title = "Workflow: Open Canvas",

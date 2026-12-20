@@ -303,7 +303,7 @@ export class Daemon {
         return { ok: true };
       case 'gate_decide': {
         const p = params as IpcMethods['gate_decide']['params'];
-        return this.host(p.run_id).gateDecide(p.node, p.iter, p.choice, p.note ?? null, p.confirm_sha ?? null);
+        return this.host(p.run_id).gateDecide(p.node, p.iter, p.choice, p.note ?? null, p.confirm_sha ?? null, p.ack_untested ?? null);
       }
       case 'recover': {
         const p = params as IpcMethods['recover']['params'];

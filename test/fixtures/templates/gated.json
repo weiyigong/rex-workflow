@@ -138,7 +138,7 @@
     {
       "id": "report",
       "type": "report",
-      "template": "# Gated Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n- **Coder branches:** `{{nodes.coder_1.branch}}`, `{{nodes.coder_2.branch}}`\n",
+      "template": "# Gated Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n- **Coder branches:** `{{nodes.coder_1.branch}}`, `{{nodes.coder_2.branch}}`\n",
       "ui": { "x": 2192, "y": 100 }
     },
     { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 2352, "y": 100 } },

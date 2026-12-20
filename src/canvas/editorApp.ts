@@ -13,6 +13,7 @@ import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import type { ValidateOptions } from '../schema/validate.ts';
 import { type NodeType, edgeId, parseEdgeFrom } from '../schema/workflow.ts';
 import { RexClient } from '../engine/rexClient.ts';
+import { runEnv } from '../cli/launch.ts';
 import { Screen, fit, fitTail, textWidth, wrap } from './buffer.ts';
 import { DEFAULT_MAX_TRAVERSALS, type RawNode, WorkflowDoc } from './editor.ts';
 import { type Field, agentChoices, attachablePanes, formatValue, inspectorFields, parseFieldInput } from './inspector.ts';
@@ -940,18 +941,6 @@ export class EditorApp {
     if (this.mode.kind === 'inspect' && this.mode.node === id) back();
     return 'updated';
   }
-}
-
-/**
- * Environment for the run pane: a Rex pane does not inherit this process's environment, so the run
- * must get the rex-wf settings the editor runs with (state dir / daemon, Rex server, test knobs).
- */
-function runEnv(): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && (k.startsWith('REX_WF_') || k.startsWith('FAKE_') || k === 'REX_SERVER')) env[k] = v;
-  delete env.REX_WF_NODE;
-  delete env.REX_WF_RUN;
-  return env;
 }
 
 const HELP = [

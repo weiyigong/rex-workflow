@@ -91,7 +91,8 @@ function pipeline(testCwd: 'repo' | 'integration', landCmd = LAND) {
     nodes: [
       { id: 'start', type: 'start' },
       { id: 'integrate', type: 'shell', cwd: 'integration', cmd: COMMIT_F },
-      { id: 'test', type: 'shell', cwd: testCwd, role: 'test', cmd: 'true' },
+      // A real check (`true` would record the tests as SKIPPED, see testStatus.test.ts).
+      { id: 'test', type: 'shell', cwd: testCwd, role: 'test', cmd: 'test -f a.txt' },
       { id: 'land_gate', type: 'gate', show: ['integration_diff'] },
       { id: 'land', type: 'shell', cwd: 'repo', role: 'land', cmd: landCmd },
       { id: 'done', type: 'end' },

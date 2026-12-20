@@ -86,7 +86,7 @@
     {
       "id": "report",
       "type": "report",
-      "template": "# Race Complete ({{run.id}})\n\n- **Winner:** `{{nodes.judge.data.winner}}` (landed `{{run.approved_sha}}` on `{{run.base_branch}}`)\n- **Judge matrix:** {{nodes.judge.path}}\n- **Diff:** {{run.integration_diff}}\n- **Preserved candidates:** `{{nodes.coder_1.branch}}`, `{{nodes.coder_2.branch}}`, `{{nodes.coder_3.branch}}`\n",
+      "template": "# Race Complete ({{run.id}})\n\n- **Winner:** `{{nodes.judge.data.winner}}` (landed `{{run.approved_sha}}` on `{{run.base_branch}}`)\n- **Tests:** {{run.test_status}}\n- **Judge matrix:** {{nodes.judge.path}}\n- **Diff:** {{run.integration_diff}}\n- **Preserved candidates:** `{{nodes.coder_1.branch}}`, `{{nodes.coder_2.branch}}`, `{{nodes.coder_3.branch}}`\n",
       "ui": { "x": 1440, "y": 120 }
     },
     { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 1600, "y": 120 } },

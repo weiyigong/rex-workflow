@@ -133,6 +133,8 @@ export class Term extends EventEmitter<TermEvents> {
     this.input.off('data', this.onData);
     this.input.off('end', this.onHangup);
     this.input.off('close', this.onHangup);
+    // Home re-enters terms (its own, the canvas', the editor's) in one process: never pile up listeners.
+    this.output.off('error', this.onHangup);
     this.output.off('resize', this.onResize);
     if (this.input.isTTY) this.input.setRawMode(false);
     this.input.pause();

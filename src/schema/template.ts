@@ -14,6 +14,7 @@ export const RUN_FIELDS = [
   'integration_branch',
   'integration_diff',
   'approved_sha',
+  'test_status',
 ] as const;
 export type RunField = (typeof RUN_FIELDS)[number];
 
@@ -87,4 +88,23 @@ export function renderTemplate(tpl: string, resolve: TemplateResolver): string {
     const value = resolve(parsed.ref);
     return value === undefined || value === null || value === '' ? NONE : value;
   });
+}
+
+/**
+ * A rendered test command that cannot test anything (the templates' default `true`, an unset or
+ * empty param rendering `(none)`): the run records tests as skipped instead of passed or failed.
+ */
+export function isNoopTestCmd(rendered: string): boolean {
+  const c = rendered.trim();
+  return c === '' || c === NONE || c === 'true' || c === ':';
+}
+
+/**
+ * `cmd` rendered from params alone, or null when it references anything else (an unresolved
+ * `{{nodes…}}` would render `(none)` and be misread as "no test command").
+ */
+export function renderParamsOnly(cmd: string, params: Record<string, string>): string | null {
+  const refs = parseTemplate(cmd);
+  if (refs.some((r) => !r.ok || r.ref.kind !== 'param')) return null;
+  return renderTemplate(cmd, (ref) => (ref.kind === 'param' ? params[ref.key] : undefined));
 }

@@ -18,20 +18,23 @@ const BEGIN_RE = /^-- >>> rex-wf\b/;
 const END_RE = /^-- <<< rex-wf <<<\s*$/;
 const MANUAL_RE = /require\s*\(?\s*["']rex_workflow["']/;
 
-export const INIT_LUA_USAGE = `usage: rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--update | --uninstall]
+export const INIT_LUA_USAGE = `usage: rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--update | --uninstall]
 
-Adds 2 lines to Rex's init.lua so the Workflow palette actions load (workflow_canvas,
-workflow_run, workflow_gates, workflow_focus_blocked). Shows the lines and asks first.
+Adds 2 lines to Rex's init.lua so the Workflow palette actions load (workflow_open, the
+"Workflow: Open" home screen; workflow_canvas, workflow_run, workflow_gates,
+workflow_focus_blocked). Shows the lines and asks first.
 
   --print      only print the lines; write nothing
   --yes, -y    write without asking (otherwise: y/N prompt on a TTY, refusal elsewhere)
   --config     the init.lua to edit (default: $REX_CONFIG, else $XDG_CONFIG_HOME/rex/init.lua,
                else ~/.config/rex/init.lua)
-  --keys       none (default: palette only), leader (<leader>>c/r/g/b), or direct
-               (ctrl+alt+shift+w/r/g/b)
+  --keys       none (default: palette only), leader (<leader>>o/c/r/g/b), or direct
+               (ctrl+alt+shift+o/w/r/g/b; o opens the home screen, w the canvas)
   --leader     the leader key for --keys leader (default ctrl+alt+shift+w)
   --node       the node binary rex-wf runs on (default: the node on PATH running this command);
                Rex may have been started without your shell's PATH, so it is recorded
+  --server     a Rex server address (e.g. unix:///tmp/iso/rex.sock) that rex-wf and its panes
+               must use; only for a non-default (isolated) server
   --update     replace an existing rex-wf block with the current lines
   --uninstall  remove the rex-wf block
 
@@ -109,6 +112,7 @@ export interface BlockOptions {
   node: string;
   keys: KeysMode;
   leader?: string;
+  server?: string;
 }
 
 /** The two Lua lines (without markers). */
@@ -119,6 +123,7 @@ export function renderLines(o: BlockOptions): [string, string] {
   const fields = [`bin = ${luaString(o.bin)}`, `node = ${luaString(o.node)}`];
   if (o.keys !== 'none') fields.push(`keys = ${luaString(o.keys)}`);
   if (o.keys === 'leader' && o.leader) fields.push(`leader = ${luaString(o.leader)}`);
+  if (o.server) fields.push(`server = ${luaString(o.server)}`);
   return [pkg, `require("rex_workflow").setup({ ${fields.join(', ')} })`];
 }
 
@@ -252,7 +257,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
     return code;
   };
 
-  let values: { print?: boolean; yes?: boolean; config?: string; keys?: string; leader?: string; node?: string; update?: boolean; uninstall?: boolean; help?: boolean };
+  let values: { print?: boolean; yes?: boolean; config?: string; keys?: string; leader?: string; node?: string; server?: string; update?: boolean; uninstall?: boolean; help?: boolean };
   try {
     ({ values } = parseArgs({
       args,
@@ -265,6 +270,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
         keys: { type: 'string' },
         leader: { type: 'string' },
         node: { type: 'string' },
+        server: { type: 'string' },
         update: { type: 'boolean' },
         uninstall: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
@@ -282,6 +288,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
   if (!['none', 'leader', 'direct'].includes(keys)) return fail(`--keys must be none, leader or direct (got "${values.keys}")`, 2);
   if (values.leader !== undefined && keys !== 'leader') return fail('--leader only applies with --keys leader', 2);
   if (values.leader !== undefined && !values.leader.trim()) return fail('--leader needs a key, e.g. ctrl+alt+shift+w', 2);
+  if (values.server !== undefined && !values.server.trim()) return fail('--server needs an address, e.g. unix:///tmp/iso/rex.sock', 2);
 
   let root = io.root ?? path.resolve(import.meta.dirname, '..', '..');
   try {
@@ -296,7 +303,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
   let block: string;
   try {
     const node = values.node ? path.resolve(values.node) : (io.nodePath ?? stableNodePath(env));
-    block = renderBlock({ root, bin, node, keys, leader: values.leader });
+    block = renderBlock({ root, bin, node, keys, leader: values.leader, server: values.server?.trim() });
   } catch (e) {
     return fail((e as Error).message, 1);
   }
