@@ -1,0 +1,112 @@
+/**
+ * M6 shared interaction contract (DESIGN-M6 §2.1): the editor's screen partition, mouse targets,
+ * output handles, hotspots and gesture events. Types and constants only, plus `targetKey`.
+ * Owned by the integration role; other modules import from here and never edit it.
+ */
+import type { NodeType } from '../schema/workflow.ts';
+import type { Key } from './term.ts';
+import type { Rect } from './widgets.ts';
+
+export type { Rect };
+
+// Geometry constants (cells)
+export const TOOLBAR_ROWS = 1;              // screen row 0 (0 rows when scr.rows < 10)
+export const FOOTER_ROWS = 3;               // ─ rule, info line, key bar (unchanged)
+export const TOOLBOX_OPEN_W = 13;           // " ◉ Agent     " incl. a blank barBg gutter column
+export const TOOLBOX_CLOSED_W = 3;          // " ◉ "
+export const TOOLBOX_AUTO_OPEN_COLS = 70;   // auto: open at ≥ 70 cols, collapsed below
+export const TOOLBOX_HIDE_COLS = 40;        // < 40 cols: hidden (w = 0)
+export const MIN_GRAPH_W = 30;              // inspector open: collapse the toolbox to keep ≥ 30 graph cols
+export const INSPECTOR_W = 46;              // moved here from editorApp.ts:62
+export const PAN_KEEP_COLS = 6;             // a pan keeps ≥ 6 cols / 3 rows of content visible
+export const PAN_KEEP_ROWS = 3;
+export const WHEEL_ROWS = 2;                // as today
+export const DOUBLE_CLICK_MS = 400;         // env REX_WF_DOUBLE_CLICK_MS (clamped 100..3000) overrides
+export const TOOLBOX_TYPES: readonly NodeType[] = ['agent', 'shell', 'gate', 'join', 'report', 'end'];
+
+export type ToolAction = 'undo' | 'redo' | 'layout' | 'fit' | 'validate' | 'run' | 'help';
+/** Every button sends exactly this key through EditorApp.onKey (buttons ARE key events). */
+export const TOOL_KEYS: Readonly<Record<ToolAction, Key>> = {
+  undo: { kind: 'char', ch: 'u', ctrl: false, alt: false },
+  redo: { kind: 'char', ch: 'U', ctrl: false, alt: false },
+  layout: { kind: 'char', ch: 'L', ctrl: false, alt: false },
+  fit: { kind: 'char', ch: '0', ctrl: false, alt: false },
+  validate: { kind: 'char', ch: 'V', ctrl: false, alt: false },
+  run: { kind: 'char', ch: 'R', ctrl: false, alt: false },
+  help: { kind: 'char', ch: '?', ctrl: false, alt: false },
+};
+
+export type ToolboxState = 'open' | 'collapsed' | 'hidden';
+
+export interface Button { action: ToolAction; label: string; x: number; w: number }
+
+export interface EditorLayout {
+  cols: number;
+  rows: number;
+  toolbar: Rect | null;                  // {x:0,y:0,w:cols-(inspector?INSPECTOR_W:0),h:1}; null when rows < 10
+  buttons: Button[];                     // laid out inside `toolbar`
+  header: { x: number; text: string } | null;  // right-aligned in toolbar, never over a button
+  toolbox: Rect & { state: ToolboxState };     // {x:0, y:graph.y, w, h:graph.h}
+  graph: Rect;                           // canvas area in SCREEN cells
+  inspector: Rect | null;                // {x:cols-46, y:0, w:46, h:rows-3} in inspect mode
+  ruleRow: number;                       // rows-3
+  infoRow: number;                       // rows-2
+  barRow: number;                        // rows-1
+}
+
+/** What a screen cell is, for mouse dispatch (priority order in §4.1). */
+export type Target =
+  | { kind: 'button'; action: ToolAction }
+  | { kind: 'header' }                                    // CONFLICT header → 's'
+  | { kind: 'toolboxToggle' }
+  | { kind: 'tool'; type: NodeType }
+  | { kind: 'hotspot'; key: Key }                         // a "[k] …" token in a box or the bar
+  | { kind: 'inspectorRow'; field: number }
+  | { kind: 'handle'; node: string; port: string | null } // port null = legacy right-border press
+  | { kind: 'node'; node: string }
+  | { kind: 'canvas' }                                    // empty graph space or edge cells
+  | { kind: 'outside' }                                   // outside an open menu/help/conflict box
+  | { kind: 'inert' };                                    // rule, info, bar text, toolbox blank, inspector blank
+
+/**
+ * Identity of a target for double-click detection: kind plus node/port/action/type/field.
+ * E.g. `node:agent_1`, `handle:agent_1.done`, `handle:agent_1` (legacy border, port null),
+ * `button:undo`, `tool:shell`, `inspectorRow:3`, `hotspot:enter`, `canvas`.
+ */
+export function targetKey(t: Target): string {
+  switch (t.kind) {
+    case 'button': return `button:${t.action}`;
+    case 'tool': return `tool:${t.type}`;
+    case 'hotspot': return `hotspot:${t.key.kind === 'char' ? t.key.ch : t.key.name}`;
+    case 'inspectorRow': return `inspectorRow:${t.field}`;
+    case 'handle': return t.port === null ? `handle:${t.node}` : `handle:${t.node}.${t.port}`;
+    case 'node': return `node:${t.node}`;
+    case 'header':
+    case 'toolboxToggle':
+    case 'canvas':
+    case 'outside':
+    case 'inert':
+      return t.kind;
+  }
+}
+
+/** One output handle, in SCENE cells. x = box right border column (x+w-1). */
+export interface Handle {
+  node: string; port: string; x: number; y: number; connected: boolean;
+  /** Unconnected, but a line (or a box) holds the cells right of the border: drawn as `●` on the border, hit there only. */
+  blocked?: boolean;
+}
+
+export interface Hotspot { x: number; y: number; w: number; key: Key }
+
+export type GestureEvent<T> =
+  | { kind: 'press'; t: T; x: number; y: number; button: number }
+  | { kind: 'dragStart'; t: T; x0: number; y0: number; x: number; y: number; button: number }
+  | { kind: 'dragMove'; t: T; x: number; y: number; button: number }
+  | { kind: 'dragEnd'; t: T; x: number; y: number; button: number }
+  | { kind: 'click'; t: T; x: number; y: number; button: number; count: 1 | 2 }
+  | { kind: 'dragCancel'; t: T }                          // Esc
+  | { kind: 'dragAbort'; t: T; x: number; y: number };    // lost release / focus-out
+
+export type InsertSubject = { node: string } | { type: NodeType };
+export type ConnectCheck = { ok: true; loop: boolean } | { ok: false; reason: string };

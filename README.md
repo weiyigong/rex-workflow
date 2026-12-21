@@ -185,6 +185,32 @@ decision.
 
 Pending gates and held nodes also appear in Rex's Activity sidebar through OSC 7501.
 
+### Editing with the mouse
+
+`rex-wf canvas --edit <workflow>` (or `Edit` on Home) opens the editor. Everything below also has a
+key; `?` lists both.
+
+- **Toolbar** (top row): `[ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]`. Each
+  button is its key (`u` `U` `L` `0` `V` `R` `?`). A button acts when you release on it.
+- **Add nodes** (left toolbox): drag an item onto the canvas to add it there, or click it to add it
+  next to the selection. Drop it onto a line to insert it into that edge (the boxes in its way move
+  right to make room). `t` (or the `«` / `»` row)
+  collapses and expands the toolbox; it starts collapsed in narrow panes.
+- **Connect**: drag a node's `├─●` handle onto another node. Each handle is one output port (`●`
+  on the border when a line runs right next to it). A connection that closes a cycle becomes a loop
+  and asks for its bound.
+- **Move**: drag a node. Drag a node with no edges onto a line to insert it into that edge.
+- **Inspect**: double-click a node. In the inspector, click a field to select it and click it again
+  to edit it. Click empty canvas to close the inspector.
+- **Pan**: drag empty space, use the wheel, or drag with the middle button. `0` or `[ Fit ]` fits the
+  graph in the pane (there is no zoom). Panning is never saved.
+- **Prompts and menus**: `[1]`, `[Enter] ok`, `[y] yes` and the other bracketed keys are
+  clickable. A click outside a menu closes it.
+- `Esc` while dragging cancels the drag. A cancelled move puts the node back.
+
+The canvas gets mouse events per cell, with no hover, so handles and targets are shown only while
+you drag. Set `REX_WF_DOUBLE_CLICK_MS` (100–3000, default 400) if double-clicks are missed.
+
 ## Templates
 
 `rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach] [--param k=v]... [--out file] [--force]`

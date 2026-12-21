@@ -78,7 +78,9 @@ describe.skipIf(!ok)('M3b acceptance (isolated Rex server)', () => {
     // Drag `hub` (3 connected edges) six columns right.
     const lines = screen.split('\n');
     const y = lines.findIndex((l) => l.includes('◉ hub'));
-    const x = [...lines[y]!].indexOf('◉');
+    // '◉ hub', not the first '◉': the M6 toolbox's '◉ Agent' row must never be mistaken for it.
+    const cps = [...lines[y]!];
+    const x = cps.findIndex((_, i) => cps.slice(i, i + 5).join('') === '◉ hub');
     mouse(session, ed, 'press', x, y);
     for (let i = 1; i <= 6; i++) mouse(session, ed, 'motion', x + i, y);
     mouse(session, ed, 'release', x + 6, y);

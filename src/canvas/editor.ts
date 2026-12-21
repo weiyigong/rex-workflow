@@ -14,6 +14,7 @@ export { shellRefDiagnostics } from '../schema/validate.ts';
 import { NODE_ID_RE, type NodeType, WorkflowNodeSchema, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
 import { autoLayout } from './autoLayout.ts';
 import { History } from './history.ts';
+import type { ConnectCheck, InsertSubject } from './interaction.ts';
 
 export type RawNode = { id: string; type: NodeType; label?: string; ui?: Record<string, unknown> } & Record<string, unknown>;
 export type RawEdge = { from: string; to: string; loop?: boolean; max_traversals?: number; on_exhausted?: string; label?: string; ui?: Record<string, unknown> } & Record<string, unknown>;
@@ -229,7 +230,14 @@ export class WorkflowDoc {
   // Edits (each one undoable)
   // -------------------------------------------------------------------------
 
+  /** Open `transact` calls: while > 0, change() edits without recording (the transaction records once). */
+  private depth = 0;
+
   private change(tag: string | null, fn: () => void): void {
+    if (this.depth) {
+      fn();
+      return;
+    }
     const before = this.text();
     fn();
     if (this.text() !== before) this.history.record(before, tag);
@@ -357,16 +365,11 @@ export class WorkflowDoc {
    * back-edge with a default `max_traversals` (the UI then prompts for the real bound).
    */
   connect(from: string, port: string, to: string): ConnectResult {
-    this.need(from);
-    this.need(to);
-    if (this.node(from)!.type === 'end') throw new Error('end nodes have no outputs');
-    if (this.node(to)!.type === 'start') throw new Error('nothing connects into start');
-    const ports = this.ports(from);
-    if (ports.length && !ports.includes(port)) throw new Error(`${from} has no port "${port}" (ports: ${ports.join(', ')})`);
+    const c = this.checkConnect(from, port, to, true);
+    if (!c.ok) throw new Error(c.reason);
     const e: RawEdge = { from: `${from}.${port}`, to };
     const id = edgeId(e);
-    if (this.edge(id)) throw new Error(`edge ${id} already exists`);
-    const loop = from === to || this.reaches(to, from);
+    const loop = c.loop;
     this.change(null, () => {
       this.wf.edges.push(loop ? { ...e, loop: true, max_traversals: DEFAULT_MAX_TRAVERSALS } : e);
     });
@@ -419,6 +422,126 @@ export class WorkflowDoc {
 
   get canUndo(): boolean {
     return this.history.canUndo;
+  }
+
+  get canRedo(): boolean {
+    return this.history.canRedo;
+  }
+
+  /**
+   * fn as ONE undo step; nested change() calls inside do not record; tag coalesces like record().
+   * A nested transact runs inside the outer one. If fn throws, the document is restored to its state
+   * before the transaction (nothing recorded) and the error is rethrown.
+   */
+  transact<T>(tag: string | null, fn: () => T): T {
+    if (this.depth) return fn();
+    const before = this.text();
+    this.depth++;
+    try {
+      const out = fn();
+      if (this.text() !== before) this.history.record(before, tag);
+      return out;
+    } catch (e) {
+      if (this.text() !== before) this.wf = JSON.parse(before) as RawWorkflow;
+      throw e;
+    } finally {
+      this.depth--;
+    }
+  }
+
+  /**
+   * Pin the shown layout before a mouse edit: when some node lacks ui.x/y, the renderer lays every
+   * node out by rank, so every node in `pos` (scene px) gets that position written to ui.x/y (other ui
+   * keys kept); nodes already positioned are re-pinned too, or they would jump back to their stale
+   * ui. No-op if all positioned. One undo step on its own; none inside `transact`.
+   */
+  pinLayout(pos: ReadonlyMap<string, { x: number; y: number }>): void {
+    const positioned = (n: RawNode) => typeof n.ui?.x === 'number' && typeof n.ui?.y === 'number';
+    if (this.wf.nodes.every(positioned)) return;
+    this.change(null, () => {
+      for (const n of this.wf.nodes) {
+        const p = pos.get(n.id);
+        if (p) n.ui = { ...(n.ui ?? {}), x: Math.max(0, Math.round(p.x)), y: Math.max(0, Math.round(p.y)) };
+      }
+    });
+  }
+
+  /**
+   * Reason a connect would fail, or ok + whether it becomes a loop. connect() delegates to it (same
+   * messages). `port` null: the node's first port. Dropping a link on its own node is refused here
+   * (the mouse rule); `connect` itself still makes self-loops.
+   */
+  connectCheck(from: string, port: string | null, to: string): ConnectCheck {
+    return this.checkConnect(from, port, to, false);
+  }
+
+  private checkConnect(from: string, port: string | null, to: string, selfOk: boolean): ConnectCheck {
+    const a = this.node(from);
+    if (!a) return { ok: false, reason: `no node "${from}"` };
+    const b = this.node(to);
+    if (!b) return { ok: false, reason: `no node "${to}"` };
+    if (!selfOk && from === to) return { ok: false, reason: 'drop on another node (c makes self-loops)' };
+    if (a.type === 'end') return { ok: false, reason: 'end nodes have no outputs' };
+    if (b.type === 'start') return { ok: false, reason: 'nothing connects into start' };
+    const ports = this.ports(from);
+    const p = port ?? ports[0];
+    if (p === undefined) return { ok: false, reason: `${from} has no outputs` };
+    if (ports.length && !ports.includes(p)) return { ok: false, reason: `${from} has no port "${p}" (ports: ${ports.join(', ')})` };
+    const id = edgeId({ from: `${from}.${p}`, to });
+    if (this.edge(id)) return { ok: false, reason: `edge ${id} already exists` };
+    return { ok: true, loop: from === to || this.reaches(to, from) };
+  }
+
+  /** Reason a node cannot go into edge `eid`, or null. A `{type}` subject is a node not created yet. */
+  insertCheck(eid: string, s: InsertSubject): string | null {
+    const e = this.edge(eid);
+    if (!e) return 'no such edge';
+    if (e.loop) return "can't insert into a loop edge";
+    const existing = 'node' in s ? this.node(s.node) : undefined;
+    if ('node' in s && !existing) return `no node "${s.node}"`;
+    const type = existing ? existing.type : (s as { type: NodeType }).type;
+    if (type === 'end') return 'an end node has no outputs';
+    if (type === 'start') return "start can't be inserted";
+    if (!existing) return null; // a fresh node: no edges, never an endpoint, ports of its template
+    const n = existing.id;
+    if (this.wf.edges.some((x) => parseEdgeFrom(x.from).node === n || x.to === n || x.on_exhausted === n))
+      return 'only an unconnected node can be dropped onto an edge';
+    const { node: a, port: p } = parseEdgeFrom(e.from);
+    if (n === a || n === e.to) return 'already on this edge';
+    const q = this.ports(n)[0];
+    if (q === undefined) return `${n} has no outputs`;
+    for (const id of [edgeId({ from: `${a}.${p}`, to: n }), edgeId({ from: `${n}.${q}`, to: e.to })])
+      if (this.edge(id)) return `edge ${id} already exists`;
+    return null;
+  }
+
+  /**
+   * A.p→B becomes A.p→N + N.q→B (q = ports(N)[0]) at the edge's array index. Throws insertCheck's
+   * reason. The in-edge keeps the original's keys (label…) except `ui`. Callers wrap it in `transact`.
+   */
+  insertOnEdge(eid: string, node: string): { into: string; out: string; port: string } {
+    const reason = this.insertCheck(eid, { node });
+    if (reason) throw new Error(reason);
+    const i = this.wf.edges.findIndex((x) => edgeId(x) === eid);
+    const { ui: _ui, ...orig } = this.wf.edges[i]!;
+    const port = this.ports(node)[0]!;
+    const into: RawEdge = { ...orig, to: node };
+    const out: RawEdge = { from: `${node}.${port}`, to: orig.to };
+    this.change(null, () => {
+      this.wf.edges.splice(i, 1, into, out);
+    });
+    return { into: edgeId(into), out: edgeId(out), port };
+  }
+
+  /**
+   * Esc during a move drag (or a drag that ends where it began): restore the pre-drag document; no
+   * history entry is left, and the redo stack the drag's first move cleared comes back.
+   */
+  abandonMove(id: string): boolean {
+    const snap = this.history.dropTop(`move:${id}`);
+    if (snap === null) return false;
+    this.wf = JSON.parse(snap) as RawWorkflow;
+    return true;
   }
 
   // -------------------------------------------------------------------------

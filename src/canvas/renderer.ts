@@ -115,7 +115,7 @@ export function statusStyle(n: NodeView, p: Palette): { color: string; badge: st
   return { color: p.ok, badge: `✓ ${s}` };
 }
 
-const ICON: Record<string, string> = {
+export const ICON: Record<string, string> = {
   agent: '◉',
   shell: '$',
   gate: '◇',

@@ -3,7 +3,8 @@
  * coalescing so a drag (many moves of one node) is one undo step.
  */
 export class History {
-  private undoStack: { state: string; tag: string | null }[] = [];
+  /** `redo`: the redo stack this entry's record cleared, given back if the entry is dropped (dropTop). */
+  private undoStack: { state: string; tag: string | null; redo?: string[] }[] = [];
   private redoStack: string[] = [];
   private readonly limit: number;
 
@@ -17,9 +18,10 @@ export class History {
    */
   record(before: string, tag: string | null = null): void {
     const top = this.undoStack.at(-1);
+    const redo = this.redoStack;
     this.redoStack = [];
     if (tag !== null && top && top.tag === tag) return;
-    this.undoStack.push({ state: before, tag });
+    this.undoStack.push(tag !== null && redo.length ? { state: before, tag, redo } : { state: before, tag });
     if (this.undoStack.length > this.limit) this.undoStack.shift();
   }
 
@@ -27,6 +29,18 @@ export class History {
   seal(): void {
     const top = this.undoStack.at(-1);
     if (top) top.tag = null;
+  }
+
+  /**
+   * Pop the top entry iff its tag === tag; returns its snapshot; never pushes to redo. The redo stack
+   * its record cleared comes back (an abandoned drag leaves history exactly as it found it).
+   */
+  dropTop(tag: string): string | null {
+    const top = this.undoStack.at(-1);
+    if (!top || top.tag !== tag) return null;
+    this.undoStack.pop();
+    if (top.redo) this.redoStack = top.redo;
+    return top.state;
   }
 
   undo(current: string): string | null {

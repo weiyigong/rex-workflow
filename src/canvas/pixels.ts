@@ -63,11 +63,15 @@ export class PixelTier {
     this.layer?.invalidateAll();
   }
 
-  /** Sprite commands for this frame ('' when unchanged). `overlay`: a filled box is open, hide sprites. */
-  frame(snap: RunSnapshot | null, scene: Scene | null, view: ViewState, p: Palette, area: { cols: number; rows: number }, overlay: boolean): string {
+  /**
+   * Sprite commands for this frame ('' when unchanged). `overlay`: a filled box is open, hide sprites.
+   * `area` is the graph rect in screen cells: `left`/`top` place (and crop) the sprites there, so they
+   * never reach the editor's toolbar or toolbox (M6).
+   */
+  frame(snap: RunSnapshot | null, scene: Scene | null, view: ViewState, p: Palette, area: { cols: number; rows: number; left?: number; top?: number }, overlay: boolean): string {
     if (!this.layer) return '';
     this.cellChanged = false;
-    const f = snap && scene ? sceneToSprites(snap, scene, view, p, { dark: this.dark, fg: this.fg }, { cols: area.cols, rows: overlay ? 0 : area.rows }) : EMPTY;
+    const f = snap && scene ? sceneToSprites(snap, scene, view, p, { dark: this.dark, fg: this.fg }, { cols: area.cols, rows: overlay ? 0 : area.rows, left: area.left, top: area.top }) : EMPTY;
     return this.layer.frame(f);
   }
 

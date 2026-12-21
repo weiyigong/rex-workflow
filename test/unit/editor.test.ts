@@ -620,12 +620,16 @@ describe('EditorApp prompts and inspector (review fixes)', () => {
 
   it('pixel sprites are clipped to the graph area while the inspector is open', () => {
     const { a } = editorApp(savedFile());
-    const areas: { cols: number }[] = [];
+    const areas: { cols: number; left?: number; top?: number }[] = [];
     a.pixels.frame = (_s: unknown, _sc: unknown, _v: unknown, _p: unknown, area: { cols: number }) => (areas.push(area), '');
     a.render();
     a.mode = { kind: 'inspect', node: 'start', field: 0 };
     a.render();
-    expect(areas.map((x) => x.cols)).toEqual([100, 100 - 46]);
+    // [cols, left, top]: the graph rect right of the open toolbox (13) and below the toolbar (row 0).
+    expect(areas.map((x) => [x.cols, x.left, x.top])).toEqual([
+      [100 - 13, 13, 1],
+      [100 - 13 - 46, 13, 1],
+    ]);
     a.closed = true;
   });
 });

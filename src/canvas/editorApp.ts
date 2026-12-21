@@ -1,10 +1,15 @@
 /**
- * `rex-wf canvas --edit <workflow>`: interactive flowchart authoring in a Rex pane (M3a, cells tier).
- * Edits `.rex-wf/workflows/<name>.json` live (autosaved, two-way synced); never a run's frozen copy.
+ * `rex-wf canvas --edit <workflow>`: interactive flowchart authoring in a Rex pane (M3a cells tier,
+ * M6 mouse-discoverable). Edits `.rex-wf/workflows/<name>.json` live (autosaved, two-way synced);
+ * never a run's frozen copy.
  *
- * Mouse: drag a node to move it; drag from a node's right edge onto another node to connect.
- * Keys: a add · d delete · e/Enter inspect · c connect · x edges · L auto-layout · u undo · U redo ·
- * V validate · R run · s save · q quit · ? help.
+ * Screen (M6): a toolbar on row 0 (buttons are key events), a toolbox on the left (drag a node type
+ * onto the canvas), the graph, the inspector (inspect mode), then the rule, info line and key bar.
+ * Mouse: drag a node to move it (an unconnected one onto a line inserts it); drag a `├─●` handle onto
+ * a node to connect; drag empty space to pan; double-click a node to inspect it; `[k]` tokens in
+ * boxes and on the bar are clickable.
+ * Keys: a add · d delete · e/Enter inspect · c connect · x edges · L auto-layout · 0 fit · t toolbox ·
+ * u undo · U redo · V validate · R run · s save · q quit · ? help.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,6 +32,12 @@ import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGr
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
+import { drawChrome, editorLayout, hitChrome, hotspotAt, scanHotspots, shortHead } from './chrome.ts';
+import { GestureTracker } from './gesture.ts';
+import { type ConnectCheck, type EditorLayout, type GestureEvent, type Handle, type Hotspot, type Rect, TOOLBOX_TYPES, TOOL_KEYS, type Target, type ToolAction, WHEEL_ROWS, targetKey } from './interaction.ts';
+import { boxSize } from './layout.ts';
+import { drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand } from './overlay.ts';
+import { cellToPx, clampPan, doubleClickMs, dropCell, fitView, inRect, makeRoom, screenView, toScene, toScreen } from './viewport.ts';
 
 type MenuItem = { label: string; run: () => Promise<void> | void };
 
@@ -56,10 +67,26 @@ interface Launch {
   block: string;
 }
 
-type Drag = { kind: 'move'; node: string; offX: number; offY: number; moved: boolean } | { kind: 'link'; from: string; x: number; y: number };
+/**
+ * A mouse drag in progress (DESIGN-M6 §4.2). Screen cells unless noted.
+ * - move: `off` = press cell minus the box's top-left; `iso` = an unconnected node (may be dropped onto
+ *   a line); `base` = the pre-drag edge index (live routes move away from the dragged box); `over` =
+ *   the line it would be inserted into.
+ * - link: from a handle (`port`) or the legacy right border (`port` null: the port is asked on drop);
+ *   `ax/ay` = where the band starts; `to`/`check` = the node under the pointer and whether it connects.
+ * - create: a toolbox item; `over` = the line it would be inserted into, `reason` = why the line under
+ *   the pointer refuses it (it is then added unconnected).
+ * - pan: the view at the press, restored by Esc.
+ */
+type Drag =
+  | { kind: 'move'; node: string; offX: number; offY: number; moved: boolean; iso: boolean; base: Map<string, string>; over: string | null; x: number; y: number; before: string }
+  | { kind: 'link'; from: string; port: string | null; ax: number; ay: number; x: number; y: number; to: string | null; check: ConnectCheck | null }
+  | { kind: 'create'; type: NodeType; x: number; y: number; inGraph: boolean; over: string | null; reason: string | null }
+  | { kind: 'pan'; x0: number; y0: number; ox0: number; oy0: number; panned0: boolean; followed0: string | null };
 
-const NODE_TYPES: NodeType[] = ['agent', 'shell', 'gate', 'join', 'report', 'end'];
-const INSPECTOR_W = 46;
+const ESC_KEY: Key = { kind: 'key', name: 'esc', shift: false };
+const ENTER_KEY: Key = { kind: 'key', name: 'enter', shift: false };
+const charKey = (ch: string): Key => ({ kind: 'char', ch, ctrl: false, alt: false });
 
 export interface EditorOptions {
   file: string;
@@ -72,6 +99,10 @@ export interface EditorOptions {
   stderr?: (s: string) => void;
   /** Provider detection for R's preview (default: PATH scan). */
   detect?: () => ProviderProbe[];
+  /** Clock for double-click detection (default: Date.now). */
+  now?: () => number;
+  /** Double-click window in ms (default: REX_WF_DOUBLE_CLICK_MS, else 400). */
+  doubleClickMs?: number;
 }
 
 /** Loop bound typed into a prompt: a whole number ≥ 1 (the schema's positive integer). */
@@ -102,12 +133,43 @@ export class EditorApp {
   private readonly closedP = new Promise<void>((r) => (this.resolveClosed = r));
   private saveTimer: NodeJS.Timeout | null = null;
   private conflict = false;
+  /** Toolbox preference (`t`, the « / » row); the layout may still collapse or hide it. */
+  private toolboxPref: 'auto' | 'open' | 'collapsed' = 'auto';
+  /** The mouse moved the view: it stays put (clampPan) until the selection changes another way. */
+  private panned = false;
+  /** The selection the view last followed; a selection change made any other way re-follows it. */
+  private followed: string | null = null;
+  /** Hit-test state from the last frame: clickable `[k]` tokens and the open box's rect. */
+  private hotspots: Hotspot[] = [];
+  private overlayRect: Rect | null = null;
+  /** The header when it is drawn on the rule row (no room in the toolbar); clickable while it shows a CONFLICT. */
+  private ruleHead: Rect | null = null;
+  /** Where the key bar's own `[k]` hints are (never the text around them, which may be the user's). */
+  private barKeys: Rect | null = null;
+  /** The press being held (toolbar button drawn pressed, toolbox item highlighted). */
+  private pressTarget: Target | null = null;
+  /** Validation state for the Validate button's colour. */
+  private valid: 'ok' | 'warn' | 'error' = 'ok';
+  private readonly tracker: GestureTracker<Target>;
+  private readonly now: () => number;
+  private readonly dblMs: number;
+  /** The last press: where and when (for telling a double-click's second half). */
+  private press: { x: number; y: number; at: number } | null = null;
+  /**
+   * A click on the selected inspector row just edited it: the second click of a double-click there
+   * must not edit again (it would toggle a bool back, or land on the menu the first click opened).
+   */
+  private rowEdit: { x: number; y: number; at: number } | null = null;
 
   constructor(o: EditorOptions) {
     this.o = o;
     this.doc = fs.existsSync(o.file) ? WorkflowDoc.load(o.file, o.vopts) : WorkflowDoc.create(o.file, o.name, o.vopts);
     if (!fs.existsSync(o.file)) this.doc.save();
     this.view.selected = this.doc.json.nodes[0]?.id ?? null;
+    this.followed = this.view.selected;
+    this.now = o.now ?? (() => Date.now());
+    this.dblMs = o.doubleClickMs ?? doubleClickMs();
+    this.tracker = new GestureTracker<Target>({ now: this.now, doubleMs: this.dblMs, key: targetKey });
   }
 
   async run(): Promise<void> {
@@ -124,13 +186,7 @@ export class EditorApp {
       this.p = palette(isDark(theme.bg));
       await this.pixels.init(this.term, { fg: theme.fg, dark: isDark(theme.bg) }, () => this.guard(() => this.render()));
       this.scr.resize(this.term.cols, this.term.rows);
-      this.term.on('key', (k) => void this.onKey(k).catch((e: Error) => this.flash(e.message, true)));
-      this.term.on('mouse', (m) => this.guard(() => this.onMouse(m)));
-      this.term.on('hangup', () => this.quit());
-      this.term.on('paste', (t) => this.guard(() => this.onPaste(t)));
-      this.term.on('resize', ({ cols, rows }) => this.guard(() => (this.scr.resize(cols, rows), this.pixels.invalidate(), this.render())));
-      // A tab switch or reconnect may have dropped the images (M0-10).
-      this.term.on('focus', (inFocus) => inFocus && this.guard(() => (this.pixels.invalidate(), this.scr.resize(this.term.cols, this.term.rows), this.render())));
+      this.listen();
       this.rebuild();
       this.render();
       // Two-way sync: pick up edits made to the file elsewhere.
@@ -144,9 +200,26 @@ export class EditorApp {
     }
   }
 
+  /** Terminal input → handlers (one place, so tests wire an app exactly as run() does). */
+  private listen(): void {
+    this.term.on('key', (k) => this.pressKey(k));
+    this.term.on('mouse', (m) => this.guard(() => this.onMouse(m)));
+    this.term.on('hangup', () => this.quit());
+    this.term.on('paste', (t) => this.guard(() => this.onPaste(t)));
+    this.term.on('resize', ({ cols, rows }) => this.guard(() => (this.scr.resize(cols, rows), this.pixels.invalidate(), this.render())));
+    // A tab switch or reconnect may have dropped the images (M0-10); focus-out ends a mouse gesture
+    // (its release may never come).
+    this.term.on('focus', (inFocus) => this.guard(() => (inFocus ? (this.pixels.invalidate(), this.scr.resize(this.term.cols, this.term.rows), this.render()) : this.abortGesture())));
+  }
+
+  /** A key as if typed: toolbar buttons and `[k]` hotspots go through here too. */
+  private pressKey(k: Key): void {
+    void this.onKey(k).catch((e: Error) => this.flash(e.message, true));
+  }
+
   /** One poll of the file: reload outside edits, enter a conflict, or leave one that resolved itself. */
   private syncTick(): void {
-    if (this.drag) return;
+    if (this.drag || this.tracker.active !== null) return;
     const r = this.doc.syncFromDisk();
     if (r === 'reloaded') {
       this.leaveConflict();
@@ -191,6 +264,11 @@ export class EditorApp {
   private autosave(): void {
     this.saveTimer = null;
     if (this.conflict || this.closed) return;
+    // Mid-gesture the document holds a drag that Esc may still take back: save once it is over.
+    if (this.drag || this.tracker.active !== null) {
+      this.saveTimer = setTimeout(() => this.guard(() => this.autosave()), 250);
+      return;
+    }
     if (this.doc.saveIfUnchanged() === 'conflict') {
       this.enterConflict();
       this.render();
@@ -257,6 +335,8 @@ export class EditorApp {
       const f = parseEdgeFrom(e.from);
       return { id: edgeId(e), from: f.node, port: f.port, to: e.to, loop: !!e.loop, max: e.max_traversals ?? null, traversals: 0, on_exhausted: e.on_exhausted ?? null };
     });
+    const all = [...diags.values()].flat();
+    this.valid = all.some((d) => d.level === 'error') ? 'error' : all.length ? 'warn' : 'ok';
     this.snap = { run_id: '', repo: this.o.repo, workflow: wf.name, state: 'editing', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false, nodes, edges, holds: [], overrides: [], generation: 0 };
     this.scene = buildScene(this.snap);
     if (this.view.selected && !this.doc.node(this.view.selected)) this.view.selected = wf.nodes[0]?.id ?? null;
@@ -287,8 +367,18 @@ export class EditorApp {
   // Drawing
   // -------------------------------------------------------------------------
 
-  private graphCols(): number {
-    return this.mode.kind === 'inspect' ? Math.max(20, this.scr.cols - INSPECTOR_W) : this.scr.cols;
+  private head(): string {
+    return ` ${this.doc.json.name} · editing ${path.basename(this.o.file)}${this.conflict ? ' · CONFLICT (s to resolve)' : this.doc.dirty ? ' · saving…' : ' · saved'} `;
+  }
+
+  /** The screen partition for the current size, mode and toolbox preference (DESIGN-M6 §2.2). */
+  private layout(): EditorLayout {
+    return editorLayout(this.scr.cols, this.scr.rows, { toolbox: this.toolboxPref, inspector: this.mode.kind === 'inspect', head: this.head() });
+  }
+
+  /** Mouse graph targets (handles, nodes, the canvas, chrome) are live only in these modes. */
+  private live(): boolean {
+    return this.mode.kind === 'normal' || this.mode.kind === 'inspect';
   }
 
   private render(): void {
@@ -296,45 +386,86 @@ export class EditorApp {
     const scr = this.scr;
     const p = this.p;
     scr.clear();
-    const graphRows = Math.max(1, scr.rows - 3);
+    const L = this.layout();
+    const g = L.graph;
+    const live = this.live();
+    const d = this.drag;
     if (this.snap && this.scene) {
-      clampView(this.view, this.scene, this.graphCols(), graphRows);
-      drawGraph(scr, this.snap, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene) });
-      if (this.mode.kind === 'target' && this.mode.cursor) this.outline(this.mode.cursor, p.gate);
-      if (this.drag?.kind === 'link') {
-        const tgt = hitTest(this.scene, this.view, this.drag.x, this.drag.y);
-        if (tgt) this.outline(tgt, p.gate);
-        scr.put(this.drag.x, this.drag.y, '◆', { fg: p.gate, bold: true });
+      const scene = this.scene;
+      // Follow rule: the view tracks the selection until the mouse pans; a selection change made any
+      // other way (keys, undo, an add) makes it follow again.
+      if (this.view.selected !== this.followed) {
+        this.panned = false;
+        this.followed = this.view.selected;
       }
-      const head = ` ${this.doc.json.name} · editing ${path.basename(this.o.file)}${this.conflict ? ' · CONFLICT (s to resolve)' : this.doc.dirty ? ' · saving…' : ' · saved'} `;
-      scr.text(Math.max(0, this.graphCols() - textWidth(head) - 1), 0, head, { fg: this.conflict ? p.needs : p.accent, bold: true });
-      this.drawInfo(graphRows);
+      if (this.panned) clampPan(this.view, scene, g);
+      else clampView(this.view, scene, g.w, g.h);
+      // The graph rect starts at (g.x, g.y): drawing with a shifted view puts it there; the chrome
+      // painted afterwards covers any spill.
+      const sv = screenView(this.view, g);
+      drawGraph(scr, this.snap, scene, sv, p, g.y + g.h, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(scene) });
+      if (live) drawHandles(scr, p, this.handlesNow(), sv, g, { pixels: this.pixels.on, selected: this.view.selected, scene });
+      if (d?.kind === 'link') {
+        const ok = !d.check || d.check.ok;
+        drawRubberBand(scr, p, rubberBand({ x: d.ax, y: d.ay }, { x: d.x, y: d.y }), g, ok, { scene, sv });
+        if (d.to) drawTargetMark(scr, p, scene, sv, g, d.to, ok);
+      } else if (d?.kind === 'create' && d.inGraph) {
+        if (d.over) drawEdgeHighlight(scr, p, scene, sv, g, d.over, { x: d.x, y: d.y });
+        const at = dropCell(toScene(this.view, g, d.x, d.y), boxSize({ id: '', type: d.type, label: d.type }), !!d.over);
+        drawGhost(scr, p, d.type, d.type, toScreen(this.view, g, at.x, at.y), g, !d.reason);
+      } else if (d?.kind === 'move' && d.over) drawEdgeHighlight(scr, p, scene, sv, g, d.over, { x: d.x, y: d.y });
+      if (this.mode.kind === 'target' && this.mode.cursor) drawTargetMark(scr, p, scene, sv, g, this.mode.cursor, true);
     }
-    if (this.mode.kind === 'inspect') this.drawInspector(this.mode);
-    this.drawBar();
-    if (this.mode.kind === 'help') this.box(HELP);
-    if (this.mode.kind === 'menu') this.box([this.mode.title, '', ...this.mode.items.map((it, i) => `[${i + 1}] ${it.label}`), '', 'Esc to cancel']);
+    const pt = this.pressTarget;
+    drawChrome(scr, p, L, {
+      enabled: live,
+      canUndo: this.doc.canUndo,
+      canRedo: this.doc.canRedo,
+      valid: this.valid,
+      pressed: pt?.kind === 'button' ? pt.action : null,
+      activeTool: d?.kind === 'create' ? d.type : pt?.kind === 'tool' ? pt.type : null,
+      headColor: this.conflict ? p.needs : p.accent,
+    });
+    if (this.snap && this.scene) this.drawInfo(L.ruleRow);
+    this.drawRuleHead(L);
+    if (this.mode.kind === 'inspect' && L.inspector) this.drawInspector(this.mode, L.inspector);
+    this.drawBar(L.barRow);
+    let over: Rect | null = null;
+    if (this.mode.kind === 'help') over = this.box(HELP);
+    if (this.mode.kind === 'menu') over = this.box([this.mode.title, '', ...this.mode.items.map((it, i) => `[${i + 1}] ${it.label}`), '', 'Esc to cancel']);
     if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
-    if (this.mode.kind === 'busy') drawBox(scr, p, [this.mode.text, '', this.mode.locked ? '' : 'Esc cancel'], { wrap: true });
+    if (this.mode.kind === 'busy') over = drawBox(scr, p, [this.mode.text, '', this.mode.locked ? '' : 'Esc cancel'], { wrap: true })?.box ?? null;
     if (this.mode.kind === 'launch') {
       const l = this.mode.l;
-      const lines = [`Run ${this.doc.json.name}?`, '', ...previewLines(l.preview, l.labels), `Task: ${l.task || '(empty)'}`, '', '[Enter/S] Start (in a pane below; it closes once the run is up)   [Esc] cancel'];
-      drawBox(scr, p, lines, { wrap: true, keepLast: true, scroll: this.mode.scroll });
+      const lines = [`Run ${this.doc.json.name}?`, '', ...previewLines(l.preview, l.labels), `Task: ${l.task || '(empty)'}`, '', LAUNCH_KEYS];
+      over = drawBox(scr, p, lines, { wrap: true, keepLast: true, scroll: this.mode.scroll })?.box ?? null;
     }
     if (this.mode.kind === 'conflict')
-      this.box([
+      over = this.box([
         'The workflow file changed on disk while you had unsaved edits (or it is not a valid workflow now).',
         '',
         '[w] keep mine (overwrite the file)',
         '[r] take the file (drop my edits)',
         '[Esc] decide later (autosave paused; s reopens this; quitting keeps yours in a side file)',
       ]);
-    // Sprites stay inside the graph area (never under the inspector panel).
-    const spr = this.pixels.frame(this.pixelSnap(), this.scene, this.view, p, { cols: this.graphCols(), rows: Math.max(1, scr.rows - 3) }, this.overlayOpen());
+    this.overlayRect = over;
+    this.hotspots = [...(over ? scanHotspots(scr, this.hotspotArea(over), { menuRows: this.mode.kind === 'menu' }) : []), ...(this.barKeys ? scanHotspots(scr, this.barKeys) : [])];
+    // Sprites are cropped to the graph rect: never under the toolbar, toolbox or inspector panel.
+    const spr = this.pixels.frame(this.pixelSnap(), this.scene, this.view, p, { cols: g.w, rows: g.h, left: g.x, top: g.y }, this.overlayOpen());
     const out = scr.flush();
     // Sprites and text in one synchronized update (flush() already closes it with ?2026l).
     if (spr) this.term.write('\x1b[?2026h' + spr + (out || '\x1b[?2026l'));
     else if (out) this.term.write(out);
+  }
+
+  /**
+   * The part of an open box whose `[k]` tokens are keys. The launch box shows the user's task, pane
+   * labels and commands: only its last line (the key hints, however many rows it wraps to) counts.
+   */
+  private hotspotArea(box: Rect): Rect {
+    if (this.mode.kind !== 'launch') return box;
+    const rows = Math.min(box.h - 2, wrap(LAUNCH_KEYS, Math.max(1, this.scr.cols - 8)).length);
+    return { x: box.x, y: box.y + box.h - 1 - rows, w: box.w, h: rows };
   }
 
   private pixelSnap(): RunSnapshot | null {
@@ -346,12 +477,26 @@ export class EditorApp {
     return k === 'help' || k === 'menu' || k === 'conflict' || k === 'panes' || k === 'launch' || k === 'busy';
   }
 
-  private outline(id: string, color: string): void {
-    const b = this.scene?.boxes.get(id);
-    if (!b) return;
-    const x = b.x - this.view.ox - 1;
-    const y = b.y - this.view.oy;
-    this.scr.put(x, y + Math.floor(b.h / 2), '▶', { fg: color, bold: true });
+  /** Output handles of the current scene (scene cells). */
+  private handlesNow(): Handle[] {
+    return this.scene ? handlesOf(this.scene, (id) => this.doc.ports(id)) : [];
+  }
+
+  /**
+   * When the toolbar has no room for the header (or there is no toolbar), it goes on the rule row:
+   * the name, the save state and above all a CONFLICT (autosave paused) are always on screen.
+   */
+  private drawRuleHead(L: EditorLayout): void {
+    this.ruleHead = null;
+    if (L.header) return;
+    const scr = this.scr;
+    const head = this.head();
+    const text = fit(textWidth(head) <= scr.cols - 4 ? head : shortHead(head), Math.max(0, scr.cols - 4));
+    const w = textWidth(text);
+    if (!w) return;
+    const x = Math.max(1, scr.cols - w - 2);
+    scr.text(x, L.ruleRow, text, { fg: this.conflict ? this.p.needs : this.p.accent, bold: true });
+    this.ruleHead = { x, y: L.ruleRow, w, h: 1 };
   }
 
   private drawInfo(row: number): void {
@@ -366,48 +511,54 @@ export class EditorApp {
     if (diags.length) scr.text(x + 2, row + 1, fit(`${diags[0]!.level}: ${diags[0]!.message}`, scr.cols - x - 3), { fg: diags[0]!.level === 'error' ? p.error : p.quiet });
   }
 
-  private drawInspector(m: { node: string; field: number }): void {
+  private drawInspector(m: { node: string; field: number }, r: Rect): void {
     const scr = this.scr;
     const p = this.p;
     const n = this.doc.node(m.node);
     if (!n) return;
-    const x0 = scr.cols - INSPECTOR_W;
-    const h = scr.rows - 3;
-    scr.fill(x0, 0, INSPECTOR_W, h, ' ', { bg: p.barBg });
+    const x0 = r.x;
+    const W = r.w;
+    const h = r.h;
+    scr.fill(x0, 0, W, h, ' ', { bg: p.barBg });
     for (let y = 0; y < h; y++) scr.put(x0, y, '│', { fg: p.accent, bg: p.barBg });
-    scr.text(x0 + 2, 0, fit(`Inspect ${n.id} (${n.type})`, INSPECTOR_W - 3), { bold: true, fg: p.accent, bg: p.barBg });
+    scr.text(x0 + 2, 0, fit(`Inspect ${n.id} (${n.type})`, W - 3), { bold: true, fg: p.accent, bg: p.barBg });
     const fields = inspectorFields(n);
     fields.forEach((f, i) => {
       const y = 2 + i;
       if (y >= h) return;
       const sel = i === m.field;
       const st = { bg: sel ? p.selBg : p.barBg, fg: p.fg };
-      scr.fill(x0 + 1, y, INSPECTOR_W - 1, 1, ' ', st);
+      scr.fill(x0 + 1, y, W - 1, 1, ' ', st);
       scr.text(x0 + 2, y, fit(f.label, 15), { ...st, fg: p.dim });
       const v = formatValue(n, f);
-      scr.text(x0 + 18, y, fit(v, INSPECTOR_W - 19), { ...st, fg: n[f.key] === undefined ? p.dim : p.fg, bold: sel });
+      scr.text(x0 + 18, y, fit(v, W - 19), { ...st, fg: n[f.key] === undefined ? p.dim : p.fg, bold: sel });
     });
     const tail = 2 + fields.length + 1;
-    if (tail < h) scr.text(x0 + 2, tail, fit('↑↓ field · Enter edit · Esc close', INSPECTOR_W - 3), { fg: p.dim, bg: p.barBg });
+    if (tail < h) scr.text(x0 + 2, tail, fit('↑↓ field · Enter edit · Esc close', W - 3), { fg: p.dim, bg: p.barBg });
   }
 
-  private drawBar(): void {
+  private drawBar(y: number): void {
     const scr = this.scr;
     const p = this.p;
-    const y = scr.rows - 1;
     const bar = { bg: p.barBg };
     scr.fill(0, y, scr.cols, 1, ' ', bar);
+    this.barKeys = null;
     const m = this.mode;
     const width = scr.cols - 2;
-    let text = 'a add  d delete  e inspect  c connect  x edges  L layout  u undo  U redo  V validate  R run  q quit  ? help';
+    let text = BAR_HINT;
+    /** The fixed `[k] …` tail of `text` (its keys are clickable; what comes before may be the user's). */
+    let keys = '';
     let style = { ...bar, fg: p.dim } as { bg: string; fg: string | null; bold?: boolean };
+    const hint = this.live() && !this.message ? this.dragHint() : null;
     if (m.kind === 'input') {
       const head = `${m.title}: `;
-      const tail = '█   [Enter] ok  [Esc] cancel';
+      keys = '[Enter] ok  [Esc] cancel';
+      const tail = `█   ${keys}`;
       text = head + fitTail(m.buf, width - textWidth(head) - textWidth(tail)) + tail;
       style = { ...bar, fg: p.accent, bold: true };
     } else if (m.kind === 'confirm') {
-      text = `${m.text}   [y] yes   [n/Esc] no`;
+      keys = '[y] yes   [n/Esc] no';
+      text = `${m.text}   ${keys}`;
       style = { ...bar, fg: p.needs, bold: true };
     } else if (m.kind === 'target') {
       text = `Connect ${m.from}.${m.port} → ${m.cursor ?? '?'}   arrows/Tab pick target · Enter connect · Esc cancel`;
@@ -419,22 +570,55 @@ export class EditorApp {
       text = m.locked ? m.text : `${m.text}  ·  Esc cancel`;
       style = { ...bar, fg: p.accent, bold: true };
     } else if (m.kind === 'launch' && !this.message) {
-      text = `Run ${this.doc.json.name}: [Enter/S] start   [Esc] cancel`;
+      keys = '[Enter/S] start   [Esc] cancel';
+      text = `Run ${this.doc.json.name}: ${keys}`;
       style = { ...bar, fg: p.accent, bold: true };
     } else if (this.message) {
       text = this.message.text;
       style = { ...bar, fg: this.message.error ? p.needs : p.ok, bold: true };
+    } else if (hint) {
+      text = hint.text;
+      style = { ...bar, fg: hint.fg, bold: true };
+    } else if (textWidth(text) > width) {
+      // Too narrow for every hint: the middle goes, `q quit  ? help` always stays.
+      text = fit(BAR_HINT.slice(0, -BAR_TAIL.length), Math.max(0, width - textWidth(BAR_TAIL))) + BAR_TAIL;
     }
-    scr.text(1, y, fit(text, width), style);
+    const shown = fit(text, width);
+    scr.text(1, y, shown, style);
+    if (keys && shown.endsWith(keys)) {
+      const x = 1 + textWidth(shown) - textWidth(keys);
+      this.barKeys = { x, y, w: textWidth(keys), h: 1 };
+    }
   }
 
-  private box(lines: string[]): void {
+  /** The bar text while a mouse drag runs (no flash message showing). */
+  private dragHint(): { text: string; fg: string } | null {
+    const d = this.drag;
+    const p = this.p;
+    if (!d) return null;
+    if (d.kind === 'link') {
+      if (d.check && !d.check.ok) return { text: `${d.check.reason} · Esc cancels`, fg: p.needs };
+      return { text: `Connect ${d.port ? `${d.from}.${d.port}` : d.from} → ${d.to ?? '?'} · release on a node · Esc cancels`, fg: p.gate };
+    }
+    if (d.kind === 'create') {
+      if (d.reason) return { text: `Add ${d.type}: not onto this line (${d.reason}); release adds it unconnected · Esc cancels`, fg: p.needs };
+      return { text: `Add ${d.type}: release on the canvas (onto a line to insert) · Esc cancels`, fg: p.accent };
+    }
+    if (d.kind === 'move') {
+      const e = d.over ? this.doc.edge(d.over) : null;
+      return e ? { text: `release to insert ${d.node} into ${e.from} → ${e.to} · Esc cancels`, fg: p.gate } : null;
+    }
+    return { text: 'panning · release to keep the view · Esc restores', fg: p.accent };
+  }
+
+  /** A centred box; returns its rect (for hotspots and outside clicks), null when too small to draw. */
+  private box(lines: string[]): Rect | null {
     const scr = this.scr;
     const inner = Math.max(10, scr.cols - 8);
     const body = lines.flatMap((l) => (l === '' ? [''] : wrap(l, inner)));
     const w = Math.min(scr.cols - 4, Math.max(...body.map(textWidth)) + 4);
     const h = Math.min(scr.rows - 2, body.length + 2);
-    if (w < 6 || h < 3) return;
+    if (w < 6 || h < 3) return null;
     const x = Math.floor((scr.cols - w) / 2);
     const y = Math.floor((scr.rows - h) / 2);
     const st = { bg: this.p.barBg, fg: this.p.fg };
@@ -446,6 +630,7 @@ export class EditorApp {
       scr.put(x + w - 1, y + i, '│', { ...st, fg: this.p.accent });
       scr.text(x + 2, y + i, fit(body[i - 1] ?? '', w - 4), st);
     }
+    return { x, y, w, h };
   }
 
   private flash(text: string, error = false): void {
@@ -467,13 +652,17 @@ export class EditorApp {
     this.render();
   }
 
-  /** Screen cell → canvas pixel coordinates of a node's top-left (cells grid: 8 × 20 px). */
-  private toPx(sx: number, sy: number): { x: number; y: number } {
-    return { x: (sx + this.view.ox) * PX_PER_COL, y: (sy + this.view.oy) * PX_PER_ROW };
-  }
+  // -------------------------------------------------------------------------
+  // Mouse (DESIGN-M6 §4)
+  // -------------------------------------------------------------------------
 
   private onMouse(m: Mouse): void {
+    // The right button does nothing, so it never holds a gesture (or the keyboard) either.
+    if (m.button === 2 && !m.wheel) return;
     if (this.mode.kind === 'panes') {
+      // The picker takes the mouse from here: a press held since before it opened is over (its release
+      // goes to the picker), or it would hold every key back.
+      if (this.tracker.active !== null || this.drag) this.abortGesture(false);
       const mode = this.mode;
       void mode.picker
         .mouse(m)
@@ -481,55 +670,444 @@ export class EditorApp {
         .catch((e: Error) => this.flash(e.message, true));
       return;
     }
-    if (this.mode.kind === 'launch') {
-      if (!m.wheel) return;
-      boxScrollWheel(this.mode.scroll, m.wheel);
-      return this.render();
-    }
-    if (!this.scene || this.mode.kind !== 'normal') return;
     if (m.wheel) {
-      this.view.oy = Math.max(0, this.view.oy + m.wheel * 2);
-      return this.render();
-    }
-    if (m.release) {
-      const d = this.drag;
-      this.drag = null;
-      if (d?.kind === 'move') {
-        this.doc.seal();
-        if (d.moved) this.changed();
-      } else if (d?.kind === 'link') {
-        const to = hitTest(this.scene, this.view, m.x, m.y);
-        if (to) this.pickPortThenConnect(d.from, to);
+      if (this.mode.kind === 'launch') {
+        boxScrollWheel(this.mode.scroll, m.wheel);
+        return this.render();
       }
-      return this.render();
-    }
-    if (m.drag && this.drag) {
-      if (this.drag.kind === 'move') {
-        const px = this.toPx(m.x - this.drag.offX, m.y - this.drag.offY);
-        this.doc.moveNode(this.drag.node, px.x, px.y);
-        this.drag.moved = true;
-        this.rebuild();
-      } else {
-        this.drag.x = m.x;
-        this.drag.y = m.y;
+      // The wheel pans the graph vertically (a mouse pan: the view stops following the selection).
+      if (this.live() && this.scene && inRect(this.layout().graph, m.x, m.y)) {
+        this.view.oy += m.wheel * WHEEL_ROWS;
+        this.panned = true;
+        this.followed = this.view.selected;
+        this.render();
       }
-      return this.render();
+      return;
     }
-    const id = hitTest(this.scene, this.view, m.x, m.y);
-    if (!id) return;
-    this.view.selected = id;
-    const b = this.scene.boxes.get(id)!;
-    const bx = b.x - this.view.ox;
-    const by = b.y - this.view.oy;
-    // Pressing on the right border starts a connection; anywhere else starts a move.
-    if (m.x === bx + b.w - 1 && this.doc.ports(id).length) this.drag = { kind: 'link', from: id, x: m.x, y: m.y };
-    else this.drag = { kind: 'move', node: id, offX: m.x - bx, offY: m.y - by, moved: false };
+    for (const e of this.tracker.feed(m, (x, y) => this.hitAt(x, y))) this.onGesture(e);
     this.render();
+  }
+
+  /** What a screen cell is for the mouse, in the current mode (priority order of DESIGN-M6 §4.1). */
+  private hitAt(x: number, y: number): Target {
+    const m = this.mode;
+    const hot = (): Target | null => {
+      const h = hotspotAt(this.hotspots, x, y);
+      return h ? { kind: 'hotspot', key: h.key } : null;
+    };
+    switch (m.kind) {
+      case 'menu':
+      case 'conflict':
+      case 'launch':
+        return hot() ?? (inRect(this.overlayRect, x, y) ? { kind: 'inert' } : { kind: 'outside' });
+      case 'help':
+        return { kind: 'outside' };
+      case 'input':
+      case 'confirm':
+        return hot() ?? { kind: 'inert' };
+      case 'busy':
+      case 'panes':
+        return { kind: 'inert' };
+      case 'target': {
+        const L = this.layout();
+        const id = this.scene && inRect(L.graph, x, y) ? hitTest(this.scene, screenView(this.view, L.graph), x, y) : null;
+        return id ? { kind: 'node', node: id } : { kind: 'outside' };
+      }
+      default:
+        break;
+    }
+    const L = this.layout();
+    // The inspector panel is drawn over everything else: in a narrow pane it covers the toolbox.
+    if (m.kind === 'inspect' && L.inspector && inRect(L.inspector, x, y)) {
+      const n = this.doc.node(m.node);
+      const i = y - L.inspector.y - 2;
+      return n && i >= 0 && i < inspectorFields(n).length && y < L.inspector.y + L.inspector.h ? { kind: 'inspectorRow', field: i } : { kind: 'inert' };
+    }
+    const c = hitChrome(L, x, y);
+    if (c) return c;
+    if (this.conflict && inRect(this.ruleHead, x, y)) return { kind: 'header' };
+    const g = L.graph;
+    if (!this.scene || !inRect(g, x, y)) return { kind: 'inert' };
+    const s = toScene(this.view, g, x, y);
+    const h = handleAt(this.handlesNow(), s.x, s.y);
+    if (h) return { kind: 'handle', node: h.node, port: h.port };
+    const id = hitTest(this.scene, screenView(this.view, g), x, y);
+    if (!id) return { kind: 'canvas' };
+    const b = this.scene.boxes.get(id)!;
+    // Legacy rule: a press on the right border (off a handle row) links, the port asked on drop.
+    if (s.x === b.x + b.w - 1 && this.doc.ports(id).length) return { kind: 'handle', node: id, port: null };
+    return { kind: 'node', node: id };
+  }
+
+  private onGesture(e: GestureEvent<Target>): void {
+    if (e.kind === 'dragAbort') return this.endAbort();
+    if (e.kind === 'dragCancel') return;
+    const graph = (t: Target) => t.kind === 'handle' || t.kind === 'node' || t.kind === 'canvas';
+    if (e.button === 2) return; // right button: ignored
+    if (e.button === 1) {
+      // Middle button: a drag on the graph pans, whatever is under it.
+      if (e.kind === 'dragStart' && graph(e.t) && this.live()) this.startPan(e.x0, e.y0);
+      if ((e.kind === 'dragStart' || e.kind === 'dragMove') && this.drag?.kind === 'pan') this.panTo(e.x, e.y);
+      if (e.kind === 'dragEnd') this.drag = null;
+      return;
+    }
+    switch (e.kind) {
+      case 'press':
+        this.press = { x: e.x, y: e.y, at: this.now() };
+        return this.onPress(e.t);
+      case 'dragStart':
+        this.message = null; // a new gesture dismisses the last flash, so its hint shows
+        this.startDrag(e.t, e.x0, e.y0);
+        return this.dragTo(e.x, e.y);
+      case 'dragMove':
+        return this.dragTo(e.x, e.y);
+      case 'dragEnd':
+        return this.endDrag(e.t, e.x, e.y);
+      case 'click':
+        return this.onClick(e.t, e.x, e.y, e.count);
+    }
+  }
+
+  private onPress(t: Target): void {
+    this.pressTarget = t;
+    if ((t.kind === 'node' || t.kind === 'handle') && this.live()) this.selectByMouse(t.node);
+  }
+
+  /**
+   * A selection made by the mouse: the view does not jump to it (it stays put, as after a pan, until
+   * the selection changes another way), so a box pressed near the edge stays under the pointer while
+   * it is dragged. The inspector follows it.
+   */
+  private selectByMouse(id: string): void {
+    this.view.selected = id;
+    this.followed = id;
+    this.panned = true;
+    if (this.mode.kind === 'inspect' && this.mode.node !== id) this.mode = { kind: 'inspect', node: id, field: 0 };
+  }
+
+  /** Unconnected, and not start/end: such a node may be dropped onto a line (DESIGN-M6 §5.2). */
+  private isolated(id: string): boolean {
+    const n = this.doc.node(id);
+    if (!n || n.type === 'start' || n.type === 'end') return false;
+    return !this.doc.json.edges.some((e) => parseEdgeFrom(e.from).node === id || e.to === id || e.on_exhausted === id);
+  }
+
+  private startDrag(t: Target, x0: number, y0: number): void {
+    const scene = this.scene;
+    if (!scene || !this.live()) return;
+    const g = this.layout().graph;
+    if (t.kind === 'tool') this.drag = { kind: 'create', type: t.type, x: x0, y: y0, inGraph: false, over: null, reason: null };
+    else if (t.kind === 'handle') {
+      const h = t.port === null ? null : this.handlesNow().find((q) => q.node === t.node && q.port === t.port);
+      const a = h ? toScreen(this.view, g, h.x + (h.connected ? 0 : this.pixels.on ? 1 : 2), h.y) : { x: x0, y: y0 };
+      this.drag = { kind: 'link', from: t.node, port: t.port, ax: a.x, ay: a.y, x: x0, y: y0, to: null, check: null };
+    } else if (t.kind === 'node') {
+      const b = scene.boxes.get(t.node);
+      if (!b) return;
+      const s = toScreen(this.view, g, b.x, b.y);
+      this.drag = { kind: 'move', node: t.node, offX: x0 - s.x, offY: y0 - s.y, moved: false, iso: this.isolated(t.node), base: edgeIndex(scene), over: null, x: x0, y: y0, before: this.doc.text() };
+    } else if (t.kind === 'canvas') this.startPan(x0, y0);
+  }
+
+  private startPan(x0: number, y0: number): void {
+    this.drag = { kind: 'pan', x0, y0, ox0: this.view.ox, oy0: this.view.oy, panned0: this.panned, followed0: this.followed };
+  }
+
+  private panTo(x: number, y: number): void {
+    const d = this.drag;
+    if (d?.kind !== 'pan') return;
+    this.view.ox = d.ox0 - (x - d.x0);
+    this.view.oy = d.oy0 - (y - d.y0);
+    this.panned = true;
+    this.followed = this.view.selected;
+  }
+
+  /** Scene positions (px) of every box, for pinning the shown layout before a mouse edit. */
+  private scenePositions(): Map<string, { x: number; y: number }> {
+    return new Map([...(this.scene?.boxes.values() ?? [])].map((b) => [b.id, { x: b.x * PX_PER_COL, y: b.y * PX_PER_ROW }]));
+  }
+
+  /** The pointer moved to screen cell (x, y) during the current drag. */
+  private dragTo(x: number, y: number): void {
+    const d = this.drag;
+    const scene = this.scene;
+    if (!d || !scene) return;
+    const g = this.layout().graph;
+    const c = toScene(this.view, g, x, y);
+    if (d.kind === 'pan') return this.panTo(x, y);
+    d.x = x;
+    d.y = y;
+    if (d.kind === 'link') {
+      d.to = inRect(g, x, y) ? hitTest(scene, screenView(this.view, g), x, y) : null;
+      d.check = d.to ? this.linkCheck(d.from, d.port, d.to) : null;
+    } else if (d.kind === 'create') {
+      d.inGraph = inRect(g, x, y);
+      // Loop lines are never insert targets: ignore them rather than refuse the drop.
+      const raw = d.inGraph ? edgeAt(edgeIndex(scene), c.x, c.y, (e) => !!this.doc.edge(e)?.loop) : null;
+      d.reason = raw ? this.doc.insertCheck(raw, { type: d.type }) : null;
+      d.over = raw && !d.reason ? raw : null;
+    } else {
+      const id = d.node;
+      const px = cellToPx(toScene(this.view, g, x - d.offX, y - d.offY));
+      const pos = this.scenePositions();
+      // The first move pins a partly positioned layout in the same undo step (tag move:<id>).
+      this.doc.transact(`move:${id}`, () => {
+        this.doc.pinLayout(pos);
+        this.doc.moveNode(id, px.x, px.y);
+      });
+      d.moved = true;
+      this.rebuild();
+      d.over = d.iso ? edgeAt(d.base, c.x, c.y, (e) => !!this.doc.insertCheck(e, { node: id })) : null;
+    }
+  }
+
+  /** connectCheck; for a legacy border link (port null), ok when any port can connect. */
+  private linkCheck(from: string, port: string | null, to: string): ConnectCheck {
+    if (port !== null) return this.doc.connectCheck(from, port, to);
+    const first = this.doc.connectCheck(from, null, to);
+    if (first.ok) return first;
+    for (const p of this.doc.ports(from)) {
+      const c = this.doc.connectCheck(from, p, to);
+      if (c.ok) return c;
+    }
+    return first;
+  }
+
+  private endDrag(t: Target, x: number, y: number): void {
+    const d = this.drag;
+    this.pressTarget = null;
+    if (!d) {
+      // A toolbar button acts only when released on itself.
+      const h = this.hitAt(x, y);
+      if (t.kind === 'button' && h.kind === 'button' && h.action === t.action) this.pressButton(t.action);
+      return;
+    }
+    try {
+      this.dragTo(x, y);
+    } finally {
+      this.drag = null; // never left set: it would hold every key back
+    }
+    if (d.kind === 'create') this.dropCreate(d);
+    else if (d.kind === 'link') this.dropLink(d);
+    else if (d.kind === 'move') this.dropMove(d);
+  }
+
+  /** A toolbox item released on the canvas (DESIGN-M6 §5.1): pin + add (+ insert) as one undo step. */
+  private dropCreate(d: Extract<Drag, { kind: 'create' }>): void {
+    if (!d.inGraph) return this.flash('drag onto the canvas to add', true);
+    const g = this.layout().graph;
+    const c = toScene(this.view, g, d.x, d.y);
+    const at = cellToPx(dropCell(c, boxSize({ id: '', type: d.type, label: d.type }), !!d.over));
+    const pos = this.scenePositions();
+    const over = d.over;
+    const e = over ? this.doc.edge(over) : null;
+    let inserted = false;
+    const id = this.doc.transact(null, () => {
+      this.doc.pinLayout(pos);
+      const id = this.doc.addNode(d.type, at);
+      if (over && this.doc.insertCheck(over, { node: id }) === null) {
+        this.doc.insertOnEdge(over, id);
+        this.makeRoom(id);
+        inserted = true;
+      }
+      return id;
+    });
+    this.view.selected = this.followed = id;
+    this.inspectNew(id);
+    this.changed();
+    if (inserted && e) this.flash(`inserted ${id} into ${e.from} → ${e.to} (u undoes)`);
+    else if (d.reason) this.flash(`added ${id}, not inserted: ${d.reason}`, true);
+    else this.flash(ADDED_BY_MOUSE(id));
+  }
+
+  private dropLink(d: Extract<Drag, { kind: 'link' }>): void {
+    if (d.to && d.check?.ok) return d.port ? this.connect(d.from, d.port, d.to) : this.pickPortThenConnect(d.from, d.to);
+    if (d.to && d.check && !d.check.ok) return this.flash(d.check.reason, true);
+    this.flash('drop on a node to connect', true);
+  }
+
+  /**
+   * End of a node move: an unconnected node over a line goes into it, in the move's undo step, and
+   * the boxes make room for it. A move that ends where it began leaves no undo step (and keeps redo).
+   */
+  private dropMove(d: Extract<Drag, { kind: 'move' }>): void {
+    const id = d.node;
+    const over = d.over;
+    const e = over ? this.doc.edge(over) : null;
+    let msg: { text: string; error: boolean } | null = null;
+    if (over && e) {
+      try {
+        this.doc.transact(`move:${id}`, () => {
+          this.doc.insertOnEdge(over, id);
+          this.makeRoom(id);
+        });
+        msg = { text: `inserted ${id} into ${e.from} → ${e.to} (u undoes)`, error: false };
+      } catch (err) {
+        msg = { text: (err as Error).message, error: true };
+      }
+    }
+    if (d.moved && !msg && this.doc.text() === d.before) {
+      this.doc.abandonMove(id);
+      this.rebuild();
+      return;
+    }
+    this.doc.seal();
+    if (d.moved || msg) this.changed();
+    if (msg) this.flash(msg.text, msg.error);
+  }
+
+  /** Inside a transaction, after `id` went into a line: shift boxes so it covers none (viewport.makeRoom). */
+  private makeRoom(id: string): void {
+    this.rebuild();
+    if (!this.scene) return;
+    for (const [n, c] of makeRoom(this.scene.boxes, id)) {
+      const px = cellToPx(c);
+      this.doc.moveNode(n, px.x, px.y);
+    }
+  }
+
+  private onClick(t: Target, x: number, y: number, count: 1 | 2): void {
+    this.pressTarget = null;
+    const re = this.rowEdit;
+    this.rowEdit = null;
+    const pr = this.press;
+    if (re && pr && pr.x === re.x && pr.y === re.y && pr.at - re.at <= this.dblMs) return; // that double-click already edited
+    const m = this.mode;
+    switch (t.kind) {
+      case 'button':
+        return this.pressButton(t.action);
+      case 'header':
+        if (m.kind === 'inspect') this.mode = { kind: 'normal' };
+        return this.pressKey(charKey('s'));
+      case 'toolboxToggle':
+        if (count === 1) this.toggleToolbox();
+        return;
+      case 'tool':
+        // A click adds next to the selection, exactly as `a` + its digit (a double click adds once).
+        if (count === 1) {
+          const id = this.addNodeOf(t.type, this.defaultAddPos());
+          this.inspectNew(id);
+          this.flash(ADDED_BY_MOUSE(id));
+        }
+        return;
+      case 'handle':
+        if (count === 2 && this.live()) this.openInspector(t.node);
+        return;
+      case 'node':
+        if (m.kind === 'target') {
+          m.cursor = t.node;
+          return this.pressKey(ENTER_KEY);
+        }
+        if (count === 2 && this.live()) this.openInspector(t.node);
+        return;
+      case 'canvas': {
+        if (count === 2) {
+          const c = toScene(this.view, this.layout().graph, x, y);
+          if (m.kind === 'inspect') this.mode = { kind: 'normal' };
+          return this.addMenu(cellToPx(dropCell(c, { w: 14, h: 4 }, false)));
+        }
+        if (m.kind === 'inspect') this.mode = { kind: 'normal' };
+        return;
+      }
+      case 'inspectorRow':
+        if (m.kind !== 'inspect') return;
+        if (count === 2 || t.field === m.field) {
+          if (count === 1) this.rowEdit = { x, y, at: this.now() };
+          m.field = t.field;
+          return this.pressKey(ENTER_KEY);
+        }
+        m.field = t.field;
+        return;
+      case 'hotspot':
+        return this.pressKey(t.key);
+      case 'outside':
+        return this.pressKey(ESC_KEY);
+      default:
+        return;
+    }
+  }
+
+  /** A toolbar button: its key, through the same path as typing it (the inspector closes first). */
+  private pressButton(a: ToolAction): void {
+    if (this.mode.kind === 'inspect') this.mode = { kind: 'normal' };
+    this.pressKey(TOOL_KEYS[a]);
+  }
+
+  /** Esc while the mouse is held: undo what the drag did so far, and ignore the rest of it. */
+  private cancelGesture(): void {
+    const d = this.drag;
+    // cancel() then abort(): the tracker forgets the press, so the drag's motion and release are
+    // ignored and the keyboard works again even if that release never arrives.
+    this.tracker.cancel();
+    this.tracker.abort();
+    this.drag = null;
+    this.pressTarget = null;
+    if (d?.kind === 'move' && d.moved) {
+      this.doc.abandonMove(d.node);
+      this.rebuild();
+      // An edit made before the drag may still be unsaved (its autosave waited for the drag).
+      if (this.doc.dirty && !this.saveTimer) this.changed();
+    } else if (d?.kind === 'pan') {
+      this.view.ox = d.ox0;
+      this.view.oy = d.oy0;
+      this.panned = d.panned0;
+      this.followed = d.followed0;
+    }
+    this.flash('cancelled');
+  }
+
+  /** Focus-out (or a press while one was held): a move is kept, a pan stays, anything else is dropped. */
+  private abortGesture(draw = true): void {
+    for (const e of this.tracker.abort()) this.onGesture(e); // forgets a press with no drag too
+    this.drag = null;
+    this.pressTarget = null;
+    if (draw) this.render();
+  }
+
+  private endAbort(): void {
+    const d = this.drag;
+    this.drag = null;
+    this.pressTarget = null;
+    if (d?.kind === 'move') {
+      this.doc.seal();
+      if (d.moved) this.changed();
+    }
+  }
+
+  /** A node added by the mouse while inspecting: the inspector shows it (it is the selection now). */
+  private inspectNew(id: string): void {
+    if (this.mode.kind === 'inspect') this.mode = { kind: 'inspect', node: id, field: 0 };
+  }
+
+  private toggleToolbox(): void {
+    const L = this.layout();
+    this.toolboxPref = L.toolbox.state === 'open' ? 'collapsed' : 'open';
+    if (this.layout().toolbox.state === L.toolbox.state) this.flash(L.toolbox.state === 'hidden' ? 'no room for the toolbox in a pane this narrow (a adds a node)' : 'no room to open the toolbox while the inspector is open', true);
+  }
+
+  /** `0` / [ Fit ]: the whole graph in view when it fits (no zoom); the view then stays put. */
+  private fit(): void {
+    if (!this.scene) return;
+    const r = fitView(this.view, this.scene, this.layout().graph);
+    this.panned = true;
+    this.followed = this.view.selected;
+    if (!r.fitsX || !r.fitsY) this.flash('the graph is larger than the pane: drag empty space (or use the wheel) to pan');
+  }
+
+  private openInspector(id: string): void {
+    this.mode = { kind: 'inspect', node: id, field: 0 };
   }
 
   private async onKey(k: Key): Promise<void> {
     const m = this.mode;
     if (k.kind === 'char' && k.ctrl && k.ch === 'c') return this.quit();
+    // While the mouse is held: Esc cancels the gesture; other keys are dropped (d must not delete
+    // the node being dragged, u must not split a move).
+    if (this.tracker.active !== null || this.drag) {
+      if (k.kind === 'key' && k.name === 'esc') this.cancelGesture();
+      else this.flash('mouse button held: keys wait for its release (Esc cancels the drag)', true);
+      return;
+    }
     if (m.kind === 'help') {
       this.mode = { kind: 'normal' };
       return this.render();
@@ -595,8 +1173,8 @@ export class EditorApp {
     if (k.kind === 'key') {
       if (['up', 'down', 'left', 'right'].includes(k.name) && this.scene) this.view.selected = neighbour(this.scene, sel, k.name as 'up') ?? sel;
       else if (k.name === 'tab' || k.name === 'backtab') this.cycle(k.name === 'tab' ? 1 : -1);
-      else if (k.name === 'enter' && sel) this.mode = { kind: 'inspect', node: sel, field: 0 };
-      else if (k.name === 'delete' && sel) this.askDelete(sel);
+      else if (k.name === 'enter' && sel) this.openInspector(sel);
+      else if ((k.name === 'delete' || k.name === 'backspace') && sel) this.askDelete(sel);
       return this.render();
     }
     if (k.ctrl) {
@@ -609,10 +1187,12 @@ export class EditorApp {
     else if (k.ch === '?') this.mode = { kind: 'help' };
     else if (k.ch === 'a') this.addMenu();
     else if (k.ch === 'd' && sel) this.askDelete(sel);
-    else if (k.ch === 'e' && sel) this.mode = { kind: 'inspect', node: sel, field: 0 };
+    else if (k.ch === 'e' && sel) this.openInspector(sel);
     else if (k.ch === 'c' && sel) this.connectFrom(sel);
     else if (k.ch === 'x' && sel) this.edgeMenu(sel);
     else if (k.ch === 'g') this.flash(this.pixels.toggle());
+    else if (k.ch === '0') this.fit();
+    else if (k.ch === 't') this.toggleToolbox();
     else if (k.ch === 'L') {
       this.doc.autoLayout();
       this.changed();
@@ -659,22 +1239,26 @@ export class EditorApp {
   // Commands
   // -------------------------------------------------------------------------
 
-  private addMenu(): void {
+  /** Where `a` (and a toolbox click) adds: right of the selection, else near the view's top-left. */
+  private defaultAddPos(): { x: number; y: number } {
     const sel = this.view.selected ? this.scene?.boxes.get(this.view.selected) : null;
-    const at = sel ? { x: (sel.x + sel.w + 6) * PX_PER_COL, y: sel.y * PX_PER_ROW } : this.toPx(4, 2);
+    return sel ? { x: (sel.x + sel.w + 6) * PX_PER_COL, y: sel.y * PX_PER_ROW } : cellToPx({ x: this.view.ox + 4, y: this.view.oy + 2 });
+  }
+
+  private addMenu(at: { x: number; y: number } = this.defaultAddPos()): void {
     this.mode = {
       kind: 'menu',
       title: 'Add node',
-      items: NODE_TYPES.map((t) => ({
-        label: t,
-        run: () => {
-          const id = this.doc.addNode(t, at);
-          this.view.selected = id;
-          this.changed();
-          this.flash(`added ${id} (e to edit, c to connect)`);
-        },
-      })),
+      items: TOOLBOX_TYPES.map((t) => ({ label: t, run: () => void this.addNodeOf(t, at) })),
     };
+  }
+
+  private addNodeOf(type: NodeType, at: { x: number; y: number }): string {
+    const id = this.doc.addNode(type, at);
+    this.view.selected = id;
+    this.changed();
+    this.flash(`added ${id} (e to edit, c to connect)`);
+    return id;
   }
 
   private askDelete(id: string): void {
@@ -1203,22 +1787,33 @@ export class EditorApp {
   }
 }
 
+const BAR_TAIL = '  q quit  ? help';
+const BAR_HINT = `a add  d delete  e inspect  c connect  x edges  L layout  0 fit  u undo  U redo  V validate  R run${BAR_TAIL}`;
+
+const ADDED_BY_MOUSE = (id: string) => `added ${id} (double-click to edit, drag ● to connect)`;
+
+const LAUNCH_KEYS = '[Enter/S] Start (in a pane below; it closes once the run is up)   [Esc] cancel';
+
+/** One line each, at most 72 columns: the whole help fits an 80x24 pane without wrapping. */
 const HELP = [
   'rex-wf canvas — editing',
   '',
-  'mouse     drag a node to move it · drag from its right edge onto a node to connect',
-  'arrows    select (hjkl too) · Tab cycles',
-  'a         add a node (agent, shell, gate, join, report, end)',
-  'd / Del   delete the selected node and its edges',
-  'e / Enter inspector: ↑↓ field, Enter edits (prompts open $EDITOR in a split)',
-  'c         connect: pick a port, then the target (a cycle becomes a loop back-edge)',
-  'x         edges of the selected node: delete, loop bound, when exhausted, label',
-  'L         auto-layout (u undoes)',
-  'u / U     undo / redo',
-  'V         validate (errors show on the nodes too)',
-  'R         run it: preview, a pane per attach slot, the task, then confirm',
-  's         save now (edits autosave); after a conflict with the file on disk: choose again',
-  'q         quit',
+  'mouse    drag a toolbox item onto the canvas or a line; click it to add',
+  '         drag ├─● onto a node to connect · double-click a node: inspect',
+  '         drag a node to move it (unconnected, onto a line: inserts it)',
+  '         drag empty space or wheel: pan · double-click empty space: add',
+  '         buttons are their keys · Esc cancels a drag',
+  'arrows   select (hjkl too) · Tab cycles',
+  'a        add a node · d / Del / Backspace delete it and its edges',
+  'e/Enter  inspector: ↑↓ field, Enter edits (prompts open $EDITOR)',
+  'c        connect: pick a port, then the target (a cycle becomes a loop)',
+  'x        its edges: delete, loop bound, when exhausted, label',
+  'L        auto-layout · 0 fits the graph in view · t toggles the toolbox',
+  'u / U    undo / redo',
+  'V        validate (errors show on the nodes too)',
+  'R        run it: preview, a pane per attach slot, the task, then confirm',
+  's        save now (edits autosave); after a conflict: choose again',
+  'q        quit',
   '',
   'press any key',
 ];
