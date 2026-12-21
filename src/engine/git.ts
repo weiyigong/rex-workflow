@@ -19,9 +19,11 @@ export interface GitOpts {
   env?: NodeJS.ProcessEnv;
   input?: string;
   allowFail?: boolean;
+  /** Keep stdout exactly as git printed it (a patch without its final newline is corrupt). */
+  raw?: boolean;
 }
 
-/** Run git in `cwd`, returning trimmed stdout. Never invokes a shell. */
+/** Run git in `cwd`, returning stdout without its final newline (unless `raw`). Never invokes a shell. */
 export function git(cwd: string, args: string[], opts: GitOpts = {}): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((resolve, reject) => {
     const child = execFile(
@@ -37,7 +39,7 @@ export function git(cwd: string, args: string[], opts: GitOpts = {}): Promise<{ 
         const code = err ? ((err as NodeJS.ErrnoException & { code?: unknown }).code as unknown as number) ?? 1 : 0;
         const numeric = typeof code === 'number' ? code : 1;
         if (err && !opts.allowFail) return reject(new GitError(args, numeric, stderr));
-        resolve({ stdout: stdout.replace(/\n$/, ''), stderr, code: err ? numeric : 0 });
+        resolve({ stdout: opts.raw ? stdout : stdout.replace(/\n$/, ''), stderr, code: err ? numeric : 0 });
       },
     );
     if (opts.input !== undefined) child.stdin?.end(opts.input);
@@ -215,8 +217,9 @@ export async function snapshot(dir: string, ref: string, message: string, exclud
   }
 }
 
+/** The `base...head` patch, byte-exact so that a file written from it passes `git apply`; '' if nothing changed. */
 export async function diffRange(repo: string, base: string, head: string): Promise<string> {
-  return (await git(repo, ['diff', '--no-color', '--no-ext-diff', `${base}...${head}`])).stdout;
+  return (await git(repo, ['diff', '--no-color', '--no-ext-diff', `${base}...${head}`], { raw: true })).stdout;
 }
 
 export async function commitCount(repo: string, base: string, head: string): Promise<number> {

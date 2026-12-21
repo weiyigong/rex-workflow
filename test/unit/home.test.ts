@@ -167,6 +167,9 @@ function home(o: { index?: RunIndexEntry[]; snaps?: RunSnapshot[]; repo?: string
     onEvent: (fn) => void ctx.events.push(fn),
     close() {},
   };
+  // The tests may themselves run inside a workflow node pane; pass opts.env to test the nested-run refusal.
+  const env = { ...process.env };
+  delete env.REX_WF_NODE;
   ctx.a = new HomeApp({
     repo: o.repo === undefined ? repo : o.repo,
     branch: 'main',
@@ -179,6 +182,7 @@ function home(o: { index?: RunIndexEntry[]; snaps?: RunSnapshot[]; repo?: string
       return ipc;
     },
     rex: { blockExists: async () => true },
+    env,
     ...o.opts,
   });
   const a = ctx.a;
@@ -617,6 +621,25 @@ describe('Home navigation and actions', () => {
     expect(a.mode.kind).toBe('normal');
     expect(a.message).toMatchObject({ error: true, text: expect.stringMatching(/do not nest.*"coder"/) });
     expect(a.closed).toBe(false);
+  });
+
+  // Dogfooding [P2]: `pnpm test` inside a rex-wf worker pane inherits REX_WF_NODE; the harness must not.
+  it('the home() harness ignores an inherited REX_WF_NODE; an explicit one still blocks nesting', async () => {
+    writeWorkflow('solo', generateWorkflow('solo'));
+    const saved = process.env.REX_WF_NODE;
+    process.env.REX_WF_NODE = 'worker';
+    try {
+      const { a } = home({ opts: { detect: only('claude') } });
+      await a.onKey(named('enter'));
+      expect(a.mode.kind).toBe('launch');
+      const nested = home({ opts: { env: { REX_WF_NODE: 'worker' } } }).a;
+      await nested.onKey(named('enter'));
+      expect(nested.mode.kind).toBe('normal');
+      expect(nested.message).toMatchObject({ error: true, text: expect.stringMatching(/do not nest.*"worker"/) });
+    } finally {
+      if (saved === undefined) delete process.env.REX_WF_NODE;
+      else process.env.REX_WF_NODE = saved;
+    }
   });
 
   it('r runs and e edits a workflow; an invalid one is not run; a preview error refuses Start', async () => {

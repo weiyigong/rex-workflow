@@ -540,6 +540,26 @@ describe('git helpers', () => {
     expect(await commitCount(repo, c1, c1)).toBe(0);
     expect(await diffRange(repo, f2, f2)).toBe('');
   });
+
+  // Dogfooding [P1]: git() strips the final newline of stdout, which left the exported diff.patch /
+  // integration.diff one byte short ("error: corrupt patch").
+  it('diffRange output saved as a patch applies to its base commit (final newline kept)', async () => {
+    const { repo, c1 } = makeRepo();
+    g(repo, 'checkout', '-q', '-b', 'feature');
+    write(repo, 'a.txt', 'a1\na2\n\n'); // ends in a blank added line
+    write(repo, 'b.txt', 'no newline at the end');
+    write(repo, 'new.txt', 'n1\n');
+    const head = commitAll(repo, 'edit');
+    const patch = path.join(tmp(), 'diff.patch');
+    fs.writeFileSync(patch, await diffRange(repo, c1, head));
+    expect(fs.readFileSync(patch, 'utf8')).toMatch(/[^\n]\n$/);
+
+    g(repo, 'checkout', '-q', '--detach', c1);
+    const check = spawnSync('git', ['apply', '--check', patch], { cwd: repo, encoding: 'utf8' });
+    expect({ code: check.status, stderr: check.stderr }).toEqual({ code: 0, stderr: '' });
+    g(repo, 'apply', '--index', patch);
+    expect(g(repo, 'write-tree')).toBe(g(repo, 'rev-parse', `${head}^{tree}`));
+  });
 });
 
 // ───────────────────────────────────────────────────────────── workspace
