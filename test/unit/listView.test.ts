@@ -17,6 +17,14 @@ describe('run List view', () => {
     expect(elapsed({ ...node, started_at: null }, now)).toBe('–');
   });
 
+  it('leaves room for timer, provider, label and hold after a long verdict badge', () => {
+    const s = new Screen(80, 6);
+    const verdicts = { ...node, status: 'helper_1, helper_2, helper_3, helper_4, helper_5, helper_6', detail: null,
+      holds: [{ id: 'hold', reason: 'base_moved', detail: 'head changed' }], selectable: true };
+    drawRunList(s, palette(true), { x: 0, y: 1, w: 80, h: 4 }, { cursor: 0, scroll: 0 }, [verdicts], Date.parse(start) + 8_000);
+    expect(s.dump()).toMatch(/✓ helper_1,[^…]*… 8s codex Scan base moved: head changed/);
+  });
+
   it('shows an unselected node’s live blocked reason, provider and timer in a narrow pane', () => {
     const rows = [
       { ...node, label: 'Review', detail: null, type: 'gate', status: 'waiting on you', provider: null, selectable: true },

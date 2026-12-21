@@ -40,10 +40,14 @@ const URGENT = new Set(['waiting on you', 'needs you']);
 const AUTO_SELECT_IDLE_MS = 4000;
 /** Holds that mean the agent process is gone or never started: the only cases Resume is for. */
 const RESUMABLE_HOLDS = new Set(['dead_agent', 'spawn_failed', 'startup_timeout']);
-/** Normal-mode canvas keys; on a selected pending gate they win over a gate choice with the same key. */
-const CANVAS_KEYS = new Set(['q', '?', 'h', 'j', 'k', 'l', 'v', 'r', 'p', 'S', 'g', 'L']);
 const VIEW_TOGGLE = '[ Graph | List ]';
 const CLOSED = Symbol('canvas closed');
+
+function gateChoice(n: NodeView | null | undefined, key: string): Choice | undefined {
+  const choices = n?.choices ?? [];
+  const byNumber = /^[1-9]$/.test(key) ? choices[Number(key) - 1] : undefined;
+  return byNumber ?? choices.find((c) => c.key === key);
+}
 
 export class CanvasApp {
   private term: Term;
@@ -238,6 +242,7 @@ export class CanvasApp {
   private update(s: RunSnapshot, focus?: FocusTarget): void {
     if (this.closed) return;
     const first = !this.snap;
+    const previousSelection = this.selected();
     const prev = new Map((this.snap?.nodes ?? []).map((n) => [n.id, n.status]));
     this.snap = s;
     this.listRows = s.nodes.map((n) => ({ ...n, selectable: true }));
@@ -264,31 +269,39 @@ export class CanvasApp {
         this.message = { text: `${n?.label ?? m.node} ${why}; nothing was decided`, error: true, at: Date.now() };
       }
     }
+    const selected = this.selected();
+    if (this.mode.kind === 'normal' && selected?.type === 'gate' && selected.status === 'waiting on you' &&
+        previousSelection?.id === selected.id && previousSelection.iter !== selected.iter) {
+      this.autoMoved = true;
+      this.message = { text: `${selected.label} moved to iter ${selected.iter}; nothing was decided`, error: true, at: Date.now() };
+    }
     this.emitRecords();
     if (this.initialFocus) {
       const target = this.initialFocus;
       this.initialFocus = undefined;
-      if (!attentionNode(s, target)) this.view.selected = null;
+      this.view.selected = null;
       this.focusTarget(target, s);
     } else if (!focus) this.render();
   }
 
   private focusTarget(target: FocusTarget, snapshot: RunSnapshot | null): boolean {
     if (this.closed) return false;
+    const previousSelection = this.selected();
     if (snapshot && snapshot !== this.snap) this.update(snapshot, target);
     const n = attentionNode(snapshot, target);
-    const m = this.mode;
-    if (!n || !('iter' in m) || m.node !== n.id || m.iter !== n.iter) this.mode = { kind: 'normal' };
-    if (n) {
-      this.view.selected = n.id;
-      this.message = null;
+    if (!n) {
+      this.flash(`Stale target: ${target.node_id} · iter ${target.iter} no longer needs you`, true);
+      return false;
     }
+    const m = this.mode;
+    if (!('iter' in m) || m.node !== n.id || m.iter !== n.iter) this.mode = { kind: 'normal' };
+    if (previousSelection?.id !== n.id) this.message = null;
+    if (previousSelection?.id !== n.id || previousSelection.iter !== n.iter) this.autoMoved = true;
+    this.view.selected = n.id;
     this.pendingUrgent = null;
     this.lastInputAt = Date.now();
-    this.autoMoved = true;
-    if (!n) this.flash(`Stale target: ${target.node_id} · iter ${target.iter} no longer needs you`, true);
-    else this.render();
-    return !!n;
+    this.render();
+    return true;
   }
 
   private listRect(): Rect {
@@ -296,6 +309,7 @@ export class CanvasApp {
   }
 
   private setListView(list: boolean): void {
+    this.touch();
     this.listView = list;
     this.render();
   }
@@ -426,6 +440,11 @@ export class CanvasApp {
     const p = this.p;
     const n = this.selected();
     scr.fill(0, row, scr.cols, 1, '─', { fg: p.dim });
+    const kind = this.mode.kind;
+    if (this.message && (kind === 'gate' || kind === 'note' || kind === 'confirm')) {
+      scr.text(1, row + 1, fit(this.message.text, scr.cols - 2), { fg: this.message.error ? p.needs : p.ok });
+      return;
+    }
     if (!n) return;
     const { color, badge } = statusStyle(n, p);
     let x = scr.text(1, row + 1, ` ${n.label} `, { bold: true });
@@ -571,7 +590,6 @@ export class CanvasApp {
     }
     if (!this.scene || m.release || m.drag || this.mode.kind !== 'normal') return;
     if (!m.wheel && m.button !== 0) return;
-    this.touch();
     if (!m.wheel && m.y === 0 && m.x < VIEW_TOGGLE.length) return this.setListView(m.x >= 9);
     if (this.listView) {
       const r = this.listRect();
@@ -581,16 +599,19 @@ export class CanvasApp {
         if (hit === null) return;
         this.list.cursor = hit;
       }
+      this.touch();
       this.view.selected = this.listRows[this.list.cursor]?.id ?? null;
       return this.render();
     }
     if (m.wheel) {
+      this.touch();
       this.view.oy = Math.max(0, this.view.oy + m.wheel * 2);
       this.render();
       return;
     }
     const id = hitTest(this.scene, this.view, m.x, m.y);
     if (id) {
+      this.touch();
       this.view.selected = id;
       this.render();
     }
@@ -598,33 +619,36 @@ export class CanvasApp {
 
   /** Bracketed paste: text for the note / input prompts (newlines kept in notes); ignored elsewhere. */
   private onPaste(text: string): void {
-    this.touch();
     const m = this.mode;
     if (m.kind === 'note') m.buf += cleanPaste(text, true);
     else if (m.kind === 'input') m.buf += cleanPaste(text, false);
     else return this.flash('paste ignored: only a text prompt takes pasted text', true);
+    this.touch();
     this.render();
   }
 
+  /** Consume the first actual decision attempt after automatic selection. */
+  private swallowDecision(key: string, node: string): boolean {
+    if (!this.touch()) return false;
+    this.flash(`Selection moved to ${this.node(node)?.label ?? node}; press ${key} again`, true);
+    return true;
+  }
+
   private async onKey(k: Key): Promise<void> {
-    const autoMoved = this.touch();
+    this.lastInputAt = Date.now();
     const m = this.mode;
     if (k.kind === 'char' && k.ctrl && k.ch === 'c') return this.quit();
-    const gate = this.selected();
-    const decisionKey = k.kind === 'char' && (/^[1-9ynA]$/.test(k.ch) || gate?.choices?.some((c) => c.key === k.ch));
-    if (autoMoved && gate?.status === 'waiting on you' &&
-        ((decisionKey && (m.kind !== 'normal' || !CANVAS_KEYS.has(k.ch))) ||
-         (m.kind === 'note' && k.kind === 'key' && k.name === 'enter'))) {
-      const key = k.kind === 'char' ? k.ch : 'Enter';
-      return this.flash(`Selection moved to ${gate.label}; press ${key} again`, true);
-    }
     if (m.kind === 'help') {
+      this.touch();
       this.mode = { kind: 'normal' };
       return this.render();
     }
     if (m.kind === 'menu') {
-      if (k.kind === 'key' && k.name === 'esc') this.mode = { kind: 'normal' };
-      else if (k.kind === 'char' && /^[1-9]$/.test(k.ch)) {
+      if (k.kind === 'key' && k.name === 'esc') {
+        this.touch();
+        this.mode = { kind: 'normal' };
+      } else if (k.kind === 'char' && /^[1-9]$/.test(k.ch)) {
+        this.touch();
         const it = m.items[Number(k.ch) - 1];
         this.mode = { kind: 'normal' };
         if (it) await it.run();
@@ -633,6 +657,7 @@ export class CanvasApp {
     }
     if (m.kind === 'panes') return this.onPicked(m, await m.picker.key(k));
     if (m.kind === 'stop') {
+      this.touch();
       this.mode = { kind: 'normal' };
       if (k.kind === 'char' && k.ch === 'y') {
         await this.ipc.call('stop', { run_id: this.runId });
@@ -645,8 +670,12 @@ export class CanvasApp {
       else if (k.kind === 'key' && k.name === 'backspace') m.buf = dropLast(m.buf);
       else if (k.kind === 'key' && k.name === 'enter') {
         this.mode = { kind: 'normal' };
+        this.touch();
         if (m.buf.trim()) await m.submit(m.buf.trim());
+        return this.render();
       } else if (k.kind === 'char' && !k.ctrl && isPrintable(k.ch)) m.buf += k.ch;
+      else return;
+      this.touch();
       return this.render();
     }
     if (m.kind === 'note') {
@@ -656,17 +685,23 @@ export class CanvasApp {
         // Alt+Enter, or an Enter inside an unbracketed paste burst, is a newline in the note.
         if (k.alt || k.burst) m.buf += '\n';
         else if (m.required && !m.buf.trim()) this.flash('a note is required', true);
-        else await this.decide(m.node, m.iter, m.choice, m.buf.trim() || null, null);
+        else {
+          if (!this.swallowDecision('Enter', m.node)) await this.decide(m.node, m.iter, m.choice, m.buf.trim() || null, null);
+          return this.render();
+        }
       } else if (k.kind === 'char' && !k.ctrl && isPrintable(k.ch)) m.buf += k.ch;
+      else return;
+      this.touch();
       return this.render();
     }
     if (m.kind === 'confirm') {
-      // Skipped tests: only the explicit A acknowledges landing untested code (pinned to the shown SHA).
-      if (k.kind === 'char' && k.ch === 'y' && m.info.ack_required) m.warn = 'tests were skipped: press A to land untested code';
-      else if (k.kind === 'char' && k.ch === 'y') await this.decide(m.node, m.iter, m.choice, m.note, m.info.approved_sha ?? 'none');
-      else if (k.kind === 'char' && k.ch === 'A' && m.info.ack_required) {
-        await this.decide(m.node, m.iter, m.choice, m.note, m.info.approved_sha ?? 'none', m.info.approved_sha);
+      if (k.kind === 'char' && !k.ctrl && !k.alt && (k.ch === 'y' || (k.ch === 'A' && m.info.ack_required))) {
+        if (this.swallowDecision(k.ch, m.node)) return;
+        // Skipped tests: only the explicit A acknowledges landing untested code (pinned to the shown SHA).
+        if (k.ch === 'y' && m.info.ack_required) m.warn = 'tests were skipped: press A to land untested code';
+        else await this.decide(m.node, m.iter, m.choice, m.note, m.info.approved_sha ?? 'none', k.ch === 'A' ? m.info.approved_sha : null);
       } else if ((k.kind === 'char' && k.ch === 'n') || (k.kind === 'key' && k.name === 'esc')) {
+        this.touch();
         this.mode = { kind: 'normal' };
         this.flash('cancelled');
       }
@@ -674,17 +709,20 @@ export class CanvasApp {
     }
     if (m.kind === 'gate') {
       // In the decide bar, choices win over every canvas key ('v' views only if no choice uses it).
-      const n = this.node(m.node);
-      const choices = n?.choices ?? [];
       if (k.kind === 'key' && k.name === 'esc') {
+        this.touch();
         this.mode = { kind: 'normal' };
         return this.render();
       }
       if (k.kind === 'char' && !k.ctrl && !k.alt) {
-        const byNum = /^[1-9]$/.test(k.ch) ? choices[Number(k.ch) - 1] : undefined;
-        const c = byNum ?? choices.find((x) => x.key === k.ch);
-        if (c) return this.choose(m.node, m.iter, c);
-        if (k.ch === 'v') return this.view_(n ?? null);
+        const n = this.node(m.node);
+        const choice = gateChoice(n, k.ch);
+        if (choice) {
+          if (!this.swallowDecision(k.ch, m.node)) this.choose(m.node, m.iter, choice);
+        } else if (k.ch === 'v') {
+          this.touch();
+          return this.view_(n ?? null);
+        }
       }
       return;
     }
@@ -702,6 +740,7 @@ export class CanvasApp {
     // is picked by its number, or by its key after Enter opens the decide bar.
     if (ch === 'q') return this.quit();
     if (ch === '?') {
+      this.touch();
       this.mode = { kind: 'help' };
       return this.render();
     }
@@ -720,18 +759,21 @@ export class CanvasApp {
       return this.flash(paused ? 'resumed' : 'paused: running agents continue, nothing new starts');
     }
     if (ch === 'S') {
+      this.touch();
       this.mode = { kind: 'stop' };
       return this.render();
     }
     const n = this.selected();
-    if (n?.status === 'waiting on you' && !CANVAS_KEYS.has(ch) && (/^[1-9]$/.test(ch) || (n.choices ?? []).some((c) => c.key === ch))) {
+    const choice = n?.status === 'waiting on you' ? gateChoice(n, ch) : undefined;
+    if (n && choice && !this.swallowDecision(ch, n.id)) {
       this.mode = { kind: 'gate', node: n.id, iter: n.iter };
-      return this.onKey(k);
+      this.choose(n.id, n.iter, choice);
     }
   }
 
   private move(dir: 'up' | 'down' | 'left' | 'right'): void {
     if (!this.scene) return;
+    this.touch();
     if (this.listView) {
       if (dir === 'up' || dir === 'down') {
         listKey(this.list, this.listRows, { kind: 'key', name: dir, shift: false }, this.listRect().h);
@@ -747,6 +789,7 @@ export class CanvasApp {
   private cycle(d: number): void {
     const nodes = this.snap?.nodes ?? [];
     if (!nodes.length) return;
+    this.touch();
     const i = nodes.findIndex((n) => n.id === this.view.selected);
     this.view.selected = nodes[(i + d + nodes.length) % nodes.length]!.id;
     this.render();
@@ -755,6 +798,7 @@ export class CanvasApp {
   private async open(): Promise<void> {
     const n = this.selected();
     if (!n) return;
+    this.touch();
     if (n.status === 'waiting on you') {
       this.mode = { kind: 'gate', node: n.id, iter: n.iter };
       return this.render();
@@ -912,6 +956,7 @@ export class CanvasApp {
     if (other.length === holds.length && other.length) items.push({ label: 'Clear the hold (I fixed it)', run: call('clear') });
     else for (const h of other) items.push({ label: `Clear the ${h.reason} hold (I fixed it)`, run: call('clear', undefined, h.id) });
     if (!items.length) return this.flash(n.type === 'gate' ? 'gates are decided, not recovered (Enter)' : 'nothing to recover here', true);
+    this.touch();
     this.mode = { kind: 'menu', title: `Recover ${n.label}`, items };
     this.render();
   }

@@ -465,20 +465,96 @@ describe('CanvasApp', () => {
     expect(a.focusTarget({ node_id: 'a', iter: 1 }, s)).toBe(false);
     expect(a.view.selected).toBe('b');
     expect(a.message.text).toContain('Stale target: a');
-    await a.onKey(ch('1'));
-    expect(calls).toEqual([]);
+    expect(a.autoMoved).toBe(false);
     await a.onKey(ch('1'));
     expect(calls).toMatchObject([{ method: 'gate_decide', params: { node: 'b', iter: 2 } }]);
   });
 
+  it('keeps the jump guard armed through unbound keys and out-of-range choices', async () => {
+    const { a, calls } = app();
+    const choices = [{ ...GATE_CHOICES[0]!, key: undefined }];
+    const s = snap([{ id: 'worker', status: 'working' }, { id: 'review', type: 'gate', status: 'waiting on you', choices }]);
+    a.update(s);
+    a.view.selected = 'worker';
+    a.focusTarget({ node_id: 'review', iter: 1 }, s);
+    for (const key of ['s', 'a', 'y', '9', 'r']) {
+      await a.onKey(ch(key));
+      expect(a.autoMoved).toBe(true);
+    }
+    await a.onKey(ch('1'));
+    expect(calls).toEqual([]);
+    expect(a.message.text).toContain('press 1 again');
+    await a.onKey(ch('1'));
+    expect(calls).toMatchObject([{ method: 'gate_decide', params: { node: 'review', iter: 1 } }]);
+  });
+
+  it.each(['update', 'focus'])('replaces the retry warning and re-guards when the selected gate advances via %s', async (event) => {
+    const { a, calls } = app();
+    const review = { id: 'review', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES };
+    const first = snap([review]);
+    a.update(first);
+    a.view.selected = null;
+    a.focusTarget({ node_id: 'review', iter: 1 }, first);
+    await a.onKey(ch('y'));
+    expect(a.message.text).toContain('press y again');
+
+    const next = snap([{ ...review, iter: 2 }]);
+    if (event === 'focus') a.focusTarget({ node_id: 'review', iter: 2 }, next);
+    else a.update(next);
+    expect(a.message.text).toBe('review moved to iter 2; nothing was decided');
+    await a.onKey(ch('y'));
+    expect(calls).toEqual([]);
+    await a.onKey(ch('y'));
+    expect(calls).toMatchObject([{ method: 'gate_decide', params: { node: 'review', iter: 2 } }]);
+  });
+
+  it.each([
+    { kind: 'note', node: 'review', iter: 1, choice: 'rejected', required: false, buf: 'keep this' },
+    { kind: 'confirm', node: 'review', iter: 1, choice: 'approved', info: { text: 'Land changes?', overrides: [] } },
+    { kind: 'menu', title: 'Recover', items: [] },
+  ])('preserves the $kind prompt when a different focus target is stale', (prompt) => {
+    const { a } = app();
+    const s = snap([{ id: 'review', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES }]);
+    a.update(s);
+    a.mode = prompt;
+    expect(a.focusTarget({ node_id: 'other', iter: 2 }, { ...s })).toBe(false);
+    expect(a.mode).toBe(prompt);
+    expect(a.autoMoved).toBe(false);
+    expect(a.scr.dump()).toContain('Stale target: other');
+  });
+
+  it('preserves note text and Enter semantics when the same iteration is refocused', async () => {
+    const { a, calls } = app();
+    const s = snap([{ id: 'review', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES }]);
+    const target = { node_id: 'review', iter: 1 };
+    a.update(s);
+    await a.onKey(ch('n'));
+    a.focusTarget(target, { ...s });
+    expect(a.autoMoved).toBe(false);
+    for (const key of '19ynA') {
+      a.focusTarget(target, s);
+      await a.onKey(ch(key));
+    }
+    await a.onKey(named('enter', { alt: true }));
+    a.focusTarget(target, s);
+    await a.onKey(named('enter', { burst: true }));
+    expect(a.mode.buf).toBe('19ynA\n\n');
+    expect(calls).toEqual([]);
+    a.focusTarget(target, s);
+    await a.onKey(named('enter'));
+    expect(calls).toMatchObject([{ method: 'gate_decide', params: { note: '19ynA', iter: 1 } }]);
+  });
+
   it('honors initial exact focus, and leaves a stale initial choice unselected', async () => {
     const s = snap(['g1', 'g2'].map((id) => ({ id, type: 'gate', status: 'waiting on you', choices: GATE_CHOICES })));
-    const first = app();
-    first.a.initialFocus = { node_id: 'g2', iter: 1 };
-    first.a.update(s);
-    expect(first.a.view.selected).toBe('g2');
-    await first.a.onKey(ch('y'));
-    expect(first.calls).toEqual([]);
+    for (const node_id of ['g1', 'g2']) {
+      const first = app();
+      first.a.initialFocus = { node_id, iter: 1 };
+      first.a.update(s);
+      expect(first.a.view.selected).toBe(node_id);
+      await first.a.onKey(ch('y'));
+      expect(first.calls).toEqual([]);
+    }
     const stale = app();
     stale.a.initialFocus = { node_id: 'g2', iter: 2 };
     stale.a.update(s);

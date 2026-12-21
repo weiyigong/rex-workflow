@@ -499,7 +499,7 @@ do -- a cross-run choice became stale, so refresh and let the user choose again
     local runs = fixture_runs()
     if reads == 1 then
       runs[2].repo = "/another/repository"
-      runs[2].nodes[1] = { id = "other_gate", type = "gate", status = "waiting on you", iter = 7 }
+      runs[2].nodes[1] = { id = "other_gate", type = "gate", status = "waiting on you", iter = 7, detail = "rejected in the prior round" }
     end
     return { ok = true, stdout = status_json(runs) }
   end
@@ -507,6 +507,7 @@ do -- a cross-run choice became stale, so refresh and let the user choose again
   local action = fake.actions.workflow_needs_you.run
   local res = action(CTX, {})
   check("needs you: initial picker has both repositories", fake.picks[1].items[5].subtitle:find("/another/repository · solo · your decision → r2/other_gate · iter 7", 1, true) ~= nil)
+  check("needs you: previous note is hidden", fake.picks[1].items[5].subtitle:find("rejected in the prior round", 1, true) == nil)
   check("needs you: refreshed after stale", reads == 2 and #fake.picks == 2 and #fake.picks[2].items == 4)
   check("needs you: explicit second choice", res.node == "coder" and res.iter == 1 and #fake.focused == 1)
   local remote = action({ server = "ssh://other" }, {})

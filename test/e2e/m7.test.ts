@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { BIN, ROOT, SERVER, cli, daemonPid, events, isolatedServerOk, makeEnv, status, useServerConfig, waitFor } from './harness.ts';
 
 const ok = isolatedServerOk();
-const config = process.env.REXWF_E2E_CONFIG;
+const config = process.env.REXWF_E2E_CONFIG ?? '';
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   try {
@@ -56,8 +56,7 @@ const workflow = {
 };
 
 describe.skipIf(!ok)('M7 acceptance (isolated Rex)', () => {
-  it('jumps to the exact live gate, guards the decision key, refreshes a stale choice and shows live List details', async () => {
-    if (!config) throw new Error('M7 requires REXWF_E2E_CONFIG on the isolated server');
+  it.skipIf(!config)('jumps to the exact live gate, guards the decision key, refreshes a stale choice and shows live List details', async () => {
     const e = makeEnv('m7', workflow, { worker: { delay: 5, hang: true, blocked: 'Approve scratch access' } });
     const started: { run: string; session: string }[] = [];
     cleanups.push(async () => {
@@ -126,6 +125,7 @@ load().setup({ bin = ${lua(BIN)}, node = ${lua(process.execPath)}, state_dir = $
     const jump = await go('workflow_gates');
     expect(jump).toMatchObject({ gate: 'second', iter: 1, run_id: 'm7-b', block_id: block, opened: false });
     expect(selected(block)).toMatch(/^Second Gate .*iter 1/);
+    send(block, 'sa9');
     send(block, 'y');
     await waitFor('first decision key swallowed', () => capture(block).includes('press y again'));
     expect(events(e, 'm7-b').filter((ev) => ev.t === 'gate_decided')).toEqual([]);

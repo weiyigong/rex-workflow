@@ -158,6 +158,45 @@ async function setup(raw: object, o: { bindings?: Record<string, string>; rex?: 
   return { repo, host, rex };
 }
 
+it('run snapshots keep completion summaries on done nodes only', async () => {
+  const { host } = await setup({
+    version: 1, name: 'summary-rounds',
+    nodes: [
+      { id: 'start', type: 'start' },
+      { id: 'worker', type: 'agent', agent: 'claude', workspace: 'scratch', prompt: 'Review changes' },
+      { id: 'review', type: 'gate' },
+      { id: 'done', type: 'end' },
+    ],
+    edges: [
+      { from: 'start.out', to: 'worker' },
+      { from: 'worker.done', to: 'review' },
+      { from: 'review.approved', to: 'done' },
+      { from: 'review.rejected', to: 'worker', loop: true, max_traversals: 2, on_exhausted: 'blocked' },
+    ],
+  });
+  try {
+    const at = new Date().toISOString();
+    const activate = (node: string, iter: number) => host.core.apply({
+      t: 'node_activated', node, iter, at, generation: host.core.state.generation, arrivals: host.core.node(node).pending,
+    });
+    const complete = (node: string, verdict: string, summary: string) => host.core.apply({
+      t: 'node_completed', node, iter: 1, at, generation: host.core.node(node).activeGen!, status: 'ok', verdicts: [verdict], data: {}, summary,
+    });
+    activate('worker', 1);
+    complete('worker', 'done', 'Round one finished');
+    activate('review', 1);
+    complete('review', 'rejected', 'Round one needs changes');
+    const view = (id: string) => host.snapshot().nodes.find((n) => n.id === id);
+    expect(view('review')?.detail).toBe('Round one needs changes');
+    activate('worker', 2);
+    activate('review', 2);
+    expect(view('worker')).toMatchObject({ iter: 2, status: 'working', detail: null });
+    expect(view('review')).toMatchObject({ iter: 2, status: 'waiting on you', detail: null });
+  } finally {
+    host.dispose();
+  }
+});
+
 /** Process inspection stand-in: these tests never need `ps` / `lsof`. */
 const NO_PROCS: NonNullable<HostOptions['procs']> = { snapshot: async () => new Map(), openFiles: async () => [] };
 

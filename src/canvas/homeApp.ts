@@ -454,7 +454,8 @@ export class HomeApp {
     for (const e of inbox) {
       const s = this.snaps.get(e.run_id);
       if (!s || s.state === 'ended') continue;
-      const where = `${repoName(s.repo)} · ${s.workflow} · ${s.run_id}`;
+      const workflow = s.run_id.startsWith(`${s.workflow}-`) ? '' : `${s.workflow} · `;
+      const where = `${repoName(s.repo)} · ${workflow}${s.run_id}`;
       const open = () => ({ kind: 'canvas', runId: s.run_id }) as HomeExit;
       if (s.state === 'paused' && s.detail === 'stalled') {
         needs.push({ key: `needs:${s.run_id}:stalled`, section: 'needs', text: 'run stalled', badge: { text: '⚠ stalled', color: p.needs }, sub: where, note: 'open canvas to recover', noteColor: p.needs, enter: open });
@@ -953,7 +954,10 @@ export class HomeApp {
     }
     x = scr.text(x, y, fit(row.text, Math.max(1, end - x)), { ...bg, fg: p.fg, bold: true });
     const subWidth = row.section === 'needs' && row.note ? Math.floor((end - x - 2) * 0.6) : end - x - 2;
-    if (row.sub && subWidth > 0) x = scr.text(x + 2, y, fit(row.sub, subWidth), { ...bg, fg: p.dim });
+    if (row.sub && subWidth > 0) {
+      const sub = row.section === 'needs' ? fitTail(row.sub, subWidth) : fit(row.sub, subWidth);
+      x = scr.text(x + 2, y, sub, { ...bg, fg: p.dim });
+    }
     if (row.note && x + 2 < end) scr.text(x + 2, y, fit(row.note, end - x - 2), { ...bg, fg: row.noteColor ?? p.dim });
   }
 

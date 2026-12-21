@@ -257,8 +257,8 @@ describe('Home rendering', () => {
       ' rex-wf · my-app (main)',
       '',
       ' Needs you (2)',
-      '   ⚠ held          check  my-app · solo · solo-1220-1100-ab12 #1  dead agent: pane closed',
-      '   ◆ your call     Land?  my-app · solo · solo-1220-1100-ab12 #1  your decision',
+      '   ⚠ held          check  my-app · solo-1220-1100-ab12 #1  dead agent: pane closed',
+      '   ◆ your call     Land?  my-app · solo-1220-1100-ab12 #1  your decision',
       '',
       ' Running (1)',
       '   ● running       solo  solo-1220-1100-ab12 · my-app · 1/3 done',
@@ -289,7 +289,7 @@ describe('Home rendering', () => {
     const lines = dump(a);
     expect(lines.slice(2, 10)).toEqual([
       ' Needs you (1)',
-      '   ⚠ stalled       run stalled  my-app · a · a-1220-1000-aaaa  open canvas to recover',
+      '   ⚠ stalled       run stalled  my-app · a-1220-1000-aaaa  open canvas to recover',
       '',
       ' Running (2)',
       '   ● paused        b  b-1220-1100-bbbb · my-app · 0/1 done  you paused',
@@ -298,6 +298,20 @@ describe('Home rendering', () => {
       ' Workflows (0)',
     ]);
     expect(lines.join('\n')).not.toContain('c-1220');
+  });
+
+  it('preserves distinct run suffixes and gate iterations in an 80-column inbox', () => {
+    const ids = ['solo-feature-review-1220-1100-ab12', 'solo-feature-review-1220-1100-cd34'];
+    const { a } = home({
+      index: ids.map((id) => entry(id, repo)),
+      snaps: ids.map((id, i) => snap(id, repo, [{ id: 'land', label: 'Land changes?', type: 'gate', status: 'waiting on you', iter: i + 1 }])),
+    });
+    a.scr.resize(80, 24);
+    const rows = dump(a).slice(3, 5);
+    expect(rows).toEqual([
+      expect.stringContaining('ab12 #1  your decision'),
+      expect.stringContaining('cd34 #2  your decision'),
+    ]);
   });
 
   it('active runs before the daemon answers: "checking", then live', () => {
@@ -316,7 +330,7 @@ describe('Home rendering', () => {
       ' rex-wf · not in a git repo',
       '',
       ' Needs you (1)',
-      '   ⚠ needs you     w  web · b · b-1220-1100-bbbb #1  asks a question',
+      '   ⚠ needs you     w  web · b-1220-1100-bbbb #1  asks a question',
       '',
       ' Running (2)',
       '   ● running       b  b-1220-1100-bbbb · web · 0/1 done',
@@ -394,7 +408,7 @@ describe('Home navigation and actions', () => {
         { id: 'second', type: 'gate', status: 'waiting on you', iter: 7 },
       ])],
     });
-    expect(dump(a).join('\n')).toMatch(/other-repo · other · other-run #7/);
+    expect(dump(a).join('\n')).toMatch(/other-repo · other-run #7/);
     expect(dump(a)).toContain(' Running (0)');
     await a.onKey(named('down'));
     await a.onKey(named('enter'));

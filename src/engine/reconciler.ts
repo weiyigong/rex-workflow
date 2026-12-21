@@ -2418,7 +2418,7 @@ export class RunHost {
         provider: def.type === 'agent' ? (resolveAgent(def.agent, this.agents)?.provider ?? null) : null,
         block_id: n.blockId,
         session_id: n.sessionId,
-        detail: detail ?? n.completed?.summary ?? null,
+        detail: detail ?? (n.phase === 'done' ? n.completed?.summary : null) ?? null,
         holds,
         manual_ports: n.phase === 'active' && !s.ended ? this.core.manualPorts(def.id) : [],
         rerunnable: !s.ended && n.phase === 'done' && (def.type === 'agent' || def.type === 'shell') && n.completed?.delivered === false && !n.completed.invalidated,

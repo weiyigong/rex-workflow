@@ -23,7 +23,7 @@ export function drawRunList(scr: Screen, p: Palette, r: Rect, st: ListState, nod
     const text = reason || (r.w < 72 ? badge.slice(2) : '');
     const labelWidth = text ? Math.max(4, Math.floor(r.w / 4)) : Math.max(4, r.w - 20);
     let x = scr.text(r.x, y, selected ? '› ' : '  ', { fg: p.accent, bg });
-    x = scr.text(x, y, (r.w < 72 ? [...badge][0] : badge) + ' ', { fg: color, bg });
+    x = scr.text(x, y, (r.w < 72 ? [...badge][0] : fit(badge, 18)) + ' ', { fg: color, bg });
     x = scr.text(x, y, elapsed(n, now) + ' ', { fg: p.dim, bg });
     if (n.provider) x = scr.text(x, y, fit(n.provider, r.w < 44 ? 6 : 14) + ' ', { fg: p.dim, bg });
     x = scr.text(x, y, fit(label, labelWidth), { bold: selected, bg });

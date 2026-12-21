@@ -485,7 +485,7 @@ local function pick_attention(ctx, gates_only)
       if not gates_only or (n.type == "gate" and n.status == "waiting on you") then
         targets[#targets + 1] = t
         local hold = (n.holds or {})[1]
-        local reason = n.detail or (n.status == "waiting on you" and "your decision" or n.status)
+        local reason = n.status == "waiting on you" and "your decision" or (n.detail or n.status)
         if hold then reason = hold.reason:gsub("_", " ") .. ": " .. hold.detail end
         items[#items + 1] = {
           id = tostring(#targets),
