@@ -300,7 +300,7 @@ describe('Home rendering', () => {
     expect(lines.join('\n')).not.toContain('c-1220');
   });
 
-  it('preserves distinct run suffixes and gate iterations in an 80-column inbox', () => {
+  it('preserves distinct run suffixes, repo names and gate iterations in an 80-column inbox', () => {
     const ids = ['solo-feature-review-1220-1100-ab12', 'solo-feature-review-1220-1100-cd34'];
     const { a } = home({
       index: ids.map((id) => entry(id, repo)),
@@ -309,9 +309,27 @@ describe('Home rendering', () => {
     a.scr.resize(80, 24);
     const rows = dump(a).slice(3, 5);
     expect(rows).toEqual([
-      expect.stringContaining('ab12 #1  your decision'),
-      expect.stringContaining('cd34 #2  your decision'),
+      expect.stringContaining('my-app · '),
+      expect.stringContaining('my-app · '),
     ]);
+    expect(rows[0]).toContain('ab12 #1  your decision');
+    expect(rows[1]).toContain('cd34 #2  your decision');
+
+    const api = path.join(tmp, 'api');
+    const web = path.join(tmp, 'web');
+    const cross = home({
+      index: [entry('api-feature-checkout-release-2026', api), entry('web-feature-checkout-release-2026', web)],
+      snaps: [
+        snap('api-feature-checkout-release-2026', api, [{ id: 'land', label: 'Land changes?', type: 'gate', status: 'waiting on you', iter: 1 }]),
+        snap('web-feature-checkout-release-2026', web, [{ id: 'land', label: 'Land changes?', type: 'gate', status: 'waiting on you', iter: 1 }]),
+      ],
+    });
+    cross.a.scr.resize(80, 24);
+    const crossRows = dump(cross.a).slice(3, 5);
+    expect(crossRows[0]).toContain('api · ');
+    expect(crossRows[1]).toContain('web · ');
+    expect(crossRows[0]).toContain('release-2026 #1');
+    expect(crossRows[1]).toContain('release-2026 #1');
   });
 
   it('active runs before the daemon answers: "checking", then live', () => {

@@ -294,9 +294,10 @@ export class CanvasApp {
       return false;
     }
     const m = this.mode;
-    if (!('iter' in m) || m.node !== n.id || m.iter !== n.iter) this.mode = { kind: 'normal' };
+    const dismissed = m.kind !== 'normal' && (!('iter' in m) || m.node !== n.id || m.iter !== n.iter);
+    if (dismissed) this.mode = { kind: 'normal' };
     if (previousSelection?.id !== n.id) this.message = null;
-    if (previousSelection?.id !== n.id || previousSelection.iter !== n.iter) this.autoMoved = true;
+    if (dismissed || previousSelection?.id !== n.id || previousSelection.iter !== n.iter) this.autoMoved = true;
     this.view.selected = n.id;
     this.pendingUrgent = null;
     this.lastInputAt = Date.now();
@@ -800,6 +801,7 @@ export class CanvasApp {
     if (!n) return;
     this.touch();
     if (n.status === 'waiting on you') {
+      this.message = null;
       this.mode = { kind: 'gate', node: n.id, iter: n.iter };
       return this.render();
     }
@@ -816,6 +818,7 @@ export class CanvasApp {
   }
 
   private choose(node: string, iter: number, c: Choice): void {
+    this.message = null;
     if (c.note === 'required' || c.note === 'optional') this.mode = { kind: 'note', node, iter, choice: c.id, required: c.note === 'required', buf: '' };
     else void this.decide(node, iter, c.id, null, null).catch((e: Error) => this.flash(e.message, true));
     this.render();

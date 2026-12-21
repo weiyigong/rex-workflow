@@ -142,6 +142,20 @@ const TEMPLATE_HINTS: Record<TemplateName, string> = {
 export const DEMO_MESSAGE = 'rex-wf demo is not available yet (planned for M8)';
 
 const firstLine = (s: string | null | undefined) => (s ?? '').split('\n')[0]!.trim();
+
+/** Keep the leading repo name and the trailing run suffix / #iter visible in narrow inbox rows. */
+function fitDestination(sub: string, width: number): string {
+  if (textWidth(sub) <= width) return sub;
+  const sep = sub.indexOf(' · ');
+  if (sep > 0 && width >= 8) {
+    const head = sub.slice(0, sep);
+    const tail = sub.slice(sep + 3);
+    const left = fit(head, Math.min(textWidth(head), Math.max(4, Math.floor((width - 3) * 0.4))));
+    const rightBudget = width - textWidth(left) - 3;
+    if (rightBudget >= 4) return `${left} · ${fitTail(tail, rightBudget)}`;
+  }
+  return fitTail(sub, width);
+}
 /** Templates whose parallel roles `--coders` sizes (the others take their coders through --role). */
 const SCALED = new Set<TemplateName>(['panel', 'team', 'gated', 'race', 'lead']);
 const CODER_NODE = /^(panel|coder|helper)_\d+$/;
@@ -955,7 +969,7 @@ export class HomeApp {
     x = scr.text(x, y, fit(row.text, Math.max(1, end - x)), { ...bg, fg: p.fg, bold: true });
     const subWidth = row.section === 'needs' && row.note ? Math.floor((end - x - 2) * 0.6) : end - x - 2;
     if (row.sub && subWidth > 0) {
-      const sub = row.section === 'needs' ? fitTail(row.sub, subWidth) : fit(row.sub, subWidth);
+      const sub = row.section === 'needs' ? fitDestination(row.sub, subWidth) : fit(row.sub, subWidth);
       x = scr.text(x + 2, y, sub, { ...bg, fg: p.dim });
     }
     if (row.note && x + 2 < end) scr.text(x + 2, y, fit(row.note, end - x - 2), { ...bg, fg: row.noteColor ?? p.dim });

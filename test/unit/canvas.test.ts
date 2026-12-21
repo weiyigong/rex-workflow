@@ -545,6 +545,49 @@ describe('CanvasApp', () => {
     expect(calls).toMatchObject([{ method: 'gate_decide', params: { note: '19ynA', iter: 1 } }]);
   });
 
+  it('arms the guard when same-iteration focus dismisses a conflicting prompt (e.g. stop)', async () => {
+    const { a, calls } = app();
+    const s = snap([{ id: 'review', label: 'Review', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES }]);
+    a.update(s);
+    await a.onKey(ch('S'));
+    expect(a.mode.kind).toBe('stop');
+    expect(a.focusTarget({ node_id: 'review', iter: 1 }, s)).toBe(true);
+    expect(a.mode.kind).toBe('normal');
+    expect(a.autoMoved).toBe(true);
+    await a.onKey(ch('y'));
+    expect(calls).toEqual([]);
+    expect(a.message.text).toContain('Selection moved to Review; press y again');
+  });
+
+  it('clears the retry warning once a gate choice opens a note or landing confirm prompt', async () => {
+    const { a } = app();
+    const s = snap([
+      { id: 'g1', label: 'First', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES },
+      { id: 'g2', label: 'Review', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES },
+    ]);
+    a.ipc.call = async (method: string) =>
+      method === 'gate_decide' ? { ok: false, needs_confirm: { choice: 'approved', label: 'Approve', approved_sha: 'abc1234', commit_count: 1, tests: 'passed', overrides: [], text: 'Approve abc1234' } } : { ok: true };
+    a.update(s);
+    a.focusTarget({ node_id: 'g2', iter: 1 }, s);
+    await a.onKey(ch('y'));
+    expect(a.message.text).toContain('press y again');
+    await a.onKey(ch('n'));
+    expect(a.mode.kind).toBe('note');
+    expect(a.message).toBeNull();
+    expect(a.scr.dump()).not.toContain('press y again');
+
+    await a.onKey(named('esc'));
+    a.focusTarget({ node_id: 'g1', iter: 1 }, s);
+    a.focusTarget({ node_id: 'g2', iter: 1 }, s);
+    await a.onKey(ch('y'));
+    expect(a.message.text).toContain('press y again');
+    await a.onKey(ch('y'));
+    await Promise.resolve();
+    expect(a.mode.kind).toBe('confirm');
+    expect(a.message).toBeNull();
+    expect(a.scr.dump()).not.toContain('press y again');
+  });
+
   it('honors initial exact focus, and leaves a stale initial choice unselected', async () => {
     const s = snap(['g1', 'g2'].map((id) => ({ id, type: 'gate', status: 'waiting on you', choices: GATE_CHOICES })));
     for (const node_id of ['g1', 'g2']) {
