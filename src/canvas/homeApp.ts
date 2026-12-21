@@ -9,7 +9,8 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import { attentionReason, needsAttention } from '../schema/attention.ts';
+import type { FocusTarget, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { RunPaths } from '../engine/paths.ts';
 import { type PaneRex, recheckPane } from '../engine/panes.ts';
@@ -28,9 +29,10 @@ import { type Palette, palette, statusStyle } from './renderer.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark } from './term.ts';
 import { type BoxScroll, type ListRow, type ListState, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, inputKey, listClick, listKey, listWheel, newBoxScroll, newList } from './widgets.ts';
 
+
 export type HomeExit =
   | { kind: 'quit' }
-  | { kind: 'canvas'; runId: string }
+  | { kind: 'canvas'; runId: string; focus?: FocusTarget }
   | { kind: 'edit'; file: string }
   | { kind: 'pager'; files: string[] }
   /** `runId`: the id passed to `rex-wf run --run-id`, so `then: 'canvas'` knows which canvas to open. */
@@ -125,7 +127,6 @@ interface WorkflowEntry extends WorkflowCheck {
   base: string;
 }
 
-const URGENT = new Set(['waiting on you', 'needs you']);
 const RECENT_MAX = 10;
 const CLOSED = Symbol('home closed');
 const TEMPLATE_HINTS: Record<TemplateName, string> = {
@@ -300,14 +301,14 @@ export class HomeApp {
   // Data
   // ---------------------------------------------------------------------------
 
-  private active(): RunIndexEntry[] {
-    return activeRuns(this.index, this.o.repo).sort((a, b) => b.started_at.localeCompare(a.started_at));
+  private active(repo = this.o.repo): RunIndexEntry[] {
+    return activeRuns(this.index, repo).sort((a, b) => b.started_at.localeCompare(a.started_at));
   }
 
   /** Re-read runs.json and the workflows folder (validation is cached per file version). */
   private refresh(): void {
     this.index = this.readIndex();
-    const live = new Set(this.active().map((e) => e.run_id));
+    const live = new Set(this.active(null).map((e) => e.run_id));
     for (const id of [...this.snaps.keys()]) if (!live.has(id)) this.snaps.delete(id);
     this.workflows = this.scanWorkflows();
   }
@@ -373,7 +374,7 @@ export class HomeApp {
 
   /** Connect to the daemon in the background, only while an active run exists (never autostart it otherwise). */
   private maybeConnect(): void {
-    if (this.closed || this.ipc || this.connecting || !this.active().length) return;
+    if (this.closed || this.ipc || this.connecting || !this.active(null).length) return;
     this.connecting = true;
     void (async () => {
       const p = this.connect();
@@ -381,7 +382,7 @@ export class HomeApp {
       try {
         c = await this.untilClosed(p);
         c.onEvent((e) => this.guard(() => this.onIpcEvent(e)));
-        const st = await this.untilClosed(c.call('status', this.scope()));
+        const st = await this.untilClosed(c.call('status', {}));
         await this.untilClosed(c.call('subscribe', {}));
         this.ipc = c;
         this.daemonError = null;
@@ -401,17 +402,12 @@ export class HomeApp {
     })();
   }
 
-  private scope(): { repo?: string } {
-    return this.o.repo ? { repo: this.o.repo } : {};
-  }
-
   private setSnaps(runs: RunSnapshot[]): void {
-    for (const s of runs) if (!this.o.repo || s.repo === this.o.repo) this.snaps.set(s.run_id, s);
+    for (const s of runs) this.snaps.set(s.run_id, s);
   }
 
   private onIpcEvent(e: IpcEvent): void {
     if (this.closed || e.event !== 'run_update') return;
-    if (this.o.repo && e.snapshot.repo !== this.o.repo) return;
     this.snaps.set(e.run_id, e.snapshot);
     this.render();
   }
@@ -423,9 +419,9 @@ export class HomeApp {
     if (self && !(await this.rex.blockExists(self).catch(() => true))) return this.quit();
     if (this.closed) return;
     this.refresh();
-    if (this.ipc && this.active().length) {
+    if (this.ipc && this.active(null).length) {
       try {
-        this.setSnaps((await this.ipc.call('status', this.scope(), 3000)).runs);
+        this.setSnaps((await this.ipc.call('status', {}, 3000)).runs);
       } catch (e) {
         this.ipc.close();
         this.ipc = null;
@@ -454,27 +450,31 @@ export class HomeApp {
 
     // 1. Needs you
     const needs: Omit<Row, 'kind' | 'selectable'>[] = [];
-    for (const e of active) {
+    const inbox = this.active(null);
+    for (const e of inbox) {
       const s = this.snaps.get(e.run_id);
-      if (!s) continue;
-      const where = `${s.workflow} · ${s.run_id}`;
+      if (!s || s.state === 'ended') continue;
+      const where = `${repoName(s.repo)} · ${s.workflow} · ${s.run_id}`;
       const open = () => ({ kind: 'canvas', runId: s.run_id }) as HomeExit;
       if (s.state === 'paused' && s.detail === 'stalled') {
-        needs.push({ key: `needs:${s.run_id}:stalled`, section: 'needs', text: 'run stalled', badge: { text: '⚠ stalled', color: p.needs }, sub: where, note: 'nothing can run; open the canvas to recover', noteColor: p.needs, enter: open });
+        needs.push({ key: `needs:${s.run_id}:stalled`, section: 'needs', text: 'run stalled', badge: { text: '⚠ stalled', color: p.needs }, sub: where, note: 'open canvas to recover', noteColor: p.needs, enter: open });
       }
       for (const n of s.nodes) {
-        const held = !!n.holds?.length;
-        if (!URGENT.has(n.status) && !held) continue;
-        const st = URGENT.has(n.status) ? statusStyle(n, p) : { color: p.needs, badge: '⚠ held' };
-        const h = n.holds?.[0];
-        const reason = h ? `${h.reason.replace(/_/g, ' ')}: ${firstLine(h.detail)}` : firstLine(n.detail);
-        needs.push({ key: `needs:${s.run_id}:${n.id}`, section: 'needs', text: n.label, badge: { text: st.badge, color: st.color }, sub: where, note: reason, noteColor: held ? p.needs : p.dim, enter: open });
+        if (!needsAttention(n)) continue;
+        const st = n.holds?.length && n.status !== 'needs you' ? { badge: '⚠ held', color: p.needs } : statusStyle(n, p);
+        const focus = { node_id: n.id, iter: n.iter, ...(n.type === 'gate' && n.status === 'waiting on you' ? { pending_gate: true } : {}) };
+        needs.push({
+          key: `needs:${s.run_id}:${n.id}:${n.iter}`, section: 'needs', text: n.label,
+          badge: { text: st.badge, color: st.color }, sub: `${where} #${n.iter}`,
+          note: attentionReason(n), noteColor: st.color,
+          enter: () => ({ kind: 'canvas', runId: s.run_id, focus }),
+        });
       }
     }
     header('needs', 'Needs you', needs.length);
     for (const r of needs) item(r);
     if (!needs.length) {
-      if (!active.length) info('needs', 'Nothing needs you.');
+      if (!inbox.length) info('needs', 'Nothing needs you.');
       else if (this.daemonError && !this.ipc && !this.snaps.size) info('needs', `daemon not reachable (${this.daemonError}); retrying…`);
       else if (!this.snaps.size) info('needs', 'checking the active runs…');
       else info('needs', 'Nothing needs you right now.');
@@ -952,7 +952,8 @@ export class HomeApp {
       x += row.section === 'workflows' ? 2 : 16;
     }
     x = scr.text(x, y, fit(row.text, Math.max(1, end - x)), { ...bg, fg: p.fg, bold: true });
-    if (row.sub && x + 2 < end) x = scr.text(x + 2, y, fit(row.sub, end - x - 2), { ...bg, fg: p.dim });
+    const subWidth = row.section === 'needs' && row.note ? Math.floor((end - x - 2) * 0.6) : end - x - 2;
+    if (row.sub && subWidth > 0) x = scr.text(x + 2, y, fit(row.sub, subWidth), { ...bg, fg: p.dim });
     if (row.note && x + 2 < end) scr.text(x + 2, y, fit(row.note, end - x - 2), { ...bg, fg: row.noteColor ?? p.dim });
   }
 
@@ -1227,7 +1228,7 @@ function defaultCheck(repo: string, file: string): WorkflowCheck {
 // ---------------------------------------------------------------------------
 
 export interface HomeSteps {
-  canvas(runId: string): Promise<void>;
+  canvas(runId: string, focus?: FocusTarget): Promise<void>;
   edit(file: string): Promise<void>;
   pager(files: string[]): Promise<void> | void;
   /** Runs argv with the terminal; returns its exit status. */
@@ -1267,7 +1268,10 @@ export async function runHome(app: Pick<HomeApp, 'run' | 'notify'>, steps: HomeS
       if (stopped) return stopped;
       if (exit.kind === 'quit') return null;
       try {
-        if (exit.kind === 'canvas') await steps.canvas(exit.runId);
+        if (exit.kind === 'canvas') {
+          if (exit.focus) await steps.canvas(exit.runId, exit.focus);
+          else await steps.canvas(exit.runId);
+        }
         else if (exit.kind === 'edit') await steps.edit(exit.file);
         else if (exit.kind === 'pager') await steps.pager(exit.files);
         else {
@@ -1309,9 +1313,9 @@ function foreground<T>(fn: () => T): T {
 /** The real steps: the canvas and editor in this terminal, $PAGER and `rex-wf run` with inherited stdio. */
 export function defaultHomeSteps(o: { repo: string | null; bin: string; stdin?: NodeJS.ReadStream; stdout?: NodeJS.WriteStream }): HomeSteps {
   return {
-    async canvas(runId) {
+    async canvas(runId, focus) {
       const { CanvasApp } = await import('./app.ts');
-      await new CanvasApp(runId).run();
+      await new CanvasApp(runId, focus).run();
     },
     async edit(file) {
       const repo = o.repo ?? path.dirname(path.dirname(path.dirname(file)));

@@ -2405,12 +2405,15 @@ export class RunHost {
       } else if (queued.includes(def.id)) status = 'queued';
       else if (n.phase === 'done') status = n.completed?.status === 'error' ? 'error' : (n.completed?.verdicts.join(', ') ?? 'done');
       else if (n.phase === 'idle') status = n.history.length ? 'idle' : 'not reached';
-      const lastUsage = n.history.at(-1)?.usage ?? null;
+      const record = n.history.at(-1);
+      const lastUsage = record?.usage ?? null;
       return {
         id: def.id,
         type: def.type,
         status,
         iter: n.iter,
+        started_at: record?.activatedAt ?? null,
+        finished_at: record ? (record.completedAt ?? s.ended?.at ?? null) : null,
         label: def.label ?? def.id,
         provider: def.type === 'agent' ? (resolveAgent(def.agent, this.agents)?.provider ?? null) : null,
         block_id: n.blockId,

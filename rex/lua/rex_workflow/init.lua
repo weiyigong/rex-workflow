@@ -10,6 +10,7 @@
 --   workflow_canvas         open the rex-wf canvas here, or focus it if it is already open
 --   workflow_run            pick a saved workflow or a template for this pane's repo, preview it,
 --                           type the task, then start it (or save it as a workflow)
+--   workflow_needs_you      pick a task needing attention across runs
 --   workflow_gates          jump to the canvas of a pending gate (never decides it)
 --   workflow_focus_blocked  focus the next pane that needs you (blocked agent, quiet agent, gate)
 --
@@ -402,55 +403,43 @@ local function open_canvas(ctx, args)
   return { block_id = w.block_ids[1], window_id = w.window_id, opened = true }
 end
 
--- Bring up the canvas of one run: its own canvas pane when it exists, else a new canvas window
--- for that run in the invoking session.
-local function show_run_canvas(ctx, snap)
-  local cfg = M.config
-  if snap.canvas_block ~= nil then
-    local ok = focus_anywhere(ctx, snap.canvas_block, snap.rex_session)
-    if ok then return { run_id = snap.run_id, block_id = snap.canvas_block, opened = false } end
+-- Revalidate the exact inbox target, then focus a canvas that acknowledged selection or open one.
+local function show_run_canvas(ctx, snap, node)
+  local tail = { "--run", snap.run_id, "--node", node.id, "--iter", tostring(node.iter) }
+  if node.type == "gate" and node.status == "waiting on you" then tail[#tail + 1] = "--pending-gate" end
+  local argv = { "focus" }
+  for _, arg in ipairs(tail) do argv[#argv + 1] = arg end
+  local out, err = run_cli(argv)
+  if out == nil then fail(err) end
+  local result = decode_json(out)
+  if type(result) ~= "table" then fail("rex-wf focus printed something that is not JSON") end
+  if result.status == "stale" then return nil end
+  if result.status ~= "current" then fail("rex-wf focus returned an unknown status") end
+  local handled = result.handled or {}
+  local function show(block)
+    if focus_anywhere(ctx, block, snap.rex_session) then
+      return { run_id = snap.run_id, block_id = block, opened = false }
+    end
   end
-  local w, err = rex.session.new_window({
+  for _, block in ipairs(handled) do
+    if block == snap.canvas_block then
+      local res = show(block)
+      if res ~= nil then return res end
+    end
+  end
+  for _, block in ipairs(handled) do
+    if block ~= snap.canvas_block then
+      local res = show(block)
+      if res ~= nil then return res end
+    end
+  end
+  argv[1] = "canvas"
+  local w, werr = rex.session.new_window({
     window_label = "workflow",
-    layout = shell_layout(cfg.canvas_label, cli_argv({ "canvas", "--run", snap.run_id }), snap.repo, false),
+    layout = shell_layout(M.config.canvas_label, cli_argv(argv), snap.repo, false),
   })
-  if w == nil then fail("opening the canvas of " .. snap.run_id .. " failed: " .. tostring(err)) end
+  if w == nil then fail("opening the canvas of " .. snap.run_id .. " failed: " .. tostring(werr)) end
   return { run_id = snap.run_id, block_id = w.block_ids[1], opened = true }
-end
-
--- workflow_gates: pick a pending gate and jump to its run's canvas. Deliberately takes no decision
--- argument: gates are decided only by a keypress in the canvas.
-local function jump_to_gate(ctx, args)
-  cfg_or_fail()
-  local gates = {}
-  for _, snap in ipairs(load_runs()) do
-    for _, n in ipairs(snap.nodes or {}) do
-      if n.type == "gate" and n.status == "waiting on you" then
-        gates[#gates + 1] = { snap = snap, node = n }
-      end
-    end
-  end
-  if #gates == 0 then return inform("rex-wf: no gate is waiting on you") end
-
-  local chosen = gates[1]
-  if #gates > 1 then
-    local items = {}
-    for i, g in ipairs(gates) do
-      items[i] = {
-        id = tostring(i),
-        title = g.node.label or g.node.id,
-        subtitle = (g.snap.workflow or "") .. " · " .. g.snap.run_id .. " · iter " .. tostring(g.node.iter or "?"),
-      }
-    end
-    local id, reason = rex.ui.pick({ title = "Jump to a pending gate (opens the canvas; decides nothing)", items = items })
-    if id == nil then return prompt_result(reason) end
-    chosen = gates[tonumber(id)]
-    if chosen == nil then return { cancelled = true } end
-  end
-
-  local res = show_run_canvas(ctx, chosen.snap)
-  res.gate = chosen.node.id
-  return res
 end
 
 -- Panes that need a human, most urgent first: agents that need you (blocked or held), quiet
@@ -460,11 +449,13 @@ local function attention_targets(runs)
   for _, snap in ipairs(runs) do
     for _, n in ipairs(snap.nodes or {}) do
       local t = nil
-      if n.type == "agent" and n.status == "needs you" and n.block_id ~= nil then
+      if snap.state == "ended" then
+        -- Finished runs have no inbox targets.
+      elseif n.type == "agent" and n.status == "needs you" and n.block_id ~= nil then
         t = { rank = 1, block_id = n.block_id }
       elseif n.type == "agent" and n.status == "quiet" and n.block_id ~= nil then
         t = { rank = 2, block_id = n.block_id }
-      elseif n.status == "needs you" or n.status == "waiting on you" then
+      elseif n.status == "needs you" or n.status == "waiting on you" or n.status == "quiet" or #(n.holds or {}) > 0 then
         t = { rank = 3 }
       end
       if t ~= nil then
@@ -483,10 +474,58 @@ local function attention_targets(runs)
   return out
 end
 
+local function pick_attention(ctx, gates_only)
+  cfg_or_fail()
+  local remote = remote_refusal(ctx)
+  if remote ~= nil then return remote end
+  for attempt = 1, 2 do
+    local targets, items = {}, {}
+    for _, t in ipairs(attention_targets(load_runs())) do
+      local n, snap = t.node, t.snap
+      if not gates_only or (n.type == "gate" and n.status == "waiting on you") then
+        targets[#targets + 1] = t
+        local hold = (n.holds or {})[1]
+        local reason = n.detail or (n.status == "waiting on you" and "your decision" or n.status)
+        if hold then reason = hold.reason:gsub("_", " ") .. ": " .. hold.detail end
+        items[#items + 1] = {
+          id = tostring(#targets),
+          title = n.label or n.id,
+          subtitle = (snap.repo or "") .. " · " .. (snap.workflow or "") .. " · "
+            .. reason:match("^[^\n]*") .. " → " .. snap.run_id .. "/" .. n.id .. " · iter " .. tostring(n.iter),
+        }
+      end
+    end
+    if #targets == 0 then
+      if attempt > 1 then return inform("rex-wf: that target is stale; nothing else needs you") end
+      return inform(gates_only and "rex-wf: no gate is waiting on you" or "rex-wf: nothing needs you right now")
+    end
+
+    local chosen = targets[1]
+    if #targets > 1 or not gates_only or attempt > 1 then
+      local title = gates_only and "Go to Pending Gate" or "Needs you"
+      if attempt > 1 then title = "Target is stale · " .. title end
+      local id, reason = rex.ui.pick({ title = title, items = items })
+      if id == nil then return prompt_result(reason) end
+      chosen = targets[tonumber(id)]
+      if chosen == nil then return { cancelled = true } end
+    end
+    local res = show_run_canvas(ctx, chosen.snap, chosen.node)
+    if res ~= nil then
+      res.node = chosen.node.id
+      res.iter = chosen.node.iter
+      if gates_only then res.gate = res.node end
+      return res
+    end
+  end
+  return inform("rex-wf: that target is stale; open the picker again for current targets")
+end
+
 -- workflow_focus_blocked: focus the next pane that needs attention. Pressing it again moves on to
 -- the following one, wrapping around.
 local function focus_blocked(ctx, args)
   cfg_or_fail()
+  local remote = remote_refusal(ctx)
+  if remote ~= nil then return remote end
   local targets = attention_targets(load_runs())
   if #targets == 0 then
     M.last_focus = nil
@@ -512,9 +551,11 @@ local function focus_blocked(ctx, args)
         res = { run_id = t.snap.run_id, node = t.node.id, block_id = t.block_id, status = t.node.status }
       end
     else
-      res = show_run_canvas(ctx, t.snap)
-      res.node = t.node.id
-      res.status = t.node.status
+      res = show_run_canvas(ctx, t.snap, t.node)
+      if res ~= nil then
+        res.node = t.node.id
+        res.status = t.node.status
+      end
     end
     if res ~= nil then
       M.last_focus = t.key
@@ -1534,7 +1575,14 @@ local ACTIONS = {
     title = "Workflow: Go to Pending Gate…",
     description = "Jump to the canvas of a gate that is waiting on you. Decide it there with a key; this never decides.",
     keywords = "rex-wf workflow gate approve review pending decision",
-    run = jump_to_gate,
+    run = function(ctx) return pick_attention(ctx, true) end,
+  },
+  {
+    name = "workflow_needs_you",
+    title = "Workflow: Needs You…",
+    description = "Pick a blocked node or pending gate across runs and select its exact iteration in the canvas.",
+    keywords = "rex-wf workflow inbox needs you blocked gate",
+    run = function(ctx) return pick_attention(ctx, false) end,
   },
   {
     name = "workflow_focus_blocked",

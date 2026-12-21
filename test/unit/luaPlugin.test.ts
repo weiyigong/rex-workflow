@@ -70,7 +70,7 @@ describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check
       expect(r.status).toBe(0);
       const report = JSON.parse(r.stdout) as { actions: { name: string; category: string }[]; bindings: number; diagnostics: unknown[] };
       expect(report.diagnostics).toEqual([]);
-      expect(report.actions.map((a) => a.name).sort()).toEqual(['workflow_canvas', 'workflow_focus_blocked', 'workflow_gates', 'workflow_open', 'workflow_run']);
+      expect(report.actions.map((a) => a.name).sort()).toEqual(['workflow_canvas', 'workflow_focus_blocked', 'workflow_gates', 'workflow_needs_you', 'workflow_open', 'workflow_run']);
       expect(report.actions.every((a) => a.category === 'Workflow')).toBe(true);
       expect(report.bindings).toBe(keys === 'none' ? 0 : 5);
     });
@@ -85,6 +85,6 @@ describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check
     expect(r.status).toBe(0);
     const report = JSON.parse(r.stdout) as { actions: { name: string }[]; diagnostics: unknown[] };
     expect(report.diagnostics).toEqual([]);
-    expect(report.actions).toHaveLength(5);
+    expect(report.actions).toHaveLength(6);
   });
 });

@@ -257,8 +257,8 @@ describe('Home rendering', () => {
       ' rex-wf · my-app (main)',
       '',
       ' Needs you (2)',
-      '   ⚠ held          check  solo · solo-1220-1100-ab12  dead agent: pane closed',
-      '   ◆ your call     Land?  solo · solo-1220-1100-ab12',
+      '   ⚠ held          check  my-app · solo · solo-1220-1100-ab12 #1  dead agent: pane closed',
+      '   ◆ your call     Land?  my-app · solo · solo-1220-1100-ab12 #1  your decision',
       '',
       ' Running (1)',
       '   ● running       solo  solo-1220-1100-ab12 · my-app · 1/3 done',
@@ -289,7 +289,7 @@ describe('Home rendering', () => {
     const lines = dump(a);
     expect(lines.slice(2, 10)).toEqual([
       ' Needs you (1)',
-      '   ⚠ stalled       run stalled  a · a-1220-1000-aaaa  nothing can run; open the canvas to recover',
+      '   ⚠ stalled       run stalled  my-app · a · a-1220-1000-aaaa  open canvas to recover',
       '',
       ' Running (2)',
       '   ● paused        b  b-1220-1100-bbbb · my-app · 0/1 done  you paused',
@@ -316,7 +316,7 @@ describe('Home rendering', () => {
       ' rex-wf · not in a git repo',
       '',
       ' Needs you (1)',
-      '   ⚠ needs you     w  b · b-1220-1100-bbbb  asks a question',
+      '   ⚠ needs you     w  web · b · b-1220-1100-bbbb #1  asks a question',
       '',
       ' Running (2)',
       '   ● running       b  b-1220-1100-bbbb · web · 0/1 done',
@@ -377,12 +377,28 @@ describe('Home navigation and actions', () => {
     const { a } = home({ index: runs, snaps: [snap('solo-1220-1100-ab12', repo, [{ id: 'g', type: 'gate', status: 'waiting on you' }])] });
     expect(selectedText(a)).toBe('g');
     await a.onKey(named('enter'));
-    expect(a.result).toEqual({ kind: 'canvas', runId: 'solo-1220-1100-ab12' });
+    expect(a.result).toEqual({ kind: 'canvas', runId: 'solo-1220-1100-ab12', focus: { node_id: 'g', iter: 1, pending_gate: true } });
     expect(a.closed).toBe(true);
     const b = home({ index: runs }).a;
     expect(selectedText(b)).toBe('solo');
     await b.onKey(named('enter'));
     expect(b.result).toEqual({ kind: 'canvas', runId: 'solo-1220-1100-ab12' });
+  });
+
+  it('jumps to a specific gate from another repo while Running remains repo-scoped', async () => {
+    const other = path.join(tmp, 'other-repo');
+    const { a } = home({
+      index: [entry('other-run', other)],
+      snaps: [snap('other-run', other, [
+        { id: 'first', type: 'gate', status: 'waiting on you' },
+        { id: 'second', type: 'gate', status: 'waiting on you', iter: 7 },
+      ])],
+    });
+    expect(dump(a).join('\n')).toMatch(/other-repo · other · other-run #7/);
+    expect(dump(a)).toContain(' Running (0)');
+    await a.onKey(named('down'));
+    await a.onKey(named('enter'));
+    expect(a.result).toEqual({ kind: 'canvas', runId: 'other-run', focus: { node_id: 'second', iter: 7, pending_gate: true } });
   });
 
   it('Enter on a workflow previews it; Start asks for the task, then execs rex-wf run and opens the run\'s canvas', async () => {
@@ -1005,7 +1021,7 @@ describe('HomeApp.run()', () => {
     await tick();
     expect(ctx.connects).toBe(1);
     expect(ctx.calls.map((c) => c.method)).toEqual(['status', 'subscribe']);
-    expect(ctx.calls[0]!.params).toEqual({ repo });
+    expect(ctx.calls[0]!.params).toEqual({});
     ctx.events[0]!({ event: 'run_update', run_id: id, snapshot: snap(id, repo, [{ id: 'g', type: 'gate', status: 'waiting on you' }]) });
     expect(dump(a)[3]).toContain('◆ your call');
     expect(dump(a)[0]).toContain('● live');

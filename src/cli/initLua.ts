@@ -23,7 +23,7 @@ const MANUAL_RE = /require\s*\(?\s*["']rex_workflow["']/;
 export const INIT_LUA_USAGE = `usage: rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--update | --uninstall]
 
 Adds 2 lines to Rex's init.lua so the Workflow palette actions load (workflow_open, the
-"Workflow: Open" home screen; workflow_canvas, workflow_run, workflow_gates,
+"Workflow: Open" home screen; workflow_canvas, workflow_run, workflow_gates, workflow_needs_you,
 workflow_focus_blocked). Shows the lines and asks first.
 
   --print      only print the lines; write nothing

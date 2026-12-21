@@ -6,14 +6,29 @@
 import type { TestStatus } from './events.ts';
 
 /**
+ * 3: canvas registration and acknowledged focus events.
  * 2: gate_decide `ack_untested` + ConfirmInfo `ack_required` (skipped tests). A protocol-1 daemon would
  * treat a no-op test as passed and land without the acknowledgment, so clients refuse it (connectDaemon).
  */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export interface RunRef {
   run_id: string;
 }
+
+export interface FocusTarget {
+  node_id: string;
+  iter: number;
+  /** An inbox gate choice expires as soon as it leaves the decision prompt. */
+  pending_gate?: boolean;
+}
+
+export type CanvasFocus = FocusTarget & (
+  | { run_id: string; canvas_id?: string }
+  | { canvas_id: string; run_id?: string }
+);
+
+export type CanvasFocusResult = { status: 'current' | 'stale'; handled: string[] };
 
 export type IpcMethods = {
   hello: { params: { protocol: number; client: string }; result: { protocol: number; pid: number; version: string } };
@@ -32,7 +47,9 @@ export type IpcMethods = {
     params: RunRef & { node: string; action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate'; port?: string; block_id?: string; hold?: string; provider?: string };
     result: { ok: true; detail?: string };
   };
-  subscribe: { params: { run_id?: string }; result: { ok: true } };
+  subscribe: { params: { run_id?: string; canvas_id?: string }; result: { ok: true } };
+  canvas_focus: { params: CanvasFocus; result: CanvasFocusResult };
+  canvas_focus_ack: { params: { request_id: number; selected: boolean }; result: { ok: true } };
   shutdown: { params: Record<string, never>; result: { ok: true } };
 };
 
@@ -65,6 +82,9 @@ export type NodeView = {
   status: string;
   iter: number;
   label: string;
+  /** Timing of this iteration, from the replayable node history. */
+  started_at?: string | null;
+  finished_at?: string | null;
   provider?: string | null;
   block_id?: string | null;
   session_id?: string | null;
@@ -107,4 +127,11 @@ export interface RunSnapshot {
   generation: number;
 }
 
-export type IpcEvent = { event: 'run_update'; run_id: string; snapshot: RunSnapshot };
+export type CanvasFocusEvent = FocusTarget & {
+  event: 'canvas_focus';
+  request_id: number;
+  run_id: string;
+  canvas_id: string;
+  snapshot: RunSnapshot | null;
+};
+export type IpcEvent = { event: 'run_update'; run_id: string; snapshot: RunSnapshot } | CanvasFocusEvent;

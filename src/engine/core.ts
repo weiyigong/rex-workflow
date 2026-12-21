@@ -420,7 +420,10 @@ export class RunCore {
           n.activeGen = null;
           s.lastSuperseded.push({ node: n.id, iter: n.iter }); // a late `done` is refused
           const rec = n.history.find((h) => h.iter === ev.iter);
-          if (rec) rec.status = 'cancelled';
+          if (rec) {
+            rec.status = 'cancelled';
+            rec.completedAt = ev.at;
+          }
         }
         return;
       }
@@ -582,7 +585,10 @@ export class RunCore {
 
   private supersede(n: NodeRun): void {
     const rec = n.history.find((h) => h.iter === n.iter);
-    if (rec && rec.status === 'active') rec.status = 'superseded';
+    if (rec && rec.status === 'active') {
+      rec.status = 'superseded';
+      rec.completedAt = this.now;
+    }
     this.state.lastSuperseded.push({ node: n.id, iter: n.iter });
     n.phase = n.completed ? 'done' : 'idle';
     n.activeGen = null;
@@ -611,7 +617,10 @@ export class RunCore {
             gn.phase = 'cancelled';
             gn.activeGen = null;
             const rec = gn.history.find((h) => h.iter === gn.iter);
-            if (rec) rec.status = 'cancelled';
+            if (rec) {
+              rec.status = 'cancelled';
+              rec.completedAt = this.now;
+            }
           }
         }
       }

@@ -3,13 +3,17 @@
  * Talks to the daemon over its socket; never decides anything itself (gate decisions and recovery
  * are daemon calls; the landing confirm is the daemon's 2-step protocol).
  */
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type ConfirmInfo, type IpcEvent, type NodeView, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
+import { type ConfirmInfo, type FocusTarget, type NodeView, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
+import { attentionNode } from '../schema/attention.ts';
 import { DaemonVersionError, type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
 import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
+import { drawRunList } from './listView.ts';
+import { type Rect, clampList, listHit, listKey, listWheel, newList } from './widgets.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
@@ -37,7 +41,8 @@ const AUTO_SELECT_IDLE_MS = 4000;
 /** Holds that mean the agent process is gone or never started: the only cases Resume is for. */
 const RESUMABLE_HOLDS = new Set(['dead_agent', 'spawn_failed', 'startup_timeout']);
 /** Normal-mode canvas keys; on a selected pending gate they win over a gate choice with the same key. */
-const CANVAS_KEYS = new Set(['q', '?', 'h', 'j', 'k', 'l', 'v', 'r', 'p', 'S', 'g']);
+const CANVAS_KEYS = new Set(['q', '?', 'h', 'j', 'k', 'l', 'v', 'r', 'p', 'S', 'g', 'L']);
+const VIEW_TOGGLE = '[ Graph | List ]';
 const CLOSED = Symbol('canvas closed');
 
 export class CanvasApp {
@@ -54,6 +59,11 @@ export class CanvasApp {
   private p: Palette = palette(true);
   private records = new Map<string, string>();
   private readonly runId: string;
+  private readonly canvasId = process.env.REX_BLOCK || randomUUID();
+  private initialFocus?: FocusTarget;
+  private listView = false;
+  private readonly list = newList();
+  private listRows: (NodeView & { selectable: true })[] = [];
   private dirty = true;
   private closed = false;
   private fatal: unknown = null;
@@ -70,8 +80,9 @@ export class CanvasApp {
   /** Gate whose decision is in flight (its update must not cancel the prompt that sent it). */
   private deciding: string | null = null;
 
-  constructor(runId: string) {
+  constructor(runId: string, initialFocus?: FocusTarget) {
     this.runId = runId;
+    this.initialFocus = initialFocus;
     this.term = new Term();
     this.scr = new Screen(80, 24);
   }
@@ -118,11 +129,16 @@ export class CanvasApp {
         }),
       );
       this.term.on('focus', (inFocus) => void this.onFocus(inFocus).catch((e: unknown) => this.crash(e)));
-      const onEvent = (e: IpcEvent) => this.guard(() => e.event === 'run_update' && e.run_id === this.runId && this.update(e.snapshot));
-      this.ipc.onEvent(onEvent);
-      const st = await this.untilClosed(this.ipc.call('status', { run_id: this.runId }));
-      if (st.runs[0]) this.update(st.runs[0]);
-      await this.untilClosed(this.ipc.call('subscribe', { run_id: this.runId }));
+      const subscribe = (ipc: IpcClient) => ipc.subscribeCanvas(
+        this.runId, this.canvasId,
+        (s) => this.guard(() => this.update(s)),
+        (e) => {
+          let selected = false;
+          this.guard(() => { selected = this.focusTarget(e, e.snapshot); });
+          return selected;
+        },
+      );
+      await this.untilClosed(subscribe(this.ipc));
       // Reconnect if the daemon restarts.
       timers.push(
         setInterval(async () => {
@@ -136,11 +152,9 @@ export class CanvasApp {
             try {
               const c = await connectDaemon();
               if (this.closed) return c.close();
+              this.ipc.close();
               this.ipc = c;
-              this.ipc.onEvent(onEvent);
-              await this.ipc.call('subscribe', { run_id: this.runId });
-              const s = await this.ipc.call('status', { run_id: this.runId });
-              if (s.runs[0]) this.update(s.runs[0]);
+              await subscribe(c);
             } catch (e) {
               this.flash(e instanceof DaemonVersionError ? e.message : 'daemon not reachable; retrying…', true);
             }
@@ -155,7 +169,7 @@ export class CanvasApp {
               this.message = null;
               changed = true;
             }
-            if (changed) this.render();
+            if (changed || this.listView) this.render();
           }),
         1000),
       );
@@ -221,20 +235,21 @@ export class CanvasApp {
     this.render();
   }
 
-  private update(s: RunSnapshot): void {
+  private update(s: RunSnapshot, focus?: FocusTarget): void {
     if (this.closed) return;
     const first = !this.snap;
     const prev = new Map((this.snap?.nodes ?? []).map((n) => [n.id, n.status]));
     this.snap = s;
+    this.listRows = s.nodes.map((n) => ({ ...n, selectable: true }));
     this.scene = buildScene(s);
     // A node that newly needs a human is queued for the selection; maybeAutoSelect decides when.
     const urgent = s.nodes.find((n) => URGENT.has(n.status) && prev.get(n.id) !== n.status);
     if (urgent && !first) this.pendingUrgent = urgent.id;
-    if (first || !this.view.selected || !s.nodes.some((n) => n.id === this.view.selected)) {
+    if (first || (this.view.selected && !s.nodes.some((n) => n.id === this.view.selected))) {
       const pick = s.nodes.find((n) => n.status === 'waiting on you') ?? s.nodes.find((n) => n.status === 'needs you') ?? s.nodes.find((n) => n.status === 'working') ?? s.nodes[0];
       this.view.selected = pick?.id ?? null;
     }
-    this.maybeAutoSelect();
+    if (!focus && !this.initialFocus) this.maybeAutoSelect();
     // Without a paused flag: 'paused' with any reason but 'you paused' means scheduling is not paused
     // (core.derived checks the pause flag first); while nodes run the state says 'running' either way.
     if (s.state === 'paused') this.pauseRequested = s.detail === 'you paused';
@@ -250,6 +265,38 @@ export class CanvasApp {
       }
     }
     this.emitRecords();
+    if (this.initialFocus) {
+      const target = this.initialFocus;
+      this.initialFocus = undefined;
+      if (!attentionNode(s, target)) this.view.selected = null;
+      this.focusTarget(target, s);
+    } else if (!focus) this.render();
+  }
+
+  private focusTarget(target: FocusTarget, snapshot: RunSnapshot | null): boolean {
+    if (this.closed) return false;
+    if (snapshot && snapshot !== this.snap) this.update(snapshot, target);
+    const n = attentionNode(snapshot, target);
+    const m = this.mode;
+    if (!n || !('iter' in m) || m.node !== n.id || m.iter !== n.iter) this.mode = { kind: 'normal' };
+    if (n) {
+      this.view.selected = n.id;
+      this.message = null;
+    }
+    this.pendingUrgent = null;
+    this.lastInputAt = Date.now();
+    this.autoMoved = true;
+    if (!n) this.flash(`Stale target: ${target.node_id} · iter ${target.iter} no longer needs you`, true);
+    else this.render();
+    return !!n;
+  }
+
+  private listRect(): Rect {
+    return { x: 0, y: 1, w: this.scr.cols, h: Math.max(0, this.scr.rows - 4) };
+  }
+
+  private setListView(list: boolean): void {
+    this.listView = list;
     this.render();
   }
 
@@ -331,14 +378,25 @@ export class CanvasApp {
     if (!s || !this.scene) {
       scr.text(2, 1, `rex-wf canvas — connecting to run ${this.runId}…`, { fg: p.dim });
     } else {
-      clampView(this.view, this.scene, scr.cols, graphRows);
-      drawGraph(scr, s, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene) });
+      if (this.listView) {
+        const r = this.listRect();
+        this.list.cursor = this.listRows.findIndex((n) => n.id === this.view.selected);
+        clampList(this.list, this.listRows, r.h);
+        if (!this.view.selected) this.list.cursor = -1;
+        if (r.h) drawRunList(scr, p, r, this.list, this.listRows, Date.now());
+      } else {
+        clampView(this.view, this.scene, scr.cols, graphRows);
+        drawGraph(scr, s, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene) });
+      }
       // Header (top-right): run state
       const schedPaused = s.state === 'running' && this.isPaused();
       const head = ` ${s.workflow} · ${s.run_id} · ${s.state}${s.detail ? ` (${s.detail})` : ''}${schedPaused ? ' · scheduling paused' : ''} `;
       const hs = s.state === 'ended' ? p.ok : s.state === 'paused' ? (s.detail === 'you paused' ? p.quiet : p.needs) : schedPaused ? p.quiet : p.working;
-      scr.text(Math.max(0, scr.cols - textWidth(head) - 1), 0, head, { fg: hs, bold: true });
-      if (s.workflow_changed) scr.text(1, 0, ' workflow changed since this run started ', { fg: p.quiet });
+      const header = VIEW_TOGGLE.length + 1;
+      scr.fill(0, 0, scr.cols, 1, ' ', { bg: p.barBg });
+      scr.text(0, 0, VIEW_TOGGLE, { fg: p.dim, bg: p.barBg });
+      scr.text(this.listView ? 10 : 2, 0, this.listView ? 'List' : 'Graph', { fg: p.accent, bg: p.barBg, bold: true });
+      scr.text(header, 0, fit(head + (s.workflow_changed ? ' · workflow changed' : ''), scr.cols - header), { fg: hs, bold: true, bg: p.barBg });
       this.drawInfo(graphRows);
     }
     this.drawBar();
@@ -354,7 +412,7 @@ export class CanvasApp {
   }
 
   private pixelSnap(): RunSnapshot | null {
-    return this.snap;
+    return this.listView ? null : this.snap;
   }
 
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */
@@ -421,10 +479,9 @@ export class CanvasApp {
       style = { ...bar, fg: p.needs, bold: true };
     } else {
       const n = this.selected();
-      const hints = ['←↑↓→ select', 'Enter open', 'v view'];
-      if (n?.status === 'waiting on you') hints.unshift('Enter/1-9 decide');
+      const hints = ['L Graph/List', this.listView ? '↑↓ select' : '←↑↓→ select', n?.status === 'waiting on you' ? 'Enter/1-9 decide' : 'Enter open', 'v view'];
       const pending = this.pendingUrgent ? this.node(this.pendingUrgent) : undefined;
-      if (pending) hints.unshift(`new: ${pending.label} ${pending.status}`);
+      if (pending) hints.splice(1, 0, `new: ${pending.label} ${pending.status}`);
       if (n && (n.holds?.length || n.status === 'needs you' || n.status === 'quiet' || n.status === 'working' || n.status === 'idle')) hints.push('r recover');
       hints.push(this.isPaused() ? 'p resume' : 'p pause', 'S stop', '? help', 'q quit');
       text = hints.join('  ·  ');
@@ -438,6 +495,8 @@ export class CanvasApp {
       'rex-wf canvas',
       '',
       '←↑↓→ / hjkl / click   select node (Tab / Shift-Tab cycle)',
+      'L / Graph | List     switch monitor view',
+      'g                    toggle graph graphics tier',
       'Enter                agent: focus its pane · shell: open log · gate: decide',
       '1-9, y/n             decide a pending gate (landing choices ask to confirm)',
       '                     in the decide bar (Enter) every choice key works; on a',
@@ -510,8 +569,21 @@ export class CanvasApp {
         .catch((e: Error) => this.flash(e.message, true));
       return;
     }
-    if (!this.scene || m.release) return;
+    if (!this.scene || m.release || m.drag || this.mode.kind !== 'normal') return;
+    if (!m.wheel && m.button !== 0) return;
     this.touch();
+    if (!m.wheel && m.y === 0 && m.x < VIEW_TOGGLE.length) return this.setListView(m.x >= 9);
+    if (this.listView) {
+      const r = this.listRect();
+      if (m.wheel) listWheel(this.list, this.listRows, r.h, m.wheel);
+      else {
+        const hit = listHit(this.list, this.listRows, r, m);
+        if (hit === null) return;
+        this.list.cursor = hit;
+      }
+      this.view.selected = this.listRows[this.list.cursor]?.id ?? null;
+      return this.render();
+    }
     if (m.wheel) {
       this.view.oy = Math.max(0, this.view.oy + m.wheel * 2);
       this.render();
@@ -538,6 +610,14 @@ export class CanvasApp {
     const autoMoved = this.touch();
     const m = this.mode;
     if (k.kind === 'char' && k.ctrl && k.ch === 'c') return this.quit();
+    const gate = this.selected();
+    const decisionKey = k.kind === 'char' && (/^[1-9ynA]$/.test(k.ch) || gate?.choices?.some((c) => c.key === k.ch));
+    if (autoMoved && gate?.status === 'waiting on you' &&
+        ((decisionKey && (m.kind !== 'normal' || !CANVAS_KEYS.has(k.ch))) ||
+         (m.kind === 'note' && k.kind === 'key' && k.name === 'enter'))) {
+      const key = k.kind === 'char' ? k.ch : 'Enter';
+      return this.flash(`Selection moved to ${gate.label}; press ${key} again`, true);
+    }
     if (m.kind === 'help') {
       this.mode = { kind: 'normal' };
       return this.render();
@@ -631,6 +711,7 @@ export class CanvasApp {
     if (ch === 'j') return this.move('down');
     if (ch === 'v') return this.view_(this.selected());
     if (ch === 'r') return this.recoverMenu();
+    if (ch === 'L') return this.setListView(!this.listView);
     if (ch === 'g') return this.flash(this.pixels.toggle());
     if (ch === 'p') {
       const paused = this.isPaused();
@@ -644,9 +725,6 @@ export class CanvasApp {
     }
     const n = this.selected();
     if (n?.status === 'waiting on you' && !CANVAS_KEYS.has(ch) && (/^[1-9]$/.test(ch) || (n.choices ?? []).some((c) => c.key === ch))) {
-      // The selection just moved here on its own and the user has not touched anything since: the key
-      // was probably meant for the node they were looking at. Do not decide on it.
-      if (autoMoved) return this.flash(`selection moved to ${n.label} on its own; press ${ch} again to decide it`, true);
       this.mode = { kind: 'gate', node: n.id, iter: n.iter };
       return this.onKey(k);
     }
@@ -654,6 +732,13 @@ export class CanvasApp {
 
   private move(dir: 'up' | 'down' | 'left' | 'right'): void {
     if (!this.scene) return;
+    if (this.listView) {
+      if (dir === 'up' || dir === 'down') {
+        listKey(this.list, this.listRows, { kind: 'key', name: dir, shift: false }, this.listRect().h);
+        this.view.selected = this.listRows[this.list.cursor]?.id ?? null;
+      }
+      return this.render();
+    }
     const id = neighbour(this.scene, this.view.selected, dir);
     if (id) this.view.selected = id;
     this.render();
@@ -694,6 +779,8 @@ export class CanvasApp {
 
   /** Decide the gate iteration the prompt was opened for (the engine refuses it if that iter is gone). */
   private async decide(node: string, iter: number, choice: string, note: string | null, confirmSha: string | null, ackUntested: string | null = null): Promise<void> {
+    if (this.deciding) return;
+    const prompt = this.mode;
     const label = this.node(node)?.label ?? node;
     this.deciding = node;
     let r;
@@ -702,7 +789,12 @@ export class CanvasApp {
     } finally {
       this.deciding = null;
     }
+    if (this.mode !== prompt) return;
     if (!r.ok) {
+      if (!attentionNode(this.snap, { node_id: node, iter }) || this.node(node)?.status !== 'waiting on you') {
+        this.mode = { kind: 'normal' };
+        return this.flash(`Stale target: ${label} · iter ${iter} is no longer waiting`, true);
+      }
       this.mode = { kind: 'confirm', node, iter, choice, note, info: r.needs_confirm };
       return this.render();
     }
@@ -715,14 +807,16 @@ export class CanvasApp {
     if (!n || !this.snap) return;
     const files = [n.artifact, ...(n.artifacts ?? [])].filter((f): f is string => !!f && fs.existsSync(f));
     if (!files.length) return this.flash('nothing to view yet', true);
-    const s = this.snap;
-    if (!s.rex_session || !s.canvas_block) return this.flash('no Rex session for this run', true);
     try {
-      const blocks = await this.rex.listBlocks(s.rex_session);
-      const win = blocks.find((b) => b.block_id === s.canvas_block)?.window_id;
+      const self = process.env.REX_BLOCK;
+      const block = self ?? this.snap.canvas_block;
+      const session = self ? await this.rex.sessionOf(self) : this.snap.rex_session;
+      if (!session || !block) return this.flash('no Rex session for this canvas', true);
+      const blocks = await this.rex.listBlocks(session);
+      const win = blocks.find((b) => b.block_id === block)?.window_id;
       if (!win) throw new Error('canvas window not found');
       const pager = process.env.PAGER || 'less -R';
-      await this.rex.newFloating(s.rex_session, win, {
+      await this.rex.newFloating(session, win, {
         label: `view ${n.label}`,
         argv: ['/bin/sh', '-c', `${pager} "$@"`, 'sh', ...files],
         cwd: path.dirname(files[0]!),

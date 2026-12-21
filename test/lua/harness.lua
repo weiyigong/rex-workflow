@@ -136,6 +136,12 @@ local function set_runs_index(state, runs)
   write_file(state .. "/runs.json", real_json.encode({ version = 1, runs = runs }))
 end
 
+local function fixture_focus(handled, status)
+  return { ok = true, code = 0, stdout = real_json.encode({
+    status = status or "current", handled = handled or {},
+  }), stderr = "" }
+end
+
 -- Fixture: one run with a blocked agent (attached pane in another session), a quiet agent, and
 -- two pending gates; plus a second run with nothing to do.
 local function fixture_runs()
@@ -175,8 +181,8 @@ do
   check("version is 0.6.0", m.VERSION == "0.6.0", m.VERSION)
   local n = 0
   for _ in pairs(fake.actions) do n = n + 1 end
-  check("setup registers 5 actions", n == 5, n)
-  for _, name in ipairs({ "workflow_open", "workflow_canvas", "workflow_run", "workflow_gates", "workflow_focus_blocked" }) do
+  check("setup registers 6 actions", n == 6, n)
+  for _, name in ipairs({ "workflow_open", "workflow_canvas", "workflow_run", "workflow_gates", "workflow_needs_you", "workflow_focus_blocked" }) do
     check("setup registers " .. name, fake.actions[name] ~= nil)
     check(name .. " is a valid action name", name:match("^[a-z0-9_]+$") ~= nil)
   end
@@ -395,12 +401,14 @@ do -- two gates: pick, focus the run's canvas in its own session, switch app, de
   local fake = new_fake()
   fixture_sessions(fake)
   fake.exec_handler = function(argv)
+    if argv[2] == "focus" then return fixture_focus({ "block:canvas1" }) end
     return { ok = true, code = 0, stdout = status_json(fixture_runs()), stderr = "" }
   end
   fake.pick_answers = { "2" }
   load_module(fake).setup({ bin = BIN, state_dir = state, node = "/opt/node/bin/node" })
   local res = fake.actions.workflow_gates.run(CTX, {})
-  check("gates: one status call", #fake.execs == 1, #fake.execs)
+  check("gates: status and exact focus", #fake.execs == 2, #fake.execs)
+  check("gates: exact focus argv", argv_str(fake.execs[2].argv) == BIN .. " focus --run r1 --node land_gate --iter 2 --pending-gate", argv_str(fake.execs[2].argv))
   check("gates: status argv", argv_str(fake.execs[1].argv) == BIN .. " status --all --json", argv_str(fake.execs[1].argv))
   local env = fake.execs[1].opts.env
   check("gates: node folder first on PATH", env.PATH:sub(1, #"/opt/node/bin:") == "/opt/node/bin:", env.PATH)
@@ -455,13 +463,15 @@ do -- canvas pane gone: open a canvas for that run in this session
   runs[1].nodes = { runs[1].nodes[1] }
   local fake = new_fake()
   fixture_sessions(fake)
-  fake.exec_handler = function() return { ok = true, code = 0, stdout = status_json(runs), stderr = "" } end
+  fake.exec_handler = function(argv)
+    if argv[2] == "focus" then return fixture_focus() end
+    return { ok = true, code = 0, stdout = status_json(runs), stderr = "" } end
   load_module(fake).setup({ bin = BIN, state_dir = state })
   local res = fake.actions.workflow_gates.run(CTX, {})
   check("gates: single gate skips the picker", #fake.picks == 0)
   check("gates: opens canvas window", #fake.windows == 1 and res.opened == true)
   local cmd = fake.windows[1].layout.block.options.command
-  check("gates: canvas --run argv", argv_str(cmd) == BIN .. " canvas --run r1", argv_str(cmd))
+  check("gates: canvas --run argv", argv_str(cmd) == BIN .. " canvas --run r1 --node plan_gate --iter 1 --pending-gate", argv_str(cmd))
 end
 
 do -- rex-wf status fails: the error is surfaced
@@ -474,13 +484,44 @@ do -- rex-wf status fails: the error is surfaced
 end
 
 ---------------------------------------------------------------------------------------------------
+do -- a cross-run choice became stale, so refresh and let the user choose again
+  local state = DIR .. "/state-gates"
+  local fake = new_fake()
+  fixture_sessions(fake)
+  fake.pick_answers = { "5", "1" }
+  local reads = 0
+  fake.exec_handler = function(argv)
+    if argv[2] == "focus" then
+      if argv[4] == "r2" then return fixture_focus(nil, "stale") end
+      return fixture_focus({ "block:canvas1" })
+    end
+    reads = reads + 1
+    local runs = fixture_runs()
+    if reads == 1 then
+      runs[2].repo = "/another/repository"
+      runs[2].nodes[1] = { id = "other_gate", type = "gate", status = "waiting on you", iter = 7 }
+    end
+    return { ok = true, stdout = status_json(runs) }
+  end
+  load_module(fake).setup({ bin = BIN, state_dir = state })
+  local action = fake.actions.workflow_needs_you.run
+  local res = action(CTX, {})
+  check("needs you: initial picker has both repositories", fake.picks[1].items[5].subtitle:find("/another/repository · solo · your decision → r2/other_gate · iter 7", 1, true) ~= nil)
+  check("needs you: refreshed after stale", reads == 2 and #fake.picks == 2 and #fake.picks[2].items == 4)
+  check("needs you: explicit second choice", res.node == "coder" and res.iter == 1 and #fake.focused == 1)
+  local remote = action({ server = "ssh://other" }, {})
+  check("needs you: remote refused before local status", remote.failed == true and reads == 2)
+end
+
 -- workflow_focus_blocked
 
 do
   local state = DIR .. "/state-gates"
   local fake = new_fake()
   fixture_sessions(fake)
-  fake.exec_handler = function() return { ok = true, code = 0, stdout = status_json(fixture_runs()), stderr = "" } end
+  fake.exec_handler = function(argv)
+    if argv[2] == "focus" then return fixture_focus({ "block:canvas1" }) end
+    return { ok = true, code = 0, stdout = status_json(fixture_runs()), stderr = "" } end
   local m = load_module(fake)
   m.setup({ bin = BIN, state_dir = state })
   local run = fake.actions.workflow_focus_blocked.run
@@ -504,7 +545,7 @@ do
   check("focus: wraps around", r5.node == "coder", r5.node)
 
   for _, e in ipairs(fake.execs) do
-    check("focus: only status is executed", argv_str(e.argv) == BIN .. " status --all --json", argv_str(e.argv))
+    check("focus: only status or focus is executed", e.argv[2] == "status" or e.argv[2] == "focus", argv_str(e.argv))
   end
 end
 

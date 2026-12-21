@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasApp } from '../../src/canvas/app.ts';
 import { connectDaemon } from '../../src/engine/ipcClient.ts';
 import { Screen, charWidth, clusterWidth, fit, fitTail, textWidth, wrap } from '../../src/canvas/buffer.ts';
+import { SpriteLayer } from '../../src/canvas/sprites.ts';
 import { type Key, type Mouse, Term, cleanPaste, isPrintable } from '../../src/canvas/term.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
 
@@ -430,6 +431,78 @@ describe('CanvasApp', () => {
     expect(a.view.selected).toBe('a');
   });
 
+  it('clears Graph sprites in List and restores them when the Graph header is clicked', async () => {
+    const { a } = app();
+    const layer = new SpriteLayer();
+    a.pixels.layer = layer;
+    a.update(snap([{ id: 'worker' }, { id: 'gate', type: 'gate' }]));
+    expect(layer.stats.placed.length).toBeGreaterThan(0);
+    await a.onKey(ch('L'));
+    expect(layer.stats.deleted).toContain('node:worker');
+    await a.onKey(ch('j'));
+    expect(a.view.selected).toBe('gate');
+    const click = (x: number, y: number): Mouse => ({ x, y, button: 0, release: false, drag: false, wheel: 0 });
+    a.onMouse(click(6, 1));
+    expect(a.view.selected).toBe('worker');
+    a.onMouse(click(3, 0));
+    expect(layer.stats.placed.length).toBeGreaterThan(0);
+    expect(a.view.selected).toBe('worker');
+  });
+
+  it('focuses the exact waiting iteration in List, clears a different prompt, and swallows a stray approval', async () => {
+    const { a, calls } = app();
+    const s = snap(['a', 'b'].map((id) => ({ id, type: 'gate', status: 'waiting on you', iter: 2, choices: GATE_CHOICES })));
+    a.update(s);
+    await a.onKey(ch('L'));
+    await a.onKey(ch('n'));
+    expect(a.mode.kind).toBe('note');
+    expect(a.focusTarget({ node_id: 'b', iter: 2 }, s)).toBe(true);
+    expect(a.mode.kind).toBe('normal');
+    expect(a.scr.dump()).toMatch(/› .* b /);
+    await a.onKey(ch('y'));
+    expect(calls).toEqual([]);
+    expect(a.message.text).toContain('press y again');
+    expect(a.focusTarget({ node_id: 'a', iter: 1 }, s)).toBe(false);
+    expect(a.view.selected).toBe('b');
+    expect(a.message.text).toContain('Stale target: a');
+    await a.onKey(ch('1'));
+    expect(calls).toEqual([]);
+    await a.onKey(ch('1'));
+    expect(calls).toMatchObject([{ method: 'gate_decide', params: { node: 'b', iter: 2 } }]);
+  });
+
+  it('honors initial exact focus, and leaves a stale initial choice unselected', async () => {
+    const s = snap(['g1', 'g2'].map((id) => ({ id, type: 'gate', status: 'waiting on you', choices: GATE_CHOICES })));
+    const first = app();
+    first.a.initialFocus = { node_id: 'g2', iter: 1 };
+    first.a.update(s);
+    expect(first.a.view.selected).toBe('g2');
+    await first.a.onKey(ch('y'));
+    expect(first.calls).toEqual([]);
+    const stale = app();
+    stale.a.initialFocus = { node_id: 'g2', iter: 2 };
+    stale.a.update(s);
+    stale.a.update(s);
+    expect(stale.a.view.selected).toBeNull();
+    expect(stale.a.message.text).toContain('Stale target');
+  });
+
+  it('does not reopen an old landing confirmation when focus moves during its IPC request', async () => {
+    const { a } = app();
+    const s = snap(['a', 'b'].map((id) => ({ id, type: 'gate', status: 'waiting on you', choices: GATE_CHOICES })));
+    let reply!: (answer: unknown) => void;
+    a.ipc.call = () => new Promise((resolve) => { reply = resolve; });
+    a.update(s);
+    await a.onKey(ch('y'));
+    expect(a.deciding).toBe('a');
+    expect(a.focusTarget({ node_id: 'b', iter: 1 }, s)).toBe(true);
+    reply({ ok: false, needs_confirm: { text: 'Confirm a' } });
+    await Promise.resolve();
+    expect(a.mode.kind).toBe('normal');
+    expect(a.view.selected).toBe('b');
+    expect(a.deciding).toBeNull();
+  });
+
   it('toggles p between pause and resume while nodes are still running', async () => {
     const { a, calls } = app();
     a.update(snap([{ id: 'w' }]));
@@ -475,11 +548,7 @@ describe('CanvasApp.run cleanup', () => {
     const out: string[] = [];
     let closed = 0;
     vi.mocked(connectDaemon).mockResolvedValue({
-      call: async (method: string) => {
-        if (method === 'status') throw new Error('unknown run r1');
-        return { ok: true };
-      },
-      onEvent() {},
+      subscribeCanvas: async () => { throw new Error('unknown run r1'); },
       close: () => void closed++,
     } as never);
     const a = new CanvasApp('r1') as any;

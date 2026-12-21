@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { RUN_ID_RE } from '../schema/io.ts';
-import type { RunSnapshot } from '../schema/ipc.ts';
+import type { FocusTarget, RunSnapshot } from '../schema/ipc.ts';
 import { formatDiagnostic } from '../schema/validate.ts';
 import { replay } from '../engine/core.ts';
 import { readEvents } from '../engine/eventLog.ts';
@@ -26,6 +26,14 @@ import { choiceFor, expandLastArgs, rememberChoice } from './choices.ts';
 import { checkExpectedPlan, parseLaunchArgs, previewWithWorkflow, refusalCode, resolveSource, runPreviewCli } from './preview.ts';
 import { CliError, WORKFLOW_NAME_RE, activeRuns, decideCanvasTarget, decideNoArgs, loadRepoAgents, newRunId, resolveWorkflowFile, validateFile } from './workflowFiles.ts';
 
+function exactTarget(node: string | undefined, iter: string | undefined, pendingGate?: boolean): FocusTarget {
+  const n = Number(iter);
+  if (!node || !iter || !/^[0-9]+$/.test(iter) || !Number.isSafeInteger(n) || n < 1) {
+    throw new CliError('use --node <id> with --iter <positive integer>', 2);
+  }
+  return { node_id: node, iter: n, ...(pendingGate ? { pending_gate: true } : {}) };
+}
+
 const USAGE = `rex-wf — visual multi-agent workflows in Rex
 
   rex-wf                     Home: what needs you, runs, workflows, templates (in a terminal)
@@ -39,8 +47,9 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf validate <workflow.json>
   rex-wf panes [--json] [--session S]   (open agent panes an attach slot can bind to)
   rex-wf status [--run <id>] [--json]
-  rex-wf canvas [--run <id>] | canvas --edit <workflow>   (author a workflow; created if missing)
+  rex-wf canvas [--run <id> [--node <id> --iter <n>]] | canvas --edit <workflow>
                              (no --run and not exactly one active run here: Home)
+  rex-wf focus [--run <id>] [--canvas <id>] --node <id> --iter <n>  (navigation result as JSON)
   rex-wf pause|resume|stop [--run <id>]
   rex-wf recover --run <id> <node> <resume|restart|retry|complete|clear|reintegrate|rebind> [--port P] [--block B]
   rex-wf done <ticket> [--verdict V]... [--data K=V]... [--summary "..."] [--output-stdin] [--error "..."] [--amend]
@@ -256,8 +265,26 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
 
+    case 'focus': {
+      const { values } = parseArgs({ args: rest, options: { run: { type: 'string' }, canvas: { type: 'string' }, node: { type: 'string' }, iter: { type: 'string' }, 'pending-gate': { type: 'boolean' } } });
+      const target = exactTarget(values.node, values.iter, values['pending-gate']);
+      const address = values.run ? { run_id: values.run, canvas_id: values.canvas } : values.canvas ? { canvas_id: values.canvas } : null;
+      if (!address) throw new CliError('use --run <id> or --canvas <id>', 2);
+      const c = await connectDaemon();
+      try {
+        const r = await c.call('canvas_focus', { ...address, ...target }, 4000);
+        process.stdout.write(JSON.stringify(r) + '\n');
+      } finally {
+        c.close();
+      }
+      return 0;
+    }
+
     case 'canvas': {
-      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { run: { type: 'string' }, once: { type: 'boolean' }, text: { type: 'boolean' }, edit: { type: 'string' } } });
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { run: { type: 'string' }, once: { type: 'boolean' }, text: { type: 'boolean' }, edit: { type: 'string' }, node: { type: 'string' }, iter: { type: 'string' }, 'pending-gate': { type: 'boolean' } } });
+      const focus = values.node !== undefined || values.iter !== undefined || values['pending-gate'] ? exactTarget(values.node, values.iter, values['pending-gate']) : undefined;
+      const interactive = isTty() && !values.once && !values.text;
+      if (focus && (!values.run || !interactive || values.edit !== undefined)) throw new CliError('exact focus needs interactive canvas --run <id> --node <id> --iter <n>', 2);
       if (values.edit !== undefined) {
         // Authoring (M3a): `.rex-wf/workflows/<name>.json` (created when missing); never a run's frozen copy.
         if (!process.stdout.isTTY || !process.stdin.isTTY) throw new CliError('rex-wf canvas --edit needs a terminal', 2);
@@ -275,7 +302,6 @@ async function main(argv: string[]): Promise<number> {
         await new EditorApp({ file, name: path.basename(file, '.json'), repo, bin: binPath(), vopts }).run();
         process.exit(0);
       }
-      const interactive = isTty() && !values.once && !values.text;
       const here = await repoRoot(process.cwd()).catch(() => null);
       const target = decideCanvasTarget({ explicit: values.run ?? positionals[0], envRun: process.env.REX_WF_RUN, interactive, active: activeRuns(readRunsIndex(), here) });
       if (target.kind === 'home') process.exit(await openHome());
@@ -283,7 +309,7 @@ async function main(argv: string[]): Promise<number> {
       const { runId } = target.kind === 'explicit' ? await pickRun(target.id) : target;
       if (interactive) {
         const { CanvasApp } = await import('../canvas/app.ts');
-        await new CanvasApp(runId).run();
+        await new CanvasApp(runId, focus).run();
         process.exit(0);
       }
       // Text fallback (no TTY, --once, --text).

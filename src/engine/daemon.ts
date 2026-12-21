@@ -6,7 +6,8 @@
  */
 import fs from 'node:fs';
 import net from 'node:net';
-import { type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
+import { attentionNode } from '../schema/attention.ts';
+import { type CanvasFocus, type CanvasFocusEvent, type CanvasFocusResult, type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
 import { tryLock } from './fsutil.ts';
 import { daemonLogFile, daemonPidFile, daemonSocket, stateDir } from './paths.ts';
 import { RunHost, type Timing } from './reconciler.ts';
@@ -23,7 +24,12 @@ export interface DaemonOptions {
   startTimeoutMs?: number;
 }
 
-type Sub = { sock: net.Socket; runId: string | null };
+type Sub = {
+  sock: net.Socket;
+  runId: string | null;
+  canvasId?: string;
+  pending: Map<number, (selected: boolean) => void>;
+};
 
 /**
  * Optional RunHost lifecycle hooks, called only when present so this file does not depend on the
@@ -49,7 +55,8 @@ export class Daemon {
   private rex = new RexClient();
   private events: RexEventStream;
   private watchers = new Map<string, fs.FSWatcher>();
-  private subs = new Set<Sub>();
+  private subs = new Map<net.Socket, Sub>();
+  private nextFocus = 1;
   private tick: NodeJS.Timeout | null = null;
   private lastBusy = Date.now();
   private readonly opts: DaemonOptions;
@@ -205,13 +212,12 @@ export class Daemon {
 
   private broadcast(snap: RunSnapshot): void {
     const line = JSON.stringify({ event: 'run_update', run_id: snap.run_id, snapshot: snap }) + '\n';
-    for (const s of this.subs) if (!s.runId || s.runId === snap.run_id) s.sock.write(line);
+    for (const s of this.subs.values()) if (!s.runId || s.runId === snap.run_id) s.sock.write(line);
   }
 
   private onConnection(sock: net.Socket): void {
     sock.setEncoding('utf8');
     let buf = '';
-    let sub: Sub | null = null;
     sock.on('data', (d: string) => {
       buf += d;
       let nl: number;
@@ -225,13 +231,13 @@ export class Daemon {
         } catch {
           continue;
         }
-        this.handle(req.method, req.params as never, sock, (s) => (sub = s))
+        this.handle(req.method, req.params as never, sock)
           .then((result) => sock.write(JSON.stringify({ id: req.id, ok: true, result }) + '\n'))
           .catch((e: Error) => sock.write(JSON.stringify({ id: req.id, ok: false, error: e.message }) + '\n'));
       }
     });
     sock.on('close', () => {
-      if (sub) this.subs.delete(sub);
+      this.unsubscribe(sock);
     });
     sock.on('error', () => {
       /* closed */
@@ -252,7 +258,7 @@ export class Daemon {
     return h;
   }
 
-  private async handle<M extends IpcMethod>(method: M, params: IpcMethods[M]['params'], sock: net.Socket, setSub: (s: Sub) => void): Promise<unknown> {
+  private async handle<M extends IpcMethod>(method: M, params: IpcMethods[M]['params'], sock: net.Socket): Promise<unknown> {
     this.lastBusy = Date.now();
     switch (method) {
       case 'hello':
@@ -310,15 +316,25 @@ export class Daemon {
         const detail = await this.host(p.run_id).recover(p.node, p.action, { port: p.port, hold: p.hold, block_id: p.block_id });
         return { ok: true, detail };
       }
+      case 'canvas_focus':
+        return this.focusCanvas(params as CanvasFocus);
+      case 'canvas_focus_ack': {
+        const { request_id, selected } = params as IpcMethods['canvas_focus_ack']['params'];
+        this.subs.get(sock)?.pending.get(request_id)?.(selected === true);
+        return { ok: true };
+      }
       case 'subscribe': {
         const p = params as IpcMethods['subscribe']['params'];
-        const s: Sub = { sock, runId: p.run_id ?? null };
-        this.subs.add(s);
-        setSub(s);
-        if (p.run_id) {
-          const h = this.host(p.run_id);
-          setImmediate(() => this.broadcast(h.snapshot()));
+        if (p.canvas_id !== undefined && (!p.run_id || typeof p.canvas_id !== 'string' || !p.canvas_id)) {
+          throw new Error('a canvas subscription needs canvas_id and run_id');
         }
+        const h = p.run_id ? this.host(p.run_id) : null;
+        this.unsubscribe(sock);
+        if (p.canvas_id) {
+          for (const s of this.subs.values()) if (s.canvasId === p.canvas_id) this.unsubscribe(s.sock);
+        }
+        this.subs.set(sock, { sock, runId: p.run_id ?? null, canvasId: p.canvas_id, pending: new Map() });
+        if (h) sock.write(JSON.stringify({ event: 'run_update', run_id: p.run_id, snapshot: h.snapshot() }) + '\n');
         return { ok: true };
       }
       case 'shutdown':
@@ -326,6 +342,51 @@ export class Daemon {
         return { ok: true };
     }
     throw new Error(`unknown method ${String(method)}`);
+  }
+
+  private unsubscribe(sock: net.Socket): void {
+    const sub = this.subs.get(sock);
+    if (!sub) return;
+    this.subs.delete(sock);
+    for (const finish of sub.pending.values()) finish(false);
+  }
+
+  private async focusCanvas(p: CanvasFocus): Promise<CanvasFocusResult> {
+    if ((!p.run_id && !p.canvas_id) || typeof p.node_id !== 'string' || !p.node_id || !Number.isSafeInteger(p.iter) || p.iter < 1) {
+      throw new Error('canvas_focus needs a run or canvas, a node, and a positive iteration');
+    }
+    const targets = [...this.subs.values()].filter((s) => s.runId && s.canvasId && s.sock.writable &&
+      (!p.canvas_id || s.canvasId === p.canvas_id) && (!p.run_id || s.runId === p.run_id));
+    const runId = p.run_id ?? targets[0]?.runId;
+    if (!runId) return { status: 'stale', handled: [] };
+    // A missing run is a stale picker choice, distinct from an unreadable run.
+    const host = this.hosts.get(runId);
+    const h = host && !isStale(host) ? host : indexedRunRepo(runId) ? this.host(runId) : null;
+    const snap = h?.snapshot() ?? null;
+    const current = !!attentionNode(snap, p);
+    const request_id = this.nextFocus++;
+    const handled = await Promise.all(targets.filter((s) => s.runId === runId).map(async (s) => {
+      const canvas_id = s.canvasId!;
+      const event: CanvasFocusEvent = {
+        event: 'canvas_focus', request_id, canvas_id, run_id: runId,
+        node_id: p.node_id, iter: p.iter, pending_gate: p.pending_gate, snapshot: snap,
+      };
+      const selected = await new Promise<boolean>((resolve) => {
+        const finish = (ok: boolean) => {
+          clearTimeout(timer);
+          s.pending.delete(request_id);
+          resolve(ok);
+        };
+        const timer = setTimeout(() => finish(false), 1200);
+        s.pending.set(request_id, finish);
+        s.sock.write(JSON.stringify(event) + '\n');
+      });
+      return selected ? canvas_id : null;
+    }));
+    return {
+      status: current && h && !isStale(h) && attentionNode(h.snapshot(), p) ? 'current' : 'stale',
+      handled: [...new Set(handled.filter((id) => id !== null))],
+    };
   }
 
   shutdown(): void {

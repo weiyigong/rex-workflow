@@ -3,7 +3,7 @@
 // reports OSC 7501 status, reads the pointed-to prompt, writes output.md, calls `rex-wf done`,
 // then stays alive waiting for the next pointer on stdin (same-pane reuse / nudges).
 //
-// Behaviour per node via env FAKE_PLAN (JSON): { "<node>": { "verdict": "x", "delay": 1.5, "hang": true,
+// Behaviour per node via env FAKE_PLAN (JSON): { "<node>": { "verdict": "x", "delay": 1.5, "hang": true, "blocked": "reason",
 //   "error": "msg", "exit": true, "data": {"k":"v"}, "files": {"name":"content"}, "edit": "path" | [..],
 //   "session_id": "id-reported-at-done" } }, keyed by node id
 //   (optionally "<node>@<iter>"). A per-ticket log is appended to $FAKE_LOG.
@@ -38,7 +38,8 @@ async function handle(line) {
   log({ ev: 'prompt', ticket, bytes: prompt.length, cwd: process.cwd() });
   if (p.delay) await sleep(p.delay);
   if (p.hang) {
-    osc(`state=working:app=fake`);
+    if (p.blocked) osc(`state=blocked:app=fake:kind=permission:msg=${b64(p.blocked)}`);
+    else osc('state=working:app=fake');
     log({ ev: 'hang', ticket });
     return;
   }

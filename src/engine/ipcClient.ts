@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION } from '../schema/ipc.ts';
+import { type CanvasFocusEvent, type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION } from '../schema/ipc.ts';
 import { daemonLogFile, daemonSocket, stateDir } from './paths.ts';
 
 /** Absolute path of the `rex-wf` launcher (no spaces, so `Bash(<abs>/rex-wf done:*)` matches literally). */
@@ -100,6 +100,18 @@ export class IpcClient {
 
   onEvent(fn: (e: IpcEvent) => void): void {
     this.listeners.push(fn);
+  }
+
+  subscribeCanvas(run_id: string, canvas_id: string, onUpdate: (snapshot: Extract<IpcEvent, { event: 'run_update' }>['snapshot']) => void, onFocus: (event: CanvasFocusEvent) => boolean): Promise<{ ok: true }> {
+    this.onEvent((e) => {
+      if (e.run_id !== run_id) return;
+      if (e.event === 'run_update') onUpdate(e.snapshot);
+      else if (e.canvas_id === canvas_id) {
+        const selected = onFocus(e);
+        void this.call('canvas_focus_ack', { request_id: e.request_id, selected }, 2000).catch(() => {});
+      }
+    });
+    return this.call('subscribe', { run_id, canvas_id });
   }
 
   close(): void {

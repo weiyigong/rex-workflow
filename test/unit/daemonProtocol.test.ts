@@ -14,9 +14,9 @@ import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { Daemon } from '../../src/engine/daemon.ts';
-import { DaemonVersionError, connectDaemon } from '../../src/engine/ipcClient.ts';
+import { DaemonVersionError, IpcClient, connectDaemon } from '../../src/engine/ipcClient.ts';
 import { daemonLogFile, daemonSocket } from '../../src/engine/paths.ts';
-import { PROTOCOL_VERSION } from '../../src/schema/ipc.ts';
+import { PROTOCOL_VERSION, type RunSnapshot } from '../../src/schema/ipc.ts';
 
 const BIN = path.join(import.meta.dirname, '..', '..', 'bin', 'rex-wf');
 
@@ -135,8 +135,12 @@ function expectNotRegistered(repo: string, runId: string): void {
 }
 
 describe('daemon protocol negotiation', () => {
-  it('the protocol was bumped for the untested-landing acknowledgment', () => {
-    expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(2);
+  it('refuses pre-focus daemons (protocol 2)', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    expect(PROTOCOL_VERSION).toBe(3);
+    await fakeDaemon(2);
+    await expect(connectDaemon()).rejects.toThrow(/older version.*protocol 2.*needs 3/);
+    expect(fs.existsSync(daemonLogFile())).toBe(false);
   });
 
   it('refuses a pre-ack daemon (protocol 1) with restart instructions, and does not try to start another', async ({ skip }) => {
@@ -190,6 +194,61 @@ describe('daemon protocol negotiation', () => {
     const d = new Daemon({ idleExitMs: 0 });
     const handle = (d as unknown as { handle(m: string, p: unknown, s: unknown, f: unknown): Promise<{ protocol: number; pid: number }> }).handle.bind(d);
     expect(await handle('hello', { protocol: PROTOCOL_VERSION, client: 'cli' }, null, () => undefined)).toMatchObject({ protocol: PROTOCOL_VERSION, pid: process.pid });
+  });
+});
+
+describe('canvas_focus over the daemon socket', () => {
+  it('targets subscribed canvases, counts acknowledgments, and rejects stale iterations without calling a gate decision', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const d = new Daemon() as unknown as {
+      onConnection(sock: net.Socket): void;
+      hosts: Map<string, { snapshot(): RunSnapshot }>;
+    };
+    let iter = 2;
+    let gateStatus = 'waiting on you';
+    const snapshot = (run_id: string) => ({
+      run_id, nodes: [{ type: 'gate', id: 'review', status: gateStatus, iter, holds: [{ reason: 'loop_exhausted' }] }],
+    }) as RunSnapshot;
+    d.hosts.set('r1', { snapshot: () => snapshot('r1') });
+    d.hosts.set('r2', { snapshot: () => snapshot('r2') });
+    const srv = net.createServer((socket) => {
+      conns.add(socket);
+      d.onConnection(socket);
+    });
+    await new Promise<void>((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(daemonSocket(), resolve);
+    });
+    server = srv;
+    const [caller, main, other, home, ignored] = await Promise.all(Array.from({ length: 5 }, () => IpcClient.connect()));
+    const received: unknown[] = [];
+    try {
+      await main!.subscribeCanvas('r1', 'block:1', () => {}, (e) => {
+        received.push([e.canvas_id, e.node_id, e.iter]);
+        return e.iter === e.snapshot?.nodes[0]?.iter && (!e.pending_gate || e.snapshot.nodes[0]?.status === 'waiting on you');
+      });
+      await other!.subscribeCanvas('r2', 'block:2', () => {}, (e) => {
+        received.push(e);
+        return true;
+      });
+      await ignored!.subscribeCanvas('r1', 'block:ignored', () => {}, () => false);
+      home!.onEvent((e) => { if (e.event === 'canvas_focus') received.push(e); });
+      await home!.call('subscribe', {});
+      const target = { node_id: 'review', iter: 2 };
+      await expect(caller!.call('canvas_focus', { ...target, run_id: 'r1' })).resolves.toEqual({ status: 'current', handled: ['block:1'] });
+      expect(received).toEqual([['block:1', 'review', 2]]);
+      await expect(caller!.call('canvas_focus', { ...target, canvas_id: 'block:1' })).resolves.toEqual({ status: 'current', handled: ['block:1'] });
+      iter = 3;
+      await expect(caller!.call('canvas_focus', { ...target, canvas_id: 'block:1', run_id: 'r1' })).resolves.toEqual({ status: 'stale', handled: [] });
+      expect(received).toHaveLength(3);
+      gateStatus = 'approved';
+      await expect(caller!.call('canvas_focus', { ...target, iter: 3, run_id: 'r1', pending_gate: true })).resolves.toEqual({ status: 'stale', handled: [] });
+      await main!.call('subscribe', { run_id: 'r1' });
+      await expect(caller!.call('canvas_focus', { ...target, iter: 3, run_id: 'r1' })).resolves.toEqual({ status: 'current', handled: [] });
+      expect(received).toHaveLength(4);
+    } finally {
+      for (const client of [caller, main, other, home, ignored]) client!.close();
+    }
   });
 });
 

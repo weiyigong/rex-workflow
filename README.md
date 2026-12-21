@@ -117,6 +117,7 @@ Day-to-day commands:
 rex-wf                                   # Home: needs you, running, workflows, create, recent (in a terminal)
 rex-wf status [--run <id>] [--json]      # runs, node states, holds, token usage
 rex-wf canvas [--run <id>]               # open the canvas (text mode with --once / --text); Home unless exactly one run is active
+rex-wf canvas --run <id> --node <id> --iter <n>  # select an exact pending item
 rex-wf canvas --edit <workflow>          # author a workflow on the canvas (created if missing)
 rex-wf pause|resume|stop [--run <id>]    # stop never kills running agents
 rex-wf clean [--run <id>] [--yes]        # close the run's spawned panes; keeps branches, worktrees, attached panes
@@ -172,6 +173,7 @@ for the cheat sheet:
 | Key | Action |
 |---|---|
 | arrows, `hjkl`, click, `Tab` / `Shift-Tab` | select a node |
+| `L` or click **Graph** / **List** | switch monitor view |
 | `Enter` | agent: focus its pane · shell: open its log · gate: decide |
 | `1`–`9`, `y` / `n` | decide a pending gate (landing choices ask you to confirm) |
 | `v` | view the output, log, report or diff in a floating pager |
@@ -179,11 +181,13 @@ for the cheat sheet:
 | `p` / `S` | pause or resume scheduling / stop the run |
 | `q` | quit the canvas (the run keeps going) |
 
-When a node starts needing you, the canvas selects it once you have stopped typing for a few
-seconds. A key pressed just after the selection moved on its own is never taken as a gate
-decision.
+**Graph** shows the workflow topology. **List** shows a compact row per node with its provider,
+status, elapsed time and live blocking reason. Use the wheel, arrow keys or `j` / `k` to navigate.
 
-Pending gates and held nodes also appear in Rex's Activity sidebar through OSC 7501.
+Open a **Needs you** row in Home to jump to the exact node iteration, or use
+`rex-wf canvas --run <id> --node <id> --iter <n>`. A stale target shows a notice. After an exact
+jump or an automatic selection change, the canvas swallows the first decision key. Pending gates
+and holds also appear in Rex’s Activity sidebar through OSC 7501.
 
 ### Editing with the mouse
 
@@ -356,7 +360,8 @@ background process, and it changes no Rex settings. It adds five palette actions
 | `workflow_open` (**Workflow: Open**) | The main entry point. Opens the rex-wf home screen (`rex-wf` with no arguments) in a new window, in the focused pane's folder, or focuses the Home pane an earlier `workflow_open` placed in this session (a `workflow_canvas` pane that fell back to Home is not reused). Home lists what needs you, running runs, this repo's workflows, templates and recent runs. |
 | `workflow_canvas` | Opens `rex-wf canvas` in this session, or focuses it if it is already open. Unless exactly one run is active, that shows Home. |
 | `workflow_run` | Works in any git repo, even one with no `.rex-wf` yet. It lists this repo's last started choice first ("Last: Solo (codex)"), then the saved `.rex-wf/workflows/*.json`, then Solo, Pair, Discuss, Panel, More templates… (team, gated, race, lead) and Try a sample run. It shows `rex-wf preview --json` before anything is written. If more than one agent CLI is installed, it asks which one runs the template. For Discuss it asks "Use open agents" (pick two different open agent panes; their ids are passed as `--bind` and never saved) or "Start new agents". Then it asks for the task and shows a confirmation titled with the preview summary, with one row per role naming its agent and, for open agents, the pane picked for it (`agent_a → Codex · pane "work"`; a node reusing another's session says `shares worker's worktree`): **Start**, **Edit settings** (agent, and the test command when a test step is exactly one `{{params.<name>}}`, the first such step even when other test steps run fixed commands; leave the command empty to skip tests), **Save as workflow** (`rex-wf new … --out .rex-wf/workflows/<name>.json`, which never overwrites; agents inferred from picked panes are saved as `--role`, the panes are not) or **Cancel**. Start re-checks the chosen panes (a pane that is gone is picked again) and runs `rex-wf run … --expect-plan=<plan_sha>` in a new window, so the run refuses to start if the plan changed since you confirmed it. The window closes when the run starts and stays open as a shell if the run fails. Once the engine has created the run's session, it switches you to it. Sessions on another host are refused. |
-| `workflow_gates` | Picks a gate that is waiting on you and jumps to that run's canvas. It **never decides**, and it takes no decision argument. |
+| `workflow_gates` | Selects the exact pending gate and iteration in its canvas. Decisions stay in the canvas. |
+| `workflow_needs_you` (**Workflow: Needs You…**) | Shows blocked, quiet and held nodes and pending gates across runs with repo, workflow, reason and destination. |
 | `workflow_focus_blocked` | Focuses the next pane that needs you: first blocked or held agents, then quiet agents, then the canvas for pending gates. Press it again to cycle. Attached panes in other sessions work too. |
 
 Install it with consent. The installer shows the two lines before it writes anything, and backs up
@@ -416,8 +421,8 @@ Limits of the Rex Lua API (Rex 1.0.2-preview.3):
   `bind_b`). When no app is connected to answer a prompt, it returns
   `{ failed = true, reason = "no_client" }` and starts nothing. A scripted call (`rex do`) never
   switches sessions; from the palette, the app moves to the new run's session.
-- `workflow_gates` brings the run's canvas forward, but it cannot move the canvas' selection. The
-  canvas selects the first pending gate on open; press `Tab` to reach another one.
+- The gate and Needs You pickers select the item in an existing canvas and bring its pane forward.
+  They open an exact-target canvas when needed and refresh the picker if the choice becomes stale.
 - The actions read `runs.json` first. They run `rex-wf status --all --json` only when a run is
   active, so a palette action never starts the daemon for nothing.
 
