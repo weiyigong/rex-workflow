@@ -132,7 +132,32 @@ describe('isNoopTestCmd / renderParamsOnly', () => {
     ['npm test', false],
     ['true && npm test', false],
     ['test -f a.txt', false],
+    // Review finding: comment-only and trivially no-op commands run nothing either.
+    ['# TODO', true],
+    ['  # TODO: add tests\n\n# later\n', true],
+    ['true;', true],
+    [':;', true],
+    ['true # nothing yet', true],
+    ['exit 0', true],
+    ['# x\ntrue\n', true],
+    ['# x\nnpm test', false],
+    ['pnpm test', false],
+    ['true;npm test', false],
+    ['true; npm test', false],
+    ['true\nnpm test', false],
+    ['true \\\nnpm test', false],
+    ['true#x', false],
+    ['exit 1', false],
+    ['exit 0; npm test', false],
+    ['npm test # unit', false],
+    ['echo "#"', false],
   ])('%j → %s', (cmd, noop) => expect(isNoopTestCmd(cmd)).toBe(noop));
+
+  it('a comment-only test command records SKIPPED end to end', async () => {
+    const { host, head } = await atGate(pipeline('{{params.test_cmd}}'), { test_cmd: '# TODO' });
+    expect(host.core.state.tests.get(head)).toBe('skipped');
+    expect(needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null)).ack_required).toBe(true);
+  });
 
   it('renders params-only commands, and refuses anything else (an unresolved ref is not "unset")', () => {
     expect(renderParamsOnly('{{params.test_cmd}}', { test_cmd: '' })).toBe('(none)');
@@ -276,6 +301,85 @@ describe('landing untested code needs a commit-pinned acknowledgment', () => {
     expect(approvedTestStatus(host.core)).toBe('SKIPPED'); // no ack exists, so the report must not claim one
   });
 
+  // Review finding: the ack collected for a skipped smoke test must not cover a later real test that
+  // failed at the same SHA. gate → decide (exit 1 → run the real test; exit 0 → land directly) means the
+  // gate lands now (ack asked), then the real test fails and routes on toward landing.
+  function ackThenFail(after: 'land' | 'gate') {
+    return {
+      version: 1,
+      name: 'ts',
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: 'integrate', type: 'shell', cwd: 'integration', cmd: COMMIT_F },
+        { id: 'smoke', type: 'shell', cwd: 'integration', role: 'test', cmd: 'true' },
+        { id: 'land_gate', type: 'gate', show: ['integration_diff'] },
+        { id: 'decide', type: 'shell', cwd: 'integration', cmd: 'exit 1' },
+        { id: 'test', type: 'shell', cwd: 'integration', role: 'test', cmd: 'false' },
+        ...(after === 'gate'
+          ? [
+              { id: 'notify', type: 'shell', cwd: 'integration', cmd: 'true' },
+              { id: 'final_gate', type: 'gate', show: ['integration_diff'] },
+            ]
+          : []),
+        { id: 'land', type: 'shell', cwd: 'repo', role: 'land', cmd: LAND },
+        { id: 'report', type: 'report', template: REPORT },
+        { id: 'done', type: 'end' },
+        { id: 'dropped', type: 'end', outcome: 'stopped' },
+      ],
+      edges: [
+        { from: 'start.out', to: 'integrate' },
+        { from: 'integrate.ok', to: 'smoke' },
+        { from: 'smoke.ok', to: 'land_gate' },
+        { from: 'smoke.fail', to: 'dropped' },
+        { from: 'land_gate.approved', to: 'decide' },
+        { from: 'land_gate.rejected', to: 'dropped' },
+        { from: 'decide.ok', to: 'land' },
+        { from: 'decide.fail', to: 'test' },
+        ...(after === 'gate'
+          ? [
+              { from: 'test.ok', to: 'final_gate' },
+              { from: 'test.fail', to: 'notify' },
+              { from: 'notify.ok', to: 'final_gate' },
+              { from: 'final_gate.approved', to: 'land' },
+              { from: 'final_gate.rejected', to: 'dropped' },
+            ]
+          : [
+              { from: 'test.ok', to: 'land' },
+              { from: 'test.fail', to: 'land' },
+            ]),
+        { from: 'land.ok', to: 'report' },
+        { from: 'report.out', to: 'done' },
+      ],
+    };
+  }
+
+  async function ackedThenFailed(after: 'land' | 'gate') {
+    const ctx = await atGate(ackThenFail(after));
+    expect(needsConfirm(await ctx.host.gateDecide('land_gate', 1, 'approved', null, null)).ack_required).toBe(true);
+    expect((await ctx.host.gateDecide('land_gate', 1, 'approved', null, ctx.head, ctx.head)).ok).toBe(true);
+    expect(ctx.host.core.state.overrides).toMatchObject([{ kind: 'untested_ack', sha: ctx.head }]);
+    await until(ctx.host, 'real test failed', () => ctx.host.core.state.tests.get(ctx.head) === 'failed');
+    return { ...ctx, base: sh(ctx.repo, 'rev-parse', 'main') };
+  }
+
+  it('a skipped-test ack does not let the land step land a commit whose real test failed', async () => {
+    const { repo, host, head, base } = await ackedThenFailed('land');
+    await until(host, 'land hold', () => [...host.core.state.holds.values()].some((h) => h.node === 'land'));
+    const hold = [...host.core.state.holds.values()].find((h) => h.node === 'land')!;
+    expect(hold.detail).toMatch(new RegExp(`the approved ${head.slice(0, 10)} failed its tests and no override was recorded`));
+    expect(sh(repo, 'rev-parse', 'main')).toBe(base);
+    expect(host.ended).toBeFalsy();
+  });
+
+  it('nor lets a later landing gate approve it (landingPrecheck)', async () => {
+    const { repo, host, head, base } = await ackedThenFailed('gate');
+    await until(host, 'final gate', () => pending(host, 'final_gate'));
+    await expect(host.gateDecide('final_gate', 1, 'approved', null, null)).rejects.toThrow(new RegExp(`integration ${head.slice(0, 10)} failed its tests and no override path was taken`));
+    await expect(host.gateDecide('final_gate', 1, 'approved', null, head, head)).rejects.toThrow(/failed its tests/);
+    expect(pending(host, 'final_gate')).toBe(true);
+    expect(sh(repo, 'rev-parse', 'main')).toBe(base);
+  });
+
   it('a real test after the landing gate still lands', async () => {
     const { repo, host, head } = await atGate(testAfterGate('test -f f.txt'));
     needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null));
@@ -347,6 +451,24 @@ describe('legacy event logs (no test_status)', () => {
     const b = replay(host.core.wf, evs);
     expect(a.state.tests.get(head)).toBe('skipped');
     expect([...a.state.tests]).toEqual([...b.state.tests]);
+  });
+
+  // Review finding: a pre-M5a daemon finished the `true` test (shell.exit, test-sha) but died before
+  // logging node_completed. There is no test-skipped marker; the recovering daemon must still record SKIPPED.
+  it('a recovered in-flight legacy no-op test (no marker) completes as skipped', async () => {
+    const { repo, host, head } = await atGate(pipeline('{{params.test_cmd}}'));
+    const evs = events(host);
+    const cut = evs.findIndex((e) => e.t === 'node_completed' && e.node === 'test');
+    expect(cut).toBeGreaterThan(0);
+    expect(evs.slice(0, cut).some((e) => e.t === 'shell_done' && e.node === 'test')).toBe(true);
+    host.dispose();
+    fs.writeFileSync(host.paths.eventsFile, evs.slice(0, cut).map((e) => JSON.stringify(e) + '\n').join(''));
+    fs.rmSync(path.join(host.paths.iterDir('test', 1), 'test-skipped'));
+    const again = RunHost.open(repo, host.runId, { rex: fakeRex });
+    await until(again, 'land gate', () => pending(again, 'land_gate'));
+    expect(events(again).find((e) => e.t === 'node_completed' && e.node === 'test')).toMatchObject({ test_status: 'skipped', test_sha: head, summary: 'skipped: no test command' });
+    expect(again.core.state.tests.get(head)).toBe('skipped');
+    expect(needsConfirm(await again.gateDecide('land_gate', 1, 'approved', null, null)).ack_required).toBe(true);
   });
 
   it('derive passed / failed from the verdict for a real command', async () => {

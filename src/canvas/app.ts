@@ -5,8 +5,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ConfirmInfo, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
-import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
+import { type ConfirmInfo, type IpcEvent, type NodeView, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
+import { DaemonVersionError, type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
 import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
@@ -131,7 +131,7 @@ export class CanvasApp {
           const self = process.env.REX_BLOCK;
           if (self && !(await this.rex.blockExists(self).catch(() => true))) return this.quit();
           try {
-            await this.ipc.call('hello', { protocol: 1, client: 'canvas' }, 3000);
+            await this.ipc.call('hello', { protocol: PROTOCOL_VERSION, client: 'canvas' }, 3000);
           } catch {
             try {
               const c = await connectDaemon();
@@ -141,8 +141,8 @@ export class CanvasApp {
               await this.ipc.call('subscribe', { run_id: this.runId });
               const s = await this.ipc.call('status', { run_id: this.runId });
               if (s.runs[0]) this.update(s.runs[0]);
-            } catch {
-              this.flash('daemon not reachable; retrying…', true);
+            } catch (e) {
+              this.flash(e instanceof DaemonVersionError ? e.message : 'daemon not reachable; retrying…', true);
             }
           }
         }, 5000),

@@ -90,13 +90,22 @@ export function renderTemplate(tpl: string, resolve: TemplateResolver): string {
   });
 }
 
+/** Lines that provably run nothing (a trailing `# comment` is stripped first). */
+const NOOP_LINES = new Set(['', 'true', 'true;', ':', ':;', 'exit 0', 'exit 0;']);
+
 /**
  * A rendered test command that cannot test anything (the templates' default `true`, an unset or
- * empty param rendering `(none)`): the run records tests as skipped instead of passed or failed.
+ * empty param rendering `(none)`, a comment-only placeholder such as `# TODO`): the run records tests
+ * as skipped instead of passed or failed. Conservative: every line must be a blank, a comment or one
+ * of NOOP_LINES; anything else (`npm test # unit`, `true; npm test`, a `\` continuation) is a real command.
  */
 export function isNoopTestCmd(rendered: string): boolean {
-  const c = rendered.trim();
-  return c === '' || c === NONE || c === 'true' || c === ':';
+  if (rendered.trim() === NONE) return true;
+  return rendered.split('\n').every((line) => {
+    const l = line.trim();
+    // `#` starts a comment at the start of a word only; `true#x` is one word.
+    return l.startsWith('#') || NOOP_LINES.has(l.replace(/\s+#.*$/, ''));
+  });
 }
 
 /**

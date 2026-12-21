@@ -386,6 +386,7 @@ describe('Home navigation and actions', () => {
     expect(box).toContain('Claude · new worktree · tests skipped · approval before merge to main');
     expect(box).toContain('Tests: SKIPPED');
     expect(dump(a).at(-1)).toContain('[S/Enter] Start · [E] Edit settings · [Esc] cancel');
+    const sha = a.mode.l.preview.plan_sha;
     await a.onKey(named('enter'));
     expect(a.mode.kind).toBe('input');
     expect(dump(a).at(-1)).toContain('Task for solo: █');
@@ -400,7 +401,78 @@ describe('Home navigation and actions', () => {
     expect(r.then).toBe('canvas');
     expect(r.cwd).toBe(repo);
     expect(r.runId).toMatch(/^solo-\d{4}-\d{4}-[a-z0-9]{1,4}$/);
-    expect(r.argv).toEqual(['/abs/bin/rex-wf', 'run', file, '--input=fix it', `--run-id=${r.runId}`]);
+    expect(r.argv).toEqual(['/abs/bin/rex-wf', 'run', file, `--expect-plan=${sha}`, '--input=fix it', `--run-id=${r.runId}`]);
+  });
+
+  it('Start runs only the confirmed plan: a workflow changed meanwhile shows the new confirmation instead of starting', async () => {
+    gitRepo();
+    const wf = generateWorkflow('solo') as any;
+    const file = writeWorkflow('solo', wf);
+    const { a } = home({ opts: { detect: only('claude') } });
+    await a.onKey(named('enter'));
+    expect(dump(a).join('\n')).toContain('Tests: SKIPPED');
+    const confirmed = a.mode.l.preview.plan_sha;
+    expect(confirmed).toMatch(/^[0-9a-f]{64}$/);
+    // Someone sets a real test command while the confirmation is open.
+    writeWorkflow('solo', { ...wf, params: { ...wf.params, test_cmd: 'rm -rf build && npm test' } });
+    await a.onKey(named('enter'));
+    await type(a, 'fix it');
+    await a.onKey(named('enter'));
+    expect(a.result).toEqual({ kind: 'quit' }); // nothing started
+    expect(a.mode.kind).toBe('launch');
+    expect(a.message).toMatchObject({ error: true, text: expect.stringMatching(/^the plan changed since you confirmed it/) });
+    expect(dump(a).join('\n')).toContain('Tests: rm -rf build && npm test');
+    const fresh = a.mode.l.preview.plan_sha;
+    expect(fresh).not.toBe(confirmed);
+    // Start on the new confirmation runs it, pinned to what was shown (the task is kept).
+    await a.onKey(named('enter'));
+    const r = a.result as Extract<HomeExit, { kind: 'exec' }>;
+    expect(r.argv).toEqual(['/abs/bin/rex-wf', 'run', file, `--expect-plan=${fresh}`, '--input=fix it', `--run-id=${r.runId}`]);
+  });
+
+  it('a workflow whose missing agent is added while Home is open becomes runnable (no restart)', async () => {
+    gitRepo();
+    const wf = generateWorkflow('solo') as any;
+    writeWorkflow('ext', { ...wf, name: 'ext', agents: {}, nodes: wf.nodes.map((n: any) => (n.id === 'worker' ? { ...n, agent: 'ext' } : n)) });
+    const { a } = home({ opts: { detect: only('claude') } });
+    expect(selectedText(a)).toBe('ext');
+    expect(a.workflows[0].ok).toBe(false);
+    await a.onKey(named('enter'));
+    expect(a.message.text).toMatch(/^ext is invalid/);
+    // The agent definition appears; the workflow file itself is untouched.
+    fs.mkdirSync(path.join(repo, '.rex-wf', 'agents'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.rex-wf', 'agents', 'ext.json'), JSON.stringify({ provider: 'claude' }));
+    await a.onKey(named('enter')); // Run revalidates an invalid workflow
+    expect(a.mode.kind).toBe('launch');
+    expect(a.mode.l.preview.ok).toBe(true);
+    expect(a.workflows[0].ok).toBe(true);
+    // A refresh notices agent changes too: removing it marks the row invalid again.
+    await a.onKey(named('esc'));
+    fs.rmSync(path.join(repo, '.rex-wf', 'agents', 'ext.json'));
+    a.refresh();
+    expect(a.workflows[0].ok).toBe(false);
+  });
+
+  it('test command editing only for a test step that is exactly one param reference', async () => {
+    gitRepo();
+    const wf = generateWorkflow('solo') as any;
+    const withCmd = (cmd: string, params: Record<string, string>) => ({ ...wf, params, nodes: wf.nodes.map((n: any) => (n.id === 'test' ? { ...n, cmd } : n)) });
+    writeWorkflow('part', withCmd('make {{params.suite}}', { suite: 'unit' }));
+    writeWorkflow('whole', withCmd(' {{ params.suite }} ', { suite: 'make unit' }));
+    const { a } = home({ opts: { detect: only('claude') } });
+    await select(a, 'part');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    await a.onKey(ch('e'));
+    expect(a.mode.kind).toBe('launch');
+    expect(a.message).toMatchObject({ error: true, text: expect.stringMatching(/has nothing to set here/) });
+    await a.onKey(named('esc'));
+    await select(a, 'whole');
+    await a.onKey(named('enter'));
+    await a.onKey(ch('e'));
+    expect(a.mode.items.map((i: any) => i.label)).toEqual(['test command']);
+    await a.onKey(named('enter'));
+    expect(a.mode).toMatchObject({ kind: 'input', buf: 'make unit' });
   });
 
   it('inside a workflow node pane (REX_WF_NODE) Run is refused up front: runs do not nest', async () => {
@@ -527,12 +599,13 @@ describe('Home navigation and actions', () => {
     expect(a.mode.kind).toBe('launch');
     expect(a.mode.l.preview.summary).toBe('Codex · new worktree · tests skipped · approval before merge to main');
     expect(dump(a).join('\n')).toContain('Run solo (template solo)');
+    const sha = a.mode.l.preview.plan_sha;
     await a.onKey(ch('s'));
     await type(a, 'add a flag');
     await a.onKey(named('enter'));
     const r = a.result as Extract<HomeExit, { kind: 'exec' }>;
     expect(r).toMatchObject({ kind: 'exec', cwd: repo, then: 'canvas' });
-    expect(r.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:solo', '--input=add a flag', `--run-id=${r.runId}`]);
+    expect(r.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:solo', `--expect-plan=${sha}`, '--input=add a flag', `--run-id=${r.runId}`]);
     expect(repoState()).toBe(before);
   });
 
@@ -589,10 +662,11 @@ describe('Home navigation and actions', () => {
     await a.onKey(ch('2'));
     await type(a, 'npm test');
     await a.onKey(named('enter'));
+    const sha = a.mode.l.preview.plan_sha;
     await a.onKey(named('enter')); // Start
     await type(a, 'go');
     await a.onKey(named('enter'));
-    expect(a.result.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:solo', '--role=worker=codex', '--param=test_cmd=npm test', '--input=go', `--run-id=${a.result.runId}`]);
+    expect(a.result.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:solo', '--role=worker=codex', '--param=test_cmd=npm test', `--expect-plan=${sha}`, '--input=go', `--run-id=${a.result.runId}`]);
   });
 
   it('Discuss with open agents: two distinct panes from the picker become --bind flags; a pane gone at Start is picked again', async () => {
@@ -632,8 +706,14 @@ describe('Home navigation and actions', () => {
     await a.mode.picker.refresh();
     expect(a.mode.picker.rows().map((r: any) => r.pane.block_id)).toEqual(['b-new']);
     await a.onKey(named('enter'));
+    // Another pane can mean another agent: the plan is shown again to confirm (the task is kept).
+    expect(a.result).toEqual({ kind: 'quit' });
+    expect(a.mode.kind).toBe('launch');
+    expect(dump(a).join('\n')).toContain('open pane "Agy" · Agy');
+    const sha = a.mode.l.preview.plan_sha;
+    await a.onKey(named('enter'));
     const r = a.result as Extract<HomeExit, { kind: 'exec' }>;
-    expect(r.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:discuss', '--attach', '--bind=agent_a=b-cl', '--bind=agent_b=b-new', '--input=split the API?', `--run-id=${r.runId}`]);
+    expect(r.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:discuss', '--attach', '--bind=agent_a=b-cl', '--bind=agent_b=b-new', `--expect-plan=${sha}`, '--input=split the API?', `--run-id=${r.runId}`]);
     expect(repoState()).toBe(before);
   });
 

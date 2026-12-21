@@ -168,6 +168,24 @@ describe('generateWorkflow — custom agent names', () => {
     });
   }
 
+  it('a custom agent named like a generated role definition is not shadowed by it', () => {
+    const reviewer = { reviewer: AgentDefinitionSchema.parse({ provider: 'codex', mode: 'auto' }) };
+    const wf = generateWorkflow('team', { roles: { planner: 'reviewer' } }) as Raw;
+    expect(node(wf, 'planner')!.agent).toBe('reviewer');
+    expect(wf.agents.reviewer).toBeUndefined();
+    expect(node(wf, 'reviewer')!.agent).toBe('reviewer_claude');
+    expect(wf.agents.reviewer_claude).toEqual({ provider: 'claude', effort: 'high', mode: 'auto' });
+    const v = validateWorkflow(wf, { ...FORK, repoAgents: reviewer });
+    expect(v.ok).toBe(true);
+    expect(v.agents[node(wf, 'planner')!.agent]!.provider).toBe('codex');
+    // Through --coders too (team's coder_1 key), and the fallback key itself is never shadowed.
+    const c = generateWorkflow('team', { coders: ['codex'], roles: { planner: 'coder_1', reviewer: 'coder_1_codex' } }) as Raw;
+    expect(node(c, 'planner')!.agent).toBe('coder_1');
+    expect(node(c, 'reviewer')!.agent).toBe('coder_1_codex');
+    expect(node(c, 'coder_1')!.agent).toBe('coder_1_codex_2');
+    expect(Object.keys(c.agents)).toEqual(['coder_1_codex_2']);
+  });
+
   it('discuss synthesize follows agent_a to the custom agent', () => {
     const wf = generateWorkflow('discuss', { coders: ['my_bot', 'agy'] }) as Raw;
     expect(node(wf, 'synthesize')!.agent).toBe('my_bot');

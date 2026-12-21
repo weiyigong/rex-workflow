@@ -97,7 +97,7 @@ const SYSTEM_DIRS = new Set(['/usr/bin', '/bin', '/usr/sbin', '/sbin']);
  * the palette finds them even when the Rex server runs with launchd's bare PATH. '' when none.
  */
 export function toolPath(env: NodeJS.ProcessEnv = process.env): string {
-  const out: string[] = [];
+  const hits = new Set<string>();
   const dirs = (env.PATH ?? '').split(path.delimiter).filter((d) => d && path.isAbsolute(d));
   for (const tool of TOOLS) {
     const dir = dirs.find((d) => {
@@ -108,9 +108,11 @@ export function toolPath(env: NodeJS.ProcessEnv = process.env): string {
         return false;
       }
     });
-    // ':' separates PATH entries; such a folder cannot be recorded.
-    if (dir && !SYSTEM_DIRS.has(dir) && !dir.includes(':') && !out.includes(dir)) out.push(dir);
+    if (dir) hits.add(dir);
   }
+  // Emit in PATH order, not TOOLS order, so each tool still resolves to the copy found here.
+  // ':' separates PATH entries; such a folder cannot be recorded.
+  const out = dirs.filter((d, i) => hits.has(d) && dirs.indexOf(d) === i && !SYSTEM_DIRS.has(d) && !d.includes(':'));
   return out.join(':');
 }
 

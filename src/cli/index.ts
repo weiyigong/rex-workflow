@@ -23,7 +23,7 @@ import { WorkflowSchema } from '../schema/workflow.ts';
 import { cleanTargets, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
 import { abandonRun } from './runStart.ts';
 import { choiceFor, expandLastArgs, rememberChoice } from './choices.ts';
-import { parseLaunchArgs, previewWithWorkflow, refusalCode, resolveSource, runPreviewCli } from './preview.ts';
+import { checkExpectedPlan, parseLaunchArgs, previewWithWorkflow, refusalCode, resolveSource, runPreviewCli } from './preview.ts';
 import { CliError, WORKFLOW_NAME_RE, activeRuns, decideCanvasTarget, decideNoArgs, loadRepoAgents, newRunId, resolveWorkflowFile, validateFile } from './workflowFiles.ts';
 
 const USAGE = `rex-wf — visual multi-agent workflows in Rex
@@ -31,9 +31,10 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf                     Home: what needs you, runs, workflows, templates (in a terminal)
   rex-wf preview <workflow|template> [template flags] [--param k=v]... [--bind slot=block]... [--json] | preview --last
                              (what a run would do: agents, worktrees, tests, landing; writes nothing)
-  rex-wf run <workflow|template> [--input "..." | --input-file f] [template flags] [--param k=v]... [--bind slot=block]... [--layout stage-splits|tabs] [--run-id id] | run --last ...
+  rex-wf run <workflow|template> [--input "..." | --input-file f] [template flags] [--param k=v]... [--bind slot=block]... [--layout stage-splits|tabs] [--run-id id] [--expect-plan sha] | run --last ...
                              (a bare name is a saved workflow first; template:<name> / workflow:<name> force it;
-                              template flags: --coders, --role, --gates, --plan, --attach, as for new)
+                              template flags: --coders, --role, --gates, --plan, --attach, as for new;
+                              --expect-plan: preview's plan_sha; exit 3 and start nothing if the plan changed)
   rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--attach] [--plan] [--param k=v]... [--out file] [--force]
   rex-wf validate <workflow.json>
   rex-wf panes [--json] [--session S]   (open agent panes an attach slot can bind to)
@@ -155,19 +156,33 @@ async function main(argv: string[]): Promise<number> {
       // Through the launch preview, so the CLI, Home, the editor and Lua start the same workflow.
       const source = resolveSource(repo, a.spec, a.opts);
       const { preview, workflow: wf, agents } = await previewWithWorkflow({ repo, source, params: a.params, bindings: a.bindings, ...(a.layout ? { layout: a.layout } : {}) });
+      // A launcher's confirmation showed a plan; start that one only (the workflow file, repo agents,
+      // base commit or installed CLIs may have changed while the dialog was open).
+      checkExpectedPlan(preview, a.expectPlan);
       for (const d of preview.diagnostics) process.stderr.write((d.code === 'tests_skipped' ? d.message : formatDiagnostic(d)) + '\n');
       if (!preview.ok || !wf) throw new CliError(`not starting ${preview.workflow.name}: fix the error(s) above`, refusalCode(preview));
       const input = a.inputFile ? fs.readFileSync(a.inputFile, 'utf8') : (a.input ?? '');
       const runId = a.runId ?? newRunId(wf.name);
       if (!RUN_ID_RE.test(runId)) throw new CliError(`invalid run id "${runId}"`, 2);
-      await ensureRunsExcluded(repo);
-      await createRun({ repo, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo) });
-      let c: Awaited<ReturnType<typeof connectDaemon>> | null = null;
+      // Reach a compatible daemon before registering the run: a refused (e.g. older-protocol) daemon
+      // holds the lock, so a run registered first could not be stopped and would be replayed later.
+      let c: Awaited<ReturnType<typeof connectDaemon>>;
       try {
         c = await connectDaemon();
+      } catch (e) {
+        throw new CliError(`could not start run ${runId}: ${(e as Error).message}`);
+      }
+      try {
+        await ensureRunsExcluded(repo);
+        await createRun({ repo, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo) });
+      } catch (e) {
+        c.close();
+        throw e;
+      }
+      try {
         await c.call('start_run', { repo, run_id: runId }, 120_000);
       } catch (e) {
-        c?.close();
+        c.close();
         // Never leave a run registered as active that the user was told did not start: it would start
         // later on its own (and a re-run of this command would start a second one).
         const how = await abandonRun(repo, runId);
@@ -377,13 +392,35 @@ async function main(argv: string[]): Promise<number> {
   }
 }
 
+/**
+ * process.exit once stdout and stderr are written out: on a pipe (async on macOS) exiting drops
+ * whatever is still queued, e.g. the tail of `preview --json` or `status --json`.
+ */
+function exitWhenFlushed(code: number): void {
+  let pending = 2;
+  const done = () => --pending === 0 && process.exit(code);
+  for (const s of [process.stdout, process.stderr]) {
+    if (s.destroyed) done(); // its reader went away (EPIPE): nothing left to drain
+    else s.write('', done);
+  }
+}
+
+// A reader that stops early (`rex-wf preview x --json | head`) closes the pipe: what is left
+// cannot be shown, which is not a failure of the command (and must not cut it short), so the
+// command finishes and exits with its own code instead of crashing on `write EPIPE`.
+for (const s of [process.stdout, process.stderr]) {
+  s.on('error', (e: NodeJS.ErrnoException) => {
+    if (e.code !== 'EPIPE' && e.code !== 'ERR_STREAM_DESTROYED') throw e;
+  });
+}
+
 main(process.argv.slice(2)).then(
   (code) => {
-    if (process.argv[2] !== 'daemon' && process.argv[2] !== 'canvas') process.exit(code);
+    if (process.argv[2] !== 'daemon' && process.argv[2] !== 'canvas') exitWhenFlushed(code);
   },
   (e: Error) => {
     const code = e instanceof DoneError ? e.exitCode : e instanceof CliError ? e.code : 1;
     process.stderr.write(`rex-wf: ${e.message}\n`);
-    process.exit(code);
+    exitWhenFlushed(code);
   },
 );

@@ -94,6 +94,18 @@ describe('rendering', () => {
     expect(block).toContain(`setup({ bin = "/b", node = "/opt/node/bin/node", path = "${b}:${a}" })`);
   });
 
+  it('keeps PATH precedence among the recorded tool folders', () => {
+    // codex in /a shadows an older codex in /b, which also holds rex: recording /b first would flip that.
+    const a = path.join(tmp, 'a');
+    const b = path.join(tmp, 'b');
+    for (const [dir, name] of [[a, 'codex'], [b, 'rex'], [b, 'codex']] as const) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, name), '#!/bin/sh\n');
+      fs.chmodSync(path.join(dir, name), 0o755);
+    }
+    expect(toolPath({ PATH: [a, b].join(path.delimiter) })).toBe(`${a}:${b}`);
+  });
+
   it('escapes Lua strings', () => {
     expect(luaString('a"b\\c\nd\x01')).toBe('"a\\"b\\\\c\\nd\\001"');
   });

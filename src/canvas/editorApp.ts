@@ -928,18 +928,26 @@ export class EditorApp {
     if (Object.keys(l.bindings).length) {
       const p = await this.whileBusy('checking the picked panes…', () => this.preview(l.bindings));
       if (!p) return;
-      l.preview = p;
-      const again = slotsToPick(p);
-      if (again.length && !blockingErrors(p).length) {
-        for (const { slot } of again) {
-          delete l.bindings[slot];
-          delete l.labels[slot];
-        }
-        return this.pickSlots(l, again, 0, () => this.confirmLaunch(l));
-      }
+      return this.confirmBox(l, p);
     }
     this.message = null;
     this.mode = { kind: 'launch', l };
+  }
+
+  /** The confirm box for preview `p` (after the pickers its attach slots need), `note` flashed on it. */
+  private confirmBox(l: Launch, p: LaunchPreview, note?: string): void {
+    l.preview = p;
+    const again = slotsToPick(p);
+    if (again.length && !blockingErrors(p).length) {
+      for (const { slot } of again) {
+        delete l.bindings[slot];
+        delete l.labels[slot];
+      }
+      return this.pickSlots(l, again, 0, () => this.confirmLaunch(l));
+    }
+    this.mode = { kind: 'launch', l };
+    if (note) return this.flash(note, true);
+    this.message = null;
   }
 
   private async onLaunchKey(m: Extract<Mode, { kind: 'launch' }>, k: Key): Promise<void> {
@@ -953,7 +961,8 @@ export class EditorApp {
 
   /**
    * Start: re-check each picked pane behind a busy box (a gone one reopens its picker; Esc there
-   * starts nothing), then the launcher split.
+   * starts nothing), then a fresh preview that must match the confirmed plan (else the new one is
+   * shown to confirm), then the launcher split pinned to it.
    */
   private async startLaunch(l: Launch): Promise<void> {
     if (this.conflict) {
@@ -970,6 +979,23 @@ export class EditorApp {
       if (seq !== this.launchSeq || this.mode !== m || this.closed) return;
       if (!r.ok) return this.pickSlot(l, slot, { error: `${r.reason ?? `pane ${block} is not usable`} — pick another` }, () => this.confirmLaunch(l));
     }
+    // Start only what was confirmed: the file on disk (what the run reads), a repo agent, the base
+    // commit or a pane's agent may have changed since. The run refuses another plan too (--expect-plan).
+    const confirmed = l.preview.plan_sha;
+    m.text = 'checking the plan…';
+    this.render();
+    let p: LaunchPreview;
+    try {
+      p = await this.preview(l.bindings);
+    } catch (e) {
+      if (this.mode !== m) return;
+      this.mode = { kind: 'normal' };
+      return this.flash(`cannot start: ${(e as Error).message.split('\n')[0]}`, true);
+    }
+    if (seq !== this.launchSeq || this.mode !== m || this.closed) return;
+    if (p.plan_sha !== confirmed) return this.confirmBox(l, p, 'the plan changed since you confirmed it: check it, then Start again');
+    if (!p.ok) return this.confirmBox(l, p);
+    l.preview = p;
     // From here the split opens: too late to cancel.
     m.text = 'opening the run pane…';
     m.locked = true;
@@ -990,7 +1016,7 @@ export class EditorApp {
         label: `run ${this.doc.json.name}`,
         // previewArgs: the same flags Home and Lua pass. --input=… in one argv entry: a task that
         // starts with "-" must not read as an option.
-        argv: launcherArgv(this.o.bin, ['run', ...previewArgs({ kind: 'file', path: this.o.file }, {}, {}, l.bindings), `--input=${l.task}`]),
+        argv: launcherArgv(this.o.bin, ['run', ...previewArgs({ kind: 'file', path: this.o.file }, {}, {}, l.bindings), `--expect-plan=${l.preview.plan_sha}`, `--input=${l.task}`]),
         cwd: this.o.repo,
         env: runEnv(),
         keepOpen: false,

@@ -362,6 +362,17 @@ do -- PATH: node, then the recorded folders, the server's PATH, the usual instal
   fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
   local p2 = fake.windows[1].layout.block.options.env.PATH
   check("path: recorded folders alone also set PATH", p2:sub(1, #"/x/bin:") == "/x/bin:", p2)
+
+  -- Review finding: node's folder (Homebrew, with an older codex) went first even when the
+  -- recorded folders, in the user's PATH order, put ~/.local/bin (the newer codex) ahead of it.
+  fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  load_module(fake).setup({ bin = BIN, node = "/opt/homebrew/bin/node", path = "/Users/me/.local/bin:/opt/homebrew/bin" })
+  fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
+  local p3 = fake.windows[1].layout.block.options.env.PATH
+  local want3 = "/Users/me/.local/bin:/opt/homebrew/bin:"
+  check("path: recorded node folder keeps its PATH place", p3:sub(1, #want3) == want3, p3)
 end
 
 do -- open and canvas refuse a session on another host (they would run a local binary there)
@@ -536,18 +547,36 @@ local TEMPLATE_NODES = {
 }
 local HAS_TESTS = { solo = true, pair = true, team = true, gated = true, race = true, lead = true }
 
+local PANES = {
+  { block_id = "block:p1", session_id = "session:a", session_label = "work", label = "claude", foreground = "claude", provider = "claude", state = "idle" },
+  { block_id = "block:p2", session_id = "session:a", session_label = "work", label = "codex", foreground = "codex", provider = "codex", state = "working" },
+  { block_id = "block:p3", session_id = "session:x", label = "fake agent", foreground = "/usr/local/bin/node", app = "fake", state = "idle" },
+}
+
+local function pane_by_block(list, block)
+  for _, p in ipairs(type(list) == "table" and list or PANES) do
+    if p.block_id == block then return p end
+  end
+  return nil
+end
+
 -- A fake `rex-wf preview … --json` that reflects its flags: --coders in the summary, --attach and
--- --bind in the attach slots (unbound → not ready), --param test_cmd in the tests.
+-- --bind in the attach slots (unbound → not ready; the slot follows the bound pane's agent unless
+-- --role names one), --param test_cmd in the tests, and a plan_sha that changes with every flag.
 local function fake_preview(argv, o)
   local spec = argv[3]
-  local coders, binds, params, attach = nil, {}, {}, false
+  local coders, binds, params, attach, roles = nil, {}, {}, false, {}
+  local flags = {}
   for i = 4, #argv do
     local a = argv[i]
+    if a ~= "--json" then flags[#flags + 1] = a end
     coders = a:match("^%-%-coders=(.*)$") or coders
     local bk, bv = a:match("^%-%-bind=([^=]+)=(.*)$")
     if bk then binds[bk] = bv end
     local pk, pv = a:match("^%-%-param=([^=]+)=(.*)$")
     if pk then params[pk] = pv end
+    local rk, rv = a:match("^%-%-role=([^=]+)=(.*)$")
+    if rk then roles[rk] = rv end
     if a == "--attach" then attach = true end
   end
   local t = spec:match("^template:(.+)$")
@@ -568,9 +597,20 @@ local function fake_preview(argv, o)
     roles = {}, attach = {}, diagnostics = {}, args = {},
     params = { declared = {}, effective = {} },
     tests = { status = "none", reason = "no test step" },
+    workflow_json = { name = name, nodes = {} },
   }
-  for _, n in ipairs(nodes) do p.roles[#p.roles + 1] = { node = n, provider = "claude", agent = "claude", placement = "worktree", session = "new" } end
+  if not o.no_plan_sha then p.plan_sha = "plan:" .. spec .. ":" .. table.concat(flags, " ") end
+  local first_coder = coders and coders:match("^([^,]+)") or nil
+  for _, n in ipairs(nodes) do
+    local slot = attach and n:match("^agent_[ab]$") or nil
+    local pane = slot and binds[slot] and pane_by_block(o.panes, binds[slot]) or nil
+    local prov = roles[n] or (pane and pane.provider) or first_coder or "claude"
+    p.roles[#p.roles + 1] = { node = n, provider = prov, agent = prov, placement = slot and "attach" or "worktree", session = "new", slot = slot }
+    p.workflow_json.nodes[#p.workflow_json.nodes + 1] = { id = n, type = "agent" }
+  end
   if HAS_TESTS[t or "solo"] then
+    p.workflow_json.nodes[#p.workflow_json.nodes + 1] = { id = "test", type = "shell", role = "test", cmd = o.test_raw or "{{params.test_cmd}}" }
+    for k, v in pairs(o.declared or {}) do p.params.declared[k] = v end
     local cmd = params.test_cmd or "true"
     p.params.declared.test_cmd = "true"
     p.params.effective.test_cmd = cmd
@@ -593,12 +633,6 @@ local function fake_preview(argv, o)
   if o.mutate then o.mutate(p) end
   return real_json.encode(p), p.ok and 0 or 1
 end
-
-local PANES = {
-  { block_id = "block:p1", session_id = "session:a", session_label = "work", label = "claude", foreground = "claude", provider = "claude", state = "idle" },
-  { block_id = "block:p2", session_id = "session:a", session_label = "work", label = "codex", foreground = "codex", provider = "codex", state = "working" },
-  { block_id = "block:p3", session_id = "session:x", label = "fake agent", foreground = "/usr/local/bin/node", app = "fake", state = "idle" },
-}
 
 -- A fake whose execs answer like git, ls and rex-wf (preview / panes / new). o: workflows (ls
 -- output; nil = no .rex-wf), repo, panes (list, or function(call n) → list), preview_error,
@@ -738,8 +772,9 @@ do -- Solo, interactively: provider pick, task, Start → launcher window that c
   check("solo: asked for the task", #fake.inputs == 1 and fake.inputs[1].title == "Task for solo", fake.inputs[1] and fake.inputs[1].title)
   local confirm = fake.picks[3]
   check("solo: confirmation titled with the summary", confirm.title == "solo · codex · skipped", confirm.title)
-  check("solo: confirmation items", ids(confirm.items) == "start,edit,save,cancel", ids(confirm.items))
+  check("solo: confirmation items", ids(confirm.items) == "start,role:worker,edit,save,cancel", ids(confirm.items))
   check("solo: Start shows the tests line", confirm.items[1].subtitle:find("tests: SKIPPED", 1, true) == 1, confirm.items[1].subtitle)
+  check("solo: role row names the agent", confirm.items[2] ~= nil and confirm.items[2].title == "worker → Codex · new worktree", confirm.items[2] and confirm.items[2].title)
   check("solo: one window", #fake.windows == 1)
   local w = fake.windows[1]
   local opts = w.layout.block.options
@@ -747,8 +782,9 @@ do -- Solo, interactively: provider pick, task, Start → launcher window that c
   check("solo: launcher script", cmd[1] == "/bin/sh" and cmd[2] == "-c" and cmd[3] == LAUNCHER, cmd[3])
   check("solo: launcher bin", cmd[4] == BIN, cmd[4])
   check("solo: run argv", argv_str({ cmd[5], cmd[6], cmd[7] }) == "run template:solo --coders=codex", argv_str(cmd))
-  check("solo: --run-id one entry", cmd[8] == "--run-id=" .. tostring(res.run_id), cmd[8])
-  check("solo: task passed verbatim as --input=", cmd[9] == "--input=" .. task and #cmd == 9, cmd[9])
+  check("solo: run pinned to the confirmed plan", cmd[8] == "--expect-plan=plan:template:solo:--coders=codex", cmd[8])
+  check("solo: --run-id one entry", cmd[9] == "--run-id=" .. tostring(res.run_id), cmd[9])
+  check("solo: task passed verbatim as --input=", cmd[10] == "--input=" .. task and #cmd == 10, cmd[10])
   check("solo: task never in the script", cmd[3]:find("rm -rf", 1, true) == nil)
   check("solo: run id shape", res.run_id:match("^solo%-%d%d%d%d%-%d%d%d%d%-[a-z0-9][a-z0-9][a-z0-9][a-z0-9]$") ~= nil, res.run_id)
   check("solo: closes on success (keep_open false)", opts.exit == nil)
@@ -775,8 +811,15 @@ do -- every prompt answered by args: no prompt, one preview; a task starting wit
   check("scripted: one preview", argv_str(fake.ran) == "preview", argv_str(fake.ran))
   local cmd = #fake.windows == 1 and fake.windows[1].layout.block.options.command or {}
   check("scripted: run argv", argv_str({ cmd[5], cmd[6], cmd[7], cmd[8] }) == "run template:solo --coders=codex --param=test_cmd=pnpm test", argv_str(cmd))
-  check("scripted: dash task verbatim", cmd[10] == "--input=- fix the login bug\n- add tests", cmd[10])
+  check("scripted: expect-plan after the launch args", cmd[9] == "--expect-plan=plan:template:solo:--coders=codex --param=test_cmd=pnpm test", cmd[9])
+  check("scripted: dash task verbatim", cmd[11] == "--input=- fix the login bug\n- add tests", cmd[11])
   check("scripted: started", res.run_id ~= nil)
+
+  -- An older rex-wf whose preview has no plan_sha: run without --expect-plan (it would reject the flag).
+  res, fake = run_with({ no_plan_sha = true }, nil, CTX, { cwd = REPO, preset = "solo", coders = "codex", input = "x", confirm = "start" })
+  cmd = #fake.windows == 1 and fake.windows[1].layout.block.options.command or {}
+  check("no plan_sha: no --expect-plan", res.run_id ~= nil and argv_str(cmd):find("expect-plan", 1, true) == nil, argv_str(cmd))
+  check("no plan_sha: run-id follows the launch args", cmd[8] == "--run-id=" .. tostring(res.run_id), cmd[8])
 end
 
 do -- cancel (or Esc) at each step: no run, no new, no window
@@ -830,7 +873,7 @@ do -- Save as workflow: `rex-wf new <template> <flags> --out <repo>/.rex-wf/work
   check("save: bad name refused before exec", res.failed == true and #cli_execs(fake, "new") == 0, res.message)
 
   res, fake = run_with({ workflows = "mine.json\n", picks = { "wf1" }, inputs = { "t" } })
-  check("save: not offered for a saved workflow", fake.picks[2] ~= nil and ids(fake.picks[2].items) == "start,edit,cancel", fake.picks[2] and ids(fake.picks[2].items))
+  check("save: not offered for a saved workflow", fake.picks[2] ~= nil and ids(fake.picks[2].items) == "start,role:worker,edit,cancel", fake.picks[2] and ids(fake.picks[2].items))
   check("save: saved workflow previewed by name", argv_str(cli_execs(fake, "preview")[1].argv) == BIN .. " preview workflow:mine --json")
   check("save: no provider pick for a saved workflow", #fake.picks == 2)
 end
@@ -903,13 +946,23 @@ do -- a pane gone by Start is re-picked (never the pane bound to the other slot)
     if n == 1 then return PANES end
     return { PANES[2], PANES[3] }
   end
-  local res, fake = run_with({ picks = { "discuss", "open", "1", "1", "start", "1" }, inputs = { "t" }, panes = panes })
+  local res, fake = run_with({ picks = { "discuss", "open", "1", "1", "start", "1", "start" }, inputs = { "t" }, panes = panes })
   local again = fake.picks[6]
   check("gone: re-pick asked", again ~= nil and again.title:find("gone", 1, true) ~= nil and again.title:find("claude", 1, true) ~= nil, again and again.title)
   check("gone: re-pick excludes the other slot's pane", again ~= nil and #again.items == 1 and again.items[1].title == "fake agent")
+  -- Review finding: after the re-pick the run started at once, pinned to a plan nobody confirmed.
+  local reconfirm = fake.picks[7]
+  check("gone: the new plan is confirmed again", reconfirm ~= nil and ids(reconfirm.items):find("^start,") ~= nil and reconfirm.items[2].title:find("fake agent", 1, true) ~= nil, reconfirm and ids(reconfirm.items))
   check("gone: run binds the new pane", argv_str(res.args or {}) == "template:discuss --attach --bind=agent_a=block:p3 --bind=agent_b=block:p2", argv_str(res.args or {}))
   check("gone: one window", #fake.windows == 1)
-  check("gone: the new pane is previewed again before the start", argv_str(fake.ran) == "preview panes preview panes preview", argv_str(fake.ran))
+  local gcmd = #fake.windows == 1 and fake.windows[1].layout.block.options.command or {}
+  check("gone: run pinned to the plan confirmed after the re-pick", gcmd[10] == "--expect-plan=plan:template:discuss:--attach --bind=agent_a=block:p3 --bind=agent_b=block:p2", argv_str(gcmd))
+  check("gone: the new pane is previewed again before the start", argv_str(fake.ran) == "preview panes preview panes preview panes", argv_str(fake.ran))
+
+  -- Cancelled at that second confirmation: nothing starts.
+  res, fake = run_with({ picks = { "discuss", "open", "1", "1", "start", "1", "cancel" }, inputs = { "t" }, panes = panes })
+  check("gone: cancelled re-confirmation → cancelled", res.cancelled == true and res.failed == nil, tostring(res.message))
+  check("gone: cancelled re-confirmation → nothing started", started_nothing(fake))
 
   -- The new pane makes the preview refuse (e.g. it runs another agent): nothing starts.
   local refuse_p3 = function(p)
@@ -925,10 +978,30 @@ do -- a pane gone by Start is re-picked (never the pane bound to the other slot)
   check("gone: refused re-pick → no window", #fake.windows == 0)
 end
 
+do -- Review finding: with several test steps, the confirmation showed only the first command
+  local two = function(p)
+    p.tests = {
+      node = "unit", cmd = "pnpm vitest run --reporter=verbose --coverage packages/core", status = "planned",
+      reason = "2 test steps run at the integrated commit before landing",
+      nodes = {
+        { node = "unit", cmd = "pnpm vitest run --reporter=verbose --coverage packages/core", status = "planned", reason = "runs" },
+        { node = "e2e", cmd = "make e2e-against-production-db", status = "planned", reason = "runs" },
+        { node = "smoke", cmd = "true", status = "skipped", reason = "no test command" },
+      },
+    }
+  end
+  local _, fake = run_with({ workflows = "mine.json\n", picks = { "wf1" }, inputs = { "t" }, mutate = two })
+  local c = fake.picks[2]
+  check("tests: every step listed", c ~= nil and ids(c.items) == "start,role:worker,test:unit,test:e2e,test:smoke,cancel", c and ids(c.items))
+  check("tests: second command shown", c ~= nil and c.items[4] ~= nil and c.items[4].title == "test e2e: make e2e-against-production-db", c and c.items[4] and c.items[4].title)
+  check("tests: no-op step marked skipped", c ~= nil and c.items[5] ~= nil and c.items[5].title == "test smoke: skipped (no-op \"true\")", c and c.items[5] and c.items[5].title)
+  check("tests: Start says they are listed", c ~= nil and c.items[1].subtitle == "tests: 2 test steps run at the integrated commit before landing (listed below)", c and c.items[1].subtitle)
+end
+
 do -- Pick other panes: offered for open agents; picks both slots again and re-previews
   local res, fake = run_with({ picks = { "discuss", "open", "1", "1", "repick", "2", "1", "start" }, inputs = { "t" }, panes = PANES })
   local confirm = fake.picks[5]
-  check("repick: offered", confirm ~= nil and ids(confirm.items) == "start,repick,save,cancel", confirm and ids(confirm.items))
+  check("repick: offered", confirm ~= nil and ids(confirm.items) == "start,role:agent_a,role:agent_b,repick,save,cancel", confirm and ids(confirm.items))
   check("repick: picks again from every pane", #fake.picks[6].items == 3 and fake.picks[6].title:find("agent_a", 1, true) ~= nil, fake.picks[6] and fake.picks[6].title)
   check("repick: re-previewed with the new panes", argv_str(cli_execs(fake, "preview")[3].argv) == BIN .. " preview template:discuss --attach --bind=agent_a=block:p2 --bind=agent_b=block:p1 --json", argv_str(cli_execs(fake, "preview")[3] and cli_execs(fake, "preview")[3].argv or {}))
   check("repick: started with the new panes", argv_str(res.args or {}) == "template:discuss --attach --bind=agent_a=block:p2 --bind=agent_b=block:p1", argv_str(res.args or {}))
@@ -997,7 +1070,7 @@ do -- More templates…, and a pool keeps its size when one provider runs everyt
   res, fake = run_with({ picks = { "panel", "mix", "start" }, inputs = { "t" } })
   check("panel: template default keeps the mix", argv_str(res.args or {}) == "template:panel", argv_str(res.args or {}))
   check("panel: mix needs no re-preview", #cli_execs(fake, "preview") == 1)
-  check("panel: no test command to edit", ids(fake.picks[3].items) == "start,edit,save,cancel" and fake.picks[3].items[2].subtitle == "change the agents", fake.picks[3].items[2].subtitle)
+  check("panel: no test command to edit", ids(fake.picks[3].items) == "start,role:panel_1,role:panel_2,role:panel_3,role:synthesize,edit,save,cancel" and (fake.picks[3].items[6] or {}).subtitle == "change the agents", ids(fake.picks[3].items))
 end
 
 do -- Try a sample run: a message, nothing else
@@ -1032,7 +1105,7 @@ do -- a preview that is not ready: errors listed, no Start; scripted start refus
   end
   local res, fake = run_with({ picks = { "solo", "claude" }, inputs = { "t" }, mutate = broken })
   local confirm = fake.picks[3]
-  check("not ready: no Start", confirm ~= nil and ids(confirm.items) == "diag1,edit,save,cancel", confirm and ids(confirm.items))
+  check("not ready: no Start", confirm ~= nil and ids(confirm.items) == "diag1,role:worker,edit,save,cancel", confirm and ids(confirm.items))
   check("not ready: error row", confirm.items[1].title == "Error: claude is not installed; used by worker", confirm.items[1].title)
   check("not ready: cancelled", res.cancelled == true and started_nothing(fake))
 
@@ -1051,6 +1124,71 @@ do -- Edit settings: provider and test command, then one re-preview and the conf
 
   res, fake = run_with({ picks = { "solo", "claude", "edit", "claude", "cancel" }, inputs = { "t", "" } })
   check("edit: unchanged → no re-preview", #cli_execs(fake, "preview") == 2, #cli_execs(fake, "preview"))
+end
+
+do -- Start pins the run to the last preview the user confirmed (here: the one after Edit settings)
+  local res, fake = run_with({ picks = { "solo", "claude", "edit", "codex", "start" }, inputs = { "t", "pnpm test" } })
+  local cmd = #fake.windows == 1 and fake.windows[1].layout.block.options.command or {}
+  check("plan: expect-plan of the edited preview", res.run_id ~= nil and contains(cmd, "--expect-plan=plan:template:solo:--coders=codex --param=test_cmd=pnpm test"), argv_str(cmd))
+  local n = 0
+  for _, a in ipairs(cmd) do if a:find("^%-%-expect%-plan=") then n = n + 1 end end
+  check("plan: exactly one --expect-plan", n == 1, n)
+end
+
+do -- the confirmation shows each role's agent and, for open agents, the pane picked for it
+  local codex2 = {
+    { block_id = "block:c1", session_id = "session:a", session_label = "work", label = "codex 1", foreground = "codex", provider = "codex", state = "idle" },
+    { block_id = "block:c2", session_id = "session:b", session_label = "review", label = "codex 2", foreground = "codex", provider = "codex", state = "idle" },
+  }
+  local res, fake = run_with({ picks = { "discuss", "open", "1", "1", "role:agent_a", "cancel" }, inputs = { "t" }, panes = codex2 })
+  local c = fake.picks[5]
+  check("roles: one row per role", c ~= nil and ids(c.items) == "start,role:agent_a,role:agent_b,repick,save,cancel", c and ids(c.items))
+  local ra, rb = c and c.items[2] or {}, c and c.items[3] or {}
+  check("roles: agent_a row", ra.title == 'agent_a → Codex · pane "codex 1"' and ra.subtitle == "session work", tostring(ra.title) .. " | " .. tostring(ra.subtitle))
+  check("roles: agent_b row", rb.title == 'agent_b → Codex · pane "codex 2"' and rb.subtitle == "session review", tostring(rb.title))
+  check("roles: picking a role row shows the confirmation again", #fake.picks == 6 and fake.picks[6].title == c.title and res.cancelled == true, #fake.picks)
+
+  -- Scripted binds (no picker): the row names the block id.
+  res, fake = run_with({ panes = codex2, picks = { "cancel" } }, nil, CTX, { cwd = REPO, preset = "discuss", attach = "open", bind_a = "block:c1", bind_b = "block:c2", input = "x" })
+  local s = fake.picks[1]
+  check("roles: scripted bind names the block", s ~= nil and s.items[2] ~= nil and s.items[2].title == 'agent_a → Codex · pane "block:c1"', s and s.items[2] and s.items[2].title)
+
+  -- Save as workflow keeps the agents inferred from the picked panes (never the panes themselves).
+  res, fake = run_with({ picks = { "discuss", "open", "1", "1", "save" }, inputs = { "t", "talk" }, panes = codex2 })
+  local new = cli_execs(fake, "new")
+  local file = REPO .. "/.rex-wf/workflows/talk.json"
+  check("save inferred: saves codex/codex", new[1] ~= nil and argv_str(new[1].argv) == BIN .. " new discuss --role=agent_a=codex --role=agent_b=codex --attach --out " .. file, new[1] and argv_str(new[1].argv))
+  check("save inferred: no block ids saved", new[1] ~= nil and argv_str(new[1].argv):find("block:", 1, true) == nil)
+  check("save inferred: saved", res.saved == file, res.message)
+
+  -- An explicit role is kept as chosen; only the unset slots are filled from the preview.
+  local L = { kind = "template", name = "discuss", spec = "template:discuss", attach = true, roles = { agent_a = "claude" }, params = {}, bindings = { agent_a = "block:c1", agent_b = "block:c2" } }
+  local mfake = new_fake()
+  local m = load_module(mfake)
+  m.setup({ bin = BIN })
+  local saved = (m._internal.save_flags or function() return {} end)(L, { roles = {
+    { node = "agent_a", provider = "codex", placement = "attach", slot = "agent_a" },
+    { node = "agent_b", provider = "agy", placement = "attach", slot = "agent_b" },
+  } })
+  check("save inferred: explicit role wins", argv_str(saved) == "--role=agent_a=claude --role=agent_b=agy --attach", argv_str(saved))
+end
+
+do -- "test command" is offered only when the test step is exactly one {{params.X}} reference
+  -- `make {{params.suite}}`: editing suite would not set the whole command, so it is not offered.
+  local res, fake = run_with({ picks = { "solo", "claude", "edit", "codex", "start" }, inputs = { "t" }, test_raw = "make {{params.suite}}", declared = { suite = "unit" } })
+  local c = fake.picks[3]
+  check("test param: partial reference → agents only", c ~= nil and c.items[3].id == "edit" and c.items[3].subtitle == "change the agents", c and c.items[3] and c.items[3].subtitle)
+  check("test param: partial reference → no test prompt", #fake.inputs == 1, #fake.inputs)
+  check("test param: partial reference → started without a param", argv_str(res.args or {}) == "template:solo --coders=codex", argv_str(res.args or {}))
+
+  res, fake = run_with({ picks = { "solo", "cancel" }, inputs = { "t" }, test_raw = "make {{params.suite}}", declared = { suite = "unit" },
+    detected = { { provider = "codex", installed = true, path = "/bin/codex" } } })
+  check("test param: nothing to edit → no Edit settings", fake.picks[2] ~= nil and ids(fake.picks[2].items) == "start,role:worker,save,cancel", fake.picks[2] and ids(fake.picks[2].items))
+
+  -- `{{ params.suite }}` (the whole command): its param is what the prompt edits.
+  res, fake = run_with({ picks = { "solo", "claude", "edit", "codex", "start" }, inputs = { "t", "npm test" }, test_raw = "  {{ params.suite }} ", declared = { suite = "true" } })
+  check("test param: whole-command reference → prompt", fake.inputs[2] ~= nil and fake.inputs[2].value == "", fake.inputs[2] and fake.inputs[2].value)
+  check("test param: edits that param", argv_str(res.args or {}) == "template:solo --coders=codex --param=suite=npm test", argv_str(res.args or {}))
 end
 
 do -- task prompt with no app connected: failed, nothing started
@@ -1077,6 +1215,16 @@ do -- pure helpers
   check("launcher_argv", argv_str(I.launcher_argv("/b", { "run", "x" })) == "/bin/sh -c " .. LAUNCHER .. " /b run x")
   check("launch_label discuss", I.launch_label({ kind = "template", name = "discuss", attach = true }) == "Discuss (open agents)")
   check("launch_label dedupes coders", I.launch_label({ kind = "template", name = "panel", coders = { "codex", "codex" } }) == "Panel (codex)")
+  -- Same cases as isNoopTestCmd (test/unit/testStatus.test.ts).
+  local noop = I.noop_test_cmd or function() return nil end
+  for _, c in ipairs({ "", "  ", "(none)", "true", "true;", ":", ":;", "exit 0", "exit 0;", "# TODO", "  # TODO  ",
+    "# a\n\n# b", "true # nothing yet", "true\n# later: npm test" }) do
+    check("noop_test_cmd: " .. string.format("%q", c) .. " is a no-op", noop(c) == true)
+  end
+  for _, c in ipairs({ "pnpm test", "true && npm test", "true; npm test", "# x\nnpm test", "npm test # unit",
+    "true \\\nnpm test", "true#x", "exit 1", "echo \"#\"" }) do
+    check("noop_test_cmd: " .. string.format("%q", c) .. " runs something", noop(c) == false)
+  end
 end
 
 ---------------------------------------------------------------------------------------------------

@@ -145,8 +145,10 @@ end
 -- PATH for rex-wf and its panes. The Rex server may have been started by launchd with a bare PATH
 -- (/usr/bin:/bin:/usr/sbin:/sbin), where neither `rex` nor the agent CLIs are: node's folder
 -- first (bin/rex-wf runs `node`), then the folders init-lua recorded (`path`), the server's PATH,
--- and the usual install folders last (they never shadow anything). nil when neither node nor path
--- is configured (the pane keeps Rex's own environment).
+-- and the usual install folders last (they never shadow anything). When the recorded folders
+-- already list node's folder, it keeps its place among them (they are in the user's PATH order):
+-- moving it first would let an older agent CLI next to node shadow the one the user's shell runs.
+-- nil when neither node nor path is configured (the pane keeps Rex's own environment).
 local function search_path()
   local cfg = M.config
   local has_node = type(cfg.node) == "string" and cfg.node ~= ""
@@ -161,7 +163,11 @@ local function search_path()
       end
     end
   end
-  if has_node then add(dirname(cfg.node)) end
+  local recorded = {}
+  if has_path then
+    for dir in cfg.path:gmatch("[^:]+") do recorded[dir] = true end
+  end
+  if has_node and not recorded[dirname(cfg.node)] then add(dirname(cfg.node)) end
   if has_path then add(cfg.path) end
   add(os.getenv("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin")
   local home = os.getenv("HOME")
@@ -856,22 +862,54 @@ local function can_pick_provider(L, p)
   return n > 1 or (n == 1 and type(missing) == "table" and #missing > 0)
 end
 
-local function declared_test_cmd(p)
-  local params = type(p.params) == "table" and p.params or {}
-  local declared = type(params.declared) == "table" and params.declared or {}
-  return declared.test_cmd
+-- The param that is the whole command of the preview's test step (`{{params.test_cmd}}`) and its
+-- declared value, else nil. Same rule as testParamOf (src/canvas/launchBox.ts): a command that only
+-- contains a reference (`make {{params.suite}}`) is not "the test command", so it is not offered.
+local function test_param(p)
+  local tests = type(p.tests) == "table" and p.tests or {}
+  local wf = type(p.workflow_json) == "table" and p.workflow_json or {}
+  if str(tests.node) == nil or type(wf.nodes) ~= "table" then return nil end
+  for _, n in ipairs(wf.nodes) do
+    if type(n) == "table" and n.id == tests.node and n.type == "shell" and n.role == "test" and type(n.cmd) == "string" then
+      local name = trim(n.cmd):match("^{{%s*params%.([%w_]+)%s*}}$")
+      local params = type(p.params) == "table" and p.params or {}
+      local declared = type(params.declared) == "table" and params.declared or {}
+      if name ~= nil and type(declared[name]) == "string" then return name, declared[name] end
+      return nil
+    end
+  end
+  return nil
 end
 
--- Same rule as isNoopTestCmd (src/schema/template.ts).
+-- Same rule as isNoopTestCmd (src/schema/template.ts): every line is blank, a comment or one of
+-- NOOP_LINES (after stripping a trailing ` # comment`).
+local NOOP_LINES = { [""] = true, ["true"] = true, ["true;"] = true, [":"] = true, [":;"] = true, ["exit 0"] = true, ["exit 0;"] = true }
 local function noop_test_cmd(s)
-  local c = trim(s)
-  return c == "" or c == "(none)" or c == "true" or c == ":"
+  s = tostring(s or "")
+  if trim(s) == "(none)" then return true end
+  for line in (s .. "\n"):gmatch("(.-)\n") do
+    local l = trim(line)
+    if l:sub(1, 1) ~= "#" and not NOOP_LINES[(l:gsub("%s+#.*$", ""))] then return false end
+  end
+  return true
+end
+
+-- The preview's test steps, when there is more than one (else {}): each is listed on its own
+-- confirmation row, so no command hides behind the first one.
+local function test_steps(p)
+  local t = type(p.tests) == "table" and p.tests or {}
+  local steps = type(t.nodes) == "table" and t.nodes or {}
+  if #steps < 2 then return {} end
+  return steps
 end
 
 local function tests_line(p)
   local t = type(p.tests) == "table" and p.tests or {}
   if t.status == "skipped" then return "tests: SKIPPED, " .. (str(t.reason) or "no test command") end
-  if t.status == "planned" then return "tests: " .. (str(t.cmd) or "?") end
+  if t.status == "planned" then
+    if #test_steps(p) > 0 then return "tests: " .. (str(t.reason) or "?") .. " (listed below)" end
+    return "tests: " .. (str(t.cmd) or "?")
+  end
   return "tests: none (no test step)"
 end
 
@@ -943,6 +981,8 @@ local function pick_pane(L, slot, panes, title)
   if p == nil then return nil, { cancelled = true } end
   L.labels = L.labels or {}
   L.labels[p.block_id] = str(p.label)
+  L.pane_sessions = L.pane_sessions or {}
+  L.pane_sessions[p.block_id] = str(p.session_label) or str(p.session_id)
   return p.block_id
 end
 
@@ -1033,8 +1073,47 @@ local function choose_source(repo, args)
   return nil, { cancelled = true }
 end
 
+-- One confirmation row per role: who runs it and where; an open-agent slot names the pane picked
+-- for it ('agent_a → Codex · pane "work"'), so the user sees where the task will be sent.
+local function role_items(L, p)
+  local items = {}
+  local attach = {}
+  for _, a in ipairs(p.attach or {}) do
+    if type(a) == "table" and str(a.slot) ~= nil then attach[a.slot] = a end
+  end
+  for _, r in ipairs(p.roles or {}) do
+    if type(r) == "table" and str(r.node) ~= nil then
+      local who = (str(r.provider) and (PROVIDER_NAMES[r.provider] or r.provider)) or str(r.agent) or "?"
+      local where, sub
+      if r.placement == "attach" then
+        local slot = str(r.slot) or r.node
+        local block = L.bindings[slot] or (attach[slot] and str(attach[slot].block_id))
+        if block ~= nil then
+          where = "pane \"" .. ((L.labels and L.labels[block]) or block) .. "\""
+          sub = L.pane_sessions and L.pane_sessions[block] and ("session " .. L.pane_sessions[block]) or nil
+        else
+          where = "open pane (not chosen yet)"
+        end
+      else
+        local missing = type(p.providers) == "table" and p.providers.missing or nil
+        if type(missing) == "table" and str(r.provider) ~= nil then
+          for _, m in ipairs(missing) do
+            if m == r.provider then who = who .. " (not installed)" end
+          end
+        end
+        where = r.placement == "worktree" and "new worktree" or (str(r.placement) or "?")
+        if str(r.session) ~= nil and r.session ~= "new" then where = where .. " · session " .. r.session end
+      end
+      items[#items + 1] = { id = "role:" .. r.node, title = r.node .. " → " .. who .. " · " .. where, subtitle = sub }
+    end
+  end
+  return items
+end
+
 -- The confirmation pick, titled with the preview's summary: Start (only when ready, with the
--- tests line), errors and warnings, Edit settings, Save as workflow (templates), Cancel.
+-- tests line), errors and warnings, one row per role, one per test step (when there are several),
+-- Edit settings, Save as workflow (templates), Cancel. Role, test and diagnostic rows do nothing
+-- when picked.
 local function confirm_items(L, p)
   local items = {}
   if p.ok == true then items[1] = { id = "start", title = "Start", subtitle = tests_line(p) } end
@@ -1050,9 +1129,16 @@ local function confirm_items(L, p)
       }
     end
   end
+  for _, it in ipairs(role_items(L, p)) do items[#items + 1] = it end
+  for _, s in ipairs(test_steps(p)) do
+    if type(s) == "table" and str(s.node) ~= nil then
+      local what = s.status == "planned" and tostring(s.cmd) or ("skipped (no-op \"" .. (tostring(s.cmd):gsub("\n", "\\n")) .. "\")")
+      items[#items + 1] = { id = "test:" .. s.node, title = "test " .. s.node .. ": " .. what }
+    end
+  end
   local edits = {}
   if can_pick_provider(L, p) then edits[#edits + 1] = "agents" end
-  if declared_test_cmd(p) ~= nil then edits[#edits + 1] = "test command" end
+  if test_param(p) ~= nil then edits[#edits + 1] = "test command" end
   if #edits > 0 then
     local sub = "change the " .. table.concat(edits, " or the ")
     if p.ok ~= true then sub = sub .. " · " .. tests_line(p) end
@@ -1087,25 +1173,45 @@ local function edit_settings(L, p)
     local id, reason = pick_provider(L, p, "Which agent runs " .. workflow_name(p, L) .. "?")
     if id == nil then return back(reason) end
   end
-  local declared = declared_test_cmd(p)
-  if declared ~= nil then
-    local current = L.params.test_cmd or declared
+  local param, declared = test_param(p)
+  if param ~= nil then
+    local current = L.params[param] or declared
     if noop_test_cmd(current) then current = "" end
     local text, reason = rex.ui.input({ title = "Test command (empty: skip tests)", value = current, placeholder = "e.g. pnpm test" })
     if text == nil then return back(reason) end
     text = trim(text)
     if text == trim(declared) or (text == "" and noop_test_cmd(declared)) then
-      L.params.test_cmd = nil
+      L.params[param] = nil
     else
-      L.params.test_cmd = text
+      L.params[param] = text
     end
   end
   return launch_key(L) ~= before
 end
 
+-- The template flags that make `rex-wf new` write what preview p showed: an open-agent slot with
+-- no --role follows the agent in the pane picked for it (the preview inferred it), so that agent
+-- is saved as an explicit role. The pane itself (a live block id) is never saved.
+local function save_flags(L, p)
+  local roles = {}
+  for k, v in pairs(L.roles or {}) do roles[k] = v end
+  for _, r in ipairs(p.roles or {}) do
+    if type(r) == "table" and r.placement == "attach" and str(r.slot) ~= nil and r.node == r.slot
+      and roles[r.slot] == nil and str(r.provider) ~= nil then
+      roles[r.slot] = r.provider
+    end
+  end
+  local S = {}
+  for k, v in pairs(L) do S[k] = v end
+  S.roles = roles
+  local out = template_flags(S)
+  for _, a in ipairs(param_flags(L)) do out[#out + 1] = a end
+  return out
+end
+
 -- Save as workflow: `rex-wf new <template> <flags> --out <repo>/.rex-wf/workflows/<name>.json`
 -- (it refuses to overwrite). Returns the result to return, or nil to go back to the confirmation.
-local function save_workflow(repo, L, args)
+local function save_workflow(repo, L, p, args)
   local scripted = args.confirm ~= nil
   local name = args.save_as
   if type(name) ~= "string" or name == "" then
@@ -1130,8 +1236,7 @@ local function save_workflow(repo, L, args)
   end
   local file = repo .. "/.rex-wf/workflows/" .. name .. ".json"
   local cli = { "new", L.name }
-  for _, a in ipairs(template_flags(L)) do cli[#cli + 1] = a end
-  for _, a in ipairs(param_flags(L)) do cli[#cli + 1] = a end
+  for _, a in ipairs(save_flags(L, p)) do cli[#cli + 1] = a end
   cli[#cli + 1] = "--out"
   cli[#cli + 1] = file
   local out, err = run_cli(cli, M.config.save_timeout, repo)
@@ -1143,7 +1248,8 @@ local function save_workflow(repo, L, args)
 end
 
 -- Start: re-check the bound panes (re-pick any that is gone), then open the launcher window and
--- switch to the run's session once the engine has made it.
+-- switch to the run's session once the engine has made it. After a re-pick nothing starts: returns
+-- nil and the new preview, which the user confirms like any other (as Home and the editor do).
 local function launch(ctx, repo, L, p, input)
   local cfg = M.config
   if next(L.bindings) ~= nil then
@@ -1160,14 +1266,15 @@ local function launch(ctx, repo, L, p, input)
         repicked = true
       end
     end
-    -- A new pane can change the slot's agent: check again what would run (rex-wf run would refuse it anyway).
+    -- A new pane changes the plan (and can change the slot's agent; so can anything else edited
+    -- since the confirmation): preview again and have the user confirm that, never the old plan.
     if repicked then
       local again, perr = run_preview(repo, L)
       if again == nil then return inform(perr) end
       if again.ok ~= true then
         return refuse("rex-wf: not starting " .. workflow_name(again, L) .. ": " .. table.concat(error_messages(again), "; "))
       end
-      p = again
+      return nil, again
     end
   end
 
@@ -1176,6 +1283,9 @@ local function launch(ctx, repo, L, p, input)
   local args = launch_args(L)
   local run_args = { "run" }
   for _, a in ipairs(args) do run_args[#run_args + 1] = a end
+  -- Pin the run to the preview the user confirmed: `rex-wf run` refuses (and starts nothing) if the
+  -- plan changed since (an edited workflow, agents, base commit). An older rex-wf has no plan_sha.
+  if str(p.plan_sha) ~= nil then run_args[#run_args + 1] = "--expect-plan=" .. p.plan_sha end
   run_args[#run_args + 1] = "--run-id=" .. run_id
   run_args[#run_args + 1] = "--input=" .. input
   local w, err = rex.session.new_window({
@@ -1285,10 +1395,12 @@ local function start_run(ctx, args)
       if p.ok ~= true then
         return refuse("rex-wf: not starting " .. workflow_name(p, L) .. ": " .. table.concat(error_messages(p), "; "))
       end
-      return launch(ctx, repo, L, p, input)
+      local r, again = launch(ctx, repo, L, p, input)
+      if r ~= nil then return r end
+      p = again -- a pane was re-picked: confirm the new plan
     elseif choice == "save" then
       if L.kind ~= "template" then return refuse("rex-wf: " .. L.name .. " is already a saved workflow") end
-      local r = save_workflow(repo, L, args)
+      local r = save_workflow(repo, L, p, args)
       if r ~= nil then return r end
       if scripted ~= nil then return { cancelled = true } end
     elseif choice == "edit" then
@@ -1299,18 +1411,19 @@ local function start_run(ctx, args)
         if p == nil then return inform(perr) end
       end
     elseif choice == "repick" then
-      local before = L.bindings
-      L.bindings, L.labels = {}, {}
+      local before = { L.bindings, L.labels, L.pane_sessions }
+      L.bindings, L.labels, L.pane_sessions = {}, {}, {}
       local r = bind_slots(repo, L, p, {})
       if r ~= nil then
         if r.failed then return r end
-        L.bindings = before -- backed out of the picker: keep the panes and show the confirmation again
+        -- Backed out of the picker: keep the panes and show the confirmation again.
+        L.bindings, L.labels, L.pane_sessions = before[1], before[2], before[3]
       else
         p, perr = run_preview(repo, L)
         if p == nil then return inform(perr) end
       end
     end
-    -- An error or warning row: show the confirmation again.
+    -- A role, error or warning row: show the confirmation again.
   end
   return { cancelled = true }
 end
@@ -1415,6 +1528,8 @@ M._internal = {
   launch_label = launch_label,
   last_launch = last_launch,
   apply_provider = apply_provider,
+  save_flags = save_flags,
+  noop_test_cmd = noop_test_cmd,
   LAUNCH_SCRIPT = LAUNCH_SCRIPT,
 }
 

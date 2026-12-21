@@ -321,13 +321,14 @@ export class HomeApp {
       return [];
     }
     const out: WorkflowEntry[] = [];
+    const agents = this.agentsStamp();
     for (const f of names) {
       const file = path.join(dir, f);
       let stamp: string;
       try {
         const st = fs.statSync(file);
         if (!st.isFile()) continue;
-        stamp = `${st.mtimeMs}:${st.size}`;
+        stamp = `${st.mtimeMs}:${st.size}|${agents}`;
       } catch {
         continue;
       }
@@ -346,6 +347,27 @@ export class HomeApp {
       out.push({ file, base: f.slice(0, -5), ...c.check });
     }
     return out;
+  }
+
+  /** The version of .rex-wf/agents/ (validation resolves agent names there): a change revalidates every workflow. */
+  private agentsStamp(): string {
+    const dir = path.join(this.o.repo!, '.rex-wf', 'agents');
+    try {
+      return fs
+        .readdirSync(dir)
+        .sort()
+        .map((f) => {
+          try {
+            const st = fs.statSync(path.join(dir, f));
+            return `${f}:${st.mtimeMs}:${st.size}`;
+          } catch {
+            return f;
+          }
+        })
+        .join(',');
+    } catch {
+      return '';
+    }
   }
 
   /** Connect to the daemon in the background, only while an active run exists (never autostart it otherwise). */
@@ -542,6 +564,13 @@ export class HomeApp {
   // ---------------------------------------------------------------------------
 
   private runFlow(w: WorkflowEntry): Promise<ActResult> | void {
+    if (!w.ok) {
+      // Validation also depends on things outside the file (native agent profiles): check again
+      // before refusing, so a fix made elsewhere counts without restarting Home.
+      this.checked.delete(w.file);
+      this.workflows = this.scanWorkflows();
+      w = this.workflows.find((x) => x.file === w.file) ?? w;
+    }
     if (!w.ok) return this.flash(`${w.base} is invalid${w.error ? `: ${w.error}` : ''} (e edits it)`, true);
     // Same refusal as `rex-wf run` (which still enforces it: exec keeps REX_WF_NODE), said before the preview.
     if (this.nested()) return;
@@ -641,6 +670,11 @@ export class HomeApp {
    */
   private async showLaunch(l: Launch): Promise<ActResult> {
     if (!(await this.repreview(l))) return;
+    return this.confirmBox(l);
+  }
+
+  /** The confirm box for l.preview (after the pickers its attach slots need), `note` flashed on it. */
+  private confirmBox(l: Launch, note?: string): Promise<ActResult> | void {
     const slots = slotsToPick(l.preview);
     if (slots.length && !blockingErrors(l.preview).length) {
       for (const { slot } of slots) {
@@ -649,8 +683,9 @@ export class HomeApp {
       }
       return this.pickSlots(l, slots, 0);
     }
-    this.message = null;
     this.mode = { kind: 'launch', l };
+    if (note) return this.flash(note, true);
+    this.message = null;
     this.render();
   }
 
@@ -702,7 +737,9 @@ export class HomeApp {
 
   /**
    * Start: the task (asked once), a re-check of every picked pane (a gone one reopens its picker),
-   * then `rex-wf run <source flags> [--bind …] --input … --run-id …` in this terminal, then its canvas.
+   * a fresh preview that must match the confirmed plan (else the new one is shown to confirm), then
+   * `rex-wf run <source flags> [--bind …] --expect-plan … --input … --run-id …` in this terminal,
+   * then its canvas.
    * The re-check shows a busy box: Esc there (as anywhere before the exec) starts nothing.
    */
   private async start(l: Launch): Promise<ActResult> {
@@ -720,12 +757,19 @@ export class HomeApp {
       for (const [slot, block] of Object.entries(l.bindings)) {
         const r = await recheckPane(this.paneRex(), block, { label: l.labels[slot] });
         if (cancelled()) return;
-        if (!r.ok) return this.pickSlot(l, slot, { error: `${r.reason ?? `pane ${block} is not usable`} — pick another` }, () => this.start(l));
+        // A new pane can mean another agent: the plan is confirmed again before it starts.
+        if (!r.ok) return this.pickSlot(l, slot, { error: `${r.reason ?? `pane ${block} is not usable`} — pick another` }, () => this.showLaunch(l));
       }
     }
+    // Start only what was confirmed: the workflow file, a repo agent, the base commit or a pane's
+    // agent may have changed since. The run itself refuses another plan too (--expect-plan).
+    const confirmed = l.preview.plan_sha;
+    if (!(await this.repreview(l))) return;
+    if (l.preview.plan_sha !== confirmed) return this.confirmBox(l, 'the plan changed since you confirmed it: check it, then Start again');
+    if (!l.preview.ok) return this.confirmBox(l);
     const opts = l.source.kind === 'template' ? l.source.opts : {};
     const runId = newRunId(l.preview.workflow.name);
-    const argv = [this.o.bin, 'run', ...previewArgs(l.source, opts, l.params, l.bindings), `--input=${l.task}`, `--run-id=${runId}`];
+    const argv = [this.o.bin, 'run', ...previewArgs(l.source, opts, l.params, l.bindings), `--expect-plan=${l.preview.plan_sha}`, `--input=${l.task}`, `--run-id=${runId}`];
     return { kind: 'exec', argv, cwd: this.o.repo!, then: 'canvas', runId };
   }
 

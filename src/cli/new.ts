@@ -77,10 +77,13 @@ class Picker {
   private readonly providers: readonly Provider[] | undefined;
   private readonly fallback: Provider | undefined;
   private readonly roles: Readonly<Record<string, string>>;
+  /** Custom agent names `--coders` / `--role` refer to (definitions in .rex-wf/agents/). */
+  readonly custom: ReadonlySet<string>;
 
   constructor(opts: NewOptions) {
     this.providers = opts.providers;
     this.roles = opts.roles ?? {};
+    this.custom = new Set([...(opts.coders ?? []), ...Object.values(this.roles)].filter((n) => !isProvider(n)));
     const installed = (c: string): c is Provider => isProvider(c) && !!opts.providers?.includes(c);
     this.fallback = opts.coders?.find(installed) ?? opts.providers?.[0];
   }
@@ -107,12 +110,23 @@ class Picker {
 /** Collects the workflow's `agents` map while templates pick an agent ref for each node. */
 class Roster {
   readonly defs: Json = {};
+  private readonly custom: ReadonlySet<string>;
 
-  /** A per-role definition (`coder_1`, `reviewer`, ...) for a provider; a custom name is referenced as is. */
+  constructor(pk: Picker) {
+    this.custom = pk.custom;
+  }
+
+  /**
+   * A per-role definition (`coder_1`, `reviewer`, ...) for a provider; a custom name is referenced as
+   * is. Workflow definitions win over .rex-wf/agents/, so a key that is also a custom agent's name
+   * (`--role planner=reviewer`) gets a free one instead (`reviewer_claude`) rather than shadow it.
+   */
   role(key: string, name: string): string {
     if (!isProvider(name)) return name;
-    this.defs[key] = agentDef(name);
-    return key;
+    let k = key;
+    for (let i = 1; this.custom.has(k) || Object.hasOwn(this.defs, k); i++) k = i === 1 ? `${key}_${name}` : `${key}_${name}_${i}`;
+    this.defs[k] = agentDef(name);
+    return k;
   }
 
   /** A definition keyed by the provider's own name (panel and race); a custom name is referenced as is. */
@@ -178,7 +192,7 @@ function scaledRoles(template: string, defaults: string[], coders: string[] | un
 
 function solo(coders: string[] | undefined, pk: Picker): Json {
   const [worker] = fixedRoles('solo', ['worker'], pk.defaults(['claude']), coders);
-  const r = new Roster();
+  const r = new Roster(pk);
   const agent = r.role('worker', pk.override('worker') ?? worker!);
   return {
     version: 1,
@@ -240,7 +254,7 @@ function solo(coders: string[] | undefined, pk: Picker): Json {
 
 function pair(coders: string[] | undefined, pk: Picker): Json {
   const [coder, reviewer] = fixedRoles('pair', ['coder', 'reviewer'], pk.defaults(['claude', 'agy']), coders);
-  const r = new Roster();
+  const r = new Roster(pk);
   const coderAgent = r.role('coder', pk.override('coder') ?? coder!);
   const reviewerAgent = r.role('reviewer', pk.override('reviewer') ?? reviewer!);
   return {
@@ -323,7 +337,7 @@ function pair(coders: string[] | undefined, pk: Picker): Json {
  */
 function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Json {
   const [a, b] = fixedRoles('discuss', ['agent_a', 'agent_b'], pk.defaults(['claude', 'agy']), coders);
-  const r = new Roster();
+  const r = new Roster(pk);
   const agentA = r.role('agent_a', pk.override('agent_a') ?? a!);
   const agentB = r.role('agent_b', pk.override('agent_b') ?? b!);
   const placement = (slot: string): Json => (attach ? { target: 'attach', slot } : { workspace: 'scratch' });
@@ -408,7 +422,7 @@ function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Jso
 /** Panelists stack 100 apart from y=40; the main row sits at the middle of the stack. */
 function panel(coders: string[] | undefined, pk: Picker): Json {
   const list = scaledRoles('panel', pk.defaults(['claude', 'agy', 'codex']), coders);
-  const r = new Roster();
+  const r = new Roster(pk);
   const panelists = ids('panel', list.length);
   const agents = list.map((c) => r.shared(c));
   const synth = r.shared(pk.role('synthesize', 'claude'));
@@ -475,7 +489,7 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
   const revises = ids('revise', n);
   const subtasks = coderIds.map((c) => `subtasks/${c}.md`);
 
-  const r = new Roster();
+  const r = new Roster(pk);
   const plannerAgent = r.role('planner', pk.role('planner', 'claude'));
   const coderAgents = list.map((c, i) => r.role(coderIds[i]!, c));
   const reviewerAgent = r.role('reviewer', pk.role('reviewer', 'claude'));
@@ -688,7 +702,7 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
  */
 function race(coders: string[] | undefined, plan: boolean, pk: Picker): Json {
   const list = scaledRoles('race', pk.defaults(['claude', 'agy', 'codex']), coders);
-  const r = new Roster();
+  const r = new Roster(pk);
   const coderIds = ids('coder', list.length);
   const agents = list.map((c) => r.shared(c));
   const judge = r.shared(pk.role('judge', 'claude'));
@@ -787,7 +801,7 @@ function race(coders: string[] | undefined, plan: boolean, pk: Picker): Json {
 function lead(coders: string[] | undefined, pk: Picker): Json {
   const list = scaledRoles('lead', pk.defaults(['claude', 'agy']), coders);
   const helpers = ids('helper', list.length);
-  const r = new Roster();
+  const r = new Roster(pk);
   const leadAgent = r.role('lead', pk.role('lead', 'claude'));
   const researcherAgent = r.role('researcher', pk.role('researcher', 'agy'));
   const helperAgents = list.map((c, i) => r.role(helpers[i]!, c));

@@ -765,11 +765,12 @@ describe('EditorApp R (launch preview + pane picker)', () => {
     expect(text).toContain('[Enter/S] Start');
     expect(splits).toEqual([]);
     expect(snapshot()).toBe(before);
+    const sha = a.mode.l.preview.plan_sha;
     await a.onKey(named('enter'));
     expect(splits).toHaveLength(1);
     const { spec, dir, session, block } = splits[0]!;
     expect([session, block, dir]).toEqual(['s1', 'b-editor', 'below']);
-    expect(spec.argv).toEqual(launcherArgv(BIN, ['run', file, '--bind=agent_a=b-cl', '--bind=agent_b=b-cx', '--input=split the API?']));
+    expect(spec.argv).toEqual(launcherArgv(BIN, ['run', file, '--bind=agent_a=b-cl', '--bind=agent_b=b-cx', `--expect-plan=${sha}`, '--input=split the API?']));
     expect(spec.keepOpen).toBe(false);
     expect(spec.cwd).toBe(repo);
     expect(a.mode.kind).toBe('normal');
@@ -839,8 +840,9 @@ describe('EditorApp R (launch preview + pane picker)', () => {
     expect(a.mode.picker.rows().map((r: any) => r.pane.block_id)).toEqual(['b-cl2']); // b-cx is agent_b's
     await a.onKey(named('enter'));
     expect(a.mode.kind).toBe('launch');
+    const sha = a.mode.l.preview.plan_sha;
     await a.onKey(named('enter'));
-    expect(splits[0]!.spec.argv).toEqual(launcherArgv(BIN, ['run', file, '--bind=agent_a=b-cl2', '--bind=agent_b=b-cx', '--input=']));
+    expect(splits[0]!.spec.argv).toEqual(launcherArgv(BIN, ['run', file, '--bind=agent_a=b-cl2', '--bind=agent_b=b-cx', `--expect-plan=${sha}`, '--input=']));
   });
 
   it('Esc while Start re-checks the panes starts nothing (no split, no picker reopened later)', async () => {
@@ -914,8 +916,40 @@ describe('EditorApp R (launch preview + pane picker)', () => {
     await type(a, '-v flag');
     await a.onKey(named('enter'));
     expect(box(a)).toContain('Claude · new worktree · tests skipped · approval before merge to main');
+    const sha = a.mode.l.preview.plan_sha;
     await a.onKey(ch('s'));
-    expect(splits[0]!.spec.argv).toEqual(launcherArgv(BIN, ['run', file, '--input=-v flag']));
+    expect(splits[0]!.spec.argv).toEqual(launcherArgv(BIN, ['run', file, `--expect-plan=${sha}`, '--input=-v flag']));
+  });
+
+  it('Start runs only the confirmed plan: a file changed on disk meanwhile shows the new confirmation; the split is pinned to it', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    const wf = generateWorkflow('solo') as any;
+    const { a, file, splits } = setup(wf, only('claude'));
+    await a.onKey(ch('R'));
+    await type(a, 'go');
+    await a.onKey(named('enter'));
+    expect(box(a)).toContain('Tests: SKIPPED');
+    const confirmed = a.mode.l.preview.plan_sha;
+    // The saved test command changes outside the editor while the box is open.
+    fs.writeFileSync(file, JSON.stringify({ ...wf, params: { ...wf.params, test_cmd: 'npm test' } }, null, 2) + '\n');
+    await a.onKey(named('enter'));
+    expect(splits).toEqual([]);
+    expect(a.mode.kind).toBe('launch');
+    expect(a.message).toMatchObject({ error: true, text: expect.stringMatching(/^the plan changed since you confirmed it/) });
+    expect(box(a)).toContain('Tests: npm test');
+    const fresh = a.mode.l.preview.plan_sha;
+    expect(fresh).not.toBe(confirmed);
+    await a.onKey(named('enter'));
+    expect(splits[0]!.spec.argv).toEqual(launcherArgv(BIN, ['run', file, `--expect-plan=${fresh}`, '--input=go']));
+  });
+
+  it('the launcher split gets the PATH the preview resolved tools with', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    const { a, splits } = setup(generateWorkflow('solo'), only('claude'));
+    await a.onKey(ch('R'));
+    await a.onKey(named('enter'));
+    await a.onKey(named('enter'));
+    expect(splits[0]!.spec.env.PATH).toBe(process.env.PATH);
   });
 
   it('errors a pane pick cannot fix open the problems menu; nothing is picked or started', async () => {

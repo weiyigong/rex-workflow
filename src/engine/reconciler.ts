@@ -850,6 +850,15 @@ export class RunHost {
     return { spawnedAt: now, lastActivity: now, lastStatusKey: '', lastCpu: -1, status: 'starting', blockedSince: null, idleSince: null, nudgedAt: null, sawRecord: false, detail: null, pid: null, transcriptSig: '' };
   }
 
+  /**
+   * PATH for the run's panes and shells: the one `rex-wf run` recorded (what the launch preview
+   * resolved providers on), not the long-lived daemon's, which some earlier client started with its
+   * own PATH. Older runs recorded none: the daemon's.
+   */
+  private runPath(): string | undefined {
+    return this.meta().path || process.env.PATH || undefined;
+  }
+
   private paneEnv(nodeId: string, iter: number, sessionId: string | null = null): Record<string, string> {
     const env: Record<string, string> = {
       REX_WF_RUN: this.runId,
@@ -858,6 +867,10 @@ export class RunHost {
       REX_WF_RUN_REPO: this.paths.repo,
       REX_WF_BIN: this.meta().bin,
     };
+    // The run's PATH (the CLI's, which the launch preview resolved providers on): a Rex server
+    // started with a bare PATH would otherwise launch another `codex` / `node`, or none at all.
+    const runPath = this.runPath();
+    if (runPath) env.PATH = runPath;
     const server = this.rex.server ?? process.env.REX_SERVER;
     if (server) env.REX_SERVER = server;
     // Test/engine knobs a pane-side `rex-wf done` (and a daemon it autostarts) must inherit.
@@ -1456,6 +1469,8 @@ export class RunHost {
     const meta = this.meta();
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(daemonEnv(process.env))) if (v !== undefined) env[k] = v;
+    const runPath = this.runPath();
+    if (runPath) env.PATH = runPath; // the test command finds the tools the launch did
     Object.assign(env, {
       WF_RUN_ID: this.runId,
       WF_BASE: meta.base_branch,
@@ -1602,7 +1617,13 @@ export class RunHost {
             (await gitOut(this.paths.integrationDir, ['rev-parse', 'HEAD^{tree}']).catch(() => ''));
         if (tested && head === tested && clean) testSha = tested;
         else note = ' (checkout changed during the test run: outcome not recorded for any SHA)';
-        testStatus = ok && exists(path.join(this.paths.iterDir(node.id, iter), TEST_SKIPPED_FILE)) ? 'skipped' : ok ? 'passed' : 'failed';
+        // No marker: a run started by a pre-M5a daemon. Derive it from the frozen command as RunCore does
+        // for legacy logs (driveShell writes the marker for exactly these commands).
+        const legacyNoop = () => {
+          const rendered = renderParamsOnly(node.cmd, this.meta().params);
+          return rendered !== null && isNoopTestCmd(rendered);
+        };
+        testStatus = !ok ? 'failed' : exists(path.join(this.paths.iterDir(node.id, iter), TEST_SKIPPED_FILE)) || legacyNoop() ? 'skipped' : 'passed';
       }
       // Verified on role: land (ARCH §5.4): a zero exit is not enough, the base branch must now be
       // exactly the approved SHA (a no-op or wrong-ref command must never be recorded as landed).
@@ -1728,7 +1749,7 @@ export class RunHost {
     const overriding = overrideSha === sha;
     // Skipped tests are not refused here: decideGate asks for an explicit acknowledgment instead.
     const t = s.tests.get(sha);
-    if (hasTests && t !== 'passed' && t !== 'skipped' && !overriding && !s.overrides.some((o) => o.sha === sha)) {
+    if (hasTests && t !== 'passed' && t !== 'skipped' && !overriding && !s.overrides.some((o) => o.sha === sha && o.kind !== 'untested_ack')) {
       throw new Error(`integration ${sha.slice(0, 10)} ${t === 'failed' ? 'failed its tests' : 'was never tested'} and no override path was taken for it: re-run the tests first`);
     }
   }
@@ -1750,7 +1771,9 @@ export class RunHost {
       if (s.overrides.some((o) => o.kind === 'untested_ack' && o.sha === sha)) return null;
       return `tests were skipped at ${short} (no test command ran) and nobody acknowledged landing untested code (the landing gate decided before the tests ran): ${manual}`;
     }
-    if (s.overrides.some((o) => o.sha === sha)) return null;
+    // Permission to land untested code is not permission to land a known failure (a later real test at
+    // the same SHA may have failed after the ack): that needs its own override.
+    if (s.overrides.some((o) => o.sha === sha && o.kind !== 'untested_ack')) return null;
     return `the approved ${short} ${t === 'failed' ? 'failed its tests' : 'was never tested'} and no override was recorded for it: ${manual}`;
   }
 
@@ -2052,12 +2075,17 @@ export class RunHost {
         if (!opts.block_id) throw new Error('rebind needs a block id');
         const slot = this.slotOf(def);
         // Each slot needs its own pane: two slots typing into one agent would interleave their tasks.
-        for (const [other, b] of this.core.state.bindings) {
-          if (other !== slot && b === opts.block_id) throw new Error(`pane ${opts.block_id} is already bound to slot "${other}"; pick another pane`);
-        }
+        const assertFree = () => {
+          for (const [other, b] of this.core.state.bindings) {
+            if (other !== slot && b === opts.block_id) throw new Error(`pane ${opts.block_id} is already bound to slot "${other}"; pick another pane`);
+          }
+        };
+        assertFree();
         if (!(await this.rex.blockExists(opts.block_id).catch(() => false))) throw new Error(`pane ${opts.block_id} does not exist`);
         const fg = (await this.rex.process(opts.block_id)).foreground;
         if (!fg || isShellName(fg.name)) throw new Error(`pane ${opts.block_id} has no agent running (foreground: ${fg?.name ?? 'none'})`);
+        // Again with no await before the event: a concurrent rebind of another slot may have taken it meanwhile.
+        assertFree();
         this.emit({ t: 'slot_bound', slot, block_id: opts.block_id });
         // Every node of this slot follows the new pane; undelivered work is re-sent there.
         for (const d of this.wf.nodes) {
@@ -2206,6 +2234,8 @@ export class RunHost {
 
   private canvasLayout() {
     const env: Record<string, string> = { REX_WF_RUN: this.runId, REX_WF_RUN_REPO: this.paths.repo };
+    const runPath = this.runPath();
+    if (runPath) env.PATH = runPath; // bin/rex-wf runs `node` from PATH (see paneEnv)
     const server = this.rex.server ?? process.env.REX_SERVER;
     if (server) env.REX_SERVER = server;
     for (const k of ['REX_WF_STATE_DIR', 'REX_WF_REX_SERVER']) if (process.env[k]) env[k] = process.env[k]!;
@@ -2479,6 +2509,8 @@ export async function createRun(o: {
   params: Record<string, string>;
   bindings: Record<string, string>;
   worktreesRoot: string;
+  /** The PATH the run's panes get (default: this process's, i.e. `rex-wf run`'s). */
+  path?: string | null;
 }): Promise<RunPaths> {
   const paths = new RunPaths(o.repo, o.runId, o.worktreesRoot);
   // Claims the id atomically across repos and creates paths.runDir; throws if the id is taken.
@@ -2507,6 +2539,7 @@ export async function createRun(o: {
         worktrees_root: o.worktreesRoot,
         workflow_sha256: sha256(JSON.stringify(o.workflow)),
         bin: binPath(),
+        path: o.path !== undefined ? o.path : (process.env.PATH ?? null),
       });
     } finally {
       log.close();

@@ -135,17 +135,23 @@ rex-wf preview --last                    # the last thing started in this repo
 
 `preview` prints a one-line summary (for example
 `Codex · new worktree · tests skipped · approval before merge to main`), the agent and placement of
-each role, the test plan, attach slots and any problems, and exits 1 when the run could not start:
+each role, every test step, attach slots and any problems, and exits 1 when the run could not start:
 an agent CLI that is not installed, a repo with no commits, an unknown `--param`, an attach slot that
-is unbound or whose pane is gone. `--json` prints the same as a `version: 1` object, including the
-exact `workflow_json` that `run` would start. It creates no files, worktrees or panes.
+is unbound or whose pane is gone. Tests count as skipped only when every test step is a no-op
+(`true`, an empty command); one real command among them is the plan. `--json` prints the same as a
+`version: 1` object, including the exact `workflow_json` that `run` would start, each test step
+under `tests.nodes`, and `plan_sha`, a fingerprint of the workflow, params, pane bindings, base
+commit and each agent's resolved definition. It creates no files, worktrees or panes.
 
 `run` and `preview` take the same flags. A bare name is a saved workflow first
 (`.rex-wf/workflows/<name>.json` or a path), else a template; `template:<name>` and
 `workflow:<name>` force one. Templates take the `new` flags (`--coders`, `--role id=agent`,
 `--gates`, `--plan`, `--attach`), and `--param` sets their defaults. `run` goes through the preview
-and refuses to start when it reports an error. After a run starts, the choice (never pane ids) is
-remembered per repo in `~/.local/state/rex-wf/choices.json` for `--last`.
+and refuses to start when it reports an error. `run --expect-plan=<plan_sha>` (what Home, the editor
+and the palette pass after you confirm) also refuses, with exit code 3 and the plan as it is now, if
+anything in the plan changed since that preview, e.g. the saved workflow, a `.rex-wf/agents/` file or
+the base commit. After a run starts, the choice (never pane ids) is remembered per repo in
+`~/.local/state/rex-wf/choices.json` for `--last`.
 
 Templates pick agent CLIs that are installed. rex-wf looks for `claude`, `agy` and `codex` on
 `PATH`. A template default that is missing is replaced by the first installed CLI named in
@@ -323,7 +329,7 @@ background process, and it changes no Rex settings. It adds five palette actions
 |---|---|
 | `workflow_open` (**Workflow: Open**) | The main entry point. Opens the rex-wf home screen (`rex-wf` with no arguments) in a new window, in the focused pane's folder, or focuses the Home pane an earlier `workflow_open` placed in this session (a `workflow_canvas` pane that fell back to Home is not reused). Home lists what needs you, running runs, this repo's workflows, templates and recent runs. |
 | `workflow_canvas` | Opens `rex-wf canvas` in this session, or focuses it if it is already open. Unless exactly one run is active, that shows Home. |
-| `workflow_run` | Works in any git repo, even one with no `.rex-wf` yet. It lists this repo's last started choice first ("Last: Solo (codex)"), then the saved `.rex-wf/workflows/*.json`, then Solo, Pair, Discuss, Panel, More templates… (team, gated, race, lead) and Try a sample run. It shows `rex-wf preview --json` before anything is written. If more than one agent CLI is installed, it asks which one runs the template. For Discuss it asks "Use open agents" (pick two different open agent panes; their ids are passed as `--bind` and never saved) or "Start new agents". Then it asks for the task and shows a confirmation titled with the preview summary: **Start**, **Edit settings** (agent and test command; leave the command empty to skip tests), **Save as workflow** (`rex-wf new … --out .rex-wf/workflows/<name>.json`, which never overwrites) or **Cancel**. Start re-checks the chosen panes (a pane that is gone is picked again) and runs `rex-wf run` in a new window. The window closes when the run starts and stays open as a shell if the run fails. Once the engine has created the run's session, it switches you to it. Sessions on another host are refused. |
+| `workflow_run` | Works in any git repo, even one with no `.rex-wf` yet. It lists this repo's last started choice first ("Last: Solo (codex)"), then the saved `.rex-wf/workflows/*.json`, then Solo, Pair, Discuss, Panel, More templates… (team, gated, race, lead) and Try a sample run. It shows `rex-wf preview --json` before anything is written. If more than one agent CLI is installed, it asks which one runs the template. For Discuss it asks "Use open agents" (pick two different open agent panes; their ids are passed as `--bind` and never saved) or "Start new agents". Then it asks for the task and shows a confirmation titled with the preview summary, with one row per role naming its agent and, for open agents, the pane picked for it (`agent_a → Codex · pane "work"`): **Start**, **Edit settings** (agent, and the test command when the test step is exactly one `{{params.<name>}}`; leave the command empty to skip tests), **Save as workflow** (`rex-wf new … --out .rex-wf/workflows/<name>.json`, which never overwrites; agents inferred from picked panes are saved as `--role`, the panes are not) or **Cancel**. Start re-checks the chosen panes (a pane that is gone is picked again) and runs `rex-wf run … --expect-plan=<plan_sha>` in a new window, so the run refuses to start if the plan changed since you confirmed it. The window closes when the run starts and stays open as a shell if the run fails. Once the engine has created the run's session, it switches you to it. Sessions on another host are refused. |
 | `workflow_gates` | Picks a gate that is waiting on you and jumps to that run's canvas. It **never decides**, and it takes no decision argument. |
 | `workflow_focus_blocked` | Focuses the next pane that needs you: first blocked or held agents, then quiet agents, then the canvas for pending gates. Press it again to cycle. Attached panes in other sessions work too. |
 

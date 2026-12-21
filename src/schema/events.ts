@@ -66,6 +66,11 @@ export interface RunMeta {
   worktrees_root: string;
   workflow_sha256: string;
   bin: string;
+  /**
+   * PATH of the `rex-wf run` that created the run (the one its launch preview resolved providers
+   * on). Agent, canvas and shell panes get it, not the long-lived daemon's. Absent in older runs.
+   */
+  path?: string | null;
 }
 
 type At = { at: string };

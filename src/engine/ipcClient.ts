@@ -107,24 +107,42 @@ export class IpcClient {
   }
 }
 
+/** The running daemon speaks another protocol (e.g. it predates an update of this checkout). */
+export class DaemonVersionError extends Error {}
+
+/** Connect and say hello; a daemon of another protocol is closed and refused (it holds the lock: no restart). */
+async function helloDaemon(): Promise<IpcClient> {
+  const c = await IpcClient.connect();
+  let h: IpcMethods['hello']['result'];
+  try {
+    h = await c.call('hello', { protocol: PROTOCOL_VERSION, client: 'cli' });
+  } catch (e) {
+    c.close();
+    throw e;
+  }
+  if (h.protocol !== PROTOCOL_VERSION) {
+    c.close();
+    const age = h.protocol < PROTOCOL_VERSION ? 'an older' : 'a newer';
+    throw new DaemonVersionError(`rex-wf daemon is ${age} version (protocol ${h.protocol}, this rex-wf needs ${PROTOCOL_VERSION}); stop it: kill ${h.pid} (it restarts on demand)`);
+  }
+  return c;
+}
+
 /** Connect to the daemon, starting it in the background if needed (SPEC: every CLI command autostarts it). */
 export async function connectDaemon(opts: { autostart?: boolean } = {}): Promise<IpcClient> {
   try {
-    const c = await IpcClient.connect();
-    await c.call('hello', { protocol: PROTOCOL_VERSION, client: 'cli' });
-    return c;
+    return await helloDaemon();
   } catch (e) {
-    if (opts.autostart === false) throw e;
+    if (opts.autostart === false || e instanceof DaemonVersionError) throw e;
   }
   startDaemonProcess();
   let lastErr: unknown;
   for (let i = 0; i < 50; i++) {
     await new Promise((r) => setTimeout(r, 100));
     try {
-      const c = await IpcClient.connect();
-      await c.call('hello', { protocol: PROTOCOL_VERSION, client: 'cli' });
-      return c;
+      return await helloDaemon();
     } catch (e) {
+      if (e instanceof DaemonVersionError) throw e;
       lastErr = e;
     }
   }

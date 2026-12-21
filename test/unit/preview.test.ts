@@ -8,17 +8,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { previewLines } from '../../src/canvas/launchBox.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import {
   type PaneProbe,
   buildPreview,
   checkAttachSlots,
+  checkExpectedPlan,
+  formatPreview,
   parseLaunchArgs,
+  planSha,
   previewArgs,
   previewWithWorkflow,
   refusalCode,
   resolveSource,
   runPreviewCli,
+  testCmdParam,
 } from '../../src/cli/preview.ts';
 import { readJson } from '../../src/engine/fsutil.ts';
 import { RunPaths } from '../../src/engine/paths.ts';
@@ -414,7 +419,248 @@ describe('run starts exactly the preview', () => {
   });
 });
 
+/** solo with a second test step `smoke` (cmd as given) in front of `test`. */
+function twoTests(smokeCmd: string, testCmd = '{{params.test_cmd}}', smokeLast = false): Record<string, any> {
+  const wf = generateWorkflow('solo', { coders: ['codex'] }) as Record<string, any>;
+  const test = wf.nodes.find((n: { id: string }) => n.id === 'test');
+  test.cmd = testCmd;
+  const smoke = { ...test, id: 'smoke', cmd: smokeCmd };
+  wf.nodes.splice(wf.nodes.indexOf(test) + (smokeLast ? 1 : 0), 0, smoke);
+  wf.edges = wf.edges.map((e: { from: string; to: string }) => (e.from === 'integrate.ok' ? { ...e, to: 'smoke' } : e));
+  wf.edges.push({ from: 'smoke.ok', to: 'test' }, { from: 'smoke.fail', to: 'worker', loop: true, max_traversals: 3, on_exhausted: 'blocked' });
+  return wf;
+}
+
+describe('every test step is previewed', () => {
+  const file = (r: string, wf: unknown) => {
+    const f = path.join(r, `wf-${++seq}.json`);
+    fs.writeFileSync(f, JSON.stringify(wf));
+    return { kind: 'file' as const, path: f };
+  };
+
+  it('a no-op step in front of a real test: planned, no acknowledgment warning, both steps listed', async () => {
+    const r = repo();
+    for (const smokeLast of [false, true]) {
+      const p = await buildPreview({ repo: r, source: file(r, twoTests('true', '{{params.test_cmd}}', smokeLast)), params: { test_cmd: 'npm test' }, detect: only('codex'), rex: noRex });
+      expect(p.ok).toBe(true);
+      expect(p.tests).toMatchObject({ node: 'test', cmd: 'npm test', status: 'planned' });
+      expect(p.tests.nodes.map((t) => [t.node, t.cmd, t.status])).toEqual(
+        smokeLast
+          ? [
+              ['test', 'npm test', 'planned'],
+              ['smoke', 'true', 'skipped'],
+            ]
+          : [
+              ['smoke', 'true', 'skipped'],
+              ['test', 'npm test', 'planned'],
+            ],
+      );
+      expect(codes(p)).toEqual([]);
+      expect(p.summary).toMatch(/· tests: npm test ·/);
+      expect(formatPreview(p)).toMatch(/smoke: skipped \(no-op "true"\)/);
+    }
+  });
+
+  it('two real steps are both shown; all no-op steps are skipped; no step is none', async () => {
+    const r = repo();
+    const both = await buildPreview({ repo: r, source: file(r, twoTests('make lint')), params: { test_cmd: 'npm test' }, detect: only('codex'), rex: noRex });
+    expect(both.tests.status).toBe('planned');
+    expect(both.tests.nodes.map((t) => t.status)).toEqual(['planned', 'planned']);
+    expect(both.summary).toMatch(/· tests: make lint; npm test ·/);
+    const none = await buildPreview({ repo: r, source: file(r, twoTests(':')), detect: only('codex'), rex: noRex });
+    expect(none.tests).toMatchObject({ status: 'skipped', node: 'test' });
+    expect(codes(none)).toEqual(['tests_skipped']);
+    expect(none.diagnostics[0]!.message).toMatch(/--param test_cmd=/);
+    const panel = await buildPreview({ repo: r, source: template('panel'), detect: only('codex'), rex: noRex });
+    expect(panel.tests).toEqual({ node: null, cmd: null, status: 'none', reason: 'no test step', nodes: [] });
+  });
+
+  // Verifier finding: Home's and the editor's confirmation box showed only the first command (the
+  // summary cuts the joined list at 40 characters), so a second real step appeared nowhere.
+  it('the launch confirmation box lists every test step', async () => {
+    const r = repo();
+    const long = 'pnpm vitest run --reporter=verbose --coverage packages/core';
+    const p = await buildPreview({ repo: r, source: file(r, twoTests(long, 'make e2e-against-production-db')), detect: only('codex'), rex: noRex });
+    const lines = previewLines(p);
+    expect(lines).toContain(`  smoke: ${long}`);
+    expect(lines).toContain('  test: make e2e-against-production-db');
+    expect(lines).toContain('Tests: 2 test steps run at the integrated commit before landing');
+    const one = await buildPreview({ repo: r, source: template('solo'), params: { test_cmd: 'npm test' }, detect: only('codex'), rex: noRex });
+    expect(previewLines(one)).toContain('Tests: npm test');
+  });
+
+  it('testCmdParam: only a command that is exactly one param reference is "the test command"', () => {
+    expect(testCmdParam('{{params.test_cmd}}')).toBe('test_cmd');
+    expect(testCmdParam(' {{ params.test_cmd }}\n')).toBe('test_cmd');
+    for (const cmd of ['make {{params.suite}}', '{{params.a}} {{params.b}}', '{{params.a}}{{params.a}}', '{{run.input}}', 'true', '']) expect(testCmdParam(cmd), cmd).toBeNull();
+  });
+});
+
+describe('plan_sha binds a confirmation to the launch plan', () => {
+  it('same inputs give the same sha; params, repo agents, bindings and the base commit change it', async () => {
+    const r = repo();
+    const a = await buildPreview({ repo: r, source: template('solo'), detect: only('codex'), rex: noRex });
+    const b = await buildPreview({ repo: r, source: template('solo'), detect: only('codex'), rex: noRex });
+    expect(a.plan_sha).toMatch(/^[0-9a-f]{64}$/);
+    expect(b.plan_sha).toBe(a.plan_sha);
+    expect(planSha(a)).toBe(a.plan_sha);
+    expect(planSha(JSON.parse(JSON.stringify(a)))).toBe(a.plan_sha); // what a JSON consumer hands back
+    const tested = await buildPreview({ repo: r, source: template('solo'), params: { test_cmd: 'npm test' }, detect: only('codex'), rex: noRex });
+    expect(tested.plan_sha).not.toBe(a.plan_sha);
+    const claude = await buildPreview({ repo: r, source: template('solo'), detect: only('claude'), rex: noRex });
+    expect(claude.plan_sha).not.toBe(a.plan_sha); // an inferred provider is part of the plan
+
+    // A saved workflow naming a repo agent: editing .rex-wf/agents/mine.json changes the plan.
+    const wf = path.join(r, 'mine.json');
+    fs.writeFileSync(wf, JSON.stringify(generateWorkflow('solo', { coders: ['mine'] })));
+    fs.mkdirSync(path.join(r, '.rex-wf', 'agents'), { recursive: true });
+    const agentFile = path.join(r, '.rex-wf', 'agents', 'mine.json');
+    fs.writeFileSync(agentFile, JSON.stringify({ provider: 'codex', mode: 'auto' }));
+    const m1 = await buildPreview({ repo: r, source: { kind: 'file', path: wf }, detect: only('codex'), rex: noRex });
+    expect(m1.ok).toBe(true);
+    expect(m1.agents).toMatchObject({ worker: { provider: 'codex', mode: 'auto' } });
+    fs.writeFileSync(agentFile, JSON.stringify({ provider: 'codex', mode: 'auto', model: 'o3' }));
+    const m2 = await buildPreview({ repo: r, source: { kind: 'file', path: wf }, detect: only('codex'), rex: noRex });
+    expect(m2.plan_sha).not.toBe(m1.plan_sha);
+
+    // Bindings.
+    const rex = fakeRex({ b1: 'codex', b2: 'codex', b3: 'codex' });
+    const d1 = await buildPreview({ repo: r, source: template('discuss', { attach: true }), bindings: { agent_a: 'b1', agent_b: 'b2' }, detect: only('codex'), rex });
+    const d2 = await buildPreview({ repo: r, source: template('discuss', { attach: true }), bindings: { agent_a: 'b1', agent_b: 'b3' }, detect: only('codex'), rex });
+    expect(d1.ok && d2.ok).toBe(true);
+    expect(d2.plan_sha).not.toBe(d1.plan_sha);
+
+    // Base commit.
+    fs.writeFileSync(path.join(r, 'b.txt'), 'more\n');
+    git(r, 'add', 'b.txt');
+    git(r, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'more');
+    const moved = await buildPreview({ repo: r, source: template('solo'), detect: only('codex'), rex: noRex });
+    expect(moved.plan_sha).not.toBe(a.plan_sha);
+  });
+
+  it('checkExpectedPlan: a match passes; a stale sha is exit 3 with the new human preview', async () => {
+    const p = await buildPreview({ repo: repo(), source: template('solo'), detect: only('codex'), rex: noRex });
+    expect(() => checkExpectedPlan(p, undefined)).not.toThrow();
+    expect(() => checkExpectedPlan(p, p.plan_sha)).not.toThrow();
+    let e: unknown;
+    try {
+      checkExpectedPlan(p, 'f'.repeat(64));
+    } catch (x) {
+      e = x;
+    }
+    expect(e).toMatchObject({ code: 3, message: expect.stringMatching(/^the launch plan changed since it was confirmed/) });
+    expect((e as Error).message).toContain(formatPreview(p).trimEnd());
+  });
+
+  it('bin/rex-wf run with a stale --expect-plan refuses with exit 3 and creates nothing; preview ignores the flag', () => {
+    const r = repo();
+    const before = tree(r);
+    const env: NodeJS.ProcessEnv = { ...process.env, REX_WF_PROVIDERS: 'codex', REX_WF_STATE_DIR: state, REX_WF_REX_BIN: '/nonexistent/rex' };
+    delete env.REX_WF_FAKE_AGENT;
+    delete env.REX_WF_NODE;
+    const pv = spawnSync(BIN, ['preview', 'template:solo', '--json', '--expect-plan=abc'], { cwd: r, env, encoding: 'utf8' });
+    expect(pv.status).toBe(0);
+    const sha = JSON.parse(pv.stdout).plan_sha as string;
+    fs.writeFileSync(path.join(r, 'b.txt'), 'more\n');
+    git(r, 'add', 'b.txt');
+    git(r, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'more');
+    const moved = tree(r);
+    const run = spawnSync(BIN, ['run', 'template:solo', `--expect-plan=${sha}`, '--input', 'x'], { cwd: r, env, encoding: 'utf8' });
+    expect(run.status).toBe(3);
+    expect(run.stderr.startsWith('rex-wf: the launch plan changed since it was confirmed')).toBe(true);
+    expect(run.stderr).toMatch(/tests: SKIPPED/);
+    expect(run.stderr).toMatch(/\nready\n/);
+    expect(tree(r)).toEqual(moved);
+    expect(before).not.toEqual(moved);
+    expect(fs.readdirSync(state)).toEqual([]);
+  });
+});
+
+describe('native agents are checked whatever REX_WF_PROVIDERS says', () => {
+  it('a missing codex profile is native_not_found with the override and with injected detection; REX_WF_FAKE_AGENT bypasses', async () => {
+    const r = repo();
+    const home = fs.mkdtempSync(path.join(tmp, 'codex-home-'));
+    const wf = generateWorkflow('solo', { coders: ['codex'] }) as Record<string, any>;
+    wf.agents.worker.native = 'nope';
+    const f = path.join(r, 'native.json');
+    fs.writeFileSync(f, JSON.stringify(wf));
+    const saved = { p: process.env.REX_WF_PROVIDERS, c: process.env.CODEX_HOME, f: process.env.REX_WF_FAKE_AGENT };
+    const restore = (k: string, v: string | undefined) => (v === undefined ? delete process.env[k] : (process.env[k] = v));
+    try {
+      process.env.CODEX_HOME = home;
+      delete process.env.REX_WF_FAKE_AGENT;
+      process.env.REX_WF_PROVIDERS = 'codex';
+      const viaOverride = await buildPreview({ repo: r, source: { kind: 'file', path: f }, rex: noRex });
+      expect(codes(viaOverride, 'error')).toEqual(['native_not_found']);
+      const injected = await buildPreview({ repo: r, source: { kind: 'file', path: f }, detect: only('codex'), rex: noRex });
+      expect(codes(injected, 'error')).toEqual(['native_not_found']);
+      fs.writeFileSync(path.join(home, 'nope.config.toml'), '');
+      expect((await buildPreview({ repo: r, source: { kind: 'file', path: f }, rex: noRex })).ok).toBe(true);
+      fs.rmSync(path.join(home, 'nope.config.toml'));
+      process.env.REX_WF_FAKE_AGENT = '1';
+      expect((await buildPreview({ repo: r, source: { kind: 'file', path: f }, rex: noRex })).ok).toBe(true);
+    } finally {
+      restore('REX_WF_PROVIDERS', saved.p);
+      restore('CODEX_HOME', saved.c);
+      restore('REX_WF_FAKE_AGENT', saved.f);
+    }
+  });
+
+  it('agy native agents are not checked when agy is not really on PATH', async () => {
+    const r = repo();
+    const wf = generateWorkflow('solo', { coders: ['agy'] }) as Record<string, any>;
+    wf.agents.worker.native = 'nope';
+    const f = path.join(r, 'native-agy.json');
+    fs.writeFileSync(f, JSON.stringify(wf));
+    // A PATH with git only (no agy).
+    const bin = fs.mkdtempSync(path.join(tmp, 'bin-'));
+    fs.symlinkSync(execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim(), path.join(bin, 'git'));
+    const savedPath = process.env.PATH;
+    try {
+      process.env.PATH = bin;
+      const p = await buildPreview({ repo: r, source: { kind: 'file', path: f }, detect: only('agy'), rex: noRex });
+      expect(codes(p, 'error')).toEqual([]);
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  });
+});
+
 describe('rex-wf preview CLI', () => {
+  it('large --json output survives a slow pipe (drained before exit)', () => {
+    const r = repo();
+    const wf = generateWorkflow('solo', { coders: ['codex'] }) as Record<string, any>;
+    wf.agents.worker.instructions = 'x'.repeat(200_000);
+    const f = path.join(r, 'big.json');
+    fs.writeFileSync(f, JSON.stringify(wf));
+    const env: NodeJS.ProcessEnv = { ...process.env, REX_WF_PROVIDERS: 'codex', REX_WF_STATE_DIR: state, REX_WF_REX_BIN: '/nonexistent/rex', BIN, F: f };
+    delete env.REX_WF_FAKE_AGENT;
+    const res = spawnSync('/bin/sh', ['-c', '"$BIN" preview "$F" --json | { sleep 1; cat; }; echo "exit=$?"'], { cwd: r, env, encoding: 'utf8', maxBuffer: 1 << 24 });
+    const out = res.stdout.slice(0, res.stdout.lastIndexOf('exit='));
+    const p = JSON.parse(out);
+    expect(p.ok).toBe(true);
+    expect(p.workflow_json.agents.worker.instructions).toHaveLength(200_000);
+  });
+
+  // Verifier finding: draining stdout before exit made a reader that stops early (`| head -c 10`)
+  // crash the CLI with an unhandled `write EPIPE` stack trace and exit 1.
+  it('a reader that closes early ends it quietly (no EPIPE crash)', () => {
+    const r = repo();
+    const wf = generateWorkflow('solo', { coders: ['codex'] }) as Record<string, any>;
+    wf.agents.worker.instructions = 'x'.repeat(200_000);
+    const f = path.join(r, 'big.json');
+    fs.writeFileSync(f, JSON.stringify(wf));
+    const env: NodeJS.ProcessEnv = { ...process.env, REX_WF_PROVIDERS: 'codex', REX_WF_STATE_DIR: state, REX_WF_REX_BIN: '/nonexistent/rex', BIN, F: f };
+    delete env.REX_WF_FAKE_AGENT;
+    const res = spawnSync('/bin/sh', ['-c', '"$BIN" preview "$F" --json 2>"$F.err" | head -c 10 >/dev/null; echo "exit=$?"; cat "$F.err"'], { cwd: r, env, encoding: 'utf8', maxBuffer: 1 << 24 });
+    expect(res.stdout).not.toMatch(/EPIPE|Error/);
+    // The pipe's status is head's: report rex-wf's own exit code (the preview's, 0 = ready) on stderr.
+    const own = spawnSync('/bin/sh', ['-c', '{ "$BIN" preview "$F" --json; echo "rc=$?" >&2; } | head -c 10 >/dev/null'], { cwd: r, env, encoding: 'utf8', maxBuffer: 1 << 24 });
+    expect(own.stderr).not.toMatch(/EPIPE/);
+    expect(own.stderr).toMatch(/rc=0/);
+  });
+
+
   it('--json prints the preview; exit 1 when not ready', async () => {
     const r = repo();
     let out = '';

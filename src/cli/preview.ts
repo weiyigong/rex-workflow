@@ -4,6 +4,7 @@
  * `workflow_json` of the preview it builds. Strictly read-only: no files, no daemon, no runs.json, no
  * .git/info/exclude, no worktrees, no panes (Rex is only asked about panes named by `--bind`).
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -69,11 +70,26 @@ export interface PreviewAttach {
   foreground: string | null;
 }
 
+/** One `role: "test"` step: `cmd` rendered from the params (raw when it needs more than params). */
+export interface PreviewTestStep {
+  node: string;
+  cmd: string;
+  status: 'skipped' | 'planned';
+  reason: string;
+}
+
+/**
+ * Every test step (`nodes`, in workflow order) and their aggregate: `planned` if any step runs a
+ * real command, `skipped` only if every step is a no-op, `none` without a test step. `node`/`cmd`
+ * are the step that stands for the aggregate (the first planned one; for skipped, the first whose
+ * whole command is a param, so its hint and editor name the right param).
+ */
 export interface PreviewTests {
   node: string | null;
   cmd: string | null;
   status: 'skipped' | 'planned' | 'none';
   reason: string;
+  nodes: PreviewTestStep[];
 }
 
 export interface LaunchPreview {
@@ -89,11 +105,15 @@ export interface LaunchPreview {
   tests: PreviewTests;
   landing: { gate: string; target_branch: string } | null;
   params: { declared: Record<string, string>; effective: Record<string, string> };
+  /** The resolved agent definition of every agent node, by node id. */
+  agents: Record<string, AgentDefinition>;
   summary: string;
   diagnostics: Diagnostic[];
   /** Source flags reproducing this preview: `rex-wf run <args…> --input …` starts exactly workflow_json. */
   args: string[];
   workflow_json: Record<string, unknown> | null;
+  /** planSha of this preview: `run --expect-plan=<plan_sha>` refuses to start anything else. */
+  plan_sha: string;
 }
 
 const NAMES: Record<Provider, string> = { claude: 'Claude', agy: 'Agy', codex: 'Codex' };
@@ -116,6 +136,7 @@ const LAUNCH_OPTIONS = {
   'run-id': { type: 'string' },
   json: { type: 'boolean' },
   last: { type: 'boolean' },
+  'expect-plan': { type: 'string' },
 } as const;
 
 export interface LaunchArgs {
@@ -129,6 +150,8 @@ export interface LaunchArgs {
   input?: string;
   inputFile?: string;
   runId?: string;
+  /** `run` only (preview ignores it): the plan_sha the user confirmed. */
+  expectPlan?: string;
   json: boolean;
   last: boolean;
 }
@@ -165,6 +188,7 @@ export function parseLaunchArgs(args: readonly string[]): LaunchArgs {
     ...(v.input !== undefined ? { input: v.input } : {}),
     ...(v['input-file'] !== undefined ? { inputFile: v['input-file'] } : {}),
     ...(v['run-id'] !== undefined ? { runId: v['run-id'] } : {}),
+    ...(v['expect-plan'] !== undefined ? { expectPlan: v['expect-plan'] } : {}),
     json: !!v.json,
     last: !!v.last,
   };
@@ -449,10 +473,12 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     const v = validateWorkflow(raw, {
       repoAgents,
       forkProviders: FORK_PROVIDERS,
-      // Only workflows that name a native agent get here. An uninstalled CLI cannot list any, and one
-      // that only an override (REX_WF_PROVIDERS, the fake agent) calls installed is not run: true = cannot tell.
+      // Only workflows that name a native agent get here; true = cannot tell. Claude and Codex read
+      // their config files, so they are checked whatever REX_WF_PROVIDERS says. Agy lists its agents
+      // by running `agy agents`, which needs agy really on PATH; the e2e fake agent has none to list.
       nativeAgentExists: (provider, name) => {
-        if (!detected.find((d) => d.provider === provider && d.installed && d.path)) return true;
+        if (process.env.REX_WF_FAKE_AGENT) return true;
+        if (provider === 'agy' && !onRealPath('agy')) return true;
         if (!cache.has(provider)) cache.set(provider, adapterFor(provider).nativeAgents(repo));
         const list = cache.get(provider);
         return list == null ? true : list.includes(name);
@@ -464,12 +490,15 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
   }
 
   const roles: PreviewRole[] = [];
+  const nodeAgents: Record<string, AgentDefinition> = {};
   for (const n of workflow?.nodes ?? []) {
     if (n.type !== 'agent') continue;
     const attach = n.target === 'attach';
+    const def = resolveAgent(n.agent, agents);
+    if (def) nodeAgents[n.id] = def;
     roles.push({
       node: n.id,
-      provider: resolveAgent(n.agent, agents)?.provider ?? null,
+      provider: def?.provider ?? null,
       agent: agentRefName(n.agent),
       placement: attach ? 'attach' : (agentWorkspace(n) ?? 'worktree'),
       session: n.session ?? 'new',
@@ -518,7 +547,7 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
 
   const name = workflow?.name ?? (typeof raw?.name === 'string' ? raw.name : i.source.kind === 'template' ? i.source.name : path.basename(i.source.path, '.json'));
   const source = i.source.kind === 'template' ? { kind: 'template' as const, name: i.source.name, file: null } : { kind: 'file' as const, name: path.basename(i.source.path, '.json'), file: path.resolve(i.source.path) };
-  const preview: LaunchPreview = {
+  const preview: Omit<LaunchPreview, 'plan_sha'> = {
     version: 1,
     ok: !diagnostics.some((d) => d.level === 'error'),
     repo,
@@ -531,12 +560,43 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     tests,
     landing,
     params: { declared, effective },
+    agents: nodeAgents,
     summary: summarize({ template: i.source.kind === 'template' ? i.source.name : name, roles, attach, tests, landing, landsCode, target }),
     diagnostics,
     args: previewArgs(i.source, i.source.kind === 'template' ? stripProviders(i.source.opts) : {}, params, bindings, i.layout),
     workflow_json: raw,
   };
-  return { preview, ...(workflow ? { workflow } : {}), agents };
+  return { preview: { ...preview, plan_sha: planSha(preview) }, ...(workflow ? { workflow } : {}), agents };
+}
+
+/** Whether the provider's CLI is on the real PATH (REX_WF_PROVIDERS and the fake agent aside). */
+function onRealPath(provider: Provider): boolean {
+  return !!detectProviders({ PATH: process.env.PATH }).find((d) => d.provider === provider)?.path;
+}
+
+/** JSON with every object's keys sorted, so equal plans hash equally whatever the key order. */
+function canonicalJson(v: unknown): string {
+  return JSON.stringify(v, (_k, x: unknown) =>
+    x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, (x as Record<string, unknown>)[k]])) : x,
+  );
+}
+
+/**
+ * sha256 of what a confirmation agreed to: the workflow, effective params, pane bindings, base
+ * commit, each agent node's resolved definition and the roles. A launcher passes it to `run
+ * --expect-plan`, which refuses if a saved workflow, repo agent, base commit or detected provider
+ * changed in between. Works on a preview read back from JSON.
+ */
+export function planSha(p: Pick<LaunchPreview, 'workflow_json' | 'params' | 'attach' | 'base' | 'agents' | 'roles'>): string {
+  const bindings = Object.fromEntries(p.attach.flatMap((a) => (a.block_id ? [[a.slot, a.block_id]] : [])));
+  const plan = { workflow_json: p.workflow_json, params: p.params.effective, bindings, base: { branch: p.base.branch, sha: p.base.sha }, agents: p.agents, roles: p.roles };
+  return crypto.createHash('sha256').update(canonicalJson(plan)).digest('hex');
+}
+
+/** `run --expect-plan`: refuse (exit 3, showing the plan as it is now) when the plan changed. */
+export function checkExpectedPlan(p: LaunchPreview, expected: string | undefined): void {
+  if (expected === undefined || expected === p.plan_sha) return;
+  throw new CliError(`the launch plan changed since it was confirmed; nothing was started. It is now:\n${formatPreview(p).trimEnd()}`, 3);
 }
 
 function stripProviders(o: NewOptions): NewOptions {
@@ -545,25 +605,43 @@ function stripProviders(o: NewOptions): NewOptions {
 }
 
 function testPlan(wf: Workflow | undefined, params: Record<string, string>): PreviewTests {
-  const n = wf?.nodes.find((x) => x.type === 'shell' && x.role === 'test');
-  if (!n || n.type !== 'shell') return { node: null, cmd: null, status: 'none', reason: 'no test step' };
-  const rendered = renderParamsOnly(n.cmd, params);
-  if (rendered === null) return { node: n.id, cmd: n.cmd, status: 'planned', reason: 'runs at the integrated commit before landing' };
-  if (!isNoopTestCmd(rendered)) return { node: n.id, cmd: rendered, status: 'planned', reason: 'runs at the integrated commit before landing' };
-  const p = testParam(n.cmd);
-  return { node: n.id, cmd: rendered, status: 'skipped', reason: `no test command (${p ? `${p}=` : ''}${JSON.stringify(rendered)})` };
+  const nodes: PreviewTestStep[] = [];
+  for (const n of wf?.nodes ?? []) {
+    if (n.type !== 'shell' || n.role !== 'test') continue;
+    const rendered = renderParamsOnly(n.cmd, params);
+    if (rendered === null || !isNoopTestCmd(rendered)) nodes.push({ node: n.id, cmd: rendered ?? n.cmd, status: 'planned', reason: 'runs at the integrated commit before landing' });
+    else {
+      const p = testCmdParam(n.cmd);
+      nodes.push({ node: n.id, cmd: rendered, status: 'skipped', reason: `no test command (${p ? `${p}=` : ''}${JSON.stringify(rendered)})` });
+    }
+  }
+  if (!nodes.length) return { node: null, cmd: null, status: 'none', reason: 'no test step', nodes };
+  const planned = nodes.filter((t) => t.status === 'planned');
+  if (planned.length) {
+    const reason = planned.length === 1 ? planned[0]!.reason : `${planned.length} test steps run at the integrated commit before landing`;
+    return { node: planned[0]!.node, cmd: planned[0]!.cmd, status: 'planned', reason, nodes };
+  }
+  const isParam = (id: string) => wf?.nodes.some((n) => n.id === id && n.type === 'shell' && testCmdParam(n.cmd) !== null);
+  const lead = nodes.find((t) => isParam(t.node)) ?? nodes[0]!;
+  const reason = nodes.length === 1 ? lead.reason : `no test command in any test step (${nodes.map((t) => `${t.node}: ${t.reason.replace(/^no test command \((.*)\)$/, '$1')}`).join('; ')})`;
+  return { node: lead.node, cmd: lead.cmd, status: 'skipped', reason, nodes };
 }
 
-/** The param a test command is made of (`{{params.test_cmd}}`), if exactly one. */
-function testParam(cmd: string): string | null {
-  const refs = parseTemplate(cmd).flatMap((r) => (r.ok && r.ref.kind === 'param' ? [r.ref.key] : []));
-  return refs.length === 1 ? refs[0]! : null;
+/**
+ * The param a test command consists of (`{{params.test_cmd}}`, whitespace aside), else null. Only
+ * such a command can be edited as "the test command": in `make {{params.suite}}` the param is a part.
+ */
+export function testCmdParam(cmd: string): string | null {
+  const t = cmd.trim();
+  const refs = parseTemplate(t);
+  const r = refs[0];
+  return refs.length === 1 && r && r.ok && r.ref.kind === 'param' && r.start === 0 && r.end === t.length ? r.ref.key : null;
 }
 
 /** What to say about skipped tests (the preview warning and `run`'s stderr line). */
 export function skippedTestsNote(t: PreviewTests, wf?: Pick<Workflow, 'nodes'>): string {
   const n = wf?.nodes.find((x) => x.id === t.node);
-  const p = n?.type === 'shell' ? testParam(n.cmd) : null;
+  const p = n?.type === 'shell' ? testCmdParam(n.cmd) : null;
   return `tests: SKIPPED, ${t.reason}; landing will ask you to acknowledge untested code${p ? ` (pass --param ${p}="<command>" to run tests)` : ''}`;
 }
 
@@ -633,7 +711,10 @@ function summarize(s: {
     if (s.attach.length) parts.push(`${plural(s.attach.length, 'open pane')}`);
   }
   if (s.tests.status === 'skipped') parts.push('tests skipped');
-  else if (s.tests.status === 'planned') parts.push(`tests: ${s.tests.cmd && s.tests.cmd.length > 40 ? `${s.tests.cmd.slice(0, 39)}…` : s.tests.cmd}`);
+  else if (s.tests.status === 'planned') {
+    const cmds = s.tests.nodes.filter((t) => t.status === 'planned').map((t) => t.cmd).join('; ');
+    parts.push(`tests: ${cmds.length > 40 ? `${cmds.slice(0, 39)}…` : cmds}`);
+  }
   if (s.landing) parts.push(`approval before merge to ${s.landing.target_branch}`);
   else if (s.landsCode) parts.push(`merges to ${s.target}`);
   else parts.push('report only');
@@ -667,7 +748,9 @@ export function formatPreview(p: LaunchPreview): string {
   for (const a of p.attach) lines.push(`attach ${a.slot} (${a.nodes.join(', ')}): ${a.status}${a.block_id ? ` ${a.block_id}` : ''}${a.foreground ? ` (${a.foreground})` : ''}`);
   if (p.tests.status === 'none') lines.push('tests: none (no test step)');
   else if (p.tests.status === 'skipped') lines.push(`tests: SKIPPED, ${p.tests.reason}`);
-  else lines.push(`tests: ${p.tests.cmd}`);
+  else if (p.tests.nodes.length === 1) lines.push(`tests: ${p.tests.cmd}`);
+  else lines.push(`tests: ${p.tests.reason}`);
+  if (p.tests.nodes.length > 1) for (const t of p.tests.nodes) lines.push(`  ${t.node}: ${t.status === 'planned' ? t.cmd : `skipped (no-op ${JSON.stringify(t.cmd)})`}`);
   for (const [k, v] of Object.entries(p.params.effective)) if (p.params.declared[k] !== v) lines.push(`param ${k}=${v}`);
   for (const d of p.diagnostics) lines.push(formatDiagnostic(d));
   lines.push(p.ok ? 'ready' : 'not ready');
@@ -675,7 +758,8 @@ export function formatPreview(p: LaunchPreview): string {
 }
 
 export interface PreviewIO {
-  out?: (s: string) => void;
+  /** Awaited, so a returned promise can hold the exit until the output is written. */
+  out?: (s: string) => unknown;
   cwd?: string;
   detect?: () => ProviderProbe[];
   rex?: PaneProbe;
@@ -686,13 +770,14 @@ export interface PreviewIO {
  * printed either way). `args` must already have `--last` expanded (expandLastArgs).
  */
 export async function runPreviewCli(args: readonly string[], io: PreviewIO = {}): Promise<number> {
-  const out = io.out ?? ((s: string) => void process.stdout.write(s));
+  // Resolves once written: the CLI exits right after, and a pipe would lose the rest of the JSON.
+  const out = io.out ?? ((s: string) => new Promise<void>((resolve) => process.stdout.write(s, () => resolve())));
   const cwd = io.cwd ?? process.cwd();
   const a = parseLaunchArgs(args);
   if (!a.spec) throw new CliError('usage: rex-wf preview <workflow|template> [--coders a,b] [--role k=p]... [--param k=v]... [--bind slot=block]... [--json] | preview --last', 2);
   const repo = await repoRoot(cwd).catch(() => cwd);
   const source = resolveSource(repo, a.spec, a.opts);
   const p = await buildPreview({ repo, source, params: a.params, bindings: a.bindings, ...(a.layout ? { layout: a.layout } : {}), ...(io.detect ? { detect: io.detect } : {}), ...(io.rex ? { rex: io.rex } : {}) });
-  out(a.json ? JSON.stringify(p, null, 2) + '\n' : formatPreview(p));
+  await out(a.json ? JSON.stringify(p, null, 2) + '\n' : formatPreview(p));
   return p.ok ? 0 : 1;
 }

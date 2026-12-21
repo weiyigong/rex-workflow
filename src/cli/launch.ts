@@ -2,11 +2,13 @@
 
 /**
  * Environment for a run launched elsewhere: a Rex pane does not inherit this process's environment,
- * so it must get the rex-wf settings we run with (state dir / daemon, Rex server, test knobs).
+ * so it must get the rex-wf settings we run with (state dir / daemon, Rex server, test knobs), and
+ * PATH: the pane may start with the server's bare PATH, yet must find the same node and agent CLIs
+ * the preview found.
  */
 export function runEnv(): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && (k.startsWith('REX_WF_') || k.startsWith('FAKE_') || k === 'REX_SERVER')) env[k] = v;
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && (k.startsWith('REX_WF_') || k.startsWith('FAKE_') || k === 'REX_SERVER' || k === 'PATH')) env[k] = v;
   delete env.REX_WF_NODE;
   delete env.REX_WF_RUN;
   return env;

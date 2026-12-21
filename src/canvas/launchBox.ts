@@ -3,7 +3,7 @@
  * plus the small rules both share: which errors stop a launch before any pane is picked and which
  * attach slots still need a pane. The run flags come from previewArgs (src/cli/preview.ts).
  */
-import type { LaunchPreview } from '../cli/preview.ts';
+import { type LaunchPreview, testCmdParam } from '../cli/preview.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 
 const NAMES: Record<string, string> = { claude: 'Claude', agy: 'Agy', codex: 'Codex' };
@@ -46,15 +46,14 @@ export function firstError(p: LaunchPreview): string {
 }
 
 /**
- * The param a workflow's test step is made of (`{{params.test_cmd}}`), if exactly one: that is
- * what "test command" in Edit settings sets.
+ * The param a workflow's test step consists of (`{{params.test_cmd}}`, nothing else): that is what
+ * "test command" in Edit settings sets. In `make {{params.suite}}` the param is only a part, so
+ * there is no test command to edit.
  */
 export function testParamOf(p: LaunchPreview): string | null {
   const nodes = (p.workflow_json?.nodes ?? []) as { id?: unknown; type?: unknown; role?: unknown; cmd?: unknown }[];
   const n = Array.isArray(nodes) ? nodes.find((x) => x?.id === p.tests.node && x.type === 'shell' && x.role === 'test') : undefined;
-  if (typeof n?.cmd !== 'string') return null;
-  const refs = new Set([...n.cmd.matchAll(/\{\{\s*params\.([A-Za-z0-9_]+)\s*\}\}/g)].map((m) => m[1]!));
-  return refs.size === 1 ? [...refs][0]! : null;
+  return typeof n?.cmd === 'string' ? testCmdParam(n.cmd) : null;
 }
 
 /**
@@ -83,7 +82,9 @@ export function previewLines(p: LaunchPreview, labels: Readonly<Record<string, s
   }
   if (p.tests.status === 'none') lines.push('Tests: none (no test step)');
   else if (p.tests.status === 'skipped') lines.push(`Tests: SKIPPED, ${p.tests.reason}; landing asks you to acknowledge untested code`);
-  else lines.push(`Tests: ${p.tests.cmd}`);
+  else lines.push(`Tests: ${p.tests.nodes.length > 1 ? p.tests.reason : p.tests.cmd}`);
+  // Several steps: each on its own line, so no command hides behind the first (or the summary's cut).
+  if (p.tests.nodes.length > 1) for (const t of p.tests.nodes) lines.push(`  ${t.node}: ${t.status === 'planned' ? t.cmd : `skipped (no-op ${JSON.stringify(t.cmd)})`}`);
   if (p.base.branch || p.base.sha) lines.push(`Base: ${p.base.branch ?? 'HEAD'}${p.base.sha ? ` @ ${p.base.sha.slice(0, 10)}` : ''}`);
   const diags = p.diagnostics.filter((d) => d.code !== 'tests_skipped');
   if (diags.length) lines.push('', ...diags.map(diagnosticLine));

@@ -444,6 +444,39 @@ describe('P2: Rebind re-delivers an unfinished task to the new pane', () => {
     await host.recover('helper', 'rebind', { block_id: mine });
   });
 
+  // Review finding: the ownership check ran before the pane inspection awaits, so two concurrent
+  // rebinds of different slots to one pane both passed it and both bound.
+  it('concurrent rebinds of two slots to one pane: exactly one wins', async () => {
+    const rex = new FakeRex();
+    const mine = rex.addPane('mine', { pid: 4320, name: 'claude' }, rex.idle(4320));
+    const theirs = rex.addPane('theirs', { pid: 4321, name: 'claude' }, rex.idle(4321));
+    const spare = rex.addPane('spare', { pid: 4322, name: 'claude' }, rex.idle(4322));
+    const wf = {
+      version: 1,
+      name: 'two-slots',
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: 'helper', type: 'agent', agent: 'claude', target: 'attach', pack: false, prompt: 'Help with {{run.input}}' },
+        { id: 'checker', type: 'agent', agent: 'claude', target: 'attach', pack: false, prompt: 'Check it' },
+        { id: 'done', type: 'end' },
+      ],
+      edges: [
+        { from: 'start.out', to: 'helper' },
+        { from: 'helper.done', to: 'checker' },
+        { from: 'checker.done', to: 'done' },
+      ],
+    };
+    const { host } = await setup(wf, { rex, bindings: { helper: mine, checker: theirs } });
+    await until(host, 'delivered', () => host.core.node('helper').send === 'done');
+    const results = await Promise.allSettled([host.recover('helper', 'rebind', { block_id: spare }), host.recover('checker', 'rebind', { block_id: spare })]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const lost = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
+    expect(String(lost.reason)).toMatch(`pane ${spare} is already bound to slot`);
+    const b = host.snapshot().bindings!;
+    expect(new Set(Object.values(b)).size).toBe(2);
+    expect(Object.values(b)).toContain(spare);
+  });
+
   it('a result already written before the rebind is consumed, not re-delivered', async () => {
     const rex = new FakeRex();
     const old = rex.addPane('mine', { pid: 4303, name: 'claude' }, rex.idle(4303));
@@ -457,6 +490,75 @@ describe('P2: Rebind re-delivers an unfinished task to the new pane', () => {
     expect(host.core.node('helper').iter).toBe(1);
   });
 });
+
+// -----------------------------------------------------------------------------------------------
+// [P1] Engine-created panes resolve tools on the daemon's PATH (as the launch preview did)
+// -----------------------------------------------------------------------------------------------
+
+describe('P1: agent and canvas panes get the daemon PATH', () => {
+  it('passes process.env.PATH in the agent pane env and the canvas pane env', async () => {
+    class EnvRex extends FakeRex {
+      envs: Record<string, Record<string, string> | undefined> = {};
+      private collect(l: LayoutNode): void {
+        if ('block' in l) {
+          const b = l.block as { label: string; options: { env?: Record<string, string> } };
+          this.envs[b.label] = b.options.env;
+        } else (this.collect(l.split.before), this.collect(l.split.after));
+      }
+      override async createSession(_name?: string, o?: { layout: LayoutNode }) {
+        if (o) this.collect(o.layout);
+        return super.createSession();
+      }
+      override async newWindow(session: string, o: { layout: LayoutNode }) {
+        this.collect(o.layout);
+        return super.newWindow(session, o);
+      }
+    }
+    const rex = new EnvRex();
+    const { host } = await setup(soloFlow(), { rex });
+    await until(host, 'worker spawned', () => host.core.node('worker').spawn === 'done');
+    expect(process.env.PATH).toBeTruthy();
+    expect(rex.envs['rex-wf canvas']?.PATH).toBe(process.env.PATH);
+    expect(rex.envs.worker?.PATH).toBe(process.env.PATH);
+  });
+
+  // Verifier finding: a long-lived daemon started from another shell handed the panes its own PATH,
+  // not the one `rex-wf run` (and its preview) resolved the agent CLIs on.
+  it('uses the PATH recorded when the run was created, not the daemon PATH', async () => {
+    const rex = new EnvRexForPath();
+    const daemonPath = process.env.PATH!;
+    const runPath = `/opt/launcher-only/bin${path.delimiter}${daemonPath}`;
+    process.env.PATH = runPath;
+    let host: RunHost;
+    try {
+      ({ host } = await setup(soloFlow(), { rex }));
+    } finally {
+      process.env.PATH = daemonPath;
+    }
+    expect(host.core.state.meta!.path).toBe(runPath);
+    await until(host, 'worker spawned', () => host.core.node('worker').spawn === 'done');
+    expect(rex.envs['rex-wf canvas']?.PATH).toBe(runPath);
+    expect(rex.envs.worker?.PATH).toBe(runPath);
+  });
+});
+
+class EnvRexForPath extends FakeRex {
+  envs: Record<string, Record<string, string> | undefined> = {};
+  private collect(l: LayoutNode): void {
+    if ('block' in l) {
+      const b = l.block as { label: string; options: { env?: Record<string, string> } };
+      this.envs[b.label] = b.options.env;
+    } else (this.collect(l.split.before), this.collect(l.split.after));
+  }
+  override async createSession(_name?: string, o?: { layout: LayoutNode }) {
+    if (o) this.collect(o.layout);
+    return super.createSession();
+  }
+  override async newWindow(session: string, o: { layout: LayoutNode }) {
+    this.collect(o.layout);
+    return super.newWindow(session, o);
+  }
+}
 
 // -----------------------------------------------------------------------------------------------
 // [P2] Start forked worktrees at the parent's explored commit
