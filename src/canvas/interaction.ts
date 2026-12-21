@@ -45,7 +45,7 @@ export interface EditorLayout {
   rows: number;
   toolbar: Rect | null;                  // {x:0,y:0,w:cols-(inspector?INSPECTOR_W:0),h:1}; null when rows < 10
   buttons: Button[];                     // laid out inside `toolbar`
-  header: { x: number; text: string } | null;  // right-aligned in toolbar, never over a button
+  header: { x: number; text: string; conflict: boolean } | null;  // right-aligned in toolbar, never over a button; conflict: clickable (s)
   toolbox: Rect & { state: ToolboxState };     // {x:0, y:graph.y, w, h:graph.h}
   graph: Rect;                           // canvas area in SCREEN cells
   inspector: Rect | null;                // {x:cols-46, y:0, w:46, h:rows-3} in inspect mode

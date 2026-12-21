@@ -9,7 +9,7 @@ import type { RunSnapshot } from '../../src/schema/ipc.ts';
 
 const p = palette(true);
 const HEAD = ' mine · editing mine.json · saved ';
-const layout = (cols: number, rows: number, o: Partial<{ toolbox: 'auto' | 'open' | 'collapsed'; inspector: boolean; head: string }> = {}) =>
+const layout = (cols: number, rows: number, o: Partial<{ toolbox: 'auto' | 'open' | 'collapsed'; inspector: boolean; head: string; status: 'saved' | 'saving' | 'conflict' }> = {}) =>
   editorLayout(cols, rows, { toolbox: 'auto', inspector: false, head: HEAD, ...o });
 type ChromeState = Parameters<typeof drawChrome>[3];
 const ST: ChromeState = { enabled: true, canUndo: true, canRedo: true, valid: 'ok', pressed: null, activeTool: null, headColor: p.accent };
@@ -92,8 +92,8 @@ describe('M6 chrome', () => {
     expect(L.header!.x).toBe(180 - HEAD.length - 1); // right-aligned as before M6
     // Inspector open at 100 cols: 54-col toolbar, compact buttons, the short form.
     expect(layout(100, 30, { inspector: true }).header!.text).toBe(' saved ');
-    expect(layout(100, 30, { inspector: true, head: ' mine · editing mine.json · saving… ' }).header!.text).toBe(' saving… ');
-    expect(layout(100, 30, { inspector: true, head: ' mine · editing mine.json · CONFLICT (s to resolve) ' }).header!.text).toBe(' CONFLICT (s) ');
+    expect(layout(100, 30, { inspector: true, head: ' mine · editing mine.json · saving… ', status: 'saving' }).header!.text).toBe(' saving… ');
+    expect(layout(100, 30, { inspector: true, head: ' mine · editing mine.json · CONFLICT (s to resolve) ', status: 'conflict' }).header!.text).toBe(' CONFLICT (s) ');
     expect(layout(34, 30).header).toBe(null); // 29-col button row + 2 gap leaves no room for " saved "
     for (let cols = 20; cols <= 200; cols++) {
       for (const inspector of [false, true]) {
@@ -109,17 +109,17 @@ describe('M6 chrome', () => {
   it('header: a CONFLICT takes compact labels, then fewer buttons, before it gives up the toolbar', () => {
     const conflict = ' mine · editing mine.json · CONFLICT (s to resolve) ';
     // 80 cols: full labels end at 66, no room for the 14-col short form; compact labels make room.
-    const L = layout(80, 24, { head: conflict });
+    const L = layout(80, 24, { head: conflict, status: 'conflict' });
     expect(L.header!.text).toBe(' CONFLICT (s) ');
     expect(L.buttons.map((b) => b.label).join(' ')).toBe('[u] [U] [L] [0] [V] [R▶] [?]');
     // 40 cols: even compact needs 29; buttons go (? and Fit) so the conflict shows.
-    const N = layout(40, 24, { head: conflict });
+    const N = layout(40, 24, { head: conflict, status: 'conflict' });
     expect(N.header!.text).toBe(' CONFLICT (s) ');
     expect(N.buttons.map((b) => b.action)).toEqual(['undo', 'redo', 'layout', 'validate', 'run']);
     // No conflict: the buttons win (the editor puts the header on the rule row instead).
     expect(layout(70, 24).buttons.map((b) => b.label)).toContain('[ Undo ]');
     for (let cols = 31; cols <= 200; cols++) {
-      const M = layout(cols, 24, { head: conflict });
+      const M = layout(cols, 24, { head: conflict, status: 'conflict' });
       expect(M.header?.text ?? '', `${cols}`).toContain('CONFLICT');
       const last = M.buttons.at(-1);
       if (last) expect(M.header!.x).toBeGreaterThanOrEqual(last.x + last.w + 2);
@@ -138,7 +138,7 @@ describe('M6 chrome', () => {
   });
 
   it('hitChrome: each button span, header, toggle row, all six tool rows (open and collapsed), inert blanks, null inside graph', () => {
-    const L = layout(180, 45, { head: ' mine · editing mine.json · CONFLICT (s to resolve) ' });
+    const L = layout(180, 45, { head: ' mine · editing mine.json · CONFLICT (s to resolve) ', status: 'conflict' });
     for (const b of L.buttons) {
       expect(hitChrome(L, b.x, 0)).toEqual({ kind: 'button', action: b.action });
       expect(hitChrome(L, b.x + b.w - 1, 0)).toEqual({ kind: 'button', action: b.action });

@@ -74,14 +74,23 @@ export function toolboxHeadRows(h: number): number {
   return h >= TOOLBOX_TYPES.length + 1 ? 1 : 0;
 }
 
+/** The document's save state, as the header shows it. */
+export type SaveStatus = 'saved' | 'saving' | 'conflict';
+
 /** The short header for a toolbar too narrow for the full one. */
-export function shortHead(head: string): string {
-  if (head.includes('CONFLICT')) return ' CONFLICT (s) ';
-  if (head.includes('saving')) return ' saving… ';
+export function shortHead(status: SaveStatus): string {
+  if (status === 'conflict') return ' CONFLICT (s) ';
+  if (status === 'saving') return ' saving… ';
   return ' saved ';
 }
 
-export function editorLayout(cols: number, rows: number, o: { toolbox: 'auto' | 'open' | 'collapsed'; inspector: boolean; head: string }): EditorLayout {
+/**
+ * `head` is the full header text; `status` (default saved) is the document's save state, which picks
+ * the short form and whether the header is the clickable CONFLICT one. Never read from `head`: the
+ * workflow and file names in it are the user's.
+ */
+export function editorLayout(cols: number, rows: number, o: { toolbox: 'auto' | 'open' | 'collapsed'; inspector: boolean; head: string; status?: SaveStatus }): EditorLayout {
+  const conflict = o.status === 'conflict';
   const insW = o.inspector ? INSPECTOR_W : 0;
   const toolbar: Rect | null = rows >= MIN_TOOLBAR_SCREEN_ROWS ? { x: 0, y: 0, w: Math.max(0, cols - insW), h: TOOLBAR_ROWS } : null;
   const state = toolboxState(cols, o.toolbox, o.inspector);
@@ -94,13 +103,13 @@ export function editorLayout(cols: number, rows: number, o: { toolbox: 'auto' | 
     const w = toolbar.w;
     const place = (bs: Button[], text: string): EditorLayout['header'] => {
       const x = w - textWidth(text) - 1;
-      return x >= (bs.length ? bs.at(-1)!.x + bs.at(-1)!.w : 0) + HEADER_GAP ? { x, text } : null;
+      return x >= (bs.length ? bs.at(-1)!.x + bs.at(-1)!.w : 0) + HEADER_GAP ? { x, text, conflict } : null;
     };
-    const short = shortHead(o.head);
+    const short = shortHead(o.status ?? 'saved');
     header = place(buttons, o.head) ?? place(buttons, short);
     // A conflict pauses autosave: it must stay in view, so compact labels, then fewer buttons
     // (their keys still work), before giving the header up (the editor then shows it on the rule).
-    if (!header && o.head.includes('CONFLICT')) {
+    if (!header && conflict) {
       for (const bs of [toolbarButtons(w, { compact: true }), toolbarButtons(w - textWidth(short) - 1 - HEADER_GAP, { compact: true })]) {
         const hd = place(bs, short);
         if (hd) {
@@ -211,7 +220,7 @@ export function hitChrome(L: EditorLayout, x: number, y: number): Target | null 
     const b = L.buttons.find((b) => x >= b.x && x < b.x + b.w);
     if (b) return { kind: 'button', action: b.action };
     const h = L.header;
-    if (h && h.text.includes('CONFLICT') && x >= h.x && x < h.x + textWidth(h.text)) return { kind: 'header' };
+    if (h?.conflict && x >= h.x && x < h.x + textWidth(h.text)) return { kind: 'header' };
     return { kind: 'inert' };
   }
   const tb = L.toolbox;

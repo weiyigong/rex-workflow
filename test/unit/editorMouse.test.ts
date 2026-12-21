@@ -59,8 +59,14 @@ const isKey = (k: any, name: string) => (k.kind === 'key' ? k.name === name : k.
 
 describe('M6 toolbox', () => {
   it('toolbox click on ◉ Agent adds agent_1 at the same ui as a+1 in a twin app', async () => {
+    // Right of done, where nothing is in the way (in the way, the click takes the nearest free place:
+    // editorCodex, "a toolbox click never stacks").
     const h = open();
     const twin = open();
+    for (const a of [h, twin]) {
+      a.a.view.selected = 'done';
+      a.a.render();
+    }
     h.click(toolCell(h, 'agent'));
     await twin.key(ch('a'));
     await twin.key(ch('1'));

@@ -143,29 +143,37 @@ export function drawHandles(scr: Screen, p: Palette, hs: readonly Handle[], sv: 
 // Edge index (drop a node onto a line)
 // ---------------------------------------------------------------------------
 
+/** edgeIndex value of a cell held only by a line nothing is ever inserted into: a loop or its dotted `~exhausted` route. */
+export const NO_INSERT = '';
+
 /**
- * "x,y" (scene cells) → doc edge id, over every route cell and arrow head. `~exhausted` routes are
- * not doc edges and are skipped; forward routes are indexed before loops so a shared cell names
- * the forward edge (loops are never insert targets). The first route on a cell keeps it.
+ * "x,y" (scene cells) → doc edge id, over every route cell and arrow head. Forward edges are
+ * indexed first, so a shared cell names the forward edge; loops and `~exhausted` routes (never
+ * insert targets) then hold their remaining cells as NO_INSERT. The first route on a cell keeps it.
  */
 export function edgeIndex(scene: Scene): Map<string, string> {
   const idx = new Map<string, string>();
-  const routes = [...scene.routes.filter((r) => !r.edge.loop), ...scene.routes.filter((r) => r.edge.loop)];
+  const ineligible = (r: Scene['routes'][number]) => r.edge.loop || r.edge.id.includes('~');
+  const routes = [...scene.routes.filter((r) => !ineligible(r)), ...scene.routes.filter(ineligible)];
   for (const r of routes) {
-    if (r.edge.id.includes('~')) continue;
-    for (const [x, y] of routeCells(r.points)) if (!idx.has(`${x},${y}`)) idx.set(`${x},${y}`, r.edge.id);
-    if (!idx.has(`${r.head.x},${r.head.y}`)) idx.set(`${r.head.x},${r.head.y}`, r.edge.id);
+    const id = ineligible(r) ? NO_INSERT : r.edge.id;
+    for (const [x, y] of routeCells(r.points)) if (!idx.has(`${x},${y}`)) idx.set(`${x},${y}`, id);
+    if (!idx.has(`${r.head.x},${r.head.y}`)) idx.set(`${r.head.x},${r.head.y}`, id);
   }
   return idx;
 }
 
 const NEIGHBOURS: readonly [number, number][] = [[0, -1], [1, 0], [0, 1], [-1, 0], [1, -1], [1, 1], [-1, 1], [-1, -1]];
 
-/** The edge on a scene cell, else on its 8 neighbours (N, E, S, W, NE, SE, SW, NW); `exclude` skips ids. */
+/**
+ * The edge on a scene cell, else on its 8 neighbours (N, E, S, W, NE, SE, SW, NW); `exclude` skips
+ * ids. A cell on a NO_INSERT line is that line's: null, never a neighbouring edge.
+ */
 export function edgeAt(idx: Map<string, string>, x: number, y: number, exclude?: (edgeId: string) => boolean): string | null {
+  if (idx.get(`${x},${y}`) === NO_INSERT) return null;
   for (const [dx, dy] of [[0, 0] as [number, number], ...NEIGHBOURS]) {
     const id = idx.get(`${x + dx},${y + dy}`);
-    if (id !== undefined && !exclude?.(id)) return id;
+    if (id !== undefined && id !== NO_INSERT && !exclude?.(id)) return id;
   }
   return null;
 }

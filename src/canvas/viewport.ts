@@ -85,11 +85,42 @@ export function cellToPx(c: { x: number; y: number }): { x: number; y: number } 
 /**
  * Top-left scene cell for a box dropped with the cursor at `cursor`. Off an edge the title's icon
  * lands under the cursor; onto an edge the box's middle row (where its in/out lines attach) does.
+ * May be left of / above scene cell 1 (the margin Fit leaves): the editor then shifts the layout.
  */
+export function dropOrigin(cursor: { x: number; y: number }, size: { w: number; h: number }, onEdge: boolean): { x: number; y: number } {
+  return { x: cursor.x - 2, y: onEdge ? cursor.y - Math.floor(size.h / 2) : cursor.y - 1 };
+}
+
+/** dropOrigin, never left of / above scene cell 1. */
 export function dropCell(cursor: { x: number; y: number }, size: { w: number; h: number }, onEdge: boolean): { x: number; y: number } {
-  const x = cursor.x - 2;
-  const y = onEdge ? cursor.y - Math.floor(size.h / 2) : cursor.y - 1;
-  return { x: Math.max(1, x), y: Math.max(1, y) };
+  const c = dropOrigin(cursor, size, onEdge);
+  return { x: Math.max(1, c.x), y: Math.max(1, c.y) };
+}
+
+/**
+ * Where a `size` box wanted at top-left `at` (scene cells) goes so that it covers no box of
+ * `boxes`: `at` itself unless it overlaps one, else the nearest top-left that keeps a blank cell
+ * between it and every box (nearest by |dx| + 2|dy|, a row being about two columns tall; ties go
+ * sideways before down before up, right before left), never further left / up than min(at, 1).
+ */
+export function freeCell(boxes: Iterable<Rect>, at: { x: number; y: number }, size: { w: number; h: number }): { x: number; y: number } {
+  const bs = [...boxes];
+  const clear = (x: number, y: number, gap: number) => bs.every((b) => x + size.w + gap <= b.x || b.x + b.w + gap <= x || y + size.h + gap <= b.y || b.y + b.h + gap <= y);
+  if (clear(at.x, at.y, 0)) return at;
+  const lo = { x: Math.min(at.x, 1), y: Math.min(at.y, 1) };
+  for (let k = 1; k < 4000; k++) {
+    for (let j = 0; 2 * j <= k; j++) {
+      for (const dy of j ? [j, -j] : [0]) {
+        const rem = k - 2 * j;
+        for (const dx of rem ? [rem, -rem] : [0]) {
+          const x = at.x + dx;
+          const y = at.y + dy;
+          if (x >= lo.x && y >= lo.y && clear(x, y, 1)) return { x, y };
+        }
+      }
+    }
+  }
+  return at;
 }
 
 /** Columns makeRoom leaves between an inserted box and its neighbours (room for a `────▶` line). */

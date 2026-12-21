@@ -32,12 +32,12 @@ import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGr
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
-import { drawChrome, editorLayout, hitChrome, hotspotAt, scanHotspots, shortHead } from './chrome.ts';
+import { type SaveStatus, drawChrome, editorLayout, hitChrome, hotspotAt, scanHotspots, shortHead } from './chrome.ts';
 import { GestureTracker } from './gesture.ts';
 import { type ConnectCheck, type EditorLayout, type GestureEvent, type Handle, type Hotspot, type Rect, TOOLBOX_TYPES, TOOL_KEYS, type Target, type ToolAction, WHEEL_ROWS, targetKey } from './interaction.ts';
 import { boxSize } from './layout.ts';
-import { drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand } from './overlay.ts';
-import { cellToPx, clampPan, doubleClickMs, dropCell, fitView, inRect, makeRoom, screenView, toScene, toScreen } from './viewport.ts';
+import { NO_INSERT, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand } from './overlay.ts';
+import { cellToPx, clampPan, doubleClickMs, dropOrigin, fitView, freeCell, inRect, makeRoom, screenView, toScene, toScreen } from './viewport.ts';
 
 type MenuItem = { label: string; run: () => Promise<void> | void };
 
@@ -160,6 +160,12 @@ export class EditorApp {
    * must not edit again (it would toggle a bool back, or land on the menu the first click opened).
    */
   private rowEdit: { x: number; y: number; at: number } | null = null;
+  /**
+   * The last `[k]` hotspot click and the dialog it was made in. When that click replaced the dialog
+   * (a menu row opening a submenu, Enter on the task prompt opening the launch box), the second click
+   * of the same double-click must not press whatever control the new dialog has under the pointer.
+   */
+  private hotClick: { x: number; y: number; at: number; mode: Mode } | null = null;
 
   constructor(o: EditorOptions) {
     this.o = o;
@@ -367,13 +373,18 @@ export class EditorApp {
   // Drawing
   // -------------------------------------------------------------------------
 
+  private saveStatus(): SaveStatus {
+    return this.conflict ? 'conflict' : this.doc.dirty ? 'saving' : 'saved';
+  }
+
   private head(): string {
-    return ` ${this.doc.json.name} · editing ${path.basename(this.o.file)}${this.conflict ? ' · CONFLICT (s to resolve)' : this.doc.dirty ? ' · saving…' : ' · saved'} `;
+    const st = this.saveStatus();
+    return ` ${this.doc.json.name} · editing ${path.basename(this.o.file)}${st === 'conflict' ? ' · CONFLICT (s to resolve)' : st === 'saving' ? ' · saving…' : ' · saved'} `;
   }
 
   /** The screen partition for the current size, mode and toolbox preference (DESIGN-M6 §2.2). */
   private layout(): EditorLayout {
-    return editorLayout(this.scr.cols, this.scr.rows, { toolbox: this.toolboxPref, inspector: this.mode.kind === 'inspect', head: this.head() });
+    return editorLayout(this.scr.cols, this.scr.rows, { toolbox: this.toolboxPref, inspector: this.mode.kind === 'inspect', head: this.head(), status: this.saveStatus() });
   }
 
   /** Mouse graph targets (handles, nodes, the canvas, chrome) are live only in these modes. */
@@ -411,7 +422,7 @@ export class EditorApp {
         if (d.to) drawTargetMark(scr, p, scene, sv, g, d.to, ok);
       } else if (d?.kind === 'create' && d.inGraph) {
         if (d.over) drawEdgeHighlight(scr, p, scene, sv, g, d.over, { x: d.x, y: d.y });
-        const at = dropCell(toScene(this.view, g, d.x, d.y), boxSize({ id: '', type: d.type, label: d.type }), !!d.over);
+        const at = this.dropAt(d);
         drawGhost(scr, p, d.type, d.type, toScreen(this.view, g, at.x, at.y), g, !d.reason);
       } else if (d?.kind === 'move' && d.over) drawEdgeHighlight(scr, p, scene, sv, g, d.over, { x: d.x, y: d.y });
       if (this.mode.kind === 'target' && this.mode.cursor) drawTargetMark(scr, p, scene, sv, g, this.mode.cursor, true);
@@ -431,6 +442,8 @@ export class EditorApp {
     if (this.mode.kind === 'inspect' && L.inspector) this.drawInspector(this.mode, L.inspector);
     this.drawBar(L.barRow);
     let over: Rect | null = null;
+    /** The part of the open box whose `[k]` tokens are keys (the whole box unless set). */
+    let keysIn: Rect | null = null;
     if (this.mode.kind === 'help') over = this.box(HELP);
     if (this.mode.kind === 'menu') over = this.box([this.mode.title, '', ...this.mode.items.map((it, i) => `[${i + 1}] ${it.label}`), '', 'Esc to cancel']);
     if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
@@ -438,7 +451,10 @@ export class EditorApp {
     if (this.mode.kind === 'launch') {
       const l = this.mode.l;
       const lines = [`Run ${this.doc.json.name}?`, '', ...previewLines(l.preview, l.labels), `Task: ${l.task || '(empty)'}`, '', LAUNCH_KEYS];
-      over = drawBox(scr, p, lines, { wrap: true, keepLast: true, scroll: this.mode.scroll })?.box ?? null;
+      // It shows the user's task, pane labels and commands: only the key hints it draws are keys.
+      const b = drawBox(scr, p, lines, { wrap: true, keepLast: true, scroll: this.mode.scroll });
+      over = b?.box ?? null;
+      keysIn = b?.foot ?? null;
     }
     if (this.mode.kind === 'conflict')
       over = this.box([
@@ -449,23 +465,13 @@ export class EditorApp {
         '[Esc] decide later (autosave paused; s reopens this; quitting keeps yours in a side file)',
       ]);
     this.overlayRect = over;
-    this.hotspots = [...(over ? scanHotspots(scr, this.hotspotArea(over), { menuRows: this.mode.kind === 'menu' }) : []), ...(this.barKeys ? scanHotspots(scr, this.barKeys) : [])];
+    this.hotspots = [...(over ? scanHotspots(scr, keysIn ?? over, { menuRows: this.mode.kind === 'menu' }) : []), ...(this.barKeys ? scanHotspots(scr, this.barKeys) : [])];
     // Sprites are cropped to the graph rect: never under the toolbar, toolbox or inspector panel.
     const spr = this.pixels.frame(this.pixelSnap(), this.scene, this.view, p, { cols: g.w, rows: g.h, left: g.x, top: g.y }, this.overlayOpen());
     const out = scr.flush();
     // Sprites and text in one synchronized update (flush() already closes it with ?2026l).
     if (spr) this.term.write('\x1b[?2026h' + spr + (out || '\x1b[?2026l'));
     else if (out) this.term.write(out);
-  }
-
-  /**
-   * The part of an open box whose `[k]` tokens are keys. The launch box shows the user's task, pane
-   * labels and commands: only its last line (the key hints, however many rows it wraps to) counts.
-   */
-  private hotspotArea(box: Rect): Rect {
-    if (this.mode.kind !== 'launch') return box;
-    const rows = Math.min(box.h - 2, wrap(LAUNCH_KEYS, Math.max(1, this.scr.cols - 8)).length);
-    return { x: box.x, y: box.y + box.h - 1 - rows, w: box.w, h: rows };
   }
 
   private pixelSnap(): RunSnapshot | null {
@@ -491,7 +497,7 @@ export class EditorApp {
     if (L.header) return;
     const scr = this.scr;
     const head = this.head();
-    const text = fit(textWidth(head) <= scr.cols - 4 ? head : shortHead(head), Math.max(0, scr.cols - 4));
+    const text = fit(textWidth(head) <= scr.cols - 4 ? head : shortHead(this.saveStatus()), Math.max(0, scr.cols - 4));
     const w = textWidth(text);
     if (!w) return;
     const x = Math.max(1, scr.cols - w - 2);
@@ -585,9 +591,12 @@ export class EditorApp {
     }
     const shown = fit(text, width);
     scr.text(1, y, shown, style);
-    if (keys && shown.endsWith(keys)) {
-      const x = 1 + textWidth(shown) - textWidth(keys);
-      this.barKeys = { x, y, w: textWidth(keys), h: 1 };
+    if (keys) {
+      // The keys' columns that show (a cut bar ends in fit's '…'): each `[k]` there whose token is
+      // whole stays clickable, even when a later one is cut off.
+      const at = textWidth(text) - textWidth(keys);
+      const end = shown === text ? textWidth(shown) : textWidth(shown) - 1;
+      if (end > at) this.barKeys = { x: 1 + at, y, w: end - at, h: 1 };
     }
   }
 
@@ -676,7 +685,8 @@ export class EditorApp {
         return this.render();
       }
       // The wheel pans the graph vertically (a mouse pan: the view stops following the selection).
-      if (this.live() && this.scene && inRect(this.layout().graph, m.x, m.y)) {
+      // Not during a drag: its target, insertion line and band were found for the view it shows.
+      if (this.live() && this.scene && !this.drag && inRect(this.layout().graph, m.x, m.y)) {
         this.view.oy += m.wheel * WHEEL_ROWS;
         this.panned = true;
         this.followed = this.view.selected;
@@ -747,7 +757,8 @@ export class EditorApp {
     if (e.button === 1) {
       // Middle button: a drag on the graph pans, whatever is under it.
       if (e.kind === 'dragStart' && graph(e.t) && this.live()) this.startPan(e.x0, e.y0);
-      if ((e.kind === 'dragStart' || e.kind === 'dragMove') && this.drag?.kind === 'pan') this.panTo(e.x, e.y);
+      // The release cell counts too (motion reports may have been coalesced), as for the left button.
+      if (e.kind === 'dragStart' || e.kind === 'dragMove' || e.kind === 'dragEnd') this.panTo(e.x, e.y);
       if (e.kind === 'dragEnd') this.drag = null;
       return;
     }
@@ -842,9 +853,11 @@ export class EditorApp {
       d.check = d.to ? this.linkCheck(d.from, d.port, d.to) : null;
     } else if (d.kind === 'create') {
       d.inGraph = inRect(g, x, y);
-      // Loop lines are never insert targets: ignore them rather than refuse the drop.
-      const raw = d.inGraph ? edgeAt(edgeIndex(scene), c.x, c.y, (e) => !!this.doc.edge(e)?.loop) : null;
-      d.reason = raw ? this.doc.insertCheck(raw, { type: d.type }) : null;
+      const idx = edgeIndex(scene);
+      const raw = d.inGraph ? edgeAt(idx, c.x, c.y) : null;
+      // Right on a loop (or its dotted when-exhausted line): refused, never a neighbouring line.
+      const onLoop = d.inGraph && idx.get(`${c.x},${c.y}`) === NO_INSERT;
+      d.reason = raw ? this.doc.insertCheck(raw, { type: d.type }) : onLoop ? "can't insert into a loop edge" : null;
       d.over = raw && !d.reason ? raw : null;
     } else {
       const id = d.node;
@@ -857,7 +870,8 @@ export class EditorApp {
       });
       d.moved = true;
       this.rebuild();
-      d.over = d.iso ? edgeAt(d.base, c.x, c.y, (e) => !!this.doc.insertCheck(e, { node: id })) : null;
+      // Only over the visible graph: a line hidden behind the toolbox or the inspector is no target.
+      d.over = d.iso && inRect(g, x, y) ? edgeAt(d.base, c.x, c.y, (e) => !!this.doc.insertCheck(e, { node: id })) : null;
     }
   }
 
@@ -892,19 +906,47 @@ export class EditorApp {
     else if (d.kind === 'move') this.dropMove(d);
   }
 
+  /**
+   * Where a toolbox drag's box goes (top-left scene cell, maybe left of / above cell 1): its title
+   * under the pointer, or onto a line its middle row; off a line, never over another box.
+   */
+  private dropAt(d: Extract<Drag, { kind: 'create' }>): { x: number; y: number } {
+    const size = boxSize({ id: '', type: d.type, label: d.type });
+    const want = dropOrigin(toScene(this.view, this.layout().graph, d.x, d.y), size, !!d.over);
+    return d.over ? want : freeCell(this.scene?.boxes.values() ?? [], want, size);
+  }
+
+  /**
+   * Inside a transaction, for a box the mouse adds at scene cell `at` (its top-left): pin the shown
+   * layout (a partly positioned one would be re-ranked, and the box land elsewhere) and return `at`
+   * in ui pixels. Left of / above scene cell 1 (the margin Fit leaves), every box moves right / down
+   * by the shortfall instead; `shift` gets it, for the view to follow (followShift) so the box lands
+   * where it was dropped and nothing else on screen moves.
+   */
+  private pinForAdd(at: { x: number; y: number }, shift: { x: number; y: number }): { x: number; y: number } {
+    const pos = this.scenePositions();
+    shift.x = Math.max(0, 1 - at.x);
+    shift.y = Math.max(0, 1 - at.y);
+    if (!shift.x && !shift.y) this.doc.pinLayout(pos);
+    else for (const [id, q] of pos) this.doc.moveNode(id, q.x + shift.x * PX_PER_COL, q.y + shift.y * PX_PER_ROW);
+    return cellToPx({ x: at.x + shift.x, y: at.y + shift.y });
+  }
+
+  private followShift(shift: { x: number; y: number }): void {
+    this.view.ox += shift.x;
+    this.view.oy += shift.y;
+  }
+
   /** A toolbox item released on the canvas (DESIGN-M6 §5.1): pin + add (+ insert) as one undo step. */
   private dropCreate(d: Extract<Drag, { kind: 'create' }>): void {
     if (!d.inGraph) return this.flash('drag onto the canvas to add', true);
-    const g = this.layout().graph;
-    const c = toScene(this.view, g, d.x, d.y);
-    const at = cellToPx(dropCell(c, boxSize({ id: '', type: d.type, label: d.type }), !!d.over));
-    const pos = this.scenePositions();
+    const at = this.dropAt(d);
     const over = d.over;
     const e = over ? this.doc.edge(over) : null;
     let inserted = false;
+    const shift = { x: 0, y: 0 };
     const id = this.doc.transact(null, () => {
-      this.doc.pinLayout(pos);
-      const id = this.doc.addNode(d.type, at);
+      const id = this.doc.addNode(d.type, this.pinForAdd(at, shift));
       if (over && this.doc.insertCheck(over, { node: id }) === null) {
         this.doc.insertOnEdge(over, id);
         this.makeRoom(id);
@@ -912,6 +954,7 @@ export class EditorApp {
       }
       return id;
     });
+    this.followShift(shift);
     this.view.selected = this.followed = id;
     this.inspectNew(id);
     this.changed();
@@ -946,6 +989,17 @@ export class EditorApp {
         msg = { text: (err as Error).message, error: true };
       }
     }
+    if (d.moved && !msg) {
+      // Released over another box: it goes to the nearest free place instead (never stacked).
+      const b = this.scene?.boxes.get(id);
+      const others = [...(this.scene?.boxes.values() ?? [])].filter((q) => q.id !== id);
+      const to = b ? freeCell(others, b, b) : null;
+      if (b && to && (to.x !== b.x || to.y !== b.y)) {
+        const px = cellToPx(to);
+        this.doc.transact(`move:${id}`, () => this.doc.moveNode(id, px.x, px.y));
+        this.rebuild();
+      }
+    }
     if (d.moved && !msg && this.doc.text() === d.before) {
       this.doc.abandonMove(id);
       this.rebuild();
@@ -970,22 +1024,28 @@ export class EditorApp {
     this.pressTarget = null;
     const re = this.rowEdit;
     this.rowEdit = null;
+    const hc = this.hotClick;
+    this.hotClick = null;
     const pr = this.press;
-    if (re && pr && pr.x === re.x && pr.y === re.y && pr.at - re.at <= this.dblMs) return; // that double-click already edited
+    const again = (c: { x: number; y: number; at: number } | null) => !!c && !!pr && pr.x === c.x && pr.y === c.y && pr.at - c.at <= this.dblMs;
+    if (again(re)) return; // that double-click already edited
+    if (again(hc) && this.mode !== hc!.mode) return; // its first click changed the dialog
     const m = this.mode;
     switch (t.kind) {
       case 'button':
-        return this.pressButton(t.action);
       case 'header':
+        // As a hotspot: a double click on a control that opens a dialog must not close it again.
         if (m.kind === 'inspect') this.mode = { kind: 'normal' };
-        return this.pressKey(charKey('s'));
+        this.hotClick = { x, y, at: this.now(), mode: this.mode };
+        return t.kind === 'button' ? this.pressButton(t.action) : this.pressKey(charKey('s'));
       case 'toolboxToggle':
         if (count === 1) this.toggleToolbox();
         return;
       case 'tool':
-        // A click adds next to the selection, exactly as `a` + its digit (a double click adds once).
+        // A click adds next to the selection as `a` + its digit, but never over another box (a double
+        // click adds once).
         if (count === 1) {
-          const id = this.addNodeOf(t.type, this.defaultAddPos());
+          const id = this.addNodeOf(t.type, this.defaultAddPos(), this.defaultAddCell());
           this.inspectNew(id);
           this.flash(ADDED_BY_MOUSE(id));
         }
@@ -1002,9 +1062,9 @@ export class EditorApp {
         return;
       case 'canvas': {
         if (count === 2) {
-          const c = toScene(this.view, this.layout().graph, x, y);
+          const cell = dropOrigin(toScene(this.view, this.layout().graph, x, y), { w: 14, h: 4 }, false);
           if (m.kind === 'inspect') this.mode = { kind: 'normal' };
-          return this.addMenu(cellToPx(dropCell(c, { w: 14, h: 4 }, false)));
+          return this.addMenu(cellToPx(cell), cell);
         }
         if (m.kind === 'inspect') this.mode = { kind: 'normal' };
         return;
@@ -1019,6 +1079,7 @@ export class EditorApp {
         m.field = t.field;
         return;
       case 'hotspot':
+        this.hotClick = { x, y, at: this.now(), mode: m };
         return this.pressKey(t.key);
       case 'outside':
         return this.pressKey(ESC_KEY);
@@ -1239,22 +1300,40 @@ export class EditorApp {
   // Commands
   // -------------------------------------------------------------------------
 
-  /** Where `a` (and a toolbox click) adds: right of the selection, else near the view's top-left. */
-  private defaultAddPos(): { x: number; y: number } {
+  /** Where `a` (and a toolbox click) adds (scene cell): right of the selection, else near the view's top-left. */
+  private defaultAddCell(): { x: number; y: number } {
     const sel = this.view.selected ? this.scene?.boxes.get(this.view.selected) : null;
-    return sel ? { x: (sel.x + sel.w + 6) * PX_PER_COL, y: sel.y * PX_PER_ROW } : cellToPx({ x: this.view.ox + 4, y: this.view.oy + 2 });
+    return sel ? { x: sel.x + sel.w + 6, y: sel.y } : { x: this.view.ox + 4, y: this.view.oy + 2 };
   }
 
-  private addMenu(at: { x: number; y: number } = this.defaultAddPos()): void {
+  private defaultAddPos(): { x: number; y: number } {
+    return cellToPx(this.defaultAddCell());
+  }
+
+  /** `cell`: a mouse add (see addNodeOf). */
+  private addMenu(at: { x: number; y: number } = this.defaultAddPos(), cell?: { x: number; y: number }): void {
     this.mode = {
       kind: 'menu',
       title: 'Add node',
-      items: TOOLBOX_TYPES.map((t) => ({ label: t, run: () => void this.addNodeOf(t, at) })),
+      items: TOOLBOX_TYPES.map((t) => ({ label: t, run: () => void this.addNodeOf(t, at, cell) })),
     };
   }
 
-  private addNodeOf(type: NodeType, at: { x: number; y: number }): string {
-    const id = this.doc.addNode(type, at);
+  /**
+   * Add a node at ui pixels `at`. A mouse add passes the scene cell it showed instead (`cell`): the
+   * shown layout is pinned in the same undo step (pinForAdd), so the node appears where it was put
+   * (or at the nearest free place, never over another box, as a drop: dropAt). The keyboard `a`
+   * keeps its pre-M6 placement (editorKeys).
+   */
+  private addNodeOf(type: NodeType, at: { x: number; y: number }, cell?: { x: number; y: number }): string {
+    let id: string;
+    if (cell) {
+      const shift = { x: 0, y: 0 };
+      const to = freeCell(this.scene?.boxes.values() ?? [], cell, boxSize({ id: '', type, label: type }));
+      id = this.doc.transact(null, () => this.doc.addNode(type, this.pinForAdd(to, shift)));
+      this.followShift(shift);
+      this.followed = id; // the view stays where it is (as after a drop), not re-clamped to the new selection
+    } else id = this.doc.addNode(type, at);
     this.view.selected = id;
     this.changed();
     this.flash(`added ${id} (e to edit, c to connect)`);

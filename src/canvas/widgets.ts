@@ -175,9 +175,11 @@ export function boxScrollWheel(st: BoxScroll, wheel: -1 | 0 | 1): void {
  * its last line (the key hints) and marks the cut with '…'. With `scroll`, an overflowing box keeps
  * its first line (the title) and its last one (the key hints, however many rows they wrap to) and
  * shows a scrollable window of the lines between, with '↑ more' on the top border and the line
- * range and '↓ more' on the bottom one. Returns the box and the inner text area.
+ * range and '↓ more' on the bottom one. Returns the box, the inner text area and `foot`: the rows
+ * that show the last line as drawn (all of its rows, only its final row when keepLast cut the box,
+ * none when the box cut it off).
  */
-export function drawBox(scr: Screen, p: Palette, lines: readonly string[], o: { wrap?: boolean; keepLast?: boolean; plainTitle?: boolean; minWidth?: number; scroll?: BoxScroll } = {}): { box: Rect; inner: Rect } | null {
+export function drawBox(scr: Screen, p: Palette, lines: readonly string[], o: { wrap?: boolean; keepLast?: boolean; plainTitle?: boolean; minWidth?: number; scroll?: BoxScroll } = {}): { box: Rect; inner: Rect; foot: Rect } | null {
   const maxInner = Math.max(1, scr.cols - 8);
   const wrapped = (l: string) => (o.wrap ? (l ? wrap(l, maxInner) : ['']) : [l]);
   const body = lines.flatMap(wrapped);
@@ -208,10 +210,16 @@ export function drawBox(scr: Screen, p: Palette, lines: readonly string[], o: { 
     if (mark) scr.text(x + Math.max(1, w - 2 - textWidth(mark)), my, fit(mark, w - 2), { ...st, fg: p.dim });
   }
   let shown = body.slice(0, h - 2);
-  if (sc) shown = [...body.slice(0, head), ...body.slice(head + sc.top, head + sc.top + page), ...body.slice(body.length - foot)];
-  else if (o.keepLast && body.length > h - 2 && h - 2 >= 2) shown = [...body.slice(0, h - 4), '…', body.at(-1)!];
+  let lastRows = body.length <= h - 2 ? wrapped(lines.at(-1) ?? '').length : 0;
+  if (sc) {
+    shown = [...body.slice(0, head), ...body.slice(head + sc.top, head + sc.top + page), ...body.slice(body.length - foot)];
+    lastRows = foot;
+  } else if (o.keepLast && body.length > h - 2 && h - 2 >= 2) {
+    shown = [...body.slice(0, h - 4), '…', body.at(-1)!];
+    lastRows = 1;
+  }
   shown.forEach((l, i) => scr.text(x + 2, y + 1 + i, fit(l, w - 4), { ...st, bold: i === 0 && !o.plainTitle }));
-  return { box: { x, y, w, h }, inner: { x: x + 2, y: y + 1, w: w - 4, h: h - 2 } };
+  return { box: { x, y, w, h }, inner: { x: x + 2, y: y + 1, w: w - 4, h: h - 2 }, foot: { x: x + 2, y: y + 1 + shown.length - lastRows, w: w - 4, h: lastRows } };
 }
 
 /** Remove the last grapheme (one Backspace). */

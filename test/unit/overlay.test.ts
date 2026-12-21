@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { Screen } from '../../src/canvas/buffer.ts';
 import type { Handle, Rect } from '../../src/canvas/interaction.ts';
 import { type Box, type Route, boxSize, routeCells } from '../../src/canvas/layout.ts';
-import { drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand } from '../../src/canvas/overlay.ts';
+import { NO_INSERT, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand } from '../../src/canvas/overlay.ts';
 import { type Scene, type ViewState, buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
 import { screenView, toScreen } from '../../src/canvas/viewport.ts';
 import { GATE_NAMES, TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
@@ -354,11 +354,11 @@ describe('edge index', () => {
     expect(edgeAt(idx, mx, my + 2)).toBeNull();
     expect(edgeAt(idx, mx, my, (e) => e === 'start.out->done')).toBeNull();
 
-    // ~exhausted routes are never indexed; loop edges are, but a shared cell names the forward edge.
+    // Loop and ~exhausted routes hold their cells as NO_INSERT; a shared cell names the forward edge.
     const ls = buildScene(snapOf(LOOPED));
     const li = edgeIndex(ls);
     expect([...li.values()].some((id) => id.includes('~'))).toBe(false);
-    expect(new Set(li.values())).toEqual(new Set(LOOPED.edges.map((e) => edgeId(e))));
+    expect(new Set(li.values())).toEqual(new Set([...LOOPED.edges.filter((e) => !e.loop).map((e) => edgeId(e)), NO_INSERT]));
 
     // Neighbour order N, E, S, W, NE, SE, SW, NW; the exact cell first.
     const m = new Map([['5,4', 'n'], ['6,5', 'e'], ['5,6', 's'], ['4,5', 'w'], ['6,4', 'ne'], ['6,6', 'se'], ['4,6', 'sw'], ['4,4', 'nw']]);
@@ -379,7 +379,10 @@ describe('edge index', () => {
     const loop: Route = { edge: { id: 'b.y->a', from: 'b', port: 'y', to: 'a', loop: true }, style: 'dashed', points: [[15, 9], [15, 5], [15, 2]], head: { x: 15, y: 2, ch: '▲' }, label: null };
     const shared = edgeIndex({ boxes: new Map(), routes: [loop, fwd], width: 30, height: 10 });
     expect(shared.get('15,5')).toBe('a.x->b');
-    expect(shared.get('15,8')).toBe('b.y->a');
+    expect(shared.get('15,8')).toBe(NO_INSERT);
+    // Right on the loop: null, never the forward edge a row away; next to it, the forward edge.
+    expect(edgeAt(shared, 15, 6)).toBeNull();
+    expect(edgeAt(shared, 14, 6)).toBe('a.x->b');
   });
 });
 
