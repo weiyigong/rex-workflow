@@ -387,6 +387,14 @@ describe('init-lua preview and rollback', () => {
     expect(backups(real).map((name) => read(path.join(tmp, name)))).toContain('-- current\n');
   });
 
+  it('ignores .bak- files it did not create and keeps a private backup private when the config is gone', async () => {
+    fs.writeFileSync(config + '.bak-20261221-160621', '-- installer', { mode: 0o600 });
+    fs.writeFileSync(config + '.bak-old', '-- unrelated');
+    expect((await run([...args(), '--yes', '--rollback'])).code).toBe(0);
+    expect(read(config)).toBe('-- installer');
+    expect(fs.statSync(config).mode & 0o777).toBe(0o600);
+  });
+
   it('recovers even a broken marker from a specified backup and checks the restored bytes', async () => {
     fs.writeFileSync(config, MARK_BEGIN);
     const source = path.join(tmp, 'saved config.lua');

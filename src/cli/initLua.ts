@@ -257,9 +257,10 @@ export function resolveConfigTarget(file: string): string {
   return cur;
 }
 
-function writeAtomic(file: string, text: string): void {
+/** An existing file keeps its mode; a new one gets `newMode`. */
+function writeAtomic(file: string, text: string, newMode = 0o644): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const mode = fs.statSync(file, { throwIfNoEntry: false })?.mode ?? 0o644;
+  const mode = fs.statSync(file, { throwIfNoEntry: false })?.mode ?? newMode;
   const tmp = `${file}.rex-wf-tmp-${process.pid}`;
   const fd = fs.openSync(tmp, 'wx', mode & 0o777);
   try {
@@ -271,11 +272,12 @@ function writeAtomic(file: string, text: string): void {
   }
 }
 
+/** The newest backup() copy. Other .bak-* files (e.g. a hand-made .bak-old) must be named explicitly. */
 function latestBackup(target: string): string {
   const dir = path.dirname(target);
   const prefix = path.basename(target) + '.bak-';
   const backups = fs.readdirSync(dir, { withFileTypes: true })
-    .filter((f) => f.isFile() && f.name.startsWith(prefix))
+    .filter((f) => f.isFile() && f.name.startsWith(prefix) && /^\d{8}-\d{6}(-\d+)?$/.test(f.name.slice(prefix.length)))
     .map((f) => f.name)
     .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
   if (!backups.length) throw new Error(`no backups found for ${target}`);
@@ -409,11 +411,13 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
   let content: string;
   let next: string;
   let description: string;
+  let newMode: number | undefined;
   try {
     content = exists ? readText(target) : '';
     if (values.rollback) {
       const from = source ? path.resolve(source) : latestBackup(target);
       next = readText(from);
+      newMode = fs.statSync(from).mode;
       description = `restore all of ${file} from ${from}`;
     } else {
       const found = findBlock(content);
@@ -465,7 +469,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
     return fail('config changed during preview; nothing written. Review the new preview and try again.', 1);
   }
   const saved = exists ? backup(target, (io.now ?? (() => new Date()))()) : null;
-  writeAtomic(target, next);
+  writeAtomic(target, next, newMode);
   const via = target !== path.resolve(file) ? ` (symlink to ${target})` : '';
   out(`${values.uninstall ? 'Removed the rex-wf block from' : 'Wrote'} ${file}${via}${saved ? ` (backup: ${saved})` : ''}.\n`);
   const rex = rexBinary(env);

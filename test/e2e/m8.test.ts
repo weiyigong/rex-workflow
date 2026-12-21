@@ -119,7 +119,7 @@ describe.skipIf(!ok)('M8 acceptance (isolated Rex)', () => {
     expect(tree(e.dir)).toEqual(before);
     expect(fs.statSync(config).ctimeMs).toBe(old.ctimeMs);
     expect(fs.readFileSync(config, 'utf8')).toBe(text);
-  });
+  }, 300_000); // useServerConfig may wait 240 s for the shared config lock
 
   it.skipIf(!config)('denies Lua writes during validation and restores the previous config after a bad rollback', async () => {
     const e = setup();

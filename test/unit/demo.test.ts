@@ -41,7 +41,7 @@ describe('demo', () => {
     expect(fs.readFileSync(get('test').artifacts![0]!, 'utf8')).toContain('Team inbox');
     await expect(driver.call('gate_decide', approval)).rejects.toThrow();
     await driver.call('recover', { ...ref, node: 'test', action: 'retry' });
-    expect(get('test')).toMatchObject({ status: 'working', iter: 2 });
+    expect(get('test')).toMatchObject({ status: 'working', iter: 2, artifact: null });
     vi.advanceTimersByTime(60_000);
     expect(get('gate').status).toBe('waiting on you');
     expect(snap.holds).toEqual([]);

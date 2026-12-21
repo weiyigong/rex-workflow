@@ -395,6 +395,18 @@ do -- open and canvas refuse a session on another host (they would run a local b
   end
 end
 
+do -- without rex.json an active run is unreadable: say so, never "nothing needs you"
+  local state = DIR .. "/state-gates"
+  set_runs_index(state, { r1 = { run_id = "r1", status = "active" } })
+  local fake = new_fake()
+  fake.rex.json = nil
+  load_module(fake).setup({ bin = BIN, state_dir = state })
+  for _, name in ipairs({ "workflow_gates", "workflow_needs_you", "workflow_focus_blocked" }) do
+    local ok, err = pcall(fake.actions[name].run, CTX, {})
+    check("older Rex: missing json (" .. name .. ")", not ok and tostring(err):find("rex.json", 1, true) ~= nil and #fake.picks == 0, err)
+  end
+end
+
 do -- two gates: pick, focus the run's canvas in its own session, switch app, decide nothing
   local state = DIR .. "/state-gates"
   set_runs_index(state, { r1 = { run_id = "r1", status = "active" }, r2 = { run_id = "r2", status = "active" } })

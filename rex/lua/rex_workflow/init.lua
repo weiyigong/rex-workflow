@@ -253,7 +253,9 @@ local function read_file(path)
 end
 
 local function decode_json(text)
-  local ok, v = pcall(rex.json and rex.json.decode, text)
+  -- Never report unreadable state as "nothing needs you".
+  if not rex.json then fail("this Rex version lacks rex.json; run rex-wf in a terminal") end
+  local ok, v = pcall(rex.json.decode, text)
   if ok then return v end
   return nil
 end

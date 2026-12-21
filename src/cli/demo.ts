@@ -76,7 +76,7 @@ export class DemoDriver implements CanvasIpc {
   }
 
   private runTest(): void {
-    Object.assign(this.test, { status: 'working', iter: this.test.iter + 1, started_at: now(), finished_at: null, detail: 'pnpm test' });
+    Object.assign(this.test, { status: 'working', iter: this.test.iter + 1, started_at: now(), finished_at: null, detail: 'pnpm test', artifact: null });
     this.snap.state = 'running';
     this.snap.detail = 'checking the new title';
   }
