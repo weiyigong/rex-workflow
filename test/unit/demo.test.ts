@@ -1,0 +1,116 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CanvasApp } from '../../src/canvas/app.ts';
+import { DemoDriver } from '../../src/cli/demo.ts';
+import type { RunSnapshot } from '../../src/schema/ipc.ts';
+
+const ref = { run_id: 'demo' };
+const approval = { ...ref, node: 'gate', iter: 1, choice: 'approved' };
+let dir: string;
+let driver: DemoDriver;
+let snap: RunSnapshot;
+const get = (id: string) => snap.nodes.find((n) => n.id === id)!;
+
+beforeEach(async () => {
+  vi.useFakeTimers();
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rex-wf-sample-'));
+  driver = new DemoDriver(dir, 100);
+  await driver.subscribeCanvas('demo', 'canvas', (s) => { snap = s; });
+});
+afterEach(() => {
+  driver.close();
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe('demo', () => {
+  it('advances the real monitor snapshots and waits at the check and the SHA-pinned gate', async () => {
+    const first = snap;
+    expect(get('coder').status).toBe('working');
+    vi.advanceTimersByTime(100);
+    expect(get('test').status).toBe('working');
+    expect(first.nodes[1]!.status).toBe('working');
+    vi.advanceTimersByTime(60_000);
+    expect(get('test')).toMatchObject({ status: 'needs you', iter: 1, manual_ports: ['ok'] });
+    expect(snap.holds[0]?.reason).toBe('check_failed');
+    expect(fs.readFileSync(get('test').artifact!, 'utf8')).toContain('FAIL');
+    expect(fs.readFileSync(get('test').artifacts![0]!, 'utf8')).toContain('Team inbox');
+    await expect(driver.call('gate_decide', approval)).rejects.toThrow();
+    await driver.call('recover', { ...ref, node: 'test', action: 'retry' });
+    expect(get('test')).toMatchObject({ status: 'working', iter: 2 });
+    vi.advanceTimersByTime(60_000);
+    expect(get('gate').status).toBe('waiting on you');
+    expect(snap.holds).toEqual([]);
+    const firstStep = await driver.call('gate_decide', approval);
+    if (firstStep.ok) throw new Error('missing confirmation');
+    const info = firstStep.needs_confirm;
+    expect(info.text).toMatch(/Approve: [a-f0-9]{10} \(2 commits over main\); tests: passed/);
+    expect(info.overrides).toEqual([]);
+    expect(info.approved_sha).toHaveLength(40);
+    expect(await driver.call('gate_decide', { ...approval, confirm_sha: 'wrong' })).toEqual(firstStep);
+    await expect(driver.call('gate_decide', { ...approval, iter: 2, confirm_sha: info.approved_sha })).rejects.toThrow();
+    expect(get('land').status).toBe('not reached');
+    expect(await driver.call('gate_decide', { ...approval, confirm_sha: info.approved_sha })).toEqual({ ok: true });
+    expect(get('land').status).toBe('working');
+    vi.advanceTimersByTime(100);
+    expect(snap.state).toBe('ended');
+    expect(get('end').finished_at).toBeTruthy();
+    await expect(driver.call('recover', { ...ref, node: 'test', action: 'retry' })).rejects.toThrow();
+  });
+
+  it('never describes an override as passed, and rejection never lands', async () => {
+    vi.advanceTimersByTime(200);
+    await driver.call('recover', { ...ref, node: 'test', action: 'complete', port: 'ok' });
+    expect(await driver.call('gate_decide', approval)).toMatchObject({
+      ok: false, needs_confirm: { test_status: 'failed', text: expect.stringContaining('tests: failed; overrides: manual_complete test @') },
+    });
+    await driver.call('gate_decide', { ...approval, choice: 'rejected' });
+    vi.runAllTimers();
+    expect(snap.state).toBe('ended');
+    expect(get('land').status).toBe('not reached');
+  });
+
+  it('supports pause, resume, stop and cleanup without outstanding timers', async () => {
+    await driver.call('pause', ref);
+    vi.advanceTimersByTime(5000);
+    expect(get('coder').status).toBe('working');
+    await driver.call('resume', ref);
+    vi.advanceTimersByTime(200);
+    await driver.call('recover', { ...ref, node: 'test', action: 'clear' });
+    await driver.call('stop', ref);
+    expect(snap.state).toBe('ended');
+    expect(get('test').status).toBe('cancelled');
+    driver.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('shows the sample log and diff inline for v and Enter without a Rex pane or daemon', async () => {
+    vi.stubEnv('REX_BLOCK', undefined);
+    const app = new CanvasApp('demo') as any;
+    app.simulated = true;
+    app.term.write = vi.fn();
+    app.rex = { sessionOf: vi.fn() };
+    vi.advanceTimersByTime(200);
+    app.update(snap);
+    for (const key of [{ kind: 'char', ch: 'v' }, { kind: 'key', name: 'enter' }]) {
+      await app.onKey(key);
+      expect(app.mode.lines.join('\n')).toMatch(/FAIL title[\s\S]+diff\.patch/);
+      await app.onKey({ kind: 'key', name: 'esc' });
+    }
+    expect(app.rex.sessionOf).not.toHaveBeenCalled();
+  });
+
+  it('refuses non-TTY input outside Git with a readable hint, no escape sequences or files', () => {
+    const result = spawnSync(process.execPath, [path.resolve('src/cli/index.ts'), 'demo', '--fast'], {
+      cwd: dir, encoding: 'utf8', env: { PATH: '', HOME: dir, TMPDIR: dir, REX_WF_STATE_DIR: path.join(dir, 'state') },
+    });
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('interactive terminal');
+    expect(fs.readdirSync(dir).sort()).toEqual(['diff.patch', 'failed.log', 'passed.log']);
+  });
+});

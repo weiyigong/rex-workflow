@@ -29,7 +29,7 @@ import { findAgyConversations } from './providers/agy.ts';
 import { findCodexThreads } from './providers/codex.ts';
 import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
-import { approvedTestStatus, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
+import { approvedTestStatus, landingText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
 import { reserveRunId, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { killGroup, readShellExit, startShell } from './shellRunner.ts';
@@ -1900,7 +1900,7 @@ export class RunHost {
             tests,
             overrides,
             text: landing || sha
-              ? `${confirmLabel}: ${sha ? `${sha.slice(0, 10)} (${count ?? '?'} commits over ${this.meta().base_branch})` : 'no integration branch'}; tests: ${untested ? 'SKIPPED (no test command ran)' : tests}${overrides.length ? `; overrides: ${overrides.join('; ')}` : ''}${untested ? '; press A to land untested code' : ''}`
+              ? landingText(confirmLabel, sha, count, this.meta().base_branch, tests, overrides, untested)
               : `${confirmLabel.replace(/\?$/, '')}?${overrides.length ? ` overrides: ${overrides.join('; ')}` : ''}`,
             test_status: !sha || !hasTests ? 'n/a' : (status ?? 'not run'),
             ...(untested ? { ack_required: true } : {}),

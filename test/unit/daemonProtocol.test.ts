@@ -135,6 +135,19 @@ function expectNotRegistered(repo: string, runId: string): void {
 }
 
 describe('daemon protocol negotiation', () => {
+  for (const protocol of [PROTOCOL_VERSION, PROTOCOL_VERSION - 1]) it(`doctor sends only hello to a running protocol ${protocol} daemon`, async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const methods: string[] = [];
+    await fakeDaemon(protocol, 4242, (method) => methods.push(method));
+    const r = await runCli(stateDir, ['doctor', '--json', '--config', path.join(stateDir, 'init.lua')]);
+    // cliEnv has no rex binary. Check the daemon result independently.
+    const check = JSON.parse(r.stdout).checks.find((c: { name: string }) => c.name === 'daemon');
+    expect(check.status).toBe(protocol === PROTOCOL_VERSION ? 'pass' : 'fail');
+    expect(check.message).toContain(`protocol ${protocol}`);
+    expect(methods).toEqual(['hello']);
+    expect(fs.readdirSync(stateDir)).toEqual(['daemon.sock']);
+  });
+
   it('refuses pre-focus daemons (protocol 2)', async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
     expect(PROTOCOL_VERSION).toBe(3);

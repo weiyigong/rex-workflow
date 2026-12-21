@@ -1,6 +1,8 @@
+import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { checkConfig, rexBinary } from './rexCheck.ts';
 
 /**
  * `rex-wf init-lua`: consent-gated installer for the plain-Lua Rex integration (SPEC §5).
@@ -11,7 +13,7 @@ import { parseArgs } from 'node:util';
  * `path` holds the folders of `rex` and the agent CLIs on the installer's PATH: a Rex server
  * started by launchd has a bare PATH, so rex-wf launched from the palette would find neither.
  * Nothing is written without --yes or a y/N confirmation on a TTY. The file is backed up first.
- * It never reloads Rex; the user runs `rex config check` / `rex config reload` themselves.
+ * Check the result before keeping it. Only the user reloads Rex.
  */
 
 export const MARK_BEGIN = '-- >>> rex-wf: managed by `rex-wf init-lua` (remove with `rex-wf init-lua --uninstall`) >>>';
@@ -20,13 +22,13 @@ const BEGIN_RE = /^-- >>> rex-wf\b/;
 const END_RE = /^-- <<< rex-wf <<<\s*$/;
 const MANUAL_RE = /require\s*\(?\s*["']rex_workflow["']/;
 
-export const INIT_LUA_USAGE = `usage: rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--update | --uninstall]
+export const INIT_LUA_USAGE = `usage: rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--update | --uninstall | --rollback [backup-path]]
 
 Adds 2 lines to Rex's init.lua so the Workflow palette actions load (workflow_open, the
 "Workflow: Open" home screen; workflow_canvas, workflow_run, workflow_gates, workflow_needs_you,
 workflow_focus_blocked). Shows the lines and asks first.
 
-  --print      only print the lines; write nothing
+  --print      show the block or preview the requested change, writing nothing
   --yes, -y    write without asking (otherwise: y/N prompt on a TTY, refusal elsewhere)
   --config     the init.lua to edit (default: $REX_CONFIG, else $XDG_CONFIG_HOME/rex/init.lua,
                else ~/.config/rex/init.lua)
@@ -42,9 +44,10 @@ The folders of rex, claude, codex and agy on your PATH are recorded too (Rex may
 PATH); after installing another agent CLI elsewhere, run init-lua --update.
   --update     replace an existing rex-wf block with the current lines
   --uninstall  remove the rex-wf block
+  --rollback [backup-path]  restore the whole file from the newest backup or the given file
 
-The file is copied to init.lua.bak-<timestamp> before any change. Rex is never reloaded:
-afterwards run "rex config check" and then "rex config reload" yourself.
+Existing files are backed up as init.lua.bak-<timestamp>. If installed, Rex checks the result.
+A failed check undoes the change. Only run "rex config reload" when ready.
 `;
 
 export interface InitLuaIO {
@@ -256,15 +259,50 @@ export function resolveConfigTarget(file: string): string {
 
 function writeAtomic(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  let mode = 0o644;
-  try {
-    mode = fs.statSync(file).mode & 0o7777;
-  } catch {
-    /* new file */
-  }
+  const mode = fs.statSync(file, { throwIfNoEntry: false })?.mode ?? 0o644;
   const tmp = `${file}.rex-wf-tmp-${process.pid}`;
-  fs.writeFileSync(tmp, text, { mode });
-  fs.renameSync(tmp, file);
+  const fd = fs.openSync(tmp, 'wx', mode & 0o777);
+  try {
+    try { fs.writeFileSync(fd, text); } finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.unlinkSync(tmp);
+    throw e;
+  }
+}
+
+function latestBackup(target: string): string {
+  const dir = path.dirname(target);
+  const prefix = path.basename(target) + '.bak-';
+  const backups = fs.readdirSync(dir, { withFileTypes: true })
+    .filter((f) => f.isFile() && f.name.startsWith(prefix))
+    .map((f) => f.name)
+    .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+  if (!backups.length) throw new Error(`no backups found for ${target}`);
+  return path.join(dir, backups.at(-1)!);
+}
+
+function readText(file: string): string {
+  if (!fs.lstatSync(file).isFile()) throw new Error(`expected a regular file: ${file}`);
+  const bytes = fs.readFileSync(file);
+  if (!isUtf8(bytes) || bytes.includes(0)) throw new Error(`expected UTF-8 Lua text: ${file}`);
+  return bytes.toString();
+}
+
+/** A single changed range, preserving blank lines and missing final newlines. */
+function preview(before: string, after: string): string {
+  const a = before ? before.split(/(?<=\n)/) : [];
+  const b = after ? after.split(/(?<=\n)/) : [];
+  let start = 0;
+  while (start < a.length && a[start] === b[start]) start++;
+  while (a.length > start && b.length > start && a.at(-1) === b.at(-1)) {
+    a.pop();
+    b.pop();
+  }
+  const lines = (prefix: string, range: string[]) => range.slice(start)
+    .map((line) => prefix + line + (line.endsWith('\n') ? '' : '\n\\ No newline at end of file\n')).join('');
+  const range = (end: number) => `${end === start ? start : start + 1},${end - start}`;
+  return `@@ -${range(a.length)} +${range(b.length)} @@\n` + lines('-', a) + lines('+', b);
 }
 
 async function ttyConfirm(question: string): Promise<boolean> {
@@ -294,11 +332,12 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
     return code;
   };
 
-  let values: { print?: boolean; yes?: boolean; config?: string; keys?: string; leader?: string; node?: string; server?: string; update?: boolean; uninstall?: boolean; help?: boolean };
+  let values: { print?: boolean; yes?: boolean; config?: string; keys?: string; leader?: string; node?: string; server?: string; update?: boolean; uninstall?: boolean; rollback?: boolean; help?: boolean };
+  let source: string | undefined;
   try {
-    ({ values } = parseArgs({
+    const parsed = parseArgs({
       args,
-      allowPositionals: false,
+      allowPositionals: true,
       strict: true,
       options: {
         print: { type: 'boolean' },
@@ -310,9 +349,13 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
         server: { type: 'string' },
         update: { type: 'boolean' },
         uninstall: { type: 'boolean' },
+        rollback: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
-    }));
+    });
+    values = parsed.values;
+    source = parsed.positionals[0];
+    if (parsed.positionals.length > 1 || (source !== undefined && (!values.rollback || !source))) throw new Error('unexpected argument');
   } catch (e) {
     return fail(`${(e as Error).message}\n${INIT_LUA_USAGE}`, 2);
   }
@@ -320,35 +363,39 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
     out(INIT_LUA_USAGE);
     return 0;
   }
-  if (values.update && values.uninstall) return fail('--update and --uninstall cannot be combined', 2);
+  if (values.config !== undefined && !values.config.trim()) return fail('--config needs a file path', 2);
+  if ([values.update, values.uninstall, values.rollback].filter(Boolean).length > 1) return fail('choose one of --update, --uninstall or --rollback', 2);
+  if (values.rollback && [values.keys, values.leader, values.node, values.server].some((v) => v !== undefined)) return fail('installation options do not apply to --rollback', 2);
   const keys = (values.keys ?? 'none') as KeysMode;
   if (!['none', 'leader', 'direct'].includes(keys)) return fail(`--keys must be none, leader or direct (got "${values.keys}")`, 2);
   if (values.leader !== undefined && keys !== 'leader') return fail('--leader only applies with --keys leader', 2);
   if (values.leader !== undefined && !values.leader.trim()) return fail('--leader needs a key, e.g. ctrl+alt+shift+w', 2);
   if (values.server !== undefined && !values.server.trim()) return fail('--server needs an address, e.g. unix:///tmp/iso/rex.sock', 2);
 
-  let root = io.root ?? path.resolve(import.meta.dirname, '..', '..');
-  try {
-    root = fs.realpathSync(root);
-  } catch {
-    /* reported below */
-  }
-  const bin = path.join(root, 'bin', 'rex-wf');
-  const module = path.join(root, 'rex', 'lua', 'rex_workflow', 'init.lua');
-  for (const f of [bin, module]) if (!fs.existsSync(f)) return fail(`${f} is missing; is ${root} a rex-workflow checkout?`, 1);
+  let block = '';
+  if (!values.uninstall && !values.rollback) {
+    let root = io.root ?? path.resolve(import.meta.dirname, '..', '..');
+    try {
+      root = fs.realpathSync(root);
+    } catch {
+      /* reported below */
+    }
+    const bin = path.join(root, 'bin', 'rex-wf');
+    const module = path.join(root, 'rex', 'lua', 'rex_workflow', 'init.lua');
+    for (const f of [bin, module]) if (!fs.existsSync(f)) return fail(`${f} is missing; is ${root} a rex-workflow checkout?`, 1);
 
-  let block: string;
-  try {
-    const node = values.node ? path.resolve(values.node) : (io.nodePath ?? stableNodePath(env));
-    const extra = toolPath(env);
-    block = renderBlock({ root, bin, node, keys, leader: values.leader, server: values.server?.trim(), ...(extra ? { path: extra } : {}) });
-  } catch (e) {
-    return fail((e as Error).message, 1);
-  }
+    try {
+      const node = values.node ? path.resolve(values.node) : (io.nodePath ?? stableNodePath(env));
+      const extra = toolPath(env);
+      block = renderBlock({ root, bin, node, keys, leader: values.leader, server: values.server?.trim(), ...(extra ? { path: extra } : {}) });
+    } catch (e) {
+      return fail((e as Error).message, 1);
+    }
 
-  if (values.print && !values.uninstall) {
-    out(block);
-    return 0;
+    if (values.print && !values.update) {
+      out(block);
+      return 0;
+    }
   }
 
   let file: string;
@@ -357,51 +404,51 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
   } catch (e) {
     return fail((e as Error).message, 2);
   }
-  const exists = fs.existsSync(file);
-  const content = exists ? fs.readFileSync(file, 'utf8') : '';
-  let found: Found | null;
+  const target = resolveConfigTarget(file);
+  const exists = fs.existsSync(target);
+  let content: string;
+  let next: string;
+  let description: string;
   try {
-    found = findBlock(content);
+    content = exists ? readText(target) : '';
+    if (values.rollback) {
+      const from = source ? path.resolve(source) : latestBackup(target);
+      next = readText(from);
+      description = `restore all of ${file} from ${from}`;
+    } else {
+      const found = findBlock(content);
+      if (values.uninstall) {
+        if (!found) {
+          const manual = manualLines(content);
+          out(`${file}: no rex-wf block to remove.\n`);
+          if (manual.length) out(`These rex_workflow lines were added by hand and are left alone:\n${indent(manual.join('\n'))}`);
+          return 0;
+        }
+        next = removeBlock(content);
+        description = `remove the rex-wf block from ${file}`;
+      } else {
+        next = found ? content.slice(0, found.start) + block + content.slice(found.end) : insertBlock(content, block);
+        description = found ? `replace the rex-wf block in ${file}` : `add these 2 lines (between marker comments) to ${file}`;
+        if (found && next !== content && !values.update) {
+          out(`${file} has a different rex-wf block:\n${preview(content, next)}`);
+          return fail('nothing written; re-run with --update to replace it', 1);
+        }
+        const manual = manualLines(content);
+        if (manual.length) {
+          out(`${file} already loads rex_workflow outside a rex-wf block:\n${indent(manual.join('\n'))}`);
+          return fail('nothing written; remove those lines first (or keep editing them by hand)', 1);
+        }
+      }
+    }
   } catch (e) {
     return fail(`${file}: ${(e as Error).message}`, 1);
   }
-
-  let next: string;
-  if (values.uninstall) {
-    if (!found) {
-      const manual = manualLines(content);
-      out(`${file}: no rex-wf block to remove.\n`);
-      if (manual.length) out(`These rex_workflow lines were added by hand and are left alone:\n${indent(manual.join('\n'))}`);
-      return 0;
-    }
-    out(`rex-wf init-lua will remove these lines from ${file}:\n\n${indent(found.text)}\n`);
-    if (values.print) {
-      out('(--print: nothing written)\n');
-      return 0;
-    }
-    next = removeBlock(content);
-  } else {
-    if (found && found.text === block) {
-      out(`${file} already loads rex-wf; nothing to do.\n`);
-      return 0;
-    }
-    if (found && !values.update) {
-      out(`${file} has a different rex-wf block:\n\n${indent(found.text)}\nThe current lines would be:\n\n${indent(block)}\n`);
-      return fail('nothing written; re-run with --update to replace it', 1);
-    }
-    const manual = manualLines(content);
-    if (manual.length) {
-      out(`${file} already loads rex_workflow outside a rex-wf block:\n${indent(manual.join('\n'))}`);
-      return fail('nothing written; remove those lines first (or keep editing them by hand)', 1);
-    }
-    if (found) {
-      out(`rex-wf init-lua will replace the rex-wf block in ${file}:\n\n${indent(found.text)}\nwith:\n\n${indent(block)}\n`);
-      next = content.slice(0, found.start) + block + content.slice(found.end);
-    } else {
-      out(`rex-wf init-lua will add these 2 lines (between marker comments) to ${file}${exists ? '' : ' (a new file)'}:\n\n${indent(block)}\n`);
-      next = insertBlock(content, block);
-    }
+  if (exists && next === content) {
+    out(`${file} is unchanged; nothing to do.\n`);
+    return 0;
   }
+  out(`rex-wf init-lua will ${description}${exists ? '' : ' (a new file)'}:\n${preview(content, next)}\n`);
+  if (values.print) return 0;
 
   if (!values.yes) {
     const tty = io.isTTY ?? (!!process.stdin.isTTY && !!process.stdout.isTTY);
@@ -413,12 +460,35 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
     }
   }
 
-  // Write through a symlink, never over it.
-  const target = resolveConfigTarget(file);
+  // Never replace an edit made while the preview was on screen, or replace a symlink.
+  if (resolveConfigTarget(file) !== target || fs.existsSync(target) !== exists || (exists && readText(target) !== content)) {
+    return fail('config changed during preview; nothing written. Review the new preview and try again.', 1);
+  }
   const saved = exists ? backup(target, (io.now ?? (() => new Date()))()) : null;
   writeAtomic(target, next);
-  const via = target !== path.resolve(file) && fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink() ? ` (symlink to ${target})` : '';
+  const via = target !== path.resolve(file) ? ` (symlink to ${target})` : '';
   out(`${values.uninstall ? 'Removed the rex-wf block from' : 'Wrote'} ${file}${via}${saved ? ` (backup: ${saved})` : ''}.\n`);
-  out('Rex was not reloaded. Check the file with "rex config check", then load it with "rex config reload".\n');
+  const rex = rexBinary(env);
+  if (rex) {
+    let check;
+    try {
+      check = checkConfig(rex, file, env);
+    } catch (e) {
+      check = { ok: false, detail: (e as Error).message };
+    }
+    if (!check.ok) {
+      const reason = `rex config check failed: ${check.detail}`;
+      try {
+        if (readText(target) !== next) throw new Error('config changed during validation');
+        if (saved) writeAtomic(target, readText(saved));
+        else fs.unlinkSync(target);
+      } catch (e) {
+        return fail(`${reason}\nAutomatic rollback failed: ${(e as Error).message}. Check ${saved ?? target}.`, 1);
+      }
+      return fail(`${reason}\nRolled back: ${saved ? `restored ${saved}` : 'removed the new file'}. Rex was not reloaded.`, 1);
+    }
+    out(`rex config check passed${check.detail ? ': ' + check.detail : ''}.\n`);
+  } else out('Rex is unavailable. Run "rex config check" after installing it.\n');
+  out('Rex was not reloaded. Run "rex config reload" when ready.\n');
   return 0;
 }

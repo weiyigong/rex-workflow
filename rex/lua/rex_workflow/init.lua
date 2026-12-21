@@ -1,4 +1,4 @@
--- rex_workflow: plain-Lua Rex integration for rex-wf (M4, M5a, M5b).
+-- rex_workflow: plain-Lua Rex integration for rex-wf.
 --
 -- Load it from your Rex init.lua with two lines (`rex-wf init-lua` shows and, with your consent,
 -- adds them):
@@ -9,7 +9,7 @@
 --   workflow_open           open the rex-wf home screen here (runs, gates, workflows), or focus it
 --   workflow_canvas         open the rex-wf canvas here, or focus it if it is already open
 --   workflow_run            pick a saved workflow or a template for this pane's repo, preview it,
---                           type the task, then start it (or save it as a workflow)
+--                           type the task, then start it (or save it as a workflow), or try a demo
 --   workflow_needs_you      pick a task needing attention across runs
 --   workflow_gates          jump to the canvas of a pending gate (never decides it)
 --   workflow_focus_blocked  focus the next pane that needs you (blocked agent, quiet agent, gate)
@@ -104,11 +104,22 @@ local function dirname(p)
   return (p:gsub("/+$", ""):match("^(.*)/[^/]*$")) or "."
 end
 
+-- Older clients may have no prompts. Never put a prompt inside pcall.
+local function pick(spec)
+  if not rex.ui or not rex.ui.pick then return nil, "unsupported" end
+  return rex.ui.pick(spec)
+end
+
+local function input_prompt(spec)
+  if not rex.ui or not rex.ui.input then return nil, "unsupported" end
+  return rex.ui.input(spec)
+end
+
 -- Rex has no toast API: show the message as the title of a one-item palette pick. Called directly
 -- (never through pcall, where Rex refuses prompts). The result says whether anyone saw it, so a
 -- scripted `rex do` (no app connected: reason "no_client") still gets the message.
 local function inform(msg)
-  local id, reason = rex.ui.pick({ title = msg, items = { { id = "ok", title = "OK" } } })
+  local id, reason = pick({ title = msg, items = { { id = "ok", title = "OK" } } })
   return {
     message = msg,
     shown = id ~= nil or reason == "cancelled" or reason == "timeout",
@@ -242,7 +253,7 @@ local function read_file(path)
 end
 
 local function decode_json(text)
-  local ok, v = pcall(rex.json.decode, text)
+  local ok, v = pcall(rex.json and rex.json.decode, text)
   if ok then return v end
   return nil
 end
@@ -285,6 +296,7 @@ end
 
 -- Run `rex-wf <args...>` (in `cwd` when given) and return rex.exec's result, or nil and an error.
 local function exec_cli(args, timeout, cwd)
+  if not rex.exec then return nil, "rex-wf: this Rex version lacks rex.exec" end
   local cfg = M.config
   local argv = cli_argv(args)
   local opts = { env = exec_env(), timeout = timeout or cfg.exec_timeout }
@@ -355,7 +367,7 @@ local function focus_anywhere(ctx, block_id, hint_session)
   if session_id ~= ctx.session_id then
     local args = { session_id = session_id }
     if b.window_id ~= nil then args.window_id = b.window_id end
-    local ok, qerr = pcall(rex.client.queue, "session.select", args)
+    local ok, qerr = pcall(rex.client and rex.client.queue, "session.select", args)
     if not ok then return false, "the pane is in another session and switching to it failed: " .. tostring(qerr) end
   end
   return true
@@ -504,7 +516,7 @@ local function pick_attention(ctx, gates_only)
     if #targets > 1 or not gates_only or attempt > 1 then
       local title = gates_only and "Go to Pending Gate" or "Needs you"
       if attempt > 1 then title = "Target is stale · " .. title end
-      local id, reason = rex.ui.pick({ title = title, items = items })
+      local id, reason = pick({ title = title, items = items })
       if id == nil then return prompt_result(reason) end
       chosen = targets[tonumber(id)]
       if chosen == nil then return { cancelled = true } end
@@ -917,7 +929,7 @@ local function pick_provider(L, p, title)
       subtitle = L.default_mix and ("the template's mix: " .. L.default_mix) or "the template's own mix of installed agents",
     }
   end
-  local id, reason = rex.ui.pick({ title = title, items = items })
+  local id, reason = pick({ title = title, items = items })
   if id == nil then return nil, reason end
   apply_provider(L, id, p)
   return id
@@ -1071,7 +1083,7 @@ local function pick_pane(L, slot, panes, title)
     local other = next(taken) ~= nil and "other " or ""
     return nil, inform("rex-wf: no " .. other .. "agent panes are open for " .. slot .. ". Start an agent (claude, codex, agy) in a Rex pane, then run this again")
   end
-  local id, reason = rex.ui.pick({ title = title, items = items })
+  local id, reason = pick({ title = title, items = items })
   if id == nil then return nil, prompt_result(reason) end
   local p = choices[tonumber(id)]
   if p == nil then return nil, { cancelled = true } end
@@ -1117,6 +1129,20 @@ local function bind_slots(repo, L, p, args)
   return nil
 end
 
+local sample = { id = "sample", title = "Try a sample run", subtitle = "Simulated · no agents or repo changes" }
+
+local function open_sample(dir)
+  if not rex.session or not rex.session.new_window or not rex.layout or not rex.layout.block then
+    return refuse("rex-wf: opening tabs is unavailable here; run rex-wf demo in a terminal")
+  end
+  local w, err = rex.session.new_window({
+    window_label = "rex-wf demo",
+    layout = shell_layout("rex-wf demo", cli_argv({ "demo" }), dir, false),
+  })
+  if not w then return refuse("rex-wf: opening demo failed: " .. tostring(err)) end
+  return { opened = true, block_id = w.block_ids[1], window_id = w.window_id }
+end
+
 -- The first pick: the last choice for this repo, saved workflows, presets, more templates, and
 -- the sample run. Returns a launch, or nil and the result the action returns.
 local function choose_source(repo, args)
@@ -1150,16 +1176,16 @@ local function choose_source(repo, args)
   end
   for _, t in ipairs(PRESETS) do items[#items + 1] = { id = t.id, title = t.title, subtitle = t.subtitle } end
   items[#items + 1] = { id = "more", title = "More templates…", subtitle = "team, gated, race, lead" }
-  items[#items + 1] = { id = "sample", title = "Try a sample run", subtitle = "a guided demo run (planned for M8)" }
+  items[#items + 1] = sample
 
-  local id, reason = rex.ui.pick({ title = "Run a workflow in " .. repo, items = items })
+  local id, reason = pick({ title = "Run a workflow in " .. repo, items = items })
   if id == nil then return nil, prompt_result(reason) end
   if id == "last" and last ~= nil then return last end
-  if id == "sample" then return nil, inform("rex-wf: Try a sample run is not available yet (planned for M8)") end
+  if id == "sample" then return nil, open_sample(repo) end
   if id == "more" then
     local more = {}
     for _, t in ipairs(MORE_TEMPLATES) do more[#more + 1] = { id = t.id, title = t.title, subtitle = t.subtitle } end
-    local mid, mreason = rex.ui.pick({ title = "More templates", items = more })
+    local mid, mreason = pick({ title = "More templates", items = more })
     if mid == nil then return nil, prompt_result(mreason) end
     id = mid
   end
@@ -1281,7 +1307,7 @@ local function edit_settings(L, p)
   if param ~= nil then
     local current = L.params[param] or declared
     if noop_test_cmd(current) then current = "" end
-    local text, reason = rex.ui.input({ title = "Test command (empty: skip tests)", value = current, placeholder = "e.g. pnpm test" })
+    local text, reason = input_prompt({ title = "Test command (empty: skip tests)", value = current, placeholder = "e.g. pnpm test" })
     if text == nil then return back(reason) end
     text = trim(text)
     if text == trim(declared) or (text == "" and noop_test_cmd(declared)) then
@@ -1319,7 +1345,7 @@ local function save_workflow(repo, L, p, args)
   local scripted = args.confirm ~= nil
   local name = args.save_as
   if type(name) ~= "string" or name == "" then
-    local text, reason = rex.ui.input({ title = "Save as workflow: name (.rex-wf/workflows/<name>.json)", value = L.name, placeholder = L.name })
+    local text, reason = input_prompt({ title = "Save as workflow: name (.rex-wf/workflows/<name>.json)", value = L.name, placeholder = L.name })
     if text == nil then
       local r = prompt_result(reason)
       if r.failed or scripted then return r end
@@ -1403,7 +1429,7 @@ local function launch(ctx, repo, L, p, input)
   -- Only an app (palette or key) can switch sessions: a scripted `rex do` (origin "api") is a CLI
   -- client, and the queued session.select would fail the whole action after the run started.
   if session_id ~= nil and session_id ~= ctx.session_id and (ctx.origin == "palette" or ctx.origin == "key") then
-    pcall(rex.client.queue, "session.select", { session_id = session_id })
+    pcall(rex.client and rex.client.queue, "session.select", { session_id = session_id })
   end
   return {
     run_id = run_id,
@@ -1427,12 +1453,22 @@ local function start_run(ctx, args)
   local remote = remote_refusal(ctx)
   if remote ~= nil then return remote end
   local dir = invoking_dir(ctx, args)
+  -- Rex can expose exec as a callable table.
+  if not rex.exec then
+    return refuse("rex-wf: this Rex version lacks rex.exec; run rex-wf in a terminal")
+  end
   if dir == nil then
     return inform("rex-wf: run this from a pane inside your repo (its folder is unknown), or pass cwd")
   end
   local repo = repo_root(dir)
   if repo == nil then
-    return inform("rex-wf: " .. dir .. " is not inside a git repository; run workflows from a repo")
+    local msg = "rex-wf: " .. dir .. " is not inside a git repository; run workflows from a repo"
+    if args.workflow or args.preset then return inform(msg) end
+    local id, reason = pick({ title = msg, items = { sample } })
+    if id == "sample" then return open_sample(dir) end
+    local result = prompt_result(reason)
+    result.message = msg
+    return result
   end
 
   local L, res = choose_source(repo, args)
@@ -1441,7 +1477,7 @@ local function start_run(ctx, args)
   if L.kind == "template" and L.name == "discuss" and not L.from_last then
     local mode = args.attach
     if mode == nil then
-      local id, reason = rex.ui.pick({
+      local id, reason = pick({
         title = "Discuss: which agents?",
         items = {
           { id = "open", title = "Use open agents", subtitle = "two agents already running in Rex panes talk it through" },
@@ -1478,7 +1514,7 @@ local function start_run(ctx, args)
 
   local input = args.input
   if type(input) ~= "string" then
-    local text, reason = rex.ui.input({ title = "Task for " .. workflow_name(p, L), placeholder = "What should the agents do?" })
+    local text, reason = input_prompt({ title = "Task for " .. workflow_name(p, L), placeholder = "What should the agents do?" })
     if text == nil then return prompt_result(reason) end
     input = text
   end
@@ -1491,7 +1527,7 @@ local function start_run(ctx, args)
   for _ = 1, 50 do
     local choice = scripted
     if choice == nil then
-      local id, reason = rex.ui.pick({ title = str(p.summary) or workflow_name(p, L), items = confirm_items(L, p) })
+      local id, reason = pick({ title = str(p.summary) or workflow_name(p, L), items = confirm_items(L, p) })
       if id == nil then return prompt_result(reason) end
       choice = id
     end
@@ -1623,6 +1659,7 @@ function M.setup(opts)
     })
   end
 
+  if not rex.bind then return M end -- palette only
   for action, key in pairs(key_map(cfg)) do
     if type(key) == "string" and key ~= "" then rex.bind(key, action) end
   end

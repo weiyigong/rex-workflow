@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as rexCheck from '../../src/cli/rexCheck.ts';
 import { MARK_BEGIN, MARK_END, defaultConfigPath, findBlock, luaString, renderBlock, runInitLua, stableNodePath, toolPath } from '../../src/cli/initLua.ts';
 
 const ROOT = fs.realpathSync(path.resolve(import.meta.dirname, '..', '..'));
@@ -25,6 +26,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
@@ -38,13 +40,13 @@ interface Ran {
   err: string;
 }
 
-async function run(args: string[], extra: { isTTY?: boolean; confirm?: (q: string) => Promise<boolean>; now?: () => Date } = {}): Promise<Ran> {
+async function run(args: string[], extra: { isTTY?: boolean; confirm?: (q: string) => Promise<boolean>; now?: () => Date; rex?: string } = {}): Promise<Ran> {
   let out = '';
   let err = '';
   const code = await runInitLua(args, {
     out: (s) => void (out += s),
     err: (s) => void (err += s),
-    env: { HOME: home },
+    env: { HOME: home, REX_WF_REX_BIN: extra.rex },
     isTTY: extra.isTTY ?? false,
     confirm: extra.confirm,
     now: extra.now,
@@ -146,6 +148,8 @@ describe('rex-wf init-lua', () => {
     const r = await run(['--config', config]);
     expect(r.code).toBe(1);
     expect(r.out).toContain('will add these 2 lines');
+    expect(r.out).toContain(`@@ -0,0 +1,4 @@\n+${MARK_BEGIN}`);
+    expect(r.out).not.toContain('No newline at end of file');
     expect(r.out).toContain(`package.path = "${ROOT}/rex/lua/?.lua;`);
     expect(r.err).toMatch(/nothing written; re-run with --yes/);
     expect(fs.existsSync(config)).toBe(false);
@@ -337,5 +341,98 @@ describe('rex-wf init-lua', () => {
     expect(r.out).toContain(`Wrote ${target}`);
     expect(findBlock(read(target))).not.toBeNull();
     expect(target.startsWith(tmp)).toBe(true);
+  });
+});
+
+describe('init-lua preview and rollback', () => {
+  const args = () => ['--config', config];
+  beforeEach(() => fs.mkdirSync(path.dirname(config)));
+
+  it('previews the changed range for add, replace and remove without checking or writing', async () => {
+    fs.writeFileSync(config, '-- no newline');
+    const add = await run(args());
+    expect(add.out).toContain('-' + '-- no newline\n\\ No newline at end of file\n+-- no newline\n+\n+' + MARK_BEGIN);
+    await run([...args(), '--yes']);
+    const original = read(config);
+    const check = vi.spyOn(rexCheck, 'checkConfig');
+    const change = await run([...args(), '--update', '--keys', 'leader', '--print', '--yes'], { rex: process.execPath });
+    expect(change.out).toContain('-require("rex_workflow")');
+    expect(change.out).toMatch(/\+require\(.*keys = "leader"/);
+    const remove = await run([...args(), '--uninstall', '--print'], { rex: process.execPath });
+    expect(remove.out).toContain('-' + MARK_BEGIN);
+    expect(remove.out).toContain('-' + MARK_END);
+    expect(check).not.toHaveBeenCalled();
+    expect(read(config)).toBe(original);
+    expect(backups(config)).toHaveLength(1);
+  });
+
+  it('previews and restores the latest same-second backup, keeping the symlink and backing up the replaced file', async () => {
+    const real = path.join(tmp, 'dotfiles.lua');
+    fs.writeFileSync(real, '-- current\n', { mode: 0o600 });
+    fs.symlinkSync(real, config);
+    for (const suffix of ['-2', '-10', '']) fs.writeFileSync(real + '.bak-20261220-121212' + suffix, '-- old' + suffix + '\n');
+    const rollback = [...args(), '--rollback'];
+    const r = await run([...rollback, '--print']);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('--- current\n+-- old-10');
+    expect((await run(rollback)).code).toBe(1);
+    expect((await run(rollback, { isTTY: true, confirm: async () => false })).code).toBe(1);
+    expect(backups(real)).toHaveLength(3);
+    expect(read(config)).toBe('-- current\n');
+    expect((await run(rollback, { isTTY: true, confirm: async () => true })).code).toBe(0);
+    expect(fs.lstatSync(config).isSymbolicLink()).toBe(true);
+    expect(fs.statSync(real).mode & 0o777).toBe(0o600);
+    expect(read(config)).toBe('-- old-10\n');
+    expect(backups(real)).toHaveLength(4);
+    expect(backups(real).map((name) => read(path.join(tmp, name)))).toContain('-- current\n');
+  });
+
+  it('recovers even a broken marker from a specified backup and checks the restored bytes', async () => {
+    fs.writeFileSync(config, MARK_BEGIN);
+    const source = path.join(tmp, 'saved config.lua');
+    fs.writeFileSync(source, '-- saved');
+    const check = vi.spyOn(rexCheck, 'checkConfig').mockImplementation((_bin, file) => {
+      expect(file).toBe(config);
+      expect(read(file)).toBe('-- saved');
+      return { ok: true, detail: '' };
+    });
+    const r = await run(['--rollback', source, ...args(), '--yes'], { rex: process.execPath });
+    expect(r.code).toBe(0);
+    expect(check).toHaveBeenCalledOnce();
+    expect(read(source)).toBe('-- saved');
+    expect(read(path.join(path.dirname(config), backups(config)[0]!))).toBe(MARK_BEGIN);
+  });
+
+  it('refuses missing and non-regular backups, conflicting flags and changes during confirmation', async () => {
+    fs.writeFileSync(config, '-- original');
+    const rollback = [...args(), '--yes', '--rollback'];
+    expect((await run(rollback)).err).toContain('no backups');
+    expect((await run([...rollback, tmp])).code).toBe(1);
+    expect((await run([...rollback, path.join(tmp, 'gone')])).code).toBe(1);
+    expect((await run([...rollback, '--update'])).code).toBe(2);
+    expect((await run([...rollback, '--uninstall'])).code).toBe(2);
+    const r = await run(args(), { isTTY: true, confirm: async () => {
+      fs.writeFileSync(config, '-- fixed elsewhere');
+      return true;
+    } });
+    expect(r.err).toContain('changed during preview');
+    expect(read(config)).toBe('-- fixed elsewhere');
+    expect(backups(config)).toEqual([]);
+  });
+
+  it.each(['new', 'existing', 'rollback', 'uninstall'])('automatically undoes a failed config check (%s)', async (kind) => {
+    if (kind !== 'new') fs.writeFileSync(config, '-- original\n');
+    if (kind === 'uninstall') await run([...args(), '--yes']);
+    const old = fs.existsSync(config) ? read(config) : null;
+    const backup = path.join(tmp, 'bad.lua');
+    fs.writeFileSync(backup, 'invalid Lua');
+    const extra = kind === 'uninstall' ? ['--uninstall'] : kind === 'rollback' ? ['--rollback', backup] : [];
+    const check = vi.spyOn(rexCheck, 'checkConfig').mockReturnValue({ ok: false, detail: 'syntax error at line 3' });
+    const r = await run([...args(), '--yes', ...extra], { rex: process.execPath });
+    expect(r.code).toBe(1);
+    expect(r.err).toMatch(/rex config check failed: syntax error at line 3\nRolled back/);
+    expect(check).toHaveBeenCalledOnce();
+    expect(fs.existsSync(config) ? read(config) : null).toBe(old);
+    expect(fs.readdirSync(path.dirname(config)).some((f) => f.includes('.rex-wf-tmp-'))).toBe(false);
   });
 });

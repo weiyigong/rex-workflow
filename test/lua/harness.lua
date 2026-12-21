@@ -1124,11 +1124,34 @@ do -- More templates…, and a pool keeps its size when one provider runs everyt
   check("panel: no test command to edit", ids(fake.picks[3].items) == "start,role:panel_1,role:panel_2,role:panel_3,role:synthesize,edit,save,cancel" and (fake.picks[3].items[6] or {}).subtitle == "change the agents", ids(fake.picks[3].items))
 end
 
-do -- Try a sample run: a message, nothing else
-  local res, fake = run_with({ picks = { "sample" } })
-  check("sample: informs", res.message ~= nil and res.message:find("planned for M8", 1, true) ~= nil, res.message)
-  check("sample: no rex-wf exec", #fake.ran == 0)
-  check("sample: nothing started", started_nothing(fake))
+for _, outside in ipairs({ false, true }) do
+  local res, fake = run_with({ picks = { "sample" }, not_repo = outside })
+  check("sample: new tab", res.opened and res.block_id == "block:new1" and #fake.windows == 1)
+  local opts = fake.windows[1].layout.block.options
+  check("sample: demo only", argv_str(opts.command) == BIN .. " demo" and opts.cwd == REPO)
+  check("sample: no preview, launch or prompts", #fake.ran == 0 and #fake.inputs == 0 and #fake.picks == 1)
+end
+
+do -- optional Lua features: palette still loads and missing prompts never grant consent
+  local fake = run_fake({})
+  fake.rex.ui, fake.rex.bind, fake.rex.client = nil, nil, nil
+  load_module(fake).setup({ bin = BIN, keys = "direct", state_dir = DIR .. "/state-run" })
+  local res = fake.actions.workflow_run.run(CTX, { cwd = REPO })
+  check("older Rex: unsupported picker", res.failed and res.reason == "unsupported" and started_nothing(fake))
+  fake.rex.exec = nil
+  res = fake.actions.workflow_run.run(CTX, { cwd = REPO })
+  check("older Rex: missing exec", res.failed and res.message:find("rex.exec", 1, true) and started_nothing(fake))
+end
+
+do
+  local fake = run_fake({})
+  fake.pick_answers = { "sample" }
+  local exec = fake.rex.exec
+  fake.rex.exec = setmetatable({}, { __call = function(_, ...) return exec(...) end })
+  fake.rex.layout = nil
+  load_module(fake).setup({ bin = BIN, state_dir = DIR .. "/state-run" })
+  local res = fake.actions.workflow_run.run(CTX, { cwd = REPO })
+  check("sample: missing tabs suggests CLI", res.failed and res.message:find("rex-wf demo", 1, true) and started_nothing(fake))
 end
 
 do -- rex-wf errors are shown with their stderr

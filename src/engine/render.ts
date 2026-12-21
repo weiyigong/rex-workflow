@@ -197,3 +197,8 @@ export function resolver(ctx: RenderContext): (ref: TemplateRef) => string | nul
 export function render(tpl: string, ctx: RenderContext): string {
   return renderTemplate(tpl, resolver(ctx));
 }
+
+/** The landing facts shown by the canvas for both live and simulated gates. */
+export function landingText(confirmLabel: string, sha: string | null, count: number | null, branch: string, tests: string, overrides: string[], untested = false): string {
+  return `${confirmLabel}: ${sha ? `${sha.slice(0, 10)} (${count ?? '?'} commits over ${branch})` : 'no integration branch'}; tests: ${untested ? 'SKIPPED (no test command ran)' : tests}${overrides.length ? `; overrides: ${overrides.join('; ')}` : ''}${untested ? '; press A to land untested code' : ''}`;
+}

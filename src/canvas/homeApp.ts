@@ -139,7 +139,6 @@ const TEMPLATE_HINTS: Record<TemplateName, string> = {
   lead: 'a lead agent dispatches a helper pool each round',
   gated: 'team with plan, escalation and land gates',
 };
-export const DEMO_MESSAGE = 'rex-wf demo is not available yet (planned for M8)';
 
 const firstLine = (s: string | null | undefined) => (s ?? '').split('\n')[0]!.trim();
 
@@ -534,7 +533,7 @@ export class HomeApp {
       item({ key: 'create:new', section: 'create', text: '+ New workflow', sub: 'name it, then draw it on the canvas editor', enter: () => this.newWorkflow() });
       item({ key: 'create:template', section: 'create', text: 'From template…', sub: TEMPLATE_NAMES.join(', '), enter: () => this.templateMenu() });
     } else info('create', 'Creating workflows needs a git repo: cd into one first.');
-    item({ key: 'create:demo', section: 'create', text: 'Try demo', sub: 'a sample run with fake agents', enter: () => this.flash(DEMO_MESSAGE) });
+    item({ key: 'create:demo', section: 'create', text: 'Try demo', sub: 'a sample run with fake agents', enter: () => ({ kind: 'exec', argv: [this.o.bin, 'demo'], cwd: repo ?? process.cwd() }) });
 
     // 5. Recent
     const recent = Object.values(this.index)
@@ -1296,7 +1295,9 @@ export async function runHome(app: Pick<HomeApp, 'run' | 'notify'>, steps: HomeS
           const code = await steps.exec(exit.argv, exit.cwd);
           if (stopped) return stopped;
           const runId = code === 0 && exit.then === 'canvas' ? exit.runId : undefined;
-          // Always pause: what the command printed (the started line, validation warnings) stays readable.
+          // Quitting the interactive demo returns straight to Home.
+          if (code === 0 && exit.argv[1] === 'demo') continue;
+          // Pause so what the command printed (the started line, validation warnings) stays readable.
           const said = code === 0 ? '\n' : `\nrex-wf: the command failed (exit ${code}).\n`;
           await steps.pause(`${said}press any key to ${runId ? "open the run's canvas" : 'return to rex-wf Home'}…`, stop.signal);
           if (stopped) return stopped;

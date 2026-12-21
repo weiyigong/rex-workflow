@@ -40,7 +40,7 @@ export function absolutePath(envPath: string | undefined | null): string | null 
   return dirs.length ? dirs.join(path.delimiter) : null;
 }
 
-function onPath(binary: string, envPath: string | undefined): string | null {
+export function onPath(binary: string, envPath: string | undefined): string | null {
   for (const dir of absolutePathDirs(envPath)) {
     const file = path.join(dir, binary);
     try {

@@ -44,6 +44,10 @@ async function clickRow(session: string, b: string, label: string): Promise<void
     mouse(session, b, 'press', x, y);
     mouse(session, b, 'release', x, y);
     await sleep(250);
+    // An already selected row activates on the first click. Never send the
+    // second click to the next slot's picker at the same screen coordinates.
+    const current = capture(b);
+    if (!current.split('\n')[y]?.includes(label) || current.includes('Checking the pane…')) break;
   }
 }
 const blocksOf = (session: string) => (JSON.parse(rex(['api', 'call', '-s', session, 'session.list_blocks', '-'], JSON.stringify({ session_id: session }))) as { blocks: { block_id: string }[] }).blocks.map((b) => b.block_id).sort();

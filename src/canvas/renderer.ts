@@ -207,7 +207,9 @@ export function drawGraph(scr: Screen, snap: RunSnapshot, scene: Scene, view: Vi
         for (let x = b.x + 1; x < b.x + b.w - 1; x++) put(x, y, ' ', inner);
       }
     }
-    const iw = b.w - 4;
+    // Text starts two cells in. Use the last cell before the right border
+    // so a box sized for its label plus the icon shows the whole label.
+    const iw = b.w - 3;
     const title = `${ICON[n.type] ?? '·'} ${n.label}`;
     text(b.x + 2, b.y + 1, fit(title, iw), {
       ...inner,

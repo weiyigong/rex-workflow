@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { previewLines, testParamOf } from '../../src/canvas/launchBox.ts';
-import { DEMO_MESSAGE, type HomeExit, HomeApp, type HomeIpc, type HomeOptions, type HomeSteps, defaultHomeSteps, runHome } from '../../src/canvas/homeApp.ts';
+import { type HomeExit, HomeApp, type HomeIpc, type HomeOptions, type HomeSteps, defaultHomeSteps, runHome } from '../../src/canvas/homeApp.ts';
 import type { Key, Mouse, Term } from '../../src/canvas/term.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import type { PaneRex } from '../../src/engine/panes.ts';
@@ -961,14 +961,12 @@ describe('Home navigation and actions', () => {
     expect(repoState()).toBe(before);
   });
 
-  it('Try demo flashes the M8 message', async () => {
-    const { a } = home();
+  it.each([true, false])('Try demo hands off the terminal (in repo: %s)', async (inside) => {
+    const { a } = home({ repo: inside ? repo : null });
     await select(a, 'Try demo');
     await a.onKey(named('enter'));
-    expect(a.message).toMatchObject({ text: DEMO_MESSAGE, error: false });
-    expect(DEMO_MESSAGE).toBe('rex-wf demo is not available yet (planned for M8)');
-    expect(dump(a).at(-1)).toBe(` ${DEMO_MESSAGE}`);
-    expect(a.closed).toBe(false);
+    expect(a.closed).toBe(true);
+    expect(a.result).toEqual({ kind: 'exec', argv: ['/abs/bin/rex-wf', 'demo'], cwd: inside ? repo : process.cwd() });
   });
 
   it('Recent opens the summary and the latest reports in the pager; without a summary it says so', async () => {
@@ -989,7 +987,7 @@ describe('Home navigation and actions', () => {
     expect(a.result).toEqual({ kind: 'pager', files: [path.join(run, 'engine', 'summary.md'), path.join(run, 'nodes', 'report', 'iter-2', 'report.md')] });
   });
 
-  it('mouse: a click selects, a click on the selected row activates, headers do nothing, the wheel scrolls', () => {
+  it('mouse: a click selects, a click on the selected row activates, headers do nothing, the wheel scrolls', async () => {
     const { a } = home();
     const lines = dump(a);
     const y = lines.findIndex((l) => l.includes('Try demo'));
@@ -999,10 +997,12 @@ describe('Home navigation and actions', () => {
     expect(selectedText(a)).toBe('Try demo');
     expect(a.message).toBeNull();
     a.onMouse(click(5, y));
-    expect(a.message.text).toBe(DEMO_MESSAGE);
-    a.scr.resize(100, 8);
-    a.onMouse({ ...click(5, 3), wheel: 1 });
-    expect(a.list.scroll).toBeGreaterThan(0);
+    await Promise.resolve();
+    expect(a.result).toMatchObject({ kind: 'exec', argv: ['/abs/bin/rex-wf', 'demo'] });
+    const other = home().a;
+    other.scr.resize(100, 8);
+    other.onMouse({ ...click(5, 3), wheel: 1 });
+    expect(other.list.scroll).toBeGreaterThan(0);
   });
 
   it('q, Esc and Ctrl-C quit; ? opens help and any key closes it', async () => {

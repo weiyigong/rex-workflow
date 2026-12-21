@@ -37,6 +37,8 @@ function exactTarget(node: string | undefined, iter: string | undefined, pending
 const USAGE = `rex-wf — visual multi-agent workflows in Rex
 
   rex-wf                     Home: what needs you, runs, workflows, templates (in a terminal)
+  rex-wf demo [--fast]       Practice recovery and approval with no agents or repo edits
+  rex-wf doctor [--json] [--config <path>]   Check the environment without making changes
   rex-wf preview <workflow|template> [template flags] [--param k=v]... [--bind slot=block]... [--json] | preview --last
                              (what a run would do: agents, worktrees, tests, landing; writes nothing)
   rex-wf run <workflow|template> [--input "..." | --input-file f] [template flags] [--param k=v]... [--bind slot=block]... [--layout stage-splits|tabs] [--run-id id] [--expect-plan sha] | run --last ...
@@ -55,7 +57,7 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf done <ticket> [--verdict V]... [--data K=V]... [--summary "..."] [--output-stdin] [--error "..."] [--amend]
   rex-wf ref <node> | refs <join> | branch <node>   (inside a run: REX_WF_RUN or --run)
   rex-wf clean [--run <id>] [--yes]
-  rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--update | --uninstall]
+  rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--update | --uninstall | --rollback [backup-path]]
   rex-wf daemon
 `;
 
@@ -137,6 +139,16 @@ async function main(argv: string[]): Promise<number> {
 
     case 'new':
       return runNew(rest);
+
+    case 'demo': {
+      const { runDemo } = await import('./demo.ts');
+      return runDemo(rest);
+    }
+
+    case 'doctor': {
+      const { runDoctor } = await import('./doctor.ts');
+      return runDoctor(rest);
+    }
 
     case 'init-lua':
       return runInitLua(rest);

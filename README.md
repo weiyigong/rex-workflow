@@ -14,6 +14,8 @@ You watch and steer the run from a canvas, an ordinary Rex pane. You can also us
 **Workflow** commands in the Rex command palette.
 
 - [Install](#install)
+- [Try the demo](#try-the-demo)
+- [Check the installation](#check-the-installation)
 - [Quickstart](#quickstart)
 - [The canvas](#the-canvas)
 - [Templates](#templates)
@@ -43,6 +45,43 @@ rex-wf --help
 ```
 
 Check a change with `pnpm check`, which runs `tsc` and then `vitest`.
+
+## Try the demo
+
+Run `rex-wf demo` in an interactive terminal, pick **Try demo** in Home, or choose
+**Workflow: Run… → Try a sample run** in Rex. The demo needs only Node and the installed
+project dependencies. It works outside Git, spends zero tokens and leaves the repo and
+run history untouched.
+
+1. Watch the simulated coder rename an inbox. Press `L` to switch between Graph and List.
+2. When **Test title** fails, press `v` to read the log and diff. In Rex, use `:n` for the
+   next file and `q` to close the pager. Outside Rex, press `Esc` to close the inline view.
+3. Press `r`, then `1` to retry. To practice an override instead, choose `2` to complete
+   manually. The confirmation will still show the failed test and the override.
+4. At **Review diff**, press `Enter`, then `y` to see the sample commit and test result.
+   Press `y` again to confirm or `n` to cancel. After simulated landing, the run reads
+   **ended**. Press `q` to quit and discard the temporary files.
+
+`rex-wf demo --fast` shortens the automatic steps. The failed check and approval still wait for you.
+
+## Check the installation
+
+`rex-wf doctor` checks Node 26+, the Rex CLI and server API, provider paths, state directory
+permissions, `runs.json`, the running daemon's protocol, Lua actions, recorded executables and
+shortcut conflicts. It never starts either server. Use `--config <path>` to override
+`REX_CONFIG`. Use `--json` to get `{ ok, checks }` with a name, status, message and any
+fix hint for each check. The exit code is 1 if a check fails and 0 otherwise.
+
+One provider is enough. Missing optional providers, offline Rex, absent Lua setup and
+shortcut conflicts produce warnings. Missing Rex or no providers produces a failure.
+Doctor checks literal `rex.bind` calls against direct, leader and custom workflow keys.
+When available, the server keymap also covers computed bindings in the loaded config.
+The server may still be using an older config or a different file.
+
+Rex probes run with file writes denied because even reading the server identity can create
+local state, and checking Lua executes the config. This uses `/usr/bin/sandbox-exec` on
+macOS or `/usr/bin/bwrap` (Bubblewrap) on Linux. If this protection is unavailable, the
+check fails. The installer uses the same protection for validation.
 
 ## Quickstart
 
@@ -352,7 +391,7 @@ From a shell, run `rex-wf recover --run <id> <node> <resume|restart|retry|comple
 ## Optional: Rex palette actions (plain Lua)
 
 `rex/lua/rex_workflow/init.lua` is a single plain-Lua module. It has no plugin manager and no
-background process, and it changes no Rex settings. It adds five palette actions in the
+background process, and it changes no Rex settings. It adds six palette actions in the
 **Workflow** category. Start with **Workflow: Open**:
 
 | Action | What it does |
@@ -373,8 +412,19 @@ rex-wf init-lua                    # show them, then ask y/N (refuses without a 
 rex-wf init-lua --yes --keys leader            # also bind ctrl+alt+shift+w then o / c / r / g / b
 rex-wf init-lua --update           # replace the block after moving the checkout or node
 rex-wf init-lua --uninstall        # remove the block (backup kept as init.lua.bak-<timestamp>)
-rex config check && rex config reload          # you load it; rex-wf never reloads Rex
+rex-wf init-lua --rollback --print # preview restoring the latest backup
+rex-wf init-lua --rollback         # restore it after confirmation
+rex-wf init-lua --rollback /path/to/init.lua.bak-20261221-120000
+rex config reload                  # optional, when you are ready
 ```
+
+The installer shows removed and added lines before asking. `--yes` accepts the change
+without prompting. Rollback restores the **whole file**, including unrelated edits in
+the backup. Each change backs up the current file beside its real target, preserves a
+symlinked config and replaces the target atomically. If Rex is installed, the installer
+runs `rex config check` on the result. A failed check restores the previous file or
+removes a newly created one. If Rex is missing, check the config after installing Rex.
+Only you decide when to reload.
 
 The block goes between `-- >>> rex-wf` / `-- <<< rex-wf <<<` marker comments in Rex's
 `init.lua`. That file is `$REX_CONFIG`, else `$XDG_CONFIG_HOME/rex/init.lua`, else
@@ -448,8 +498,8 @@ there.
 ## Troubleshooting
 
 **Daemon.**
-- Every command starts the per-user daemon on demand. `rex-wf done` does not start it inside the
-  codex sandbox.
+- Run commands start the per-user daemon on demand. `demo`, `doctor` and `init-lua` never
+  start it. `rex-wf done` does not start it inside the codex sandbox.
 - The daemon exits after about 10 minutes with no active run.
 - Its socket, pid and log are `daemon.sock`, `daemon.pid` and `daemon.log` in
   `~/.local/state/rex-wf/`.
@@ -497,7 +547,7 @@ whole run holds. In the canvas recovery menu, choose:
 - **Stop the run.**
 
 **The palette actions are missing or fail.**
-- Run `rex config check`. It must list `workflow_open` and the other four actions with no
+- Run `rex config check`. It must list `workflow_open` and the other five actions with no
   errors.
 - Then run `rex config reload`.
 - "could not run …/rex-wf" or a missing `node` usually means the path recorded in `init.lua` is

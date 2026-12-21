@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type ConfirmInfo, type FocusTarget, type NodeView, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
+import { type ConfirmInfo, type FocusTarget, type IpcMethods, type NodeView, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
 import { attentionNode } from '../schema/attention.ts';
 import { DaemonVersionError, type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { RexClient } from '../engine/rexClient.ts';
@@ -19,11 +19,15 @@ import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
 
 type MenuItem = { label: string; run: () => Promise<void> | void };
+export type CanvasMethod = 'hello' | 'pause' | 'resume' | 'stop' | 'recover' | 'gate_decide';
+export interface CanvasIpc extends Pick<IpcClient, 'subscribeCanvas' | 'close'> {
+  call<M extends CanvasMethod>(method: M, params: IpcMethods[M]['params'], timeoutMs?: number): Promise<IpcMethods[M]['result']>;
+}
 
 /** Gate, note and confirm modes pin the gate iteration shown when they opened (decisions send it). */
 type Mode =
   | { kind: 'normal' }
-  | { kind: 'help' }
+  | { kind: 'help'; lines?: string[] }
   | { kind: 'gate'; node: string; iter: number }
   | { kind: 'note'; node: string; iter: number; choice: string; required: boolean; buf: string }
   | { kind: 'confirm'; node: string; iter: number; choice: string; note: string | null; info: ConfirmInfo; warn?: string }
@@ -52,7 +56,8 @@ function gateChoice(n: NodeView | null | undefined, key: string): Choice | undef
 export class CanvasApp {
   private term: Term;
   private scr: Screen;
-  private ipc!: IpcClient;
+  private ipc!: CanvasIpc;
+  private simulated = false;
   private rex = new RexClient();
   private readonly pixels = new PixelTier();
   private snap: RunSnapshot | null = null;
@@ -96,8 +101,10 @@ export class CanvasApp {
    * handler, process exit) leaves the terminal restored and this canvas's OSC 7501 records cleared;
    * errors are rethrown after the restore so the CLI prints them on the normal screen.
    */
-  async run(): Promise<void> {
-    this.ipc = await connectDaemon();
+  async run(local?: CanvasIpc): Promise<void> {
+    this.simulated = !!local;
+    if (local) this.rex = new RexClient({ autostart: false });
+    this.ipc = local ?? await connectDaemon();
     const onExit = () => this.quit();
     const onFatal = (e: unknown) => this.crash(e);
     const onSignal = () => this.quit();
@@ -133,7 +140,7 @@ export class CanvasApp {
         }),
       );
       this.term.on('focus', (inFocus) => void this.onFocus(inFocus).catch((e: unknown) => this.crash(e)));
-      const subscribe = (ipc: IpcClient) => ipc.subscribeCanvas(
+      const subscribe = (ipc: CanvasIpc) => ipc.subscribeCanvas(
         this.runId, this.canvasId,
         (s) => this.guard(() => this.update(s)),
         (e) => {
@@ -143,8 +150,8 @@ export class CanvasApp {
         },
       );
       await this.untilClosed(subscribe(this.ipc));
-      // Reconnect if the daemon restarts.
-      timers.push(
+      // A local simulation has no daemon or pane heartbeat, even after a disconnect.
+      if (!local) timers.push(
         setInterval(async () => {
           if (this.closed) return;
           // Our pane (or its session) was closed while the process lingered: never outlive it.
@@ -328,10 +335,13 @@ export class CanvasApp {
       this.pendingUrgent = null;
       return false;
     }
-    if (this.mode.kind !== 'normal' || Date.now() - this.lastInputAt < AUTO_SELECT_IDLE_MS) return false;
+    // Follow the single scripted hold/gate immediately so the demo's Enter hint
+    // always targets the new prompt. The first decision key is still guarded.
+    if (this.mode.kind !== 'normal' || (!this.simulated && Date.now() - this.lastInputAt < AUTO_SELECT_IDLE_MS)) return false;
     const cur = this.selected();
     if (cur && URGENT.has(cur.status)) return false;
     this.view.selected = id;
+    if (this.simulated) this.message = null;
     this.pendingUrgent = null;
     this.autoMoved = true;
     return true;
@@ -415,7 +425,10 @@ export class CanvasApp {
       this.drawInfo(graphRows);
     }
     this.drawBar();
-    if (this.mode.kind === 'help') this.drawHelp();
+    if (this.mode.kind === 'help') {
+      if (this.mode.lines) this.box(this.mode.lines, true);
+      else this.drawHelp();
+    }
     if (this.mode.kind === 'menu') this.drawMenu(this.mode);
     if (this.mode.kind === 'confirm') this.drawConfirm(this.mode.info);
     if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
@@ -525,9 +538,9 @@ export class CanvasApp {
       'v                    view output / log / report / diff in a floating pager',
       'r                    recovery: resume · restart fresh · retry · complete manually · clear',
       'p / S                pause-resume scheduling / stop the run',
-      'q                    quit the canvas (the run keeps going)',
+      this.simulated ? 'q                    leave the demo and discard its sample files' : 'q                    quit the canvas (the run keeps going)',
       '',
-      'A node that newly needs you is selected once you have not typed for a few seconds.',
+      this.simulated ? 'The demo selects the failed test and review gate when they need you.' : 'A node that newly needs you is selected once you have not typed for a few seconds.',
       '',
       'Esc to close',
     ];
@@ -854,10 +867,19 @@ export class CanvasApp {
     if (!n || !this.snap) return;
     const files = [n.artifact, ...(n.artifacts ?? [])].filter((f): f is string => !!f && fs.existsSync(f));
     if (!files.length) return this.flash('nothing to view yet', true);
+    // Only the demo's tiny, generated samples are safe to read in full here.
+    const inline = () => {
+      if (this.closed || !this.simulated) return;
+      const lines = files.flatMap((f) => [path.basename(f), ...fs.readFileSync(f, 'utf8').trimEnd().split('\n'), '']);
+      this.mode = { kind: 'help', lines: [...lines, 'Esc to close'] };
+      this.render();
+    };
     try {
       const self = process.env.REX_BLOCK;
+      if (this.simulated && !self) return inline();
       const block = self ?? this.snap.canvas_block;
       const session = self ? await this.rex.sessionOf(self) : this.snap.rex_session;
+      if (this.simulated && !session) return inline();
       if (!session || !block) return this.flash('no Rex session for this canvas', true);
       const blocks = await this.rex.listBlocks(session);
       const win = blocks.find((b) => b.block_id === block)?.window_id;
@@ -865,10 +887,13 @@ export class CanvasApp {
       const pager = process.env.PAGER || 'less -R';
       await this.rex.newFloating(session, win, {
         label: `view ${n.label}`,
-        argv: ['/bin/sh', '-c', `${pager} "$@"`, 'sh', ...files],
+        // The sample never runs a user-supplied command or writes a pager history file.
+        argv: this.simulated ? ['/usr/bin/less', '-R', ...files] : ['/bin/sh', '-c', `${pager} "$@"`, 'sh', ...files],
+        ...(this.simulated ? { env: { LESSHISTFILE: '-', LESSSECURE: '1' } } : {}),
         cwd: path.dirname(files[0]!),
       });
     } catch (e) {
+      if (this.simulated) return inline();
       this.flash(`viewer failed: ${(e as Error).message.split('\n')[0]}`, true);
     }
   }

@@ -180,6 +180,9 @@ describe.skipIf(!ok)('M1b acceptance (isolated Rex server)', () => {
     expect(r.code).not.toBe(0);
     expect(r.stderr).toMatch(/gates cannot be completed manually/);
 
+    // M7 guards the first decision after auto-selection, even after the refused recovery.
+    typeKeys(canvas, 'n');
+    await waitFor('guarded rejection', () => capture(canvas).includes('press n again'), 10_000);
     // Reject (note optional, skipped with Enter) → summary lists the override.
     typeKeys(canvas, 'n');
     await waitFor('note prompt', () => capture(canvas).includes('Note for "rejected"'), 15_000);
