@@ -13,7 +13,7 @@ import { currentBranch, repoRoot } from '../engine/git.ts';
 import { binPath, connectDaemon } from '../engine/ipcClient.ts';
 import { RunPaths, defaultWorktreesRoot } from '../engine/paths.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
-import { createRun, ensureRunsExcluded } from '../engine/reconciler.ts';
+import { PlanDriftError, createRun, ensureRunsExcluded } from '../engine/reconciler.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { findRunRepo, readRunsIndex } from '../engine/runsIndex.ts';
 import { DoneError, runDone } from './done.ts';
@@ -172,11 +172,15 @@ async function main(argv: string[]): Promise<number> {
       } catch (e) {
         throw new CliError(`could not start run ${runId}: ${(e as Error).message}`);
       }
+      // The base and instructions files were previewed (and confirmed) before the daemon was reached:
+      // createRun refuses, registering nothing, when they changed in between.
+      const confirmed = { ...(preview.base.sha ? { base: { branch: preview.base.branch, sha: preview.base.sha } } : {}), instructions: preview.instructions_digests };
       try {
         await ensureRunsExcluded(repo);
-        await createRun({ repo, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo) });
+        await createRun({ repo, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo), expect: confirmed });
       } catch (e) {
         c.close();
+        if (e instanceof PlanDriftError) throw new CliError(e.message, 3);
         throw e;
       }
       try {
@@ -284,7 +288,21 @@ async function main(argv: string[]): Promise<number> {
       }
       // Text fallback (no TTY, --once, --text).
       const c = await connectDaemon();
+      // Streaming: when the reader goes away (`| head -n 1` exits: EPIPE, which the global handler
+      // below only swallows), drop the subscription and end instead of waiting forever.
+      let gone = false;
+      const readerGone = () => {
+        if (gone) return;
+        gone = true;
+        c.close();
+        exitWhenFlushed(0);
+      };
+      if (!values.once) {
+        process.stdout.once('close', readerGone);
+        process.stdout.on('error', (e: NodeJS.ErrnoException) => (e.code === 'EPIPE' || e.code === 'ERR_STREAM_DESTROYED') && readerGone());
+      }
       const draw = (s: RunSnapshot) => {
+        if (process.stdout.destroyed) return;
         if (!values.once) process.stdout.write('\x1b[H\x1b[J');
         printSnapshot(s);
       };

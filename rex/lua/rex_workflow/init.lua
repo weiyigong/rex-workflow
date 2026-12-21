@@ -148,6 +148,7 @@ end
 -- and the usual install folders last (they never shadow anything). When the recorded folders
 -- already list node's folder, it keeps its place among them (they are in the user's PATH order):
 -- moving it first would let an older agent CLI next to node shadow the one the user's shell runs.
+-- (The module's own rex-wf commands do not depend on this order: see cli_argv.)
 -- nil when neither node nor path is configured (the pane keeps Rex's own environment).
 local function search_path()
   local cfg = M.config
@@ -192,6 +193,13 @@ local function pane_env()
   local p = search_path()
   if p ~= nil then
     env.PATH = p
+    any = true
+  end
+  -- bin/rex-wf runs the first `node` on PATH (an earlier recorded folder may hold an older one)
+  -- unless REX_WF_NODE_BIN names one: a bin cli_argv cannot bypass (a symlink, a shim), and every
+  -- rex-wf that Home or the editor starts, then run on the configured node.
+  if type(cfg.node) == "string" and cfg.node ~= "" then
+    env.REX_WF_NODE_BIN = cfg.node
     any = true
   end
   if type(cfg.state_dir) == "string" and cfg.state_dir ~= "" then
@@ -254,11 +262,30 @@ local function has_active_run()
   return false
 end
 
+-- The argv that runs `rex-wf <args...>`. bin/rex-wf runs the bare `node` on PATH, and PATH keeps
+-- the recorded tool folders in the user's order, so an older node in an earlier folder would win
+-- over the configured one. With `node` set and bin being a checkout's bin/rex-wf, run its entry
+-- point on that node directly, exactly as bin/rex-wf does; otherwise run bin.
+local function cli_argv(args)
+  local cfg = M.config
+  local argv = { cfg.bin }
+  local root = type(cfg.node) == "string" and cfg.node ~= "" and cfg.bin:match("^(.*)/bin/rex%-wf$")
+  if root then
+    local entry = root .. "/src/cli/index.ts"
+    local f = io.open(entry, "r")
+    if f ~= nil then
+      f:close()
+      argv = { cfg.node, "--no-warnings=ExperimentalWarning", entry }
+    end
+  end
+  for i = 1, #(args or {}) do argv[#argv + 1] = args[i] end
+  return argv
+end
+
 -- Run `rex-wf <args...>` (in `cwd` when given) and return rex.exec's result, or nil and an error.
 local function exec_cli(args, timeout, cwd)
   local cfg = M.config
-  local argv = { cfg.bin }
-  for i = 1, #args do argv[#argv + 1] = args[i] end
+  local argv = cli_argv(args)
   local opts = { env = exec_env(), timeout = timeout or cfg.exec_timeout }
   if cwd ~= nil then opts.cwd = cwd end
   local r, err = rex.exec(argv, opts)
@@ -369,7 +396,7 @@ local function open_canvas(ctx, args)
 
   local w, err = rex.session.new_window({
     window_label = "workflow",
-    layout = shell_layout(cfg.canvas_label, { cfg.bin, "canvas" }, args.cwd, false),
+    layout = shell_layout(cfg.canvas_label, cli_argv({ "canvas" }), args.cwd, false),
   })
   if w == nil then fail("opening canvas failed: " .. tostring(err)) end
   return { block_id = w.block_ids[1], window_id = w.window_id, opened = true }
@@ -385,7 +412,7 @@ local function show_run_canvas(ctx, snap)
   end
   local w, err = rex.session.new_window({
     window_label = "workflow",
-    layout = shell_layout(cfg.canvas_label, { cfg.bin, "canvas", "--run", snap.run_id }, snap.repo, false),
+    layout = shell_layout(cfg.canvas_label, cli_argv({ "canvas", "--run", snap.run_id }), snap.repo, false),
   })
   if w == nil then fail("opening the canvas of " .. snap.run_id .. " failed: " .. tostring(err)) end
   return { run_id = snap.run_id, block_id = w.block_ids[1], opened = true }
@@ -531,7 +558,7 @@ local function open_home(ctx, args)
   local dir = invoking_dir(ctx, args)
   local w, err = rex.session.new_window({
     window_label = "workflow",
-    layout = shell_layout(cfg.home_label, { cfg.bin }, dir, false),
+    layout = shell_layout(cfg.home_label, cli_argv(), dir, false),
   })
   if w == nil then fail("opening the home screen failed: " .. tostring(err)) end
   return { block_id = w.block_ids[1], window_id = w.window_id, opened = true, cwd = dir }
@@ -865,8 +892,15 @@ end
 -- The param that is the whole command of the preview's test step (`{{params.test_cmd}}`) and its
 -- declared value, else nil. Same rule as testParamOf (src/canvas/launchBox.ts): a command that only
 -- contains a reference (`make {{params.suite}}`) is not "the test command", so it is not offered.
+-- The preview lists these steps itself (`tests.editable`, in node order, whichever step `tests.node`
+-- names): the first is the one offered. An older CLI without that list: the step `tests.node` names.
 local function test_param(p)
   local tests = type(p.tests) == "table" and p.tests or {}
+  if type(tests.editable) == "table" then
+    local e = tests.editable[1]
+    if type(e) == "table" and str(e.param) ~= nil and type(e.declared) == "string" then return e.param, e.declared end
+    return nil
+  end
   local wf = type(p.workflow_json) == "table" and p.workflow_json or {}
   if str(tests.node) == nil or type(wf.nodes) ~= "table" then return nil end
   for _, n in ipairs(wf.nodes) do
@@ -881,15 +915,36 @@ local function test_param(p)
   return nil
 end
 
--- Same rule as isNoopTestCmd (src/schema/template.ts): every line is blank, a comment or one of
--- NOOP_LINES (after stripping a trailing ` # comment`).
-local NOOP_LINES = { [""] = true, ["true"] = true, ["true;"] = true, [":"] = true, [":;"] = true, ["exit 0"] = true, ["exit 0;"] = true }
+-- Same rule as isNoopTestCmd (src/schema/template.ts): every line, with a trailing comment removed,
+-- is blank or a `;`-separated sequence of NOOP_TOKENS (an optional trailing `;`).
+local NOOP_TOKENS = { ["true"] = true, [":"] = true, ["exit 0"] = true }
+local function noop_line(line)
+  -- `#` starts a comment at the start of a word only (after a blank or `;`): `true#x` is one word.
+  local i = 0
+  while true do
+    i = line:find("#", i + 1, true)
+    if i == nil then break end
+    if i == 1 or line:sub(i - 1, i - 1):match("[%s;]") then
+      line = line:sub(1, i - 1)
+      break
+    end
+  end
+  local l = trim(line)
+  if l == "" then return true end
+  local parts = {}
+  for part in (l .. ";"):gmatch("([^;]*);") do parts[#parts + 1] = trim(part) end
+  for k, part in ipairs(parts) do
+    -- Only the last part may be empty (`true;`); `;` alone or `true;;` is a shell syntax error.
+    if not NOOP_TOKENS[part] and not (part == "" and k == #parts and k > 1) then return false end
+  end
+  return true
+end
+
 local function noop_test_cmd(s)
   s = tostring(s or "")
   if trim(s) == "(none)" then return true end
   for line in (s .. "\n"):gmatch("(.-)\n") do
-    local l = trim(line)
-    if l:sub(1, 1) ~= "#" and not NOOP_LINES[(l:gsub("%s+#.*$", ""))] then return false end
+    if not noop_line(line) then return false end
   end
   return true
 end
@@ -1101,8 +1156,16 @@ local function role_items(L, p)
             if m == r.provider then who = who .. " (not installed)" end
           end
         end
-        where = r.placement == "worktree" and "new worktree" or (str(r.placement) or "?")
-        if str(r.session) ~= nil and r.session ~= "new" then where = where .. " · session " .. r.session end
+        local reuse = str(r.session) and r.session:match("^reuse:(.+)$")
+        if reuse ~= nil then
+          -- A reusing node runs in the target's checkout and branch, in its pane (SPEC §2.5).
+          where = r.placement == "worktree" and ("shares " .. reuse .. "'s worktree")
+            or ((str(r.placement) or "?") .. " · shares " .. reuse .. "'s checkout")
+          sub = "continues " .. reuse .. "'s session in its pane"
+        else
+          where = r.placement == "worktree" and "new worktree" or (str(r.placement) or "?")
+          if str(r.session) ~= nil and r.session ~= "new" then where = where .. " · session " .. r.session end
+        end
       end
       items[#items + 1] = { id = "role:" .. r.node, title = r.node .. " → " .. who .. " · " .. where, subtitle = sub }
     end
@@ -1288,9 +1351,10 @@ local function launch(ctx, repo, L, p, input)
   if str(p.plan_sha) ~= nil then run_args[#run_args + 1] = "--expect-plan=" .. p.plan_sha end
   run_args[#run_args + 1] = "--run-id=" .. run_id
   run_args[#run_args + 1] = "--input=" .. input
+  local cmd = cli_argv(run_args)
   local w, err = rex.session.new_window({
     window_label = "rex-wf run",
-    layout = shell_layout("rex-wf run " .. run_id, launcher_argv(cfg.bin, run_args), repo, false),
+    layout = shell_layout("rex-wf run " .. run_id, launcher_argv(table.remove(cmd, 1), cmd), repo, false),
   })
   if w == nil then fail("opening the run pane failed: " .. tostring(err)) end
 

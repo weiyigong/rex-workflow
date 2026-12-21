@@ -151,6 +151,26 @@ describe('isNoopTestCmd / renderParamsOnly', () => {
     ['exit 0; npm test', false],
     ['npm test # unit', false],
     ['echo "#"', false],
+    // Re-review: `;` also starts a new shell word, so a comment may follow it directly, and a
+    // `;`-separated run of no-ops is still a no-op. (Same table as the Lua harness.)
+    ['true;# TODO', true],
+    ['true ; # TODO', true],
+    ['true; :', true],
+    [': ; true # x', true],
+    ['exit 0 ; true;', true],
+    [';', false],
+    ['true;;', false],
+    ['; true', false],
+    ['true;#x\nnpm test', false],
+    ['true; npm test # x', false],
+    ['echo a;#b', false],
+    // CRLF text: a comment holding the `\r` is still a comment (JS `.` stops at `\r`).
+    ['# TODO\r\n', true],
+    ['true # unit\r\n', true],
+    ['true\r\n# placeholder\r\n', true],
+    ['true;# TODO\r\n', true],
+    ['true\r\nnpm test\r\n', false],
+    ['npm test # unit\r\n', false],
   ])('%j → %s', (cmd, noop) => expect(isNoopTestCmd(cmd)).toBe(noop));
 
   it('a comment-only test command records SKIPPED end to end', async () => {

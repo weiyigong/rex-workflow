@@ -32,7 +32,7 @@ function configCheck(file: string, env: Record<string, string> = {}) {
 
 describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check)', () => {
   it('passes the offline harness (fake rex API, real Lua 5.1)', () => {
-    for (const d of ['state-gates', 'state-run', 'state-idle', 'state-last']) fs.mkdirSync(path.join(tmp, d));
+    for (const d of ['state-gates', 'state-run', 'state-idle', 'state-last', 'state-node', 'node-ck/bin', 'node-ck/src/cli']) fs.mkdirSync(path.join(tmp, d), { recursive: true });
     const r = spawnSync('rex', ['-S', path.join(tmp, 'no-server.sock'), '--autostart=false', 'config', 'check', HARNESS], {
       encoding: 'utf8',
       env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: tmp, HARNESS_MODULE: MODULE, HARNESS_DIR: tmp },
@@ -48,6 +48,17 @@ describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check
     const lua = fs.readFileSync(MODULE, 'utf8');
     expect(lua).toContain(`local LAUNCH_SCRIPT = [[${script}]]`);
     expect(fs.readFileSync(HARNESS, 'utf8')).toContain(`local LAUNCHER = '${script}'`);
+  });
+
+  it('runs rex-wf on the configured node exactly as bin/rex-wf runs its entry point', () => {
+    // cli_argv bypasses bin/rex-wf (which runs the bare `node` on PATH unless REX_WF_NODE_BIN is set): it must start the same
+    // entry point with the same flags, at the place init-lua records bin.
+    const launcher = fs.readFileSync(path.join(ROOT, 'bin', 'rex-wf'), 'utf8');
+    expect(launcher).toContain('exec "$node" --no-warnings=ExperimentalWarning "$root/src/cli/index.ts" "$@"');
+    const lua = fs.readFileSync(MODULE, 'utf8');
+    expect(lua).toContain('cfg.bin:match("^(.*)/bin/rex%-wf$")');
+    expect(lua).toContain('local entry = root .. "/src/cli/index.ts"');
+    expect(lua).toContain('argv = { cfg.node, "--no-warnings=ExperimentalWarning", entry }');
   });
 
   for (const keys of ['none', 'leader', 'direct'] as const) {

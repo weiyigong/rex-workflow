@@ -11,6 +11,9 @@ export function runEnv(): Record<string, string> {
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && (k.startsWith('REX_WF_') || k.startsWith('FAKE_') || k === 'REX_SERVER' || k === 'PATH')) env[k] = v;
   delete env.REX_WF_NODE;
   delete env.REX_WF_RUN;
+  // bin/rex-wf runs the first `node` on PATH unless told otherwise; PATH may list an older node
+  // first (init-lua --node chose a later folder's): run on the node this process runs on.
+  env.REX_WF_NODE_BIN = process.execPath;
   return env;
 }
 

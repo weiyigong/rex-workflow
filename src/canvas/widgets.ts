@@ -140,15 +140,59 @@ export function drawList<T extends ListRow>(scr: Screen, p: Palette, r: Rect, st
 }
 
 /**
+ * Scroll state of a box whose middle lines overflow (see drawBox `scroll`): `top` is the first
+ * middle line shown. drawBox clamps it and sets `page` (middle lines in view) and `max` (the
+ * largest `top`), which the key and wheel helpers use.
+ */
+export interface BoxScroll {
+  top: number;
+  page: number;
+  max: number;
+}
+
+export function newBoxScroll(): BoxScroll {
+  return { top: 0, page: 1, max: 0 };
+}
+
+/** ↑↓ / PgUp PgDn / Home End scroll the box (true: the key was one of them); other keys are the caller's. */
+export function boxScrollKey(st: BoxScroll, k: Key): boolean {
+  if (k.kind !== 'key') return false;
+  const page = Math.max(1, st.page - 1);
+  const d = { up: -1, down: 1, pgup: -page, pgdn: page, home: -Infinity, end: Infinity }[k.name as string];
+  if (d === undefined) return false;
+  st.top = Math.max(0, Math.min(st.max, st.top + d));
+  return true;
+}
+
+/** Mouse wheel: 3 lines per notch. */
+export function boxScrollWheel(st: BoxScroll, wheel: -1 | 0 | 1): void {
+  st.top = Math.max(0, Math.min(st.max, st.top + wheel * 3));
+}
+
+/**
  * A centred rounded box on `barBg` with `lines` (the first is bold unless `plainTitle`). With
  * `wrap`, long lines wrap to the box instead of being cut; with `keepLast`, an overflowing box keeps
- * its last line (the key hints) and marks the cut with '…'. Returns the box and the inner text area.
+ * its last line (the key hints) and marks the cut with '…'. With `scroll`, an overflowing box keeps
+ * its first line (the title) and its last one (the key hints, however many rows they wrap to) and
+ * shows a scrollable window of the lines between, with '↑ more' on the top border and the line
+ * range and '↓ more' on the bottom one. Returns the box and the inner text area.
  */
-export function drawBox(scr: Screen, p: Palette, lines: readonly string[], o: { wrap?: boolean; keepLast?: boolean; plainTitle?: boolean; minWidth?: number } = {}): { box: Rect; inner: Rect } | null {
+export function drawBox(scr: Screen, p: Palette, lines: readonly string[], o: { wrap?: boolean; keepLast?: boolean; plainTitle?: boolean; minWidth?: number; scroll?: BoxScroll } = {}): { box: Rect; inner: Rect } | null {
   const maxInner = Math.max(1, scr.cols - 8);
-  const body = o.wrap ? lines.flatMap((l) => (l ? wrap(l, maxInner) : [''])) : [...lines];
-  const w = Math.min(scr.cols - 4, Math.max(o.minWidth ?? 0, ...body.map(textWidth)) + 4);
+  const wrapped = (l: string) => (o.wrap ? (l ? wrap(l, maxInner) : ['']) : [l]);
+  const body = lines.flatMap(wrapped);
   const h = Math.min(scr.rows - 2, body.length + 2);
+  // Scrolling: the title and the key hints stay; `page` lines of the middle show from `top`.
+  const head = o.scroll && lines.length > 2 ? wrapped(lines[0]!).length : 0;
+  const foot = o.scroll && lines.length > 2 ? wrapped(lines.at(-1)!).length : 0;
+  const page = h - 2 - head - foot;
+  const sc = o.scroll && body.length > h - 2 && page >= 1 ? o.scroll : null;
+  const mid = body.length - head - foot;
+  let marks = { up: '', down: '' };
+  if (o.scroll) Object.assign(o.scroll, sc ? { page, max: mid - page, top: Math.max(0, Math.min(mid - page, o.scroll.top)) } : { top: 0, page: mid, max: 0 });
+  if (sc) marks = { up: sc.top > 0 ? ' ↑ more ' : '', down: ` lines ${sc.top + 1}–${sc.top + page} of ${mid}${sc.top < sc.max ? ' · ↓ more' : ''} ` };
+  const markW = sc ? textWidth(` lines ${mid}–${mid} of ${mid} · ↓ more `) : 0;
+  const w = Math.min(scr.cols - 4, Math.max(o.minWidth ?? 0, markW + 2, ...body.map(textWidth)) + 4);
   if (w < 4 || h < 3) return null;
   const x = Math.floor((scr.cols - w) / 2);
   const y = Math.floor((scr.rows - h) / 2);
@@ -160,8 +204,12 @@ export function drawBox(scr: Screen, p: Palette, lines: readonly string[], o: { 
     scr.put(x, y + i, '│', { ...st, fg: p.accent });
     scr.put(x + w - 1, y + i, '│', { ...st, fg: p.accent });
   }
+  for (const [mark, my] of [[marks.up, y], [marks.down, y + h - 1]] as const) {
+    if (mark) scr.text(x + Math.max(1, w - 2 - textWidth(mark)), my, fit(mark, w - 2), { ...st, fg: p.dim });
+  }
   let shown = body.slice(0, h - 2);
-  if (o.keepLast && body.length > h - 2 && h - 2 >= 2) shown = [...body.slice(0, h - 4), '…', body.at(-1)!];
+  if (sc) shown = [...body.slice(0, head), ...body.slice(head + sc.top, head + sc.top + page), ...body.slice(body.length - foot)];
+  else if (o.keepLast && body.length > h - 2 && h - 2 >= 2) shown = [...body.slice(0, h - 4), '…', body.at(-1)!];
   shown.forEach((l, i) => scr.text(x + 2, y + 1 + i, fit(l, w - 4), { ...st, bold: i === 0 && !o.plainTitle }));
   return { box: { x, y, w, h }, inner: { x: x + 2, y: y + 1, w: w - 4, h: h - 2 } };
 }

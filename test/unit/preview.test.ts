@@ -472,7 +472,7 @@ describe('every test step is previewed', () => {
     expect(codes(none)).toEqual(['tests_skipped']);
     expect(none.diagnostics[0]!.message).toMatch(/--param test_cmd=/);
     const panel = await buildPreview({ repo: r, source: template('panel'), detect: only('codex'), rex: noRex });
-    expect(panel.tests).toEqual({ node: null, cmd: null, status: 'none', reason: 'no test step', nodes: [] });
+    expect(panel.tests).toEqual({ node: null, cmd: null, status: 'none', reason: 'no test step', nodes: [], editable: [] });
   });
 
   // Verifier finding: Home's and the editor's confirmation box showed only the first command (the
@@ -487,6 +487,50 @@ describe('every test step is previewed', () => {
     expect(lines).toContain('Tests: 2 test steps run at the integrated commit before landing');
     const one = await buildPreview({ repo: r, source: template('solo'), params: { test_cmd: 'npm test' }, detect: only('codex'), rex: noRex });
     expect(previewLines(one)).toContain('Tests: npm test');
+  });
+
+  // Codex re-review: the aggregate's representative step (the first planned one) decided which
+  // command Home and Lua offered for editing; a fixed `make lint` in front of `{{params.test_cmd}}`
+  // (default `true`) took the setting away.
+  it('tests.editable lists every param-only test step, whatever step stands for the aggregate', async () => {
+    const r = repo();
+    const p = await buildPreview({ repo: r, source: file(r, twoTests('make lint')), detect: only('codex'), rex: noRex });
+    expect(p.tests).toMatchObject({ node: 'smoke', cmd: 'make lint', status: 'planned' });
+    expect(p.tests.editable).toEqual([{ node: 'test', param: 'test_cmd', declared: 'true' }]);
+    // Workflow order, independent of status; `make {{params.suite}}` is not editable as a whole.
+    const wf = twoTests('{{params.smoke_cmd}}', '{{params.test_cmd}}');
+    wf.params.smoke_cmd = ':';
+    const both = await buildPreview({ repo: r, source: file(r, wf), params: { test_cmd: 'npm test' }, detect: only('codex'), rex: noRex });
+    expect(both.tests.editable).toEqual([
+      { node: 'smoke', param: 'smoke_cmd', declared: ':' },
+      { node: 'test', param: 'test_cmd', declared: 'true' },
+    ]);
+    const part = twoTests('make {{params.test_cmd}}', 'make lint');
+    const none = await buildPreview({ repo: r, source: file(r, part), detect: only('codex'), rex: noRex });
+    expect(none.tests.editable).toEqual([]);
+    const panel = await buildPreview({ repo: r, source: template('panel'), detect: only('codex'), rex: noRex });
+    expect(panel.tests.editable).toEqual([]);
+  });
+
+  // Codex re-review (P3) follow-up: Lua labelled a reusing worktree agent as sharing the target's
+  // worktree, but Home/editor (previewLines) and `rex-wf preview` (formatPreview) still said
+  // "new worktree" / "worktree", though the engine runs it in the target's checkout (SPEC §2.5).
+  it('a node reusing another node\'s session is shown sharing that node\'s checkout, everywhere', async () => {
+    const r = repo();
+    const p = await buildPreview({ repo: r, source: template('solo'), detect: only('claude', 'codex'), rex: noRex });
+    p.roles.push(
+      { ...p.roles[0]!, node: 'fixer', provider: 'claude', agent: 'claude', placement: 'worktree', session: 'reuse:worker' },
+      { ...p.roles[0]!, node: 'notes', provider: 'claude', agent: 'claude', placement: 'scratch', session: 'reuse:worker' },
+      { ...p.roles[0]!, node: 'alt', provider: 'claude', agent: 'claude', placement: 'worktree', session: 'fork:worker' },
+    );
+    const lines = previewLines(p).map((l) => l.trim());
+    expect(lines).toContain("fixer   Claude · shares worker's worktree · continues its session");
+    expect(lines).toContain("notes   Claude · scratch · shares worker's checkout · continues its session");
+    expect(lines).toContain('alt     Claude · new worktree · session fork:worker');
+    const text = formatPreview(p).split('\n').map((l) => l.trim());
+    expect(text).toContain("fixer   claude  shares worker's worktree  session reuse:worker");
+    expect(text).toContain("notes   claude  scratch, shares worker's checkout  session reuse:worker");
+    expect(text).toContain('alt     claude  worktree  session fork:worker');
   });
 
   it('testCmdParam: only a command that is exactly one param reference is "the test command"', () => {
@@ -536,6 +580,35 @@ describe('plan_sha binds a confirmation to the launch plan', () => {
     git(r, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'more');
     const moved = await buildPreview({ repo: r, source: template('solo'), detect: only('codex'), rex: noRex });
     expect(moved.plan_sha).not.toBe(a.plan_sha);
+  });
+
+  // Codex re-review: the definition holds only the instructions file's path, so editing the file
+  // after the confirmation left plan_sha unchanged while the agent would read the new text.
+  it('instructions_digests: a file-backed agent\'s instructions are part of the plan', async () => {
+    const r = repo();
+    const wf = generateWorkflow('solo', { coders: ['codex'] }) as Record<string, any>;
+    wf.agents.worker.instructions_file = 'prompts/worker.md';
+    delete wf.agents.worker.instructions;
+    const f = path.join(r, 'fileinstr.json');
+    fs.writeFileSync(f, JSON.stringify(wf));
+    const sha = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
+    // A missing file: no digest and no new diagnostic (the agent is told it is missing, as before).
+    const missing = await buildPreview({ repo: r, source: { kind: 'file', path: f }, detect: only('codex'), rex: noRex });
+    expect(missing.ok).toBe(true);
+    expect(missing.instructions_digests).toEqual({});
+    fs.mkdirSync(path.join(r, 'prompts'));
+    fs.writeFileSync(path.join(r, 'prompts', 'worker.md'), 'Be careful.\n');
+    const p1 = await buildPreview({ repo: r, source: { kind: 'file', path: f }, detect: only('codex'), rex: noRex });
+    expect(p1.instructions_digests).toEqual({ worker: sha('Be careful.\n') });
+    expect(p1.plan_sha).not.toBe(missing.plan_sha);
+    expect(planSha(JSON.parse(JSON.stringify(p1)))).toBe(p1.plan_sha);
+    fs.writeFileSync(path.join(r, 'prompts', 'worker.md'), 'Delete everything.\n');
+    const p2 = await buildPreview({ repo: r, source: { kind: 'file', path: f }, detect: only('codex'), rex: noRex });
+    expect(p2.instructions_digests).toEqual({ worker: sha('Delete everything.\n') });
+    expect(p2.plan_sha).not.toBe(p1.plan_sha);
+    // Inline instructions are already in the definition: no digest.
+    const inline = await buildPreview({ repo: r, source: template('solo'), detect: only('codex'), rex: noRex });
+    expect(inline.instructions_digests).toEqual({});
   });
 
   it('checkExpectedPlan: a match passes; a stale sha is exit 3 with the new human preview', async () => {

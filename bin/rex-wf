@@ -7,4 +7,8 @@ while [ -L "$self" ]; do
   case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
 done
 root=$(cd "$(dirname "$self")/.." && pwd -P)
-exec node --no-warnings=ExperimentalWarning "$root/src/cli/index.ts" "$@"
+# A run's panes and shell steps get REX_WF_NODE_BIN (the node the daemon runs on): the run PATH may
+# list an older node first (e.g. init-lua --node chose a later folder's node).
+node=node
+if [ -n "$REX_WF_NODE_BIN" ] && [ -x "$REX_WF_NODE_BIN" ]; then node=$REX_WF_NODE_BIN; fi
+exec "$node" --no-warnings=ExperimentalWarning "$root/src/cli/index.ts" "$@"

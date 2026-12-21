@@ -68,7 +68,8 @@ export interface RunMeta {
   bin: string;
   /**
    * PATH of the `rex-wf run` that created the run (the one its launch preview resolved providers
-   * on). Agent, canvas and shell panes get it, not the long-lived daemon's. Absent in older runs.
+   * on). Agent, canvas and shell panes get it, not the long-lived daemon's; agent and canvas panes
+   * without its empty and relative entries, which provider detection ignores. Absent in older runs.
    */
   path?: string | null;
 }

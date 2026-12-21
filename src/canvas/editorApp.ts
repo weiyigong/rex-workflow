@@ -19,7 +19,7 @@ import { launcherArgv, runEnv } from '../cli/launch.ts';
 import { type LaunchPreview, buildPreview, previewArgs } from '../cli/preview.ts';
 import { Screen, fit, fitTail, textWidth, wrap } from './buffer.ts';
 import { blockingErrors, diagnosticLine, firstError, previewLines, slotsToPick } from './launchBox.ts';
-import { drawBox } from './widgets.ts';
+import { type BoxScroll, boxScrollKey, boxScrollWheel, drawBox, newBoxScroll } from './widgets.ts';
 import { DEFAULT_MAX_TRAVERSALS, type RawNode, WorkflowDoc } from './editor.ts';
 import { type Field, agentChoices, formatValue, inspectorFields, parseFieldInput } from './inspector.ts';
 import { PX_PER_COL, PX_PER_ROW } from './autoLayout.ts';
@@ -40,7 +40,8 @@ type Mode =
   | { kind: 'target'; from: string; port: string; cursor: string | null }
   | { kind: 'conflict' }
   | { kind: 'panes'; picker: PanePicker; done: (r: PickResult) => Promise<void> | void }
-  | { kind: 'launch'; l: Launch }
+  /** `scroll`: the confirmation's position when it does not fit (↑↓ PgUp PgDn, the wheel). */
+  | { kind: 'launch'; l: Launch; scroll: BoxScroll }
   /** `R` waiting on a preview or pane check: keys do not reach the document; Esc cancels unless `locked`. */
   | { kind: 'busy'; text: string; locked?: boolean };
 
@@ -318,7 +319,7 @@ export class EditorApp {
     if (this.mode.kind === 'launch') {
       const l = this.mode.l;
       const lines = [`Run ${this.doc.json.name}?`, '', ...previewLines(l.preview, l.labels), `Task: ${l.task || '(empty)'}`, '', '[Enter/S] Start (in a pane below; it closes once the run is up)   [Esc] cancel'];
-      drawBox(scr, p, lines, { wrap: true, keepLast: true });
+      drawBox(scr, p, lines, { wrap: true, keepLast: true, scroll: this.mode.scroll });
     }
     if (this.mode.kind === 'conflict')
       this.box([
@@ -479,6 +480,11 @@ export class EditorApp {
         .then((r) => this.onPicked(mode, r))
         .catch((e: Error) => this.flash(e.message, true));
       return;
+    }
+    if (this.mode.kind === 'launch') {
+      if (!m.wheel) return;
+      boxScrollWheel(this.mode.scroll, m.wheel);
+      return this.render();
     }
     if (!this.scene || this.mode.kind !== 'normal') return;
     if (m.wheel) {
@@ -931,7 +937,7 @@ export class EditorApp {
       return this.confirmBox(l, p);
     }
     this.message = null;
-    this.mode = { kind: 'launch', l };
+    this.mode = { kind: 'launch', l, scroll: newBoxScroll() };
   }
 
   /** The confirm box for preview `p` (after the pickers its attach slots need), `note` flashed on it. */
@@ -945,12 +951,13 @@ export class EditorApp {
       }
       return this.pickSlots(l, again, 0, () => this.confirmLaunch(l));
     }
-    this.mode = { kind: 'launch', l };
+    this.mode = { kind: 'launch', l, scroll: newBoxScroll() };
     if (note) return this.flash(note, true);
     this.message = null;
   }
 
   private async onLaunchKey(m: Extract<Mode, { kind: 'launch' }>, k: Key): Promise<void> {
+    if (boxScrollKey(m.scroll, k)) return this.render();
     if ((k.kind === 'key' && k.name === 'esc') || (k.kind === 'char' && (k.ch === 'n' || k.ch === 'q'))) {
       this.mode = { kind: 'normal' };
       return this.flash('run cancelled: nothing was started');

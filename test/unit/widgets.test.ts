@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { Screen } from '../../src/canvas/buffer.ts';
 import { palette } from '../../src/canvas/renderer.ts';
 import type { Key, Mouse } from '../../src/canvas/term.ts';
-import { type ListRow, clampList, drawBox, drawList, dropLast, inputKey, listClick, listHit, listKey, listWheel, newList } from '../../src/canvas/widgets.ts';
+import { type ListRow, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, dropLast, inputKey, listClick, listHit, listKey, listWheel, newBoxScroll, newList } from '../../src/canvas/widgets.ts';
 
 const ch = (c: string, extra: Partial<Extract<Key, { kind: 'char' }>> = {}): Key => ({ kind: 'char', ch: c, ctrl: false, alt: false, ...extra });
 const named = (name: Extract<Key, { kind: 'key' }>['name']): Key => ({ kind: 'key', name, shift: false });
@@ -149,6 +149,57 @@ describe('drawBox', () => {
     const text = cut.dump();
     expect(text).toContain('…');
     expect(text).toContain('keys');
+  });
+
+  it('scroll: an overflowing body scrolls between the fixed title and last line, with ↑/↓ more and the line range shown', () => {
+    const p = palette(true);
+    const lines = ['Title', ...Array.from({ length: 10 }, (_, i) => `l${i + 1}`), 'keys'];
+    const st = newBoxScroll();
+    const draw = () => {
+      const scr = new Screen(50, 10); // box 8 rows: title, 4 body lines, keys
+      drawBox(scr, p, lines, { scroll: st });
+      return scr.dump();
+    };
+    const shown = (t: string) => lines.slice(1, -1).filter((l) => new RegExp(`│ ${l} `).test(t));
+    let t = draw();
+    expect([t.includes('Title'), t.includes('keys')]).toEqual([true, true]);
+    expect(shown(t)).toEqual(['l1', 'l2', 'l3', 'l4']);
+    expect(t).toContain('lines 1–4 of 10');
+    expect(t).toContain('↓ more');
+    expect(t).not.toContain('↑ more');
+    expect(st).toMatchObject({ top: 0, page: 4, max: 6 });
+    expect(boxScrollKey(st, named('down'))).toBe(true);
+    t = draw();
+    expect(shown(t)).toEqual(['l2', 'l3', 'l4', 'l5']);
+    expect(t).toContain('↑ more');
+    expect(boxScrollKey(st, named('pgdn'))).toBe(true);
+    expect(st.top).toBe(4);
+    boxScrollKey(st, named('end'));
+    t = draw();
+    expect(shown(t)).toEqual(['l7', 'l8', 'l9', 'l10']);
+    expect(t).toContain('lines 7–10 of 10');
+    expect(t).not.toContain('↓ more');
+    boxScrollKey(st, named('down')); // already at the end
+    expect(st.top).toBe(6);
+    boxScrollKey(st, named('pgup'));
+    expect(st.top).toBe(3);
+    boxScrollKey(st, named('home'));
+    expect(st.top).toBe(0);
+    boxScrollWheel(st, 1);
+    expect(st.top).toBe(3);
+    boxScrollWheel(st, -1);
+    expect(st.top).toBe(0);
+    // Other keys are the caller's.
+    expect(boxScrollKey(st, named('enter'))).toBe(false);
+    expect(boxScrollKey(st, ch('s'))).toBe(false);
+    // A body that fits: no marks, nothing to scroll.
+    const small = newBoxScroll();
+    const scr = new Screen(50, 10);
+    drawBox(scr, p, ['T', 'a', 'keys'], { scroll: small });
+    expect(scr.dump()).not.toMatch(/more|lines \d/);
+    expect(small.max).toBe(0);
+    expect(boxScrollKey(small, named('down'))).toBe(true);
+    expect(small.top).toBe(0);
   });
 });
 

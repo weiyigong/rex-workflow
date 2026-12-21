@@ -17,6 +17,7 @@ import { currentBranch, repoRoot, revParse } from '../engine/git.ts';
 import { type ProviderProbe, detectProviders, noProviderReason, providerOverride, providerOverrideWarning } from '../engine/providers/detect.ts';
 import { FORK_PROVIDERS, adapterFor } from '../engine/providers/index.ts';
 import { providerOfProcess } from '../engine/panes.ts';
+import { instructionsFilePath } from '../engine/prompt.ts';
 import { isShellName } from '../engine/procs.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { NewError, type NewOptions, TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName, generateWorkflow, setParamDefaults } from './new.ts';
@@ -90,6 +91,12 @@ export interface PreviewTests {
   status: 'skipped' | 'planned' | 'none';
   reason: string;
   nodes: PreviewTestStep[];
+  /**
+   * Every test step whose whole command is one param (`{{params.test_cmd}}`), in workflow order, with
+   * that param's declared default: what a launcher offers as "test command". Independent of `node`,
+   * so a fixed `make lint` in front of the param step does not hide it.
+   */
+  editable: { node: string; param: string; declared: string }[];
 }
 
 export interface LaunchPreview {
@@ -107,6 +114,11 @@ export interface LaunchPreview {
   params: { declared: Record<string, string>; effective: Record<string, string> };
   /** The resolved agent definition of every agent node, by node id. */
   agents: Record<string, AgentDefinition>;
+  /**
+   * sha256 (hex) of the instructions file of every agent node whose definition uses
+   * `instructions_file` (absent when the file cannot be read): the definition holds only its path.
+   */
+  instructions_digests: Record<string, string>;
   summary: string;
   diagnostics: Diagnostic[];
   /** Source flags reproducing this preview: `rex-wf run <args…> --input …` starts exactly workflow_json. */
@@ -491,11 +503,21 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
 
   const roles: PreviewRole[] = [];
   const nodeAgents: Record<string, AgentDefinition> = {};
+  const instructionsDigests: Record<string, string> = {};
   for (const n of workflow?.nodes ?? []) {
     if (n.type !== 'agent') continue;
     const attach = n.target === 'attach';
     const def = resolveAgent(n.agent, agents);
     if (def) nodeAgents[n.id] = def;
+    // The file createRun freezes for the agent; a missing one stays as before (no diagnostic).
+    const f = def ? instructionsFilePath(def, repo) : null;
+    if (f) {
+      try {
+        instructionsDigests[n.id] = crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+      } catch {
+        /* unreadable: the agent is told so */
+      }
+    }
     roles.push({
       node: n.id,
       provider: def?.provider ?? null,
@@ -526,7 +548,7 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
   const { attach, diagnostics: attachDiags } = workflow ? await checkAttachSlots(workflow, bindings, () => probe, providerOf) : { attach: [], diagnostics: [] };
   diagnostics.push(...attachDiags);
 
-  const tests = testPlan(workflow, effective);
+  const tests = testPlan(workflow, effective, declared);
   if (tests.status === 'skipped') {
     diagnostics.push({ level: 'warning', code: 'tests_skipped', message: skippedTestsNote(tests, workflow), ...(tests.node ? { at: tests.node } : {}) });
   }
@@ -561,6 +583,7 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     landing,
     params: { declared, effective },
     agents: nodeAgents,
+    instructions_digests: instructionsDigests,
     summary: summarize({ template: i.source.kind === 'template' ? i.source.name : name, roles, attach, tests, landing, landsCode, target }),
     diagnostics,
     args: previewArgs(i.source, i.source.kind === 'template' ? stripProviders(i.source.opts) : {}, params, bindings, i.layout),
@@ -583,13 +606,22 @@ function canonicalJson(v: unknown): string {
 
 /**
  * sha256 of what a confirmation agreed to: the workflow, effective params, pane bindings, base
- * commit, each agent node's resolved definition and the roles. A launcher passes it to `run
- * --expect-plan`, which refuses if a saved workflow, repo agent, base commit or detected provider
- * changed in between. Works on a preview read back from JSON.
+ * commit, each agent node's resolved definition and instructions file contents, and the roles. A
+ * launcher passes it to `run --expect-plan`, which refuses if a saved workflow, repo agent,
+ * instructions file, base commit or detected provider changed in between. Works on a preview read
+ * back from JSON.
  */
-export function planSha(p: Pick<LaunchPreview, 'workflow_json' | 'params' | 'attach' | 'base' | 'agents' | 'roles'>): string {
+export function planSha(p: Pick<LaunchPreview, 'workflow_json' | 'params' | 'attach' | 'base' | 'agents' | 'roles' | 'instructions_digests'>): string {
   const bindings = Object.fromEntries(p.attach.flatMap((a) => (a.block_id ? [[a.slot, a.block_id]] : [])));
-  const plan = { workflow_json: p.workflow_json, params: p.params.effective, bindings, base: { branch: p.base.branch, sha: p.base.sha }, agents: p.agents, roles: p.roles };
+  const plan = {
+    workflow_json: p.workflow_json,
+    params: p.params.effective,
+    bindings,
+    base: { branch: p.base.branch, sha: p.base.sha },
+    agents: p.agents,
+    instructions: p.instructions_digests,
+    roles: p.roles,
+  };
   return crypto.createHash('sha256').update(canonicalJson(plan)).digest('hex');
 }
 
@@ -604,10 +636,13 @@ function stripProviders(o: NewOptions): NewOptions {
   return rest;
 }
 
-function testPlan(wf: Workflow | undefined, params: Record<string, string>): PreviewTests {
+function testPlan(wf: Workflow | undefined, params: Record<string, string>, declared: Record<string, string>): PreviewTests {
   const nodes: PreviewTestStep[] = [];
+  const editable: PreviewTests['editable'] = [];
   for (const n of wf?.nodes ?? []) {
     if (n.type !== 'shell' || n.role !== 'test') continue;
+    const param = testCmdParam(n.cmd);
+    if (param !== null) editable.push({ node: n.id, param, declared: declared[param] ?? '' });
     const rendered = renderParamsOnly(n.cmd, params);
     if (rendered === null || !isNoopTestCmd(rendered)) nodes.push({ node: n.id, cmd: rendered ?? n.cmd, status: 'planned', reason: 'runs at the integrated commit before landing' });
     else {
@@ -615,16 +650,15 @@ function testPlan(wf: Workflow | undefined, params: Record<string, string>): Pre
       nodes.push({ node: n.id, cmd: rendered, status: 'skipped', reason: `no test command (${p ? `${p}=` : ''}${JSON.stringify(rendered)})` });
     }
   }
-  if (!nodes.length) return { node: null, cmd: null, status: 'none', reason: 'no test step', nodes };
+  if (!nodes.length) return { node: null, cmd: null, status: 'none', reason: 'no test step', nodes, editable };
   const planned = nodes.filter((t) => t.status === 'planned');
   if (planned.length) {
     const reason = planned.length === 1 ? planned[0]!.reason : `${planned.length} test steps run at the integrated commit before landing`;
-    return { node: planned[0]!.node, cmd: planned[0]!.cmd, status: 'planned', reason, nodes };
+    return { node: planned[0]!.node, cmd: planned[0]!.cmd, status: 'planned', reason, nodes, editable };
   }
-  const isParam = (id: string) => wf?.nodes.some((n) => n.id === id && n.type === 'shell' && testCmdParam(n.cmd) !== null);
-  const lead = nodes.find((t) => isParam(t.node)) ?? nodes[0]!;
+  const lead = nodes.find((t) => editable.some((e) => e.node === t.node)) ?? nodes[0]!;
   const reason = nodes.length === 1 ? lead.reason : `no test command in any test step (${nodes.map((t) => `${t.node}: ${t.reason.replace(/^no test command \((.*)\)$/, '$1')}`).join('; ')})`;
-  return { node: lead.node, cmd: lead.cmd, status: 'skipped', reason, nodes };
+  return { node: lead.node, cmd: lead.cmd, status: 'skipped', reason, nodes, editable };
 }
 
 /**
@@ -741,7 +775,9 @@ export function formatPreview(p: LaunchPreview): string {
     lines.push('roles:');
     const w = Math.max(...p.roles.map((r) => r.node.length));
     for (const r of p.roles) {
-      const where = r.placement === 'attach' ? `attach ${r.slot}` : r.placement;
+      const reuse = r.placement !== 'attach' && r.session.startsWith('reuse:') ? r.session.slice('reuse:'.length) : null;
+      // A reusing node runs in the target's checkout and branch (SPEC §2.5), not a new worktree.
+      const where = r.placement === 'attach' ? `attach ${r.slot}` : reuse ? (r.placement === 'worktree' ? `shares ${reuse}'s worktree` : `${r.placement}, shares ${reuse}'s checkout`) : r.placement;
       lines.push(`  ${r.node.padEnd(w)}  ${(r.provider ?? r.agent).padEnd(6)}  ${where}${r.session !== 'new' ? `  session ${r.session}` : ''}${r.provider && p.providers.missing.includes(r.provider) && r.placement !== 'attach' ? '  (not installed)' : ''}`);
     }
   }

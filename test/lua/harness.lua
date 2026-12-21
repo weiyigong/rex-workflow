@@ -1,6 +1,8 @@
 -- Offline test harness for rex/lua/rex_workflow/init.lua.
 --
--- Run it as a Rex config file, which loads it with Rex's own Lua 5.1 and never contacts a server:
+-- Run it as a Rex config file, which loads it with Rex's own Lua 5.1 and never contacts a server
+-- (Rex's Lua cannot make folders: the tmp dir needs state-gates, state-run, state-idle, state-last,
+-- state-node, node-ck/bin and node-ck/src/cli first, as test/unit/luaPlugin.test.ts makes them):
 --   HARNESS_MODULE=<repo>/rex/lua/rex_workflow/init.lua HARNESS_DIR=<tmp dir> \
 --     rex -S <tmp>/none.sock --autostart=false config check test/lua/harness.lua
 -- The module is loaded with setfenv into an environment whose `rex` is a recording fake, so no
@@ -650,7 +652,14 @@ local function run_fake(o)
     elseif argv[1] == "/bin/ls" then
       if o.workflows == nil then return { ok = false, code = 1, stdout = "", stderr = "No such file or directory" } end
       return { ok = true, code = 0, stdout = o.workflows, stderr = "" }
-    elseif argv[1] == "/bin/sleep" then
+    end
+    -- rex-wf run on the configured node (`<node> <flag> <entry> <args...>`) answers like bin.
+    if o.cli_prefix ~= nil and argv[1] == o.cli_prefix[1] then
+      local n = { BIN }
+      for i = #o.cli_prefix + 1, #argv do n[#n + 1] = argv[i] end
+      argv = n
+    end
+    if argv[1] == "/bin/sleep" then
       sleeps = sleeps + 1
       if sleeps == 2 and o.session_state then
         for _, a in ipairs(fake.windows[1].layout.block.options.command) do
@@ -1191,6 +1200,110 @@ do -- "test command" is offered only when the test step is exactly one {{params.
   check("test param: edits that param", argv_str(res.args or {}) == "template:solo --coders=codex --param=suite=npm test", argv_str(res.args or {}))
 end
 
+do -- Re-review: the editable test param comes from the preview's tests.editable, not tests.node
+  -- `{{params.test_cmd}}` (default true) then a fixed `make lint`: the aggregate names lint, yet
+  -- the test command stays editable.
+  local mixed = function(p)
+    p.workflow_json.nodes[#p.workflow_json.nodes + 1] = { id = "lint", type = "shell", role = "test", cmd = "make lint" }
+    p.tests = { node = "lint", cmd = "make lint", status = "planned", reason = "runs before landing",
+      editable = { { node = "test", param = "test_cmd", declared = "true" } } }
+  end
+  local res, fake = run_with({ picks = { "solo", "claude", "edit", "codex", "start" }, inputs = { "t", "pnpm test" }, mutate = mixed })
+  check("editable: mixed steps → test prompt", fake.inputs[2] ~= nil and fake.inputs[2].title == "Test command (empty: skip tests)", fake.inputs[2] and fake.inputs[2].title)
+  check("editable: mixed steps → edits test_cmd", argv_str(res.args or {}) == "template:solo --coders=codex --param=test_cmd=pnpm test", argv_str(res.args or {}))
+
+  -- An empty list is the preview's answer (nothing editable), even when tests.node is a param step.
+  res, fake = run_with({ picks = { "solo", "claude", "edit", "codex", "start" }, inputs = { "t" },
+    mutate = function(p) p.tests.editable = {} end })
+  check("editable: empty list → no test prompt", #fake.inputs == 1, #fake.inputs)
+end
+
+do -- Re-review: a worktree agent reusing another node's session shares that node's worktree
+  local reuse = function(p)
+    p.roles[#p.roles + 1] = { node = "fixer", provider = "claude", agent = "claude", placement = "worktree", session = "reuse:worker" }
+    p.roles[#p.roles + 1] = { node = "notes", provider = "claude", agent = "claude", placement = "scratch", session = "reuse:worker" }
+    p.roles[#p.roles + 1] = { node = "alt", provider = "claude", agent = "claude", placement = "worktree", session = "fork:worker" }
+  end
+  local _, fake = run_with({ picks = { "solo", "claude", "cancel" }, inputs = { "t" }, mutate = reuse })
+  local rows = {}
+  for _, it in ipairs((fake.picks[3] or {}).items or {}) do rows[it.id] = it end
+  check("reuse row: shares the worktree", rows["role:fixer"] ~= nil and rows["role:fixer"].title == "fixer → Claude · shares worker's worktree", rows["role:fixer"] and rows["role:fixer"].title)
+  check("reuse row: names the session it continues", rows["role:fixer"] ~= nil and rows["role:fixer"].subtitle == "continues worker's session in its pane", rows["role:fixer"] and rows["role:fixer"].subtitle)
+  check("reuse row: other placement shares the checkout", rows["role:notes"] ~= nil and rows["role:notes"].title == "notes → Claude · scratch · shares worker's checkout", rows["role:notes"] and rows["role:notes"].title)
+  check("reuse row: a fork keeps its own worktree", rows["role:alt"] ~= nil and rows["role:alt"].title == "alt → Claude · new worktree · session fork:worker", rows["role:alt"] and rows["role:alt"].title)
+  check("reuse row: plain worker unchanged", rows["role:worker"] ~= nil and rows["role:worker"].title == "worker → Claude · new worktree", rows["role:worker"] and rows["role:worker"].title)
+end
+
+do -- Re-review: the configured node runs rex-wf even when an earlier recorded folder has a node
+  -- bin/rex-wf runs the bare `node` on PATH: with path /a:/b (both hold recorded tools) that was
+  -- /a/node, never the configured /b/node. A checkout's entry point now runs on /b/node itself.
+  local ck = DIR .. "/node-ck" -- its bin/ and src/cli/ folders are made by the runner (no mkdir here)
+  write_file(ck .. "/bin/rex-wf", "#!/bin/sh\n")
+  write_file(ck .. "/src/cli/index.ts", "\n")
+  local ckbin, entry = ck .. "/bin/rex-wf", ck .. "/src/cli/index.ts"
+  local prefix = { "/b/node", "--no-warnings=ExperimentalWarning", entry }
+  local cfg = { bin = ckbin, node = "/b/node", path = "/a:/b" }
+
+  local fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  load_module(fake).setup(cfg)
+  fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
+  local o = fake.windows[1] and fake.windows[1].layout.block.options or {}
+  check("node: home runs on the configured node", argv_str(o.command or {}) == argv_str(prefix), argv_str(o.command or {}))
+  check("node: agent tools keep their PATH order", o.env ~= nil and o.env.PATH:sub(1, #"/a:/b:") == "/a:/b:", o.env and o.env.PATH)
+  fake.actions.workflow_canvas.run(CTX, { cwd = "/repo" })
+  local c = fake.windows[2] and fake.windows[2].layout.block.options.command or {}
+  check("node: canvas runs on the configured node", argv_str(c) == argv_str(prefix) .. " canvas", argv_str(c))
+
+  local state = DIR .. "/state-node"
+  set_runs_index(state, { r1 = { run_id = "r1", status = "active" } })
+  fake = new_fake()
+  fixture_sessions(fake)
+  fake.exec_handler = function() return { ok = true, code = 0, stdout = status_json({}), stderr = "" } end
+  load_module(fake).setup({ bin = ckbin, node = "/b/node", path = "/a:/b", state_dir = state })
+  fake.actions.workflow_gates.run(CTX, {})
+  check("node: exec runs on the configured node", fake.execs[1] ~= nil and argv_str(fake.execs[1].argv) == argv_str(prefix) .. " status --all --json", fake.execs[1] and argv_str(fake.execs[1].argv))
+
+  local res
+  res, fake = run_with({ cli_prefix = prefix }, cfg, CTX, { cwd = REPO, preset = "solo", coders = "codex", input = "x", confirm = "start" })
+  local cmd = fake.windows[1] and fake.windows[1].layout.block.options.command or {}
+  check("node: run launcher runs the configured node", cmd[3] == LAUNCHER and cmd[4] == "/b/node" and cmd[5] == prefix[2] and cmd[6] == entry and cmd[7] == "run", argv_str(cmd))
+  check("node: run started", res.run_id ~= nil, res.message)
+
+  -- Without node, or when bin is not a checkout's bin/rex-wf, bin runs as before.
+  fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  load_module(fake).setup({ bin = ckbin, path = "/a:/b" })
+  fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
+  check("node: unset → bin", argv_str(fake.windows[1].layout.block.options.command) == ckbin, argv_str(fake.windows[1].layout.block.options.command))
+  fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  load_module(fake).setup({ bin = BIN, node = "/b/node" })
+  fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
+  check("node: no entry point next to bin → bin", argv_str(fake.windows[1].layout.block.options.command) == BIN, argv_str(fake.windows[1].layout.block.options.command))
+  -- A bin that is not a checkout's (a symlink, a shim) still runs on the configured node: bin/rex-wf
+  -- honours REX_WF_NODE_BIN, and so does every rex-wf that Home or the editor starts from the pane.
+  local nenv = fake.windows[1].layout.block.options.env or {}
+  check("node: pane env pins REX_WF_NODE_BIN", nenv.REX_WF_NODE_BIN == "/b/node", nenv.REX_WF_NODE_BIN)
+  fake = new_fake()
+  fixture_sessions(fake)
+  fake.exec_handler = function() return { ok = true, code = 0, stdout = status_json({}), stderr = "" } end
+  load_module(fake).setup({ bin = BIN, node = "/b/node", state_dir = state })
+  fake.actions.workflow_gates.run(CTX, {})
+  local xenv = fake.execs[1] and fake.execs[1].opts.env or {}
+  check("node: exec env pins REX_WF_NODE_BIN", xenv.REX_WF_NODE_BIN == "/b/node", xenv.REX_WF_NODE_BIN)
+  fake = new_fake()
+  fake.current_session = "session:mine"
+  fixture_sessions(fake)
+  load_module(fake).setup({ bin = ckbin, path = "/a:/b" })
+  fake.actions.workflow_open.run(CTX, { cwd = "/repo" })
+  local uenv = fake.windows[1].layout.block.options.env or {}
+  check("node: unset → no REX_WF_NODE_BIN", uenv.REX_WF_NODE_BIN == nil, uenv.REX_WF_NODE_BIN)
+end
+
 do -- task prompt with no app connected: failed, nothing started
   local res, fake = run_with({ picks = { "solo", "claude" }, input_reason = "no_client" })
   check("run: no_client task input → failed", res.failed == true and res.cancelled == false and res.reason == "no_client", tostring(res.reason))
@@ -1218,11 +1331,18 @@ do -- pure helpers
   -- Same cases as isNoopTestCmd (test/unit/testStatus.test.ts).
   local noop = I.noop_test_cmd or function() return nil end
   for _, c in ipairs({ "", "  ", "(none)", "true", "true;", ":", ":;", "exit 0", "exit 0;", "# TODO", "  # TODO  ",
-    "# a\n\n# b", "true # nothing yet", "true\n# later: npm test" }) do
+    "# a\n\n# b", "true # nothing yet", "true\n# later: npm test",
+    -- Re-review: `;` also starts a new shell word (a comment may follow it directly), and a
+    -- `;`-separated run of no-ops is still a no-op.
+    "true;# TODO", "true ; # TODO", "true; :", ": ; true # x", "exit 0 ; true;",
+    -- CRLF text: a comment holding the `\r` is still a comment.
+    "# TODO\r\n", "true # unit\r\n", "true\r\n# placeholder\r\n", "true;# TODO\r\n" }) do
     check("noop_test_cmd: " .. string.format("%q", c) .. " is a no-op", noop(c) == true)
   end
   for _, c in ipairs({ "pnpm test", "true && npm test", "true; npm test", "# x\nnpm test", "npm test # unit",
-    "true \\\nnpm test", "true#x", "exit 1", "echo \"#\"" }) do
+    "true \\\nnpm test", "true#x", "exit 1", "echo \"#\"",
+    ";", "true;;", "; true", "true;#x\nnpm test", "true; npm test # x", "echo a;#b",
+    "true\r\nnpm test\r\n", "npm test # unit\r\n" }) do
     check("noop_test_cmd: " .. string.format("%q", c) .. " runs something", noop(c) == false)
   end
 end

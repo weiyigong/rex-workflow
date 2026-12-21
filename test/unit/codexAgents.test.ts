@@ -10,7 +10,9 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { AgentDefinition } from '../../src/schema/agents.ts';
 import { AgentDefinitionSchema } from '../../src/schema/agents.ts';
-import { type HostOptions, RunHost, createRun } from '../../src/engine/reconciler.ts';
+import { type HostOptions, PlanDriftError, RunHost, createRun } from '../../src/engine/reconciler.ts';
+import { readRunsIndex } from '../../src/engine/runsIndex.ts';
+import { sha256 } from '../../src/engine/fsutil.ts';
 import type { LayoutNode, ProgramRecord, RexClient } from '../../src/engine/rexClient.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
 
@@ -126,7 +128,7 @@ const AGENTS: Record<string, AgentDefinition> = {
 };
 
 let seq = 0;
-async function setup(raw: object, o: { bindings?: Record<string, string>; rex?: FakeRex; timing?: object } = {}) {
+function makeRepo(files: Record<string, string> = {}) {
   const dir = path.join(tmp, `case-${++seq}`);
   const repo = path.join(dir, 'repo');
   fs.mkdirSync(repo, { recursive: true });
@@ -134,12 +136,17 @@ async function setup(raw: object, o: { bindings?: Record<string, string>; rex?: 
   sh(repo, 'config', 'user.email', 't@t');
   sh(repo, 'config', 'user.name', 't');
   fs.writeFileSync(path.join(repo, 'a.txt'), 'hello\n');
+  for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(repo, f), text);
   sh(repo, 'add', '-A');
   sh(repo, 'commit', '-qm', 'init');
-  const runId = `r-agents-${seq}`;
+  return { dir, repo, runId: `r-agents-${seq}` };
+}
+
+async function setup(raw: object, o: { bindings?: Record<string, string>; rex?: FakeRex; timing?: object; agents?: Record<string, AgentDefinition>; files?: Record<string, string> } = {}) {
+  const { dir, repo, runId } = makeRepo(o.files);
   const workflow = WorkflowSchema.parse(raw);
   const rex = o.rex ?? new FakeRex();
-  await createRun({ repo, runId, workflow, agents: AGENTS, source: null, input: 'build the widget', params: {}, bindings: o.bindings ?? {}, worktreesRoot: path.join(dir, 'wt') });
+  await createRun({ repo, runId, workflow, agents: o.agents ?? AGENTS, source: null, input: 'build the widget', params: {}, bindings: o.bindings ?? {}, worktreesRoot: path.join(dir, 'wt') });
   const host = RunHost.open(repo, runId, { rex: rex as unknown as RexClient, timing: { deadGraceMs: 0, ...o.timing }, procs });
   return { repo, host, rex };
 }
@@ -705,5 +712,146 @@ describe('P2: codex / agy session ids are captured while the agent runs', () => 
     const pid = rex.panes.get(host.core.node('worker').blockId!)!.fg!.pid;
     procs.openFiles = async (pids) => (pids.includes(pid) ? [fs.realpathSync(mine)] : []);
     await until(host, 'session captured', () => host.core.node('worker').sessionId === 'conv-mine', 10_000);
+  });
+});
+
+// -----------------------------------------------------------------------------------------------
+// [Re-review P1/P2] createRun holds the run to the confirmed plan: base and instructions files
+// -----------------------------------------------------------------------------------------------
+
+describe('re-review: createRun holds the run to the confirmed plan', () => {
+  const ROLED: Record<string, AgentDefinition> = { ...AGENTS, roled: AgentDefinitionSchema.parse({ provider: 'codex', instructions_file: 'role.md' }) };
+
+  async function tryCreate(expect: Parameters<typeof createRun>[0]['expect'], edit?: (repo: string) => void) {
+    const { dir, repo, runId } = makeRepo({ 'role.md': 'CONFIRMED ROLE\n' });
+    const base = { branch: 'main', sha: sh(repo, 'rev-parse', 'HEAD') };
+    edit?.(repo);
+    const run = createRun({ repo, runId, workflow: WorkflowSchema.parse(single('roled')), agents: ROLED, source: null, input: 'x', params: {}, bindings: {}, worktreesRoot: path.join(dir, 'wt'), expect: expect ?? { base, instructions: { worker: sha256('CONFIRMED ROLE\n') } } });
+    return { repo, runId, run, base };
+  }
+
+  const leftNothing = (repo: string, runId: string) => {
+    expect(readRunsIndex()[runId]).toBeUndefined();
+    expect(fs.existsSync(path.join(repo, '.rex-wf', 'runs', runId))).toBe(false);
+  };
+
+  it('refuses a branch switched after the preview: nothing registered, nothing on disk', async () => {
+    const { repo, runId, run } = await tryCreate(undefined, (r) => sh(r, 'checkout', '-qb', 'other'));
+    await expect(run).rejects.toThrow(PlanDriftError);
+    await expect(run).rejects.toThrow('the launch plan changed since it was confirmed: base branch (was main, now other); nothing was started');
+    leftNothing(repo, runId);
+  });
+
+  it('refuses a commit made after the preview', async () => {
+    const { repo, runId, run } = await tryCreate(undefined, (r) => {
+      fs.writeFileSync(path.join(r, 'b.txt'), 'b\n');
+      sh(r, 'add', '-A');
+      sh(r, 'commit', '-qm', 'later');
+    });
+    await expect(run).rejects.toThrow(/^the launch plan changed since it was confirmed: base commit \(was [0-9a-f]{40}, now [0-9a-f]{40}\); nothing was started$/);
+    leftNothing(repo, runId);
+  });
+
+  it('refuses an instructions file edited (or removed) after the preview', async () => {
+    const edited = await tryCreate(undefined, (r) => fs.writeFileSync(path.join(r, 'role.md'), 'EDITED ROLE\n'));
+    await expect(edited.run).rejects.toThrow(/plan changed since it was confirmed: instructions file of node "worker" \(.*role\.md\) \(was sha256 [0-9a-f]{12}, now sha256 [0-9a-f]{12}\)/);
+    leftNothing(edited.repo, edited.runId);
+    const removed = await tryCreate(undefined, (r) => fs.rmSync(path.join(r, 'role.md')));
+    await expect(removed.run).rejects.toThrow(/now missing\); nothing was started/);
+    leftNothing(removed.repo, removed.runId);
+  });
+
+  it('freezes the confirmed instructions: an edit after the run started never reaches the agent', async () => {
+    const rex = new FakeRex();
+    rex.agentName = 'codex';
+    const { repo, runId, run } = await tryCreate(undefined);
+    await run;
+    fs.writeFileSync(path.join(repo, 'role.md'), 'EDITED LATER\n');
+    const host = RunHost.open(repo, runId, { rex: rex as unknown as RexClient, timing: { deadGraceMs: 0 }, procs });
+    await until(host, 'spawned', () => host.core.node('worker').spawn === 'done');
+    const prompt = fs.readFileSync(path.join(host.paths.iterDir('worker', 1), 'prompt.md'), 'utf8');
+    expect(prompt).toContain('CONFIRMED ROLE');
+    expect(prompt).not.toContain('EDITED LATER');
+  });
+
+  it('a run created before instructions were frozen still reads the live file', async () => {
+    const rex = new FakeRex();
+    rex.agentName = 'codex';
+    const { repo, runId, run } = await tryCreate(undefined);
+    const paths = await run;
+    const frozen = JSON.parse(fs.readFileSync(paths.frozenWorkflow, 'utf8'));
+    delete frozen.instructions;
+    fs.writeFileSync(paths.frozenWorkflow, JSON.stringify(frozen));
+    fs.writeFileSync(path.join(repo, 'role.md'), 'LIVE ROLE\n');
+    const host = RunHost.open(repo, runId, { rex: rex as unknown as RexClient, timing: { deadGraceMs: 0 }, procs });
+    await until(host, 'spawned', () => host.core.node('worker').spawn === 'done');
+    expect(fs.readFileSync(path.join(host.paths.iterDir('worker', 1), 'prompt.md'), 'utf8')).toContain('LIVE ROLE');
+  });
+});
+
+// -----------------------------------------------------------------------------------------------
+// [Re-review P2] Pane PATH: forwarded PATH and the preview's absolute-directory filtering
+// -----------------------------------------------------------------------------------------------
+
+describe('re-review: agent panes get the run PATH exactly as the preview searched it', () => {
+  it('an agent that forwards PATH (env: ["PATH"]) keeps the recorded run PATH', async () => {
+    const rex = new EnvRexForPath();
+    const daemonPath = process.env.PATH!;
+    const runPath = `/opt/launcher-only/bin${path.delimiter}${daemonPath}`;
+    const agents = { ...AGENTS, fwd: AgentDefinitionSchema.parse({ provider: 'claude', env: ['PATH'] }) };
+    process.env.PATH = runPath;
+    let host: RunHost;
+    try {
+      ({ host } = await setup(single('fwd'), { rex, agents }));
+    } finally {
+      process.env.PATH = daemonPath;
+    }
+    await until(host, 'worker spawned', () => host.core.node('worker').spawn === 'done');
+    expect(rex.envs.worker?.PATH).toBe(runPath);
+  });
+
+  it('drops empty and relative PATH entries (detectProviders ignores them) from agent and canvas panes', async () => {
+    const rex = new EnvRexForPath();
+    const daemonPath = process.env.PATH!;
+    const d = path.delimiter;
+    process.env.PATH = `${d}relative/dir${d}/opt/abs/bin${d}.${d}${daemonPath}`;
+    let host: RunHost;
+    try {
+      ({ host } = await setup(soloFlow(), { rex }));
+    } finally {
+      process.env.PATH = daemonPath;
+    }
+    await until(host, 'worker spawned', () => host.core.node('worker').spawn === 'done');
+    const want = `/opt/abs/bin${d}${daemonPath.split(d).filter((x) => x && path.isAbsolute(x)).join(d)}`;
+    expect(rex.envs.worker?.PATH).toBe(want);
+    expect(rex.envs['rex-wf canvas']?.PATH).toBe(want);
+  });
+
+  // Codex re-review [P2]: with `init-lua --node /b/node` and recorded tool folders `/a:/b`, the run
+  // PATH finds an older /a/node first; the rex-wf an agent (`rex-wf done`) or the run's canvas pane
+  // starts must run on the node the daemon runs on instead.
+  it('agent and canvas panes run rex-wf on the daemon\'s own node (REX_WF_NODE_BIN), not the first node on PATH', async () => {
+    const rex = new EnvRexForPath();
+    const { host } = await setup(soloFlow(), { rex });
+    await until(host, 'worker spawned', () => host.core.node('worker').spawn === 'done');
+    expect(rex.envs.worker?.REX_WF_NODE_BIN).toBe(process.execPath);
+    expect(rex.envs['rex-wf canvas']?.REX_WF_NODE_BIN).toBe(process.execPath);
+  });
+
+  it('bin/rex-wf runs on REX_WF_NODE_BIN when it is executable, else on the node found on PATH', () => {
+    const shim = fs.mkdtempSync(path.join(tmp, 'oldnode-'));
+    fs.writeFileSync(path.join(shim, 'node'), '#!/bin/sh\necho "old node" >&2\nexit 42\n', { mode: 0o755 });
+    const bin = path.join(import.meta.dirname, '..', '..', 'bin', 'rex-wf');
+    const run = (extra: Record<string, string>) => {
+      try {
+        execFileSync(bin, ['help'], { env: { PATH: `${shim}${path.delimiter}/usr/bin:/bin`, HOME: tmp, ...extra }, stdio: 'pipe' });
+        return 0;
+      } catch (e) {
+        return (e as { status: number }).status;
+      }
+    };
+    expect(run({})).toBe(42); // the stale node first on PATH
+    expect(run({ REX_WF_NODE_BIN: process.execPath })).toBe(0);
+    expect(run({ REX_WF_NODE_BIN: path.join(shim, 'gone') })).toBe(42); // a vanished binary: PATH as before
   });
 });

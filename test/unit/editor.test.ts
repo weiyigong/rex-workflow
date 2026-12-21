@@ -8,6 +8,7 @@ import { WorkflowDoc, renameTemplateRefs } from '../../src/canvas/editor.ts';
 import { EditorApp, parseMaxTraversals } from '../../src/canvas/editorApp.ts';
 import { History } from '../../src/canvas/history.ts';
 import { inspectorFields, parseFieldInput } from '../../src/canvas/inspector.ts';
+import { previewLines } from '../../src/canvas/launchBox.ts';
 import { type Key, Term } from '../../src/canvas/term.ts';
 import { launcherArgv } from '../../src/cli/launch.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
@@ -941,6 +942,48 @@ describe('EditorApp R (launch preview + pane picker)', () => {
     expect(fresh).not.toBe(confirmed);
     await a.onKey(named('enter'));
     expect(splits[0]!.spec.argv).toEqual(launcherArgv(BIN, ['run', file, `--expect-plan=${fresh}`, '--input=go']));
+  });
+
+  it('an overflowing confirmation scrolls at 80x24: every test command and the base can be brought into view; Start still works', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    // A seven-coder team with two test steps: test ({{params.test_cmd}}) then a fixed make lint.
+    const team = generateWorkflow('team', { coders: Array(7).fill('claude') }) as any;
+    const test = team.nodes.find((n: any) => n.id === 'test');
+    const wf = {
+      ...team,
+      name: 'big',
+      params: { test_cmd: 'npm test' },
+      nodes: [...team.nodes, { ...test, id: 'lint', cmd: 'make lint', ui: { x: test.ui.x + 40, y: test.ui.y + 80 } }],
+      edges: team.edges.flatMap((e: any) => (e.from === 'test.ok' ? [{ ...e, from: 'lint.ok' }, { from: 'test.ok', to: 'lint' }] : [e])),
+    };
+    const { a, repo, splits } = setup(wf, only('claude'));
+    a.scr.resize(80, 24);
+    const sha = git(repo, 'rev-parse', 'HEAD');
+    await a.onKey(ch('R'));
+    await type(a, 'go');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    const all = [...new Set(['test: npm test', 'lint: make lint', `Base: main @ ${sha.slice(0, 10)}`, ...previewLines(a.mode.l.preview).map((l) => l.trimEnd().slice(0, 40)).filter(Boolean)])];
+    const seen = new Set<string>();
+    const look = () => {
+      a.render();
+      const t = a.scr.dump();
+      expect(t).toContain('[Enter/S] Start'); // the keys stay in view
+      for (const w of all) if (t.includes(w)) seen.add(w);
+      return t;
+    };
+    expect(look()).toContain('↓ more');
+    for (let i = 0; i < 40 && look().includes('↓ more'); i++) await a.onKey({ kind: 'key', name: i % 2 ? 'down' : 'pgdn', shift: false });
+    expect(look()).toContain('↑ more');
+    expect([...seen].sort()).toEqual([...all].sort());
+    await a.onKey({ kind: 'key', name: 'home', shift: false });
+    expect(look()).not.toContain('↑ more');
+    a.onMouse({ button: 0, x: 40, y: 12, release: false, drag: false, wheel: 1 });
+    expect(look()).toContain('↑ more');
+    expect(a.mode.kind).toBe('launch');
+    expect(splits).toEqual([]);
+    await a.onKey(ch('S'));
+    expect(splits).toHaveLength(1);
   });
 
   it('the launcher split gets the PATH the preview resolved tools with', async () => {

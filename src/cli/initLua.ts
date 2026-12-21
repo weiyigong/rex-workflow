@@ -60,7 +60,7 @@ export interface InitLuaIO {
   now?: () => Date;
   /** The rex-workflow checkout (default: the one this file is in). */
   root?: string;
-  /** The node binary the Lua actions put first on PATH (default: stableNodePath()). */
+  /** The node binary the Lua actions run rex-wf on (default: stableNodePath()). */
   nodePath?: string;
 }
 

@@ -39,14 +39,27 @@ export function pointer(ticket: string, iterDir: string): string {
   return `[rex-wf ${ticket}] Read ${path.join(iterDir, ITER_FILES.prompt)} and follow it.`;
 }
 
-export function roleHeader(def: AgentDefinition, repo: string): string | null {
+/** The file an agent's role text comes from (relative to the repo), or null when it has inline (or no) instructions. */
+export function instructionsFilePath(def: AgentDefinition, repo: string): string | null {
+  if (def.instructions || !def.instructions_file) return null;
+  return path.isAbsolute(def.instructions_file) ? def.instructions_file : path.join(repo, def.instructions_file);
+}
+
+/**
+ * The role text. `frozen` is the instructions file's content as `rex-wf run` froze it into the run
+ * (null: the file was missing then); undefined (a run created before freezing) reads the live file.
+ */
+export function roleHeader(def: AgentDefinition, repo: string, frozen?: string | null): string | null {
   let text = def.instructions ?? null;
-  if (!text && def.instructions_file) {
-    const f = path.isAbsolute(def.instructions_file) ? def.instructions_file : path.join(repo, def.instructions_file);
-    try {
-      text = fs.readFileSync(f, 'utf8');
-    } catch {
-      text = `(instructions file not found: ${f})`;
+  const f = instructionsFilePath(def, repo);
+  if (f) {
+    if (frozen !== undefined) text = frozen ?? `(instructions file not found: ${f})`;
+    else {
+      try {
+        text = fs.readFileSync(f, 'utf8');
+      } catch {
+        text = `(instructions file not found: ${f})`;
+      }
     }
   }
   return text ? text.trim() : null;

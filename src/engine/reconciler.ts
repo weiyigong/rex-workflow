@@ -24,9 +24,10 @@ import { commitCount, currentBranch, diffRange, git, gitOut, headSha, revParse, 
 import { binPath, daemonEnv } from './ipcClient.ts';
 import { ITER_FILES, RunPaths } from './paths.ts';
 import { type ProcRow, descendants, isShellName, psSnapshot, toolSubprocesses } from './procs.ts';
-import { buildPrompt, nudgeText, pointer, roleHeader } from './prompt.ts';
+import { buildPrompt, instructionsFilePath, nudgeText, pointer, roleHeader } from './prompt.ts';
 import { findAgyConversations } from './providers/agy.ts';
 import { findCodexThreads } from './providers/codex.ts';
+import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
 import { approvedTestStatus, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
@@ -161,7 +162,7 @@ export class RunHost {
 
   static open(repo: string, runId: string, opts: HostOptions): RunHost {
     const probe = new RunPaths(repo, runId);
-    const frozen = readJson<{ workflow: unknown; agents: Record<string, AgentDefinition>; source?: string | null; source_sha256?: string }>(probe.frozenWorkflow);
+    const frozen = readJson<FrozenWorkflow>(probe.frozenWorkflow);
     if (!frozen) throw new Error(`run ${runId}: missing ${probe.frozenWorkflow}`);
     const wf = WorkflowSchema.parse(frozen.workflow);
     const events = readEvents(probe.eventsFile);
@@ -181,11 +182,21 @@ export class RunHost {
     const log = EventLog.open(paths.eventsFile);
     const host = new RunHost(paths, wf, frozen.agents, log, events, opts, changed);
     host.logIdentity = fileIdentity(paths.eventsFile);
+    host.frozenInstructions = frozen.instructions ?? null;
     return host;
   }
 
   /** Identity (device, inode, birth time) of the event log this host replayed and appends to. */
   private logIdentity: string | null = null;
+
+  /** node → instructions file content frozen at createRun (null: missing then); null for older runs (live file). */
+  private frozenInstructions: Record<string, string | null> | null = null;
+
+  /** roleHeader() of an agent node, from the instructions frozen into the run when it has them. */
+  private roleOf(node: AgentNode, def: AgentDefinition): string | null {
+    const f = this.frozenInstructions;
+    return roleHeader(def, this.paths.repo, f && Object.hasOwn(f, node.id) ? f[node.id] : undefined);
+  }
 
   /**
    * False once this host's run folder was deleted (or deleted and recreated for a new run with the same
@@ -693,7 +704,7 @@ export class RunHost {
     }
     if (session.kind === 'fork') await this.recordForkParent(node, iter);
     const nativeRole = def.provider === 'claude' && adapter.nativeInstructions && delivery === 'spawn' && !forking && !resuming;
-    const role = nativeRole && iter === 1 ? null : roleHeader(def, this.paths.repo);
+    const role = nativeRole && iter === 1 ? null : this.roleOf(node, def);
     const tpl = revision && node.reentry_prompt ? node.reentry_prompt : node.prompt;
     const task = render(tpl, { core: this.core, paths: this.paths, node, iter, arrivals });
     // A revision round in a session that never saw the task: the original task (with its original
@@ -746,7 +757,7 @@ export class RunHost {
     writeJsonAtomic(path.join(iterDir, ITER_FILES.input), input);
     writeFileAtomic(path.join(iterDir, ITER_FILES.prompt), prompt);
     if (nativeRole) {
-      const role0 = roleHeader(def, this.paths.repo);
+      const role0 = this.roleOf(node, def);
       const f = path.join(this.paths.nodeDir(node.id), 'instructions.md');
       if (role0) writeFileAtomic(f, role0 + '\n');
       else fs.rmSync(f, { force: true });
@@ -859,6 +870,14 @@ export class RunHost {
     return this.meta().path || process.env.PATH || undefined;
   }
 
+  /**
+   * runPath() as panes get it: absolute directories only, exactly the ones detectProviders (the launch
+   * preview) searched, so a pane cannot resolve `codex` from an empty or relative entry (its cwd).
+   */
+  private panePath(): string | undefined {
+    return absolutePath(this.runPath()) ?? undefined;
+  }
+
   private paneEnv(nodeId: string, iter: number, sessionId: string | null = null): Record<string, string> {
     const env: Record<string, string> = {
       REX_WF_RUN: this.runId,
@@ -866,11 +885,9 @@ export class RunHost {
       REX_WF_TICKET: this.ticketOf(nodeId, iter),
       REX_WF_RUN_REPO: this.paths.repo,
       REX_WF_BIN: this.meta().bin,
+      // bin/rex-wf runs on this node, not on the first `node` of the run PATH (maybe an older one).
+      REX_WF_NODE_BIN: process.execPath,
     };
-    // The run's PATH (the CLI's, which the launch preview resolved providers on): a Rex server
-    // started with a bare PATH would otherwise launch another `codex` / `node`, or none at all.
-    const runPath = this.runPath();
-    if (runPath) env.PATH = runPath;
     const server = this.rex.server ?? process.env.REX_SERVER;
     if (server) env.REX_SERVER = server;
     // Test/engine knobs a pane-side `rex-wf done` (and a daemon it autostarts) must inherit.
@@ -881,6 +898,11 @@ export class RunHost {
     }
     const node = this.core.def(nodeId);
     if (node.type === 'agent') for (const k of this.agentDef(node).env) if (process.env[k] !== undefined) env[k] = process.env[k]!;
+    // The run's PATH (the CLI's, which the launch preview resolved providers on): a Rex server
+    // started with a bare PATH would otherwise launch another `codex` / `node`, or none at all.
+    // Set after the agent's forwarded variables: `env: ["PATH"]` must not bring back the daemon's.
+    const runPath = this.panePath();
+    if (runPath) env.PATH = runPath;
     return env;
   }
 
@@ -1480,6 +1502,7 @@ export class RunHost {
       WF_NODES_DIR: this.paths.nodesDir,
       WF_NODE_ITER_DIR: this.paths.iterDir(node.id, iter),
       REX_WF_BIN: meta.bin,
+      REX_WF_NODE_BIN: process.execPath, // see paneEnv
       REX_WF_RUN: this.runId,
       REX_WF_RUN_REPO: this.paths.repo,
     });
@@ -2233,9 +2256,9 @@ export class RunHost {
   }
 
   private canvasLayout() {
-    const env: Record<string, string> = { REX_WF_RUN: this.runId, REX_WF_RUN_REPO: this.paths.repo };
-    const runPath = this.runPath();
-    if (runPath) env.PATH = runPath; // bin/rex-wf runs `node` from PATH (see paneEnv)
+    const env: Record<string, string> = { REX_WF_RUN: this.runId, REX_WF_RUN_REPO: this.paths.repo, REX_WF_NODE_BIN: process.execPath };
+    const runPath = this.panePath();
+    if (runPath) env.PATH = runPath; // what the canvas's own children resolve (see paneEnv)
     const server = this.rex.server ?? process.env.REX_SERVER;
     if (server) env.REX_SERVER = server;
     for (const k of ['REX_WF_STATE_DIR', 'REX_WF_REX_SERVER']) if (process.env[k]) env[k] = process.env[k]!;
@@ -2498,6 +2521,32 @@ function pidAliveSafe(pid: number): boolean {
   }
 }
 
+/** What createRun freezes into the run (`engine/workflow.json`). */
+interface FrozenWorkflow {
+  workflow: unknown;
+  agents: Record<string, AgentDefinition>;
+  source?: string | null;
+  source_sha256?: string | null;
+  /** Agent node → its instructions file's content at createRun (null: missing). Absent in older runs. */
+  instructions?: Record<string, string | null>;
+}
+
+/** createRun refused: the base or an instructions file is not what the launch confirmation showed. */
+export class PlanDriftError extends Error {
+  constructor(what: string, was: string, now: string) {
+    super(`the launch plan changed since it was confirmed: ${what} (was ${was}, now ${now}); nothing was started`);
+    this.name = 'PlanDriftError';
+  }
+}
+
+/** What a launch confirmation showed, for createRun to hold the run to (see createRun's `expect`). */
+export interface ExpectedPlan {
+  /** The base the preview read (branch null: detached HEAD). */
+  base?: { branch: string | null; sha: string | null };
+  /** Agent node → sha256 (hex) of its instructions file's bytes; a node left out had none (or an unreadable one). */
+  instructions?: Record<string, string>;
+}
+
 /** Helpers for `rex-wf run`: freeze the workflow and log `run_started` (no daemon needed). */
 export async function createRun(o: {
   repo: string;
@@ -2511,16 +2560,47 @@ export async function createRun(o: {
   worktreesRoot: string;
   /** The PATH the run's panes get (default: this process's, i.e. `rex-wf run`'s). */
   path?: string | null;
+  /**
+   * What the confirmed launch preview showed: a base or instructions file that changed since then
+   * throws PlanDriftError before anything is written, and the claimed id is released (the run never
+   * adopts an unconfirmed base or role text, and nothing is left registered or on disk).
+   */
+  expect?: ExpectedPlan;
 }): Promise<RunPaths> {
   const paths = new RunPaths(o.repo, o.runId, o.worktreesRoot);
   // Claims the id atomically across repos and creates paths.runDir; throws if the id is taken.
+  // (Synchronous, first: nothing else may write into a just-deleted folder of the same id before it is claimed.)
   reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot });
   try {
+    // Read (and check) everything the run is pinned to before anything is written; drift throws,
+    // and the catch below unregisters the id and removes the folder: nothing is left behind.
+    const branch = await currentBranch(o.repo);
+    const baseSha = await headSha(o.repo);
+    const base = o.expect?.base;
+    if (base && base.branch !== branch) throw new PlanDriftError('base branch', base.branch ?? 'a detached HEAD', branch ?? 'a detached HEAD');
+    if (base && base.sha !== baseSha) throw new PlanDriftError('base commit', base.sha ?? 'no commits', baseSha);
+    // Instructions files are frozen with the workflow: the agent gets the role text that was confirmed.
+    const instructions: Record<string, string | null> = {};
+    for (const n of o.workflow.nodes) {
+      if (n.type !== 'agent') continue;
+      const def = resolveAgent(n.agent, o.agents);
+      const f = def ? instructionsFilePath(def, o.repo) : null;
+      if (!f) continue;
+      let bytes: Buffer | null = null;
+      try {
+        bytes = fs.readFileSync(f);
+      } catch {
+        /* missing: the agent is told so, as before */
+      }
+      instructions[n.id] = bytes ? bytes.toString('utf8') : null;
+      const want = o.expect?.instructions ? (o.expect.instructions[n.id] ?? null) : undefined;
+      const got = bytes ? sha256(bytes) : null;
+      if (want !== undefined && want !== got) throw new PlanDriftError(`instructions file of node "${n.id}" (${f})`, want ? `sha256 ${want.slice(0, 12)}` : 'missing', got ? `sha256 ${got.slice(0, 12)}` : 'missing');
+    }
     fs.mkdirSync(paths.engineDir, { recursive: true });
     fs.mkdirSync(paths.contextDir, { recursive: true });
-    const baseBranch = (await currentBranch(o.repo)) ?? 'HEAD';
-    const baseSha = await headSha(o.repo);
-    const frozen = { workflow: o.workflow, agents: o.agents, source: o.source, source_sha256: o.source ? sha256(fs.readFileSync(o.source)) : null };
+    const baseBranch = branch ?? 'HEAD';
+    const frozen: FrozenWorkflow = { workflow: o.workflow, agents: o.agents, source: o.source, source_sha256: o.source ? sha256(fs.readFileSync(o.source)) : null, instructions };
     writeJsonAtomic(paths.frozenWorkflow, frozen);
     writeJsonAtomic(paths.bindingsFile, o.bindings);
     const log = EventLog.open(paths.eventsFile);

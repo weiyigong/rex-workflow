@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { previewLines, testParamOf } from '../../src/canvas/launchBox.ts';
 import { DEMO_MESSAGE, type HomeExit, HomeApp, type HomeIpc, type HomeOptions, type HomeSteps, defaultHomeSteps, runHome } from '../../src/canvas/homeApp.ts';
 import type { Key, Mouse, Term } from '../../src/canvas/term.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
@@ -90,6 +91,17 @@ function gitRepo(): void {
   fs.writeFileSync(path.join(repo, 'a.txt'), 'hello\n');
   git(repo, 'add', '-A');
   git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init');
+}
+
+/**
+ * `wf` with a second test step after `test`: a fixed `make lint` (test.ok → lint → where test went).
+ * `testDefault` (unless null) becomes the default of params.test_cmd, which `test` consists of.
+ */
+function withLint(wf: any, testDefault: string | null): any {
+  const test = wf.nodes.find((n: any) => n.id === 'test');
+  const lint = { ...test, id: 'lint', cmd: 'make lint', ui: { x: test.ui.x + 40, y: test.ui.y + 80 } };
+  const edges = wf.edges.flatMap((e: any) => (e.from === 'test.ok' ? [{ ...e, from: 'lint.ok' }, { from: 'test.ok', to: 'lint' }] : [e]));
+  return { ...wf, params: testDefault === null ? wf.params : { ...wf.params, test_cmd: testDefault }, nodes: [...wf.nodes, lint], edges };
 }
 
 /** Everything a launch could write: the repo's files (and git state), as text to compare. */
@@ -473,6 +485,81 @@ describe('Home navigation and actions', () => {
     expect(a.mode.items.map((i: any) => i.label)).toEqual(['test command']);
     await a.onKey(named('enter'));
     expect(a.mode).toMatchObject({ kind: 'input', buf: 'make unit' });
+  });
+
+  it('mixed test steps: {{params.test_cmd}} (default true) plus a fixed make lint still offers the test command', async () => {
+    gitRepo();
+    writeWorkflow('mixed', withLint(generateWorkflow('solo') as any, 'true'));
+    const { a } = home({ opts: { detect: only('claude') } });
+    await select(a, 'mixed');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    expect(a.mode.l.preview.tests.node).toBe('lint'); // the aggregate's representative is the fixed step
+    const pv = a.mode.l.preview;
+    expect(testParamOf(pv)).toEqual({ node: 'test', param: 'test_cmd' });
+    // A preview from an older rex-wf (no `editable`) falls back to the representative step.
+    expect(testParamOf({ ...pv, tests: { ...pv.tests, editable: undefined } })).toBeNull();
+    expect(testParamOf({ ...pv, tests: { ...pv.tests, node: 'test', editable: undefined } })).toEqual({ node: 'test', param: 'test_cmd' });
+    await a.onKey(ch('e'));
+    expect(a.mode.kind).toBe('menu');
+    expect(a.mode.items.map((i: any) => [i.label, i.hint])).toEqual([['test command', '(none: tests are skipped)']]);
+    await a.onKey(named('enter'));
+    expect(a.mode).toMatchObject({ kind: 'input', title: 'Test command (empty: no tests)', buf: '' });
+    await type(a, 'npm test');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    expect(a.mode.l.preview.params.effective.test_cmd).toBe('npm test');
+    await a.onKey(ch('e'));
+    expect(a.mode.items.map((i: any) => [i.label, i.hint])).toEqual([['test command', 'npm test']]);
+    await a.onKey(named('enter'));
+    expect(a.mode).toMatchObject({ kind: 'input', buf: 'npm test' });
+  });
+
+  it('an overflowing confirmation scrolls at 80x24: every test command and the base can be brought into view; Start still works', async () => {
+    gitRepo();
+    const sha = git(repo, 'rev-parse', 'HEAD');
+    const team = generateWorkflow('team', { coders: Array(7).fill('claude') }) as any;
+    writeWorkflow('big', withLint({ ...team, name: 'big', params: { test_cmd: 'npm test' } }, null));
+    const { a, term } = home({ opts: { detect: only('claude') } });
+    term.cols = 80;
+    term.rows = 24;
+    a.scr.resize(80, 24);
+    await select(a, 'big');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    // Every line of the preview (its start: the summary wraps), the test commands and the base above all.
+    const wanted = ['test: npm test', 'lint: make lint', `Base: main @ ${sha.slice(0, 10)}`];
+    const all = [...new Set([...wanted, ...previewLines(a.mode.l.preview).map((l) => l.trimEnd().slice(0, 40)).filter(Boolean)])];
+    const seen = new Set<string>();
+    const look = () => {
+      const t = dump(a).join('\n');
+      expect(t).toContain('[S/Enter] Start'); // the keys stay in view
+      for (const w of all) if (t.includes(w)) seen.add(w);
+      return t;
+    };
+    const first = look();
+    expect(first).toContain('↓ more'); // it does not fit
+    expect(first).not.toContain('↑ more');
+    expect(first).toMatch(/lines 1–\d+ of \d+/);
+    for (let i = 0; i < 40 && !look().includes('↑ more'); i++) await a.onKey(named('down'));
+    expect(a.mode.kind).toBe('launch');
+    await a.onKey(named('pgdn'));
+    await a.onKey(named('pgdn'));
+    const last = look();
+    expect(last).not.toContain('↓ more');
+    expect([...seen].sort()).toEqual([...all].sort());
+    // PgUp / the wheel scroll back; Esc-free keys still act on the box.
+    await a.onKey(named('pgup'));
+    await a.onKey(named('pgup'));
+    await a.onKey(named('pgup'));
+    expect(look()).not.toContain('↑ more');
+    a.onMouse({ ...click(40, 12), wheel: 1 });
+    expect(look()).toContain('↑ more');
+    a.onMouse({ ...click(40, 12), wheel: -1 });
+    expect(look()).not.toContain('↑ more');
+    expect(a.mode.kind).toBe('launch');
+    await a.onKey(ch('s'));
+    expect(a.mode).toMatchObject({ kind: 'input', title: 'Task for big' });
   });
 
   it('inside a workflow node pane (REX_WF_NODE) Run is refused up front: runs do not nest', async () => {
@@ -1109,6 +1196,26 @@ describe('defaultHomeSteps', () => {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
+    }
+  });
+
+  // Codex re-review [P2] follow-up: Lua opens Home on the configured node (`init-lua --node /b/node`),
+  // but Start ran bin/rex-wf, which ran the first `node` on PATH (an older /a/node) and so did the
+  // daemon that run started. bin/rex-wf honours REX_WF_NODE_BIN: exec pins it to Home's own node.
+  it('exec runs rex-wf on Home\'s own node, not the first node on PATH', () => {
+    const shim = fs.mkdtempSync(path.join(tmp, 'oldnode-'));
+    fs.writeFileSync(path.join(shim, 'node'), '#!/bin/sh\nexit 42\n', { mode: 0o755 });
+    const bin = path.resolve(import.meta.dirname, '../../bin/rex-wf');
+    const saved = { path: process.env.PATH, nodeBin: process.env.REX_WF_NODE_BIN };
+    process.env.PATH = `${shim}${path.delimiter}${saved.path}`;
+    process.env.REX_WF_NODE_BIN = path.join(shim, 'node');
+    try {
+      const steps = defaultHomeSteps({ repo: null, bin });
+      expect(steps.exec(['/bin/sh', '-c', 'test "$REX_WF_NODE_BIN" = "$0" && exec "$1" help >/dev/null', process.execPath, bin], tmp)).toBe(0);
+    } finally {
+      process.env.PATH = saved.path;
+      if (saved.nodeBin === undefined) delete process.env.REX_WF_NODE_BIN;
+      else process.env.REX_WF_NODE_BIN = saved.nodeBin;
     }
   });
 

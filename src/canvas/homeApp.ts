@@ -26,7 +26,7 @@ import { blockingErrors, firstError, previewLines, slotsToPick, testParamOf } fr
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Palette, palette, statusStyle } from './renderer.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark } from './term.ts';
-import { type ListRow, type ListState, type Rect, clampList, drawBox, drawList, inputKey, listClick, listKey, listWheel, newList } from './widgets.ts';
+import { type BoxScroll, type ListRow, type ListState, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, inputKey, listClick, listKey, listWheel, newBoxScroll, newList } from './widgets.ts';
 
 export type HomeExit =
   | { kind: 'quit' }
@@ -100,7 +100,8 @@ type Mode =
   | { kind: 'input'; title: string; buf: string; required?: string; back?: () => void; submit: (text: string) => ActResult | 'stay' | Promise<ActResult | 'stay'> }
   | { kind: 'busy'; text: string }
   | { kind: 'panes'; picker: PanePicker; done: (r: Exclude<PickResult, null>) => ActResult | Promise<ActResult> }
-  | { kind: 'launch'; l: Launch };
+  /** `scroll`: the confirmation's position when it does not fit (↑↓ PgUp PgDn, the wheel). */
+  | { kind: 'launch'; l: Launch; scroll: BoxScroll };
 
 /**
  * One Run / From template in progress. Nothing is written until Start (which execs `rex-wf run`
@@ -683,7 +684,7 @@ export class HomeApp {
       }
       return this.pickSlots(l, slots, 0);
     }
-    this.mode = { kind: 'launch', l };
+    this.mode = { kind: 'launch', l, scroll: newBoxScroll() };
     if (note) return this.flash(note, true);
     this.message = null;
     this.render();
@@ -715,10 +716,12 @@ export class HomeApp {
   }
 
   private backToLaunch(l: Launch): void {
-    this.mode = { kind: 'launch', l };
+    this.mode = { kind: 'launch', l, scroll: newBoxScroll() };
   }
 
-  private onLaunchKey(l: Launch, k: Key): Promise<void> | void {
+  private onLaunchKey(m: Extract<Mode, { kind: 'launch' }>, k: Key): Promise<void> | void {
+    const l = m.l;
+    if (boxScrollKey(m.scroll, k)) return this.render();
     if (k.kind === 'key' && k.name === 'esc') {
       this.mode = { kind: 'normal' };
       return this.render();
@@ -790,8 +793,10 @@ export class HomeApp {
         item('coders', `${coders.join(', ') || '?'} (the parallel agents)`, () => this.codersPrompt(l, coders));
       }
     }
+    // The step the test command fills (not necessarily the aggregate's tests.node); say what it runs.
     const tp = testParamOf(p);
-    if (tp) item('test command', p.tests.status === 'skipped' ? '(none: tests are skipped)' : (p.tests.cmd ?? ''), () => this.testPrompt(l, tp));
+    const step = tp && p.tests.nodes.find((t) => t.node === tp.node);
+    if (tp) item('test command', !step || step.status === 'skipped' ? '(none: tests are skipped)' : step.cmd, () => this.testPrompt(l, tp));
     if (!items.length) return this.flash(`${l.title} has nothing to set here: e edits the workflow itself`, true);
     this.mode = { kind: 'menu', title: `Settings for ${l.title}`, items, list: newList(), back: () => this.backToLaunch(l) };
     this.render();
@@ -831,8 +836,9 @@ export class HomeApp {
     this.render();
   }
 
-  private testPrompt(l: Launch, param: string): void {
-    const cur = l.preview.tests.status === 'skipped' ? '' : (l.preview.params.effective[param] ?? '');
+  private testPrompt(l: Launch, { node, param }: { node: string; param: string }): void {
+    const skipped = l.preview.tests.nodes.find((t) => t.node === node)?.status !== 'planned';
+    const cur = skipped ? '' : (l.preview.params.effective[param] ?? '');
     this.mode = {
       kind: 'input',
       title: 'Test command (empty: no tests)',
@@ -920,7 +926,7 @@ export class HomeApp {
     if (this.mode.kind === 'menu') this.drawMenu(this.mode);
     if (this.mode.kind === 'busy') drawBox(scr, p, [this.mode.text, '', 'Esc cancel'], { wrap: true });
     if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
-    if (this.mode.kind === 'launch') this.drawLaunch(this.mode.l);
+    if (this.mode.kind === 'launch') this.drawLaunch(this.mode.l, this.mode.scroll);
     const out = scr.flush();
     if (out) this.term.write(out);
   }
@@ -1009,12 +1015,12 @@ export class HomeApp {
   }
 
   /** The confirmation box: what would run (the preview), the task once given, and the choices. */
-  private drawLaunch(l: Launch): void {
+  private drawLaunch(l: Launch, scroll: BoxScroll): void {
     const kind = l.source.kind === 'template' ? `template ${l.source.name}` : 'workflow';
     const lines = [`Run ${l.title} (${kind})`, '', ...previewLines(l.preview, l.labels)];
     if (l.task !== null) lines.push(`Task: ${l.task}`);
     lines.push('', launchKeys(l));
-    drawBox(this.scr, this.p, lines, { wrap: true, keepLast: true });
+    drawBox(this.scr, this.p, lines, { wrap: true, keepLast: true, scroll });
   }
 
   // ---------------------------------------------------------------------------
@@ -1053,6 +1059,11 @@ export class HomeApp {
         .then((r) => this.onPicked(mode, r))
         .catch((e: Error) => this.flash(e.message, true));
       return;
+    }
+    if (mode.kind === 'launch') {
+      if (!m.wheel) return;
+      boxScrollWheel(mode.scroll, m.wheel);
+      return this.render();
     }
     if (mode.kind !== 'normal') return;
     const r = this.listRect();
@@ -1115,7 +1126,7 @@ export class HomeApp {
       return;
     }
     if (m.kind === 'panes') return this.onPicked(m, await m.picker.key(k));
-    if (m.kind === 'launch') return this.onLaunchKey(m.l, k);
+    if (m.kind === 'launch') return this.onLaunchKey(m, k);
     // normal
     const rows = this.layout();
     const r = listKey(this.list, rows, k, this.listRect().h);
@@ -1316,6 +1327,8 @@ export function defaultHomeSteps(o: { repo: string | null; bin: string; stdin?: 
       // REX_WF_NODE stays: `rex-wf run` refuses inside a workflow node pane (no nested runs).
       const env = { ...process.env };
       delete env.REX_WF_RUN;
+      // bin/rex-wf on Home's own node, not the first `node` on PATH (see runEnv).
+      env.REX_WF_NODE_BIN = process.execPath;
       const r = foreground(() => spawnSync(argv[0]!, argv.slice(1), { stdio: 'inherit', cwd, env }));
       return r.status ?? 1;
     },

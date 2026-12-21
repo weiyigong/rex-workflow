@@ -25,9 +25,23 @@ export interface ProviderProbe {
 
 const BINARIES: Record<Provider, string> = { claude: claudeAdapter.binary, agy: agyAdapter.binary, codex: codexAdapter.binary };
 
+/**
+ * The PATH directories a provider is looked up in: absolute ones only. Empty and relative entries
+ * name whatever the current directory happens to be (a pane's worktree, which agents write to), so
+ * detection ignores them, and a run hands its panes the same filtered PATH (absolutePath).
+ */
+export function absolutePathDirs(envPath: string | undefined | null): string[] {
+  return (envPath ?? '').split(path.delimiter).filter((dir) => dir !== '' && path.isAbsolute(dir));
+}
+
+/** `envPath` without its empty and relative entries (what detectProviders searched); null if none is left. */
+export function absolutePath(envPath: string | undefined | null): string | null {
+  const dirs = absolutePathDirs(envPath);
+  return dirs.length ? dirs.join(path.delimiter) : null;
+}
+
 function onPath(binary: string, envPath: string | undefined): string | null {
-  for (const dir of (envPath ?? '').split(path.delimiter)) {
-    if (!dir || !path.isAbsolute(dir)) continue;
+  for (const dir of absolutePathDirs(envPath)) {
     const file = path.join(dir, binary);
     try {
       fs.accessSync(file, fs.constants.X_OK);

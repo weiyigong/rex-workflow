@@ -57,6 +57,22 @@ describe('runEnv', () => {
     }
   });
 
+  // Codex re-review [P2] follow-up: Lua starts Home on the configured node (`init-lua --node /b/node`),
+  // but the editor's run pane ran bin/rex-wf on the first `node` on PATH (an older /a/node), and so
+  // did the daemon that run started. The run pane must run on the node this process runs on.
+  it('pins rex-wf to the node this process runs on (REX_WF_NODE_BIN), over an inherited one', () => {
+    const saved = { ...process.env };
+    try {
+      delete process.env.REX_WF_NODE_BIN;
+      expect(runEnv().REX_WF_NODE_BIN).toBe(process.execPath);
+      process.env.REX_WF_NODE_BIN = '/a/node';
+      expect(runEnv().REX_WF_NODE_BIN).toBe(process.execPath);
+    } finally {
+      for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+      Object.assign(process.env, saved);
+    }
+  });
+
   it('keeps PATH, so the run pane resolves the same tools as the preview did (a Rex pane may start with a bare PATH)', () => {
     const saved = { ...process.env };
     try {

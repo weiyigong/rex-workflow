@@ -2,21 +2,46 @@
  * Review finding: a daemon started before M5a (protocol 1) knows nothing of the skipped-test
  * acknowledgment, so a new CLI / canvas must refuse it (with how to restart it) instead of handing it
  * runs and gate decisions. A stand-in daemon socket answers `hello` (no real daemon, no Rex).
+ *
+ * The stand-in also drives the CLI paths that need a daemon: `run` (the base drifting while the
+ * daemon is reached) and the streaming text canvas (its reader going away).
  */
-import { execFile, execFileSync } from 'node:child_process';
+import { type ChildProcess, execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { generateWorkflow } from '../../src/cli/new.ts';
 import { Daemon } from '../../src/engine/daemon.ts';
 import { DaemonVersionError, connectDaemon } from '../../src/engine/ipcClient.ts';
 import { daemonLogFile, daemonSocket } from '../../src/engine/paths.ts';
 import { PROTOCOL_VERSION } from '../../src/schema/ipc.ts';
 
+const BIN = path.join(import.meta.dirname, '..', '..', 'bin', 'rex-wf');
+
 let stateDir = '';
 let server: net.Server | null = null;
 const saved = process.env.REX_WF_STATE_DIR;
+
+/** Null when this sandbox lets a Unix socket listen; else why not (socket tests are skipped). */
+let noSockets: string | null = null;
+
+beforeAll(async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rwp-probe-'));
+  const probe = net.createServer();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      probe.once('error', reject);
+      probe.listen(path.join(dir, 's'), () => resolve());
+    });
+    await new Promise<void>((r) => probe.close(() => r()));
+  } catch (e) {
+    noSockets = `Unix sockets cannot listen here (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 beforeEach(() => {
   // Short path: Unix socket paths are limited to ~104 bytes.
@@ -25,8 +50,11 @@ beforeEach(() => {
 });
 
 const conns = new Set<net.Socket>();
+const children = new Set<ChildProcess>();
 
 afterEach(async () => {
+  for (const c of children) if (c.exitCode === null && c.signalCode === null) c.kill('SIGKILL');
+  children.clear();
   for (const s of conns) s.destroy();
   conns.clear();
   if (server) await new Promise<void>((r) => server!.close(() => r()));
@@ -36,9 +64,16 @@ afterEach(async () => {
   fs.rmSync(stateDir, { recursive: true, force: true });
 });
 
-/** A daemon stand-in that answers every request like `hello` of the given protocol. */
-async function fakeDaemon(protocol: number, pid = 4242): Promise<void> {
-  server = net.createServer((sock) => {
+/** Answers a request other than `hello` (without one, everything is answered like `hello`). */
+type Handler = (method: string, params: unknown, sock: net.Socket) => unknown;
+
+/**
+ * A daemon stand-in that answers `hello` with the given protocol and everything else through
+ * `handle`. Rejects (instead of hanging until the test times out) when the socket cannot listen.
+ */
+async function fakeDaemon(protocol: number, pid = 4242, handle?: Handler): Promise<void> {
+  const hello = { protocol, pid, version: '0.1.0' };
+  const srv = net.createServer((sock) => {
     conns.add(sock);
     sock.setEncoding('utf8');
     let buf = '';
@@ -46,14 +81,57 @@ async function fakeDaemon(protocol: number, pid = 4242): Promise<void> {
       buf += d;
       let nl: number;
       while ((nl = buf.indexOf('\n')) >= 0) {
-        const req = JSON.parse(buf.slice(0, nl)) as { id: number };
+        const req = JSON.parse(buf.slice(0, nl)) as { id: number; method: string; params: unknown };
         buf = buf.slice(nl + 1);
-        sock.write(JSON.stringify({ id: req.id, ok: true, result: { protocol, pid, version: '0.1.0' } }) + '\n');
+        // `handle` sees `hello` too (before it is answered) but cannot change the answer.
+        const answer = handle?.(req.method, req.params, sock);
+        const result = req.method === 'hello' || !handle ? hello : answer;
+        sock.write(JSON.stringify({ id: req.id, ok: true, result }) + '\n');
       }
     });
     sock.on('error', () => {});
   });
-  await new Promise<void>((r) => server!.listen(daemonSocket(), () => r()));
+  await new Promise<void>((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(daemonSocket(), () => {
+      srv.off('error', reject);
+      resolve();
+    });
+  });
+  server = srv;
+}
+
+function gitRepo(): { repo: string; git: (...a: string[]) => void } {
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rwp-repo-')));
+  const git = (...a: string[]) => void execFileSync('git', a, { cwd: repo, stdio: 'ignore' });
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'hello\n');
+  git('add', '-A');
+  git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init');
+  return { repo, git };
+}
+
+function cliEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, REX_WF_PROVIDERS: 'codex', REX_WF_STATE_DIR: stateDir, REX_WF_REX_BIN: '/nonexistent/rex' };
+  delete env.REX_WF_FAKE_AGENT;
+  delete env.REX_WF_NODE;
+  delete env.REX_WF_RUN;
+  return env;
+}
+
+/** Async: the stand-in daemon lives in this process and must keep answering. */
+function runCli(cwd: string, args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = execFile(BIN, args, { cwd, env: cliEnv() }, (_e, stdout, stderr) => resolve({ code: child.exitCode, stdout, stderr }));
+    children.add(child);
+  });
+}
+
+/** Nothing registered: no run directory and no runs.json entry a later daemon would replay. */
+function expectNotRegistered(repo: string, runId: string): void {
+  expect(fs.existsSync(path.join(repo, '.rex-wf', 'runs', runId))).toBe(false);
+  const runsJson = path.join(stateDir, 'runs.json');
+  expect(fs.existsSync(runsJson) ? fs.readFileSync(runsJson, 'utf8') : '').not.toContain(runId);
 }
 
 describe('daemon protocol negotiation', () => {
@@ -61,7 +139,8 @@ describe('daemon protocol negotiation', () => {
     expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(2);
   });
 
-  it('refuses a pre-ack daemon (protocol 1) with restart instructions, and does not try to start another', async () => {
+  it('refuses a pre-ack daemon (protocol 1) with restart instructions, and does not try to start another', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
     await fakeDaemon(1, 4242);
     const err = await connectDaemon().catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DaemonVersionError);
@@ -70,48 +149,156 @@ describe('daemon protocol negotiation', () => {
     expect(fs.existsSync(daemonLogFile())).toBe(false);
   });
 
-  it('a newer daemon is refused too', async () => {
+  it('a newer daemon is refused too', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
     await fakeDaemon(PROTOCOL_VERSION + 1, 7);
     await expect(connectDaemon()).rejects.toThrow(`rex-wf daemon is a newer version (protocol ${PROTOCOL_VERSION + 1}, this rex-wf needs ${PROTOCOL_VERSION}); stop it: kill 7 (it restarts on demand)`);
   });
 
-  it('a daemon speaking this protocol is accepted', async () => {
+  it('a daemon speaking this protocol is accepted', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
     await fakeDaemon(PROTOCOL_VERSION);
     const c = await connectDaemon();
     c.close();
   });
 
-  it('rex-wf run with a pre-ack daemon refuses before registering the run (nothing left to replay)', async () => {
+  it('rex-wf run with a pre-ack daemon refuses before registering the run (nothing left to replay)', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
     await fakeDaemon(1, 4242);
-    const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'rwp-repo-'));
+    const { repo } = gitRepo();
     try {
-      const git = (...a: string[]) => execFileSync('git', a, { cwd: repo, stdio: 'ignore' });
-      git('init', '-q', '-b', 'main');
-      fs.writeFileSync(path.join(repo, 'a.txt'), 'hello\n');
-      git('add', '-A');
-      git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init');
-      const env: NodeJS.ProcessEnv = { ...process.env, REX_WF_PROVIDERS: 'codex', REX_WF_STATE_DIR: stateDir, REX_WF_REX_BIN: '/nonexistent/rex' };
-      delete env.REX_WF_FAKE_AGENT;
-      delete env.REX_WF_NODE;
-      const bin = path.join(import.meta.dirname, '..', '..', 'bin', 'rex-wf');
-      // Async: the stand-in daemon lives in this process and must keep answering.
-      const r = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
-        const child = execFile(bin, ['run', 'template:solo', '--input', 'x', '--run-id=r-old'], { cwd: repo, env }, (_e, _out, stderr) => resolve({ code: child.exitCode, stderr }));
-      });
+      const r = await runCli(repo, ['run', 'template:solo', '--input', 'x', '--run-id=r-old']);
       expect(r.code).not.toBe(0);
       expect(r.stderr).toContain('rex-wf daemon is an older version (protocol 1');
       expect(r.stderr).toContain('kill 4242');
-      // Nothing registered: no run directory and no runs.json entry a later daemon would replay.
-      expect(fs.existsSync(path.join(repo, '.rex-wf', 'runs', 'r-old'))).toBe(false);
-      expect(fs.existsSync(path.join(stateDir, 'runs.json')) ? fs.readFileSync(path.join(stateDir, 'runs.json'), 'utf8') : '').not.toContain('r-old');
+      expectNotRegistered(repo, 'r-old');
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
   }, 30_000);
+
+  // Test-environment finding: without an `error` handler a sandbox that refuses `listen` (EPERM)
+  // left every socket test waiting for its 30 s timeout with an uncaught error.
+  it('the stand-in daemon reports a socket that cannot listen instead of hanging', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    process.env.REX_WF_STATE_DIR = path.join(stateDir, 'no', 'such', 'dir');
+    await expect(fakeDaemon(PROTOCOL_VERSION)).rejects.toMatchObject({ code: expect.stringMatching(/^E/) });
+    expect(server).toBeNull();
+  });
 
   it('the daemon reports the current protocol in hello', async () => {
     const d = new Daemon({ idleExitMs: 0 });
     const handle = (d as unknown as { handle(m: string, p: unknown, s: unknown, f: unknown): Promise<{ protocol: number; pid: number }> }).handle.bind(d);
     expect(await handle('hello', { protocol: PROTOCOL_VERSION, client: 'cli' }, null, () => undefined)).toMatchObject({ protocol: PROTOCOL_VERSION, pid: process.pid });
   });
+});
+
+// Codex re-review P1: `run` checked the confirmed plan, then awaited the daemon, and createRun read the
+// branch and HEAD again: a branch switch or commit in that window started a run on an unconfirmed
+// base. The stand-in changes the repo while answering `hello` (exactly that window).
+describe('rex-wf run starts from the base it previewed', () => {
+  const cases: [string, (repo: string, git: (...a: string[]) => void) => void, RegExp][] = [
+    ['a branch switch', (_r, git) => git('switch', '-q', '-c', 'elsewhere'), /\(was main, now elsewhere\)/],
+    [
+      'a commit',
+      (r, git) => {
+        fs.writeFileSync(path.join(r, 'b.txt'), 'more\n');
+        git('add', 'b.txt');
+        git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'more');
+      },
+      /\(was [0-9a-f]{7,}, now [0-9a-f]{7,}\)/,
+    ],
+  ];
+  for (const [what, change, why] of cases) {
+    it(`${what} while the daemon is reached: exit 3, nothing registered`, async ({ skip }) => {
+      skip(!!noSockets, noSockets ?? undefined);
+      const { repo, git } = gitRepo();
+      try {
+        let changed = false;
+        await fakeDaemon(PROTOCOL_VERSION, 4242, (method) => {
+          if (method === 'hello' && !changed) {
+            changed = true;
+            change(repo, git);
+          }
+          return {};
+        });
+        const r = await runCli(repo, ['run', 'template:solo', '--input', 'x', '--run-id=r-drift']);
+        expect(changed).toBe(true);
+        expect(r.stderr).toMatch(/^rex-wf: the launch plan changed since it was confirmed: /m);
+        expect(r.stderr).toMatch(why);
+        expect(r.stderr).toMatch(/; nothing was started\n/m);
+        expect(r.code).toBe(3);
+        expectNotRegistered(repo, 'r-drift');
+      } finally {
+        fs.rmSync(repo, { recursive: true, force: true });
+      }
+    }, 30_000);
+  }
+
+  it('an instructions file edited while the daemon is reached: exit 3, nothing registered', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const { repo } = gitRepo();
+    try {
+      const wf = generateWorkflow('solo', { coders: ['codex'] }) as Record<string, any>;
+      wf.agents.worker.instructions_file = 'worker.md';
+      delete wf.agents.worker.instructions;
+      fs.writeFileSync(path.join(repo, 'wf.json'), JSON.stringify(wf));
+      fs.writeFileSync(path.join(repo, 'worker.md'), 'Be careful.\n');
+      await fakeDaemon(PROTOCOL_VERSION, 4242, (method) => {
+        if (method === 'hello') fs.writeFileSync(path.join(repo, 'worker.md'), 'Delete everything.\n');
+        return {};
+      });
+      const r = await runCli(repo, ['run', './wf.json', '--input', 'x', '--run-id=r-instr']);
+      expect(r.stderr).toMatch(/^rex-wf: the launch plan changed since it was confirmed: [^\n]*; nothing was started\n/m);
+      expect(r.stderr).toMatch(/worker/);
+      expect(r.code).toBe(3);
+      expectNotRegistered(repo, 'r-instr');
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+// Codex re-review P2: the process-wide EPIPE swallow kept `canvas --text --run ID | head -n 1`
+// subscribed and waiting forever once `head` exited.
+describe('rex-wf canvas --text --run streams until its reader goes away', () => {
+  it('a reader that closes after the first update ends it (exit 0) and its subscription', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rwp-cv-')));
+    const timers: NodeJS.Timeout[] = [];
+    let subscriberClosed = false;
+    try {
+      // findRunRepo finds the run by its directory above the working folder.
+      fs.mkdirSync(path.join(cwd, '.rex-wf', 'runs', 'r-stream'), { recursive: true });
+      const snap = (n: number) => ({ run_id: 'r-stream', repo: cwd, workflow: 'solo', state: 'running', detail: `tick ${n}`, nodes: [], edges: [], holds: [], overrides: [] });
+      let n = 0;
+      await fakeDaemon(PROTOCOL_VERSION, 4242, (method, _p, sock) => {
+        if (method === 'status') return { runs: [snap(n++)] };
+        if (method === 'subscribe') {
+          sock.on('close', () => (subscriberClosed = true));
+          timers.push(setInterval(() => sock.writable && sock.write(JSON.stringify({ event: 'run_update', run_id: 'r-stream', snapshot: snap(n++) }) + '\n'), 20));
+        }
+        return {};
+      });
+      const child = spawn(BIN, ['canvas', '--text', '--run', 'r-stream'], { cwd, env: cliEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      children.add(child);
+      let stderr = '';
+      child.stderr!.on('data', (d: Buffer) => (stderr += d));
+      child.stdout!.once('data', () => child.stdout!.destroy()); // like `| head -n 1`
+      const exit = await new Promise<number | string | null>((resolve) => {
+        const t = setTimeout(() => resolve('still running after 5 s'), 5000);
+        child.on('exit', (code) => {
+          clearTimeout(t);
+          resolve(code);
+        });
+      });
+      expect(exit, stderr).toBe(0);
+      expect(stderr).not.toMatch(/EPIPE|Error/);
+      await new Promise((r) => setTimeout(r, 100));
+      expect(subscriberClosed).toBe(true);
+    } finally {
+      for (const t of timers) clearInterval(t);
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

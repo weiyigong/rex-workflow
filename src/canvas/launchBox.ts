@@ -48,12 +48,19 @@ export function firstError(p: LaunchPreview): string {
 /**
  * The param a workflow's test step consists of (`{{params.test_cmd}}`, nothing else): that is what
  * "test command" in Edit settings sets. In `make {{params.suite}}` the param is only a part, so
- * there is no test command to edit.
+ * there is no test command to edit. The first such step in workflow order (`tests.editable`), not
+ * the aggregate's representative `tests.node`: next to a fixed `make lint` the test command stays
+ * editable. `node` is the step it belongs to.
  */
-export function testParamOf(p: LaunchPreview): string | null {
+export function testParamOf(p: LaunchPreview): { node: string; param: string } | null {
+  const e = (p.tests.editable as LaunchPreview['tests']['editable'] | undefined)?.[0];
+  if (e) return { node: e.node, param: e.param };
+  if (p.tests.editable) return null;
+  // A preview without `editable` (an older rex-wf): the representative step, as before.
   const nodes = (p.workflow_json?.nodes ?? []) as { id?: unknown; type?: unknown; role?: unknown; cmd?: unknown }[];
   const n = Array.isArray(nodes) ? nodes.find((x) => x?.id === p.tests.node && x.type === 'shell' && x.role === 'test') : undefined;
-  return typeof n?.cmd === 'string' ? testCmdParam(n.cmd) : null;
+  const param = typeof n?.cmd === 'string' ? testCmdParam(n.cmd) : null;
+  return param && p.tests.node ? { node: p.tests.node, param } : null;
 }
 
 /**
@@ -75,7 +82,11 @@ export function previewLines(p: LaunchPreview, labels: Readonly<Record<string, s
       } else {
         const who = r.provider ? (NAMES[r.provider] ?? r.provider) : r.agent;
         const missing = r.provider && p.providers.missing.includes(r.provider) ? ' (not installed)' : '';
-        where = `${who}${missing} · ${r.placement === 'worktree' ? 'new worktree' : r.placement}${r.session !== 'new' ? ` · session ${r.session}` : ''}`;
+        // A reusing node runs in the target's checkout and branch, in its pane (SPEC §2.5).
+        const reuse = r.session.startsWith('reuse:') ? r.session.slice('reuse:'.length) : null;
+        where = reuse
+          ? `${who}${missing} · ${r.placement === 'worktree' ? `shares ${reuse}'s worktree` : `${r.placement} · shares ${reuse}'s checkout`} · continues its session`
+          : `${who}${missing} · ${r.placement === 'worktree' ? 'new worktree' : r.placement}${r.session !== 'new' ? ` · session ${r.session}` : ''}`;
       }
       lines.push(`  ${r.node.padEnd(w)}  ${where}`);
     }
