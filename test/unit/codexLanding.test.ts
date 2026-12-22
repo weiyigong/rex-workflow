@@ -1,6 +1,6 @@
 /**
  * Regression tests for the landing / test / gate / Re-integrate / stop findings of the independent
- * review (discussion/codex-review.md). They drive a real RunHost over temp git repos with shell and
+ * review. They drive a real RunHost over temp git repos with shell and
  * gate nodes only, against a stub Rex client (no Rex server, no daemon, no agents).
  */
 import { execFileSync } from 'node:child_process';

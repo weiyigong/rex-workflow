@@ -2,6 +2,7 @@
   "name": "rex-wf",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Native-in-Rex visual workflow orchestration for CLI coding agents",
   "type": "module",
   "engines": {

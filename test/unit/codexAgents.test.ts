@@ -1,6 +1,6 @@
 /**
  * Regression tests for the agent spawn / delivery / recovery findings of the independent review
- * (discussion/codex-review.md, lane A2). They drive a real RunHost over temp git repos against an
+ * (lane A2). They drive a real RunHost over temp git repos against an
  * in-memory Rex stand-in (no Rex server, no daemon, no real agents).
  */
 import { execFileSync } from 'node:child_process';

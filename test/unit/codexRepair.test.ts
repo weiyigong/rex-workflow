@@ -1,6 +1,6 @@
 /**
  * Regression tests for the problems independent verifiers found in the fixes of the review findings
- * (discussion/codex-review.md, repair lane): the idle nudge into an attached pane, codex startup gates
+ * (repair lane): the idle nudge into an attached pane, codex startup gates
  * reported with an id, and Retry / Restart of a completed node whose output already went downstream.
  * They drive a real RunHost over temp git repos against an in-memory Rex stand-in (no Rex server, no
  * daemon, no real agents).

@@ -37,7 +37,7 @@ Requirements:
 - At least one agent CLI: `claude`, `codex` or `agy`.
 
 ```sh
-git clone <this repo> ~/src/rex-workflow
+git clone https://github.com/weiyigong/rex-workflow.git ~/src/rex-workflow
 cd ~/src/rex-workflow
 pnpm install                     # or: npm install   (one runtime dependency: zod)
 ln -s "$PWD/bin/rex-wf" ~/.local/bin/rex-wf   # any folder on your PATH; the launcher follows symlinks
@@ -648,3 +648,7 @@ whole run holds. In the canvas recovery menu, choose:
 
 **Nested runs.** "refusing to start a workflow run from inside a workflow node" means
 `REX_WF_NODE` is set. Start runs from your own shell, not from an agent's pane.
+
+## License
+
+[MIT](LICENSE)
