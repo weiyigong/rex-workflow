@@ -42,7 +42,7 @@ import { type SaveStatus, drawChrome, editorLayout, hitChrome, hotspotAt, scanHo
 import { GestureTracker } from './gesture.ts';
 import { type ConnectCheck, type EditorLayout, type GestureEvent, type Handle, type Hotspot, type Rect, type Slot, TOOL_KEYS, type Target, type ToolAction, WHEEL_ROWS, targetKey } from './interaction.ts';
 import { boxSize } from './layout.ts';
-import { NO_INSERT, drawDropBar, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawSlots, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand, slotAt, slotsOf } from './overlay.ts';
+import { type EdgeIndex, NO_INSERT, drawDropBar, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawSlots, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand, slotAt, slotsOf } from './overlay.ts';
 import { cellToPx, clampPan, doubleClickMs, dropOrigin, fitView, freeCell, inRect, makeRoom, screenView, toScene, toScreen } from './viewport.ts';
 
 type MenuItem = { label: string; run: () => Promise<void> | void };
@@ -92,7 +92,7 @@ interface Launch {
  */
 type Drag =
   | { kind: 'order'; node: string; iso: boolean; col: string[]; to: number | null; over: string | null; beside: string | null; x: number; y: number }
-  | { kind: 'move'; node: string; offX: number; offY: number; moved: boolean; iso: boolean; base: Map<string, string>; over: string | null; x: number; y: number; before: string }
+  | { kind: 'move'; node: string; offX: number; offY: number; moved: boolean; iso: boolean; base: EdgeIndex; over: string | null; x: number; y: number; before: string }
   | { kind: 'link'; from: string; port: string | null; ax: number; ay: number; x: number; y: number; to: string | null; check: ConnectCheck | null }
   | { kind: 'create'; preset: Preset; x: number; y: number; inGraph: boolean; over: string | null; beside: string | null; reason: string | null }
   | { kind: 'pan'; x0: number; y0: number; ox0: number; oy0: number; panned0: boolean; followed0: string | null };
@@ -1987,12 +1987,23 @@ export class EditorApp {
       const id = f.key === 'id' ? (this.view.selected ?? n.id) : n.id;
       this.mode = { kind: 'inspect', node: id, field: Math.max(0, this.fieldsOf(this.doc.node(id) ?? n).findIndex((x) => x.key === f.key)) };
     };
+    /** Back in the inspector with the reason when the node cannot switch to `provider`. */
+    const refused = (provider: Provider): boolean => {
+      const bad = this.doc.providerProblem(n.id, provider);
+      if (!bad) return false;
+      back();
+      this.flash(bad, true);
+      return true;
+    };
     const set = (v: unknown) => {
       if (f.key === 'id') {
         if (typeof v !== 'string' || !v.trim()) throw new Error('id is required');
         this.doc.renameNode(n.id, v.trim());
         this.view.selected = v.trim();
-      } else if (f.key === 'agent.provider') this.doc.setAgentProvider(n.id, v as Provider);
+      } else if (f.key === 'agent.provider') {
+        if (refused(v as Provider)) return;
+        this.doc.setAgentProvider(n.id, v as Provider);
+      }
       else this.writeField(n.id, f, v);
       this.doc.seal();
       this.changed();
@@ -2011,7 +2022,16 @@ export class EditorApp {
       const provider = this.doc.agentOf(n.id)?.provider;
       return provider ? this.nativePicker(n, provider, set, back) : this.flash(`${n.id} names no known agent: pick one first`, true);
     }
-    if (f.key === 'slot' && n.target === 'attach') return this.slotPicker(n, set);
+    if (f.key === 'slot' && n.target === 'attach')
+      return this.slotPicker(n, (v, provider) => {
+        if (provider && refused(provider)) return false;
+        this.doc.transact(null, () => {
+          this.doc.setNodeField(n.id, 'slot', v);
+          if (provider) this.doc.setAgentProvider(n.id, provider);
+        });
+        this.changed();
+        back();
+      });
     if (f.kind === 'multiline') return this.editInEditor(n, f, back);
     const cur = fieldValue(n, f, this.doc.agentOf(n.id));
     this.mode = {
@@ -2135,11 +2155,21 @@ export class EditorApp {
   /**
    * Attach slots: name the slot after a live agent pane (any Rex session), or type a name. Only the
    * name is saved; the pane is bound when the run starts (--bind), so no block id reaches the file.
-   * `set` also gets the provider a picked pane runs, when known.
+   * `set` also gets the provider a picked pane runs, when known, and returns false when it refused (it says why).
+   * A name another node uses with another provider is numbered when taken from a pane, asked again when typed.
    */
-  private async slotPicker(n: RawNode, set: (v: unknown, provider?: Provider) => void): Promise<void> {
-    const typed = () => {
-      this.mode = { kind: 'input', title: `${n.id}.slot (a name; bind a pane at run: --bind <slot>=<block>)`, buf: String(n.slot ?? n.id), submit: (t) => set(t.trim() || undefined) };
+  private async slotPicker(n: RawNode, set: (v: string | undefined, provider?: Provider) => false | void): Promise<void> {
+    const typed = (buf = String(n.slot ?? n.id), why = 'a name; bind a pane at run: --bind <slot>=<block>') => {
+      this.mode = {
+        kind: 'input',
+        title: `${n.id}.slot (${why})`,
+        buf,
+        submit: (t) => {
+          const bad = this.doc.slotConflict(n.id, t.trim() || n.id);
+          if (bad) typed(t, `${bad}: choose another name`);
+          else set(t.trim() || undefined);
+        },
+      };
     };
     // Outside Rex there are no panes to name it after.
     if (!process.env.REX_BLOCK) return typed();
@@ -2150,7 +2180,9 @@ export class EditorApp {
       done: (r) => {
         if (!r || r.kind === 'cancel') return;
         if (r.kind === 'action') return typed();
-        set(r.pane.label.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '') || n.id, r.pane.provider ?? undefined);
+        const provider = r.pane.provider ?? undefined;
+        const name = r.pane.label.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '') || n.id;
+        if (set(this.doc.freeSlot(n.id, name, provider), provider) === false) return;
         this.flash(`run with --bind ${String(this.doc.node(n.id)?.slot)}=${r.pane.block_id}`);
       },
     };

@@ -1,5 +1,6 @@
 /**
- * Phase 3b Codex review regressions: at least one test per fixed finding (numbered as in the review).
+ * Phase 3b Codex review regressions: at least one test per fixed finding, numbered as in the first
+ * review; those of the second one follow as 2.1 to 2.5.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,8 +11,10 @@ import { Screen } from '../../src/canvas/buffer.ts';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
 import { inspectorFields } from '../../src/canvas/inspector.ts';
 import { exitRun, routeCells } from '../../src/canvas/layout.ts';
-import { edgeIndex } from '../../src/canvas/overlay.ts';
+import { edgeAt, edgeIndex } from '../../src/canvas/overlay.ts';
+import { PRESETS } from '../../src/canvas/presets.ts';
 import { palette } from '../../src/canvas/renderer.ts';
+import { portRows } from '../../src/canvas/shapes.ts';
 import { toScreen } from '../../src/canvas/viewport.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { type Harness, ch, editorHarness, launchSetup, named, opts, savedFile, toolCell, until } from './helpers/editorHarness.ts';
@@ -367,4 +370,188 @@ describe('11 · tool restrictions a provider cannot enforce', () => {
     expect(form.error).toBeNull();
     expect(save()).toMatchObject({ kind: 'save', def: { provider: 'claude', tools: ['Read', 'Bash'], disallowed_tools: ['Write'] } });
   });
+});
+
+/** An app on `wf` with a fake Rex: Claude and Codex panes, in that order. */
+const withPanes = (wf: Record<string, unknown>): Harness => {
+  process.env.REX_BLOCK = 'b-editor';
+  const { h } = launchSetup(wf);
+  apps.push(h);
+  h.a.scr.resize(150, 45);
+  h.a.rebuild();
+  return h;
+};
+/** Pick pane `i` in the open pane picker. */
+const pickPane = async (h: Harness, i: number) => {
+  await until(() => h.a.mode.kind === 'panes' && h.a.mode.picker.panes);
+  for (let k = 0; k < i; k++) await h.key(named('down'));
+  await h.key(named('enter'));
+};
+const inspect = async (h: Harness, node: string, key: string) => {
+  h.a.view.selected = node;
+  h.a.mode = { kind: 'inspect', node, field: inspectorFields(h.a.doc.node(node), h.a.doc.agentOf(node)).findIndex((f) => f.key === key) };
+  await h.key(named('enter'));
+};
+const LIMITED = { provider: 'claude', instructions: 'Read only.', tools: ['Read', 'Bash'], disallowed_tools: ['Write'] };
+
+describe('2.1 · switching a node whose agent limits its tools', () => {
+  it('is refused in the inspector with the reason, and changes nothing', async () => {
+    for (const ref of ['lead', { use: 'lead', model: 'opus' }]) {
+      const h = open(flow({ lead: LIMITED }, ref));
+      const before = h.a.doc.text();
+      await inspect(h, 'w', 'agent.provider');
+      await h.key(ch('3')); // codex
+      expect(h.a.doc.text()).toBe(before);
+      expect(h.a.doc.canUndo).toBe(false);
+      expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'w' });
+      expect(h.dump()).toContain('codex cannot enforce its tools/disallowed_tools: only claude can');
+      expect(() => h.a.doc.setAgentProvider('w', 'agy')).toThrow('agy cannot enforce its tools/disallowed_tools: only claude can');
+      expect(h.a.doc.text()).toBe(before);
+    }
+  });
+
+  it('still works without limits, and for the provider it runs on', () => {
+    const doc = docOf(flow({ lead: { provider: 'claude', tools: [] }, tight: LIMITED }, 'lead'));
+    doc.setAgentProvider('w', 'codex');
+    expect(doc.agentOf('w')!.provider).toBe('codex');
+    doc.useAgent('w', 'tight');
+    doc.setAgentProvider('w', 'claude');
+    expect(doc.node('w')!.agent).toBe('tight');
+  });
+});
+
+describe('2.2 · picking another pane for an attach slot in the inspector', () => {
+  it('takes the provider of the pane too, keeps the role, and is one undo step', async () => {
+    const h = withPanes(flow({ lead: { provider: 'claude', instructions: 'Lead.' } }, 'lead', { target: 'attach', slot: 'mine' }));
+    const before = h.a.doc.text();
+    await inspect(h, 'w', 'slot');
+    await pickPane(h, 1);
+    await until(() => h.a.mode.kind === 'inspect');
+    expect(h.a.doc.node('w').slot).toBe('codex');
+    expect(h.a.doc.agentOf('w')).toMatchObject({ provider: 'codex', instructions: 'Lead.' });
+    expect(h.a.doc.validate().ok).toBe(true);
+    expect(h.a.doc.text()).not.toContain('b-cx');
+    h.a.doc.undo();
+    expect(h.a.doc.text()).toBe(before);
+  });
+
+  it('is refused whole, slot included, when the new provider cannot enforce the tool limits', async () => {
+    const h = withPanes(flow({ lead: LIMITED }, 'lead', { target: 'attach', slot: 'mine' }));
+    const before = h.a.doc.text();
+    await inspect(h, 'w', 'slot');
+    await pickPane(h, 1);
+    await until(() => h.a.mode.kind === 'inspect');
+    expect(h.a.doc.text()).toBe(before);
+    expect(h.a.message).toMatchObject({ error: true, text: 'codex cannot enforce its tools/disallowed_tools: only claude can' });
+    // A pane of its own provider is fine.
+    await inspect(h, 'w', 'slot');
+    await pickPane(h, 0);
+    await until(() => h.a.doc.node('w').slot === 'claude');
+    expect(h.a.doc.node('w').agent).toBe('lead');
+  });
+});
+
+describe('2.3 · a slot name another provider already uses', () => {
+  const taken = (extra: object) => flow({ lead: { provider: 'claude' } }, 'lead', { target: 'attach', ...extra });
+  const drop = (h: Harness) => h.drag(toolCell(h, 'existing'), h.edgeCell('w.done->done'));
+
+  it('is numbered when it comes from a pane label', async () => {
+    const h = withPanes(taken({ slot: 'codex' }));
+    drop(h);
+    await pickPane(h, 1);
+    await until(() => h.a.doc.node('agent_1').slot);
+    expect(h.a.doc.node('agent_1')).toMatchObject({ slot: 'codex_2', agent: 'codex' });
+    expect(h.a.doc.node('w')).toMatchObject({ slot: 'codex', agent: 'lead' });
+    expect(h.a.message.text).toBe('run with --bind codex_2=b-cx');
+    expect(h.a.doc.validate().ok).toBe(true);
+  });
+
+  it('is shared as before by nodes of the same provider', async () => {
+    const h = withPanes(taken({ slot: 'claude' }));
+    drop(h);
+    await pickPane(h, 0);
+    await until(() => h.a.doc.node('agent_1').slot);
+    expect(h.a.doc.node('agent_1').slot).toBe('claude');
+  });
+
+  it('counts a node with no slot by its id, keeps names valid, and passes other taken numbers', () => {
+    const long = 'a'.repeat(40);
+    const attach = (id: string, slot?: string) => ({ id, type: 'agent', agent: 'lead', target: 'attach', prompt: 'p', ...(slot ? { slot } : {}) });
+    const wf = taken({});
+    const doc = docOf({ ...wf, nodes: [...wf.nodes, attach('x', 'w_2'), attach('y', 'a'.repeat(32)), attach('new')] });
+    expect(doc.freeSlot('new', 'w', 'codex')).toBe('w_3');
+    expect(doc.freeSlot('new', 'w', 'claude')).toBe('w');
+    expect(doc.freeSlot('w', 'w', 'codex')).toBe('w'); // its own
+    expect(doc.freeSlot('new', long, 'codex')).toBe(`${'a'.repeat(30)}_2`);
+  });
+
+  it('is asked again, with the reason, when typed', async () => {
+    const h = open({ ...taken({ slot: 'review' }), agents: { lead: { provider: 'claude' }, codex: { provider: 'codex' } } });
+    const id = h.a.doc.addPreset(PRESETS.find((p) => p.id === 'existing')!);
+    h.a.doc.useAgent(id, 'codex');
+    h.a.rebuild();
+    const before = h.a.doc.text();
+    await inspect(h, id, 'slot');
+    h.a.mode.buf = 'review';
+    await h.key(named('enter'));
+    expect(h.a.mode).toMatchObject({ kind: 'input', buf: 'review' });
+    expect(h.dump()).toContain('slot "review" is w\'s (claude): choose another name');
+    expect(h.a.doc.text()).toBe(before);
+    h.a.mode.buf = 'review_b';
+    await h.key(named('enter'));
+    expect(h.a.mode.kind).toBe('inspect');
+    expect(h.a.doc.node(id).slot).toBe('review_b');
+  });
+});
+
+describe('2.4 · next to the line out of a gate', () => {
+  const HALF = {
+    version: 1,
+    name: 'mine',
+    nodes: [{ id: 'start', type: 'start' }, { id: 'review_gate', type: 'gate' }, { id: 'done', type: 'end' }],
+    edges: [{ from: 'start.out', to: 'review_gate' }, { from: 'review_gate.approved', to: 'done' }],
+  };
+
+  it('a drop on any other row of the gate, such as its unconnected port, inserts nothing', () => {
+    const { a } = open(HALF);
+    const b = a.scene.boxes.get('review_gate');
+    const r = a.scene.routes.find((q: any) => q.edge.id === 'review_gate.approved->done');
+    const [[x0, line]] = exitRun(r, a.scene.boxes) as [[number, number]];
+    expect(portRows(b).length).toBeGreaterThan(1);
+    for (let y = b.y; y < b.y + b.h; y++)
+      for (const x of [x0, x0 + 3, b.x + b.w - 1]) {
+        const h = open(HALF);
+        h.drag(toolCell(h, 'command'), toScreen(h.a.view, h.a.layout().graph, x, y));
+        const inserted = edges(h).includes('review_gate.approved->command_1');
+        expect(inserted, `${x},${y}`).toBe(y === line);
+        if (y !== line) expect(edges(h)).toEqual(HALF.edges.map((e) => `${e.from}->${e.to}`));
+      }
+  });
+
+  it('an excluded exit never gives way to the one beside it; outside the gate a near miss still counts', () => {
+    const both = { ...HALF, edges: [...HALF.edges, { from: 'review_gate.rejected', to: 'done' }] };
+    const { a } = open(both);
+    const idx = edgeIndex(a.scene);
+    const r = a.scene.routes.find((q: any) => q.edge.id === 'review_gate.approved->done');
+    const [[x, y]] = exitRun(r, a.scene.boxes) as [[number, number]];
+    expect(edgeAt(idx, x, y)).toBe('review_gate.approved->done');
+    expect(edgeAt(idx, x, y, (e) => e === 'review_gate.approved->done')).toBeNull();
+    const into = a.scene.routes.find((q: any) => q.edge.id === 'start.out->review_gate').points;
+    expect(edgeAt(idx, into[0][0] + 1, into[0][1] - 1)).toBe('start.out->review_gate');
+  });
+});
+
+it('2.5 · "blocked" is no node: a step of that name can still get a parallel branch', () => {
+  const wf = (from: object) => ({
+    version: 1,
+    name: 'mine',
+    nodes: [{ id: 'start', type: 'start' }, ...['prep', 'check', 'blocked'].map((id) => ({ id, type: 'shell', cmd: 'true' })), { id: 'done', type: 'end' }],
+    edges: [{ from: 'start.out', to: 'prep' }, { from: 'prep.ok', to: 'check' }, { from: 'check.ok', to: 'blocked' }, { from: 'check.fail', to: 'prep', loop: true, max_traversals: 2, ...from }, { from: 'blocked.ok', to: 'done' }],
+  });
+  for (const on_exhausted of ['blocked', '']) {
+    const doc = docOf(wf({ on_exhausted }));
+    expect(doc.branchRefusal('blocked')).toBeNull();
+    doc.branchPreset('blocked', PRESETS.find((p) => p.id === 'command')!);
+    expect(doc.json.edges.map((e) => `${e.from}->${e.to}`)).toContain('check.ok->command_1');
+  }
 });

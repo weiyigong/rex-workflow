@@ -13,6 +13,7 @@ import { CLI_NODE_ARG_RE, type Diagnostic, cliNodeArgIsLocal, SHELL_ENV_RE, type
 export { shellRefDiagnostics } from '../schema/validate.ts';
 import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, type AgentDefinitionInput, type AgentOverride, type AgentRef, type Provider, agentRefName, resolveAgent } from '../schema/agents.ts';
 import { NODE_ID_RE, type NodeType, WorkflowNodeSchema, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
+import { toolProblem } from './agentLibrary.ts';
 import { isManualLayout } from './autoLayout.ts';
 import { History } from './history.ts';
 import type { ConnectCheck, InsertSubject } from './interaction.ts';
@@ -302,7 +303,7 @@ export class WorkflowDoc {
    * with a parallel one would wait for ever.
    */
   private exhaustedInto(ids: readonly string[]): RawEdge | undefined {
-    return this.wf.edges.find((e) => typeof e.on_exhausted === 'string' && ids.includes(e.on_exhausted));
+    return this.wf.edges.find((e) => ids.includes(exhaustTarget(e) ?? ''));
   }
 
   /** Why no branch at all fits beside `sibling`, or null. */
@@ -435,11 +436,14 @@ export class WorkflowDoc {
   /**
    * Run this node on another provider, with the role instructions (text or file) it has now, and still
    * asking for permission if it does now; native agent, model and effort belong to the old provider and go.
+   * Throws, changing nothing, where `providerProblem` says why not.
    */
   setAgentProvider(id: string, provider: Provider): void {
     const n = this.need(id);
     const was = this.agentOf(id) ?? (typeof n.agent === 'object' ? (n.agent as AgentOverride) : undefined);
     if (this.agentOf(id)?.provider === provider) return;
+    const bad = this.providerProblem(id, provider);
+    if (bad) throw new Error(bad);
     this.transact(null, () => {
       this.useProvider(id, provider);
       if (was?.instructions !== undefined) this.setAgentSetting(id, 'instructions', was.instructions);
@@ -447,6 +451,31 @@ export class WorkflowDoc {
       // An attach node cannot set it: the permissions are those of the agent already running.
       if (was?.mode === 'manual' && n.target !== 'attach') this.setAgentSetting(id, 'mode', 'manual');
     });
+  }
+
+  /** Why this node cannot switch to `provider` (its agent's tool restrictions would be lost), or null. */
+  providerProblem(id: string, provider: Provider): string | null {
+    const def = this.agentOf(id);
+    return def && def.provider !== provider ? toolProblem({ ...def, provider }) : null;
+  }
+
+  /** Why attach node `id`, running `provider`, cannot use `slot`: another node runs another provider in it (a slot is one pane). */
+  slotConflict(id: string, slot: string, provider = this.agentOf(id)?.provider): string | null {
+    for (const n of this.wf.nodes) {
+      if (n.id === id || n.type !== 'agent' || n.target !== 'attach' || (n.slot ?? n.id) !== slot) continue;
+      const other = this.agentOf(n.id)?.provider;
+      if (provider && other && other !== provider) return `slot "${slot}" is ${n.id}'s (${other})`;
+    }
+    return null;
+  }
+
+  /** `base` as a slot name for attach node `id`, numbered (`base_2`, …) past those `slotConflict` refuses. */
+  freeSlot(id: string, base: string, provider?: Provider): string {
+    for (let i = 1; ; i++) {
+      const tail = i > 1 ? `_${i}` : '';
+      const slot = base.slice(0, 32 - tail.length) + tail; // NODE_ID_RE's length
+      if (!this.slotConflict(id, slot, provider)) return slot;
+    }
   }
 
   /**

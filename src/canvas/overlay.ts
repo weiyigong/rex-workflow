@@ -156,32 +156,42 @@ function lineCells(scene: Scene, r: Route): [number, number][] {
   return [...routeCells(exitRun(r, scene.boxes)), ...routeCells(r.points)];
 }
 
+/** `exact`: cells that name an edge only when hit themselves, never as or through a neighbour. */
+export type EdgeIndex = Map<string, string> & { exact?: ReadonlySet<string> };
+
 /**
  * "x,y" (scene cells) → doc edge id, over every line cell and arrow head. Forward edges are
  * indexed first, so a shared cell names the forward edge; loops and `~exhausted` routes (never
  * insert targets) then hold their remaining cells as NO_INSERT. The first route on a cell keeps it.
+ * Right of a gate's diamond the rows of its ports lie side by side, with its name and badge: `exact`.
  */
-export function edgeIndex(scene: Scene): Map<string, string> {
+export function edgeIndex(scene: Scene): EdgeIndex {
   const idx = new Map<string, string>();
+  const exact = new Set<string>();
   const ineligible = (r: Scene['routes'][number]) => r.edge.loop || r.edge.id.includes('~');
   const routes = [...scene.routes.filter((r) => !ineligible(r)), ...scene.routes.filter(ineligible)];
   for (const r of routes) {
     const id = ineligible(r) ? NO_INSERT : r.edge.id;
     for (const [x, y] of lineCells(scene, r)) if (!idx.has(`${x},${y}`)) idx.set(`${x},${y}`, id);
     if (!idx.has(`${r.head.x},${r.head.y}`)) idx.set(`${r.head.x},${r.head.y}`, id);
+    const b = scene.boxes.get(r.edge.from);
+    const run = exitRun(r, scene.boxes)[0];
+    if (b && run) for (let y = b.y; y < b.y + b.h; y++) for (let x = run[0]; x < b.x + b.w; x++) exact.add(`${x},${y}`);
   }
-  return idx;
+  return Object.assign(idx, { exact });
 }
 
 const NEIGHBOURS: readonly [number, number][] = [[0, -1], [1, 0], [0, 1], [-1, 0], [1, -1], [1, 1], [-1, 1], [-1, -1]];
 
 /**
  * The edge on a scene cell, else on its 8 neighbours (N, E, S, W, NE, SE, SW, NW); `exclude` skips
- * ids. A cell on a NO_INSERT line is that line's: null, never a neighbouring edge.
+ * ids. A cell on a NO_INSERT line is that line's: null, never a neighbouring edge. An `exact` cell has
+ * no neighbours, and is nobody's.
  */
-export function edgeAt(idx: Map<string, string>, x: number, y: number, exclude?: (edgeId: string) => boolean): string | null {
+export function edgeAt(idx: EdgeIndex, x: number, y: number, exclude?: (edgeId: string) => boolean): string | null {
   if (idx.get(`${x},${y}`) === NO_INSERT) return null;
-  for (const [dx, dy] of [[0, 0] as [number, number], ...NEIGHBOURS]) {
+  const near = idx.exact?.has(`${x},${y}`) ? [] : NEIGHBOURS.filter(([dx, dy]) => !idx.exact?.has(`${x + dx},${y + dy}`));
+  for (const [dx, dy] of [[0, 0] as [number, number], ...near]) {
     const id = idx.get(`${x + dx},${y + dy}`);
     if (id !== undefined && id !== NO_INSERT && !exclude?.(id)) return id;
   }
