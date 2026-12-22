@@ -57,9 +57,15 @@ async function handle(line) {
     fs.writeFileSync(path.join(dir, f), c);
   }
   const args = ['done', ticket];
+  let stdin = '';
   if (p.error) args.push('--error', p.error);
   else {
-    fs.writeFileSync(path.join(dir, 'output.md'), p.output ?? `# ${ticket}\n\nDid the thing.\n\n## Handoff\n\n${ticket} handoff text.\n`);
+    const output = p.output ?? `# ${ticket}\n\nDid the thing.\n\n## Handoff\n\n${ticket} handoff text.\n`;
+    // Told to hand its output over (an attached agent), it writes nothing into the run folder itself.
+    if (prompt.includes("--output-stdin <<'REX_WF_OUTPUT'")) {
+      args.push('--output-stdin');
+      stdin = output;
+    } else fs.writeFileSync(path.join(dir, 'output.md'), output);
     for (const v of [].concat(p.verdict ?? [])) args.push('--verdict', v);
     for (const [k, v] of Object.entries(p.data ?? {})) args.push('--data', `${k}=${v}`);
     args.push('--summary', `fake ${ticket}`);
@@ -68,7 +74,7 @@ async function handle(line) {
     // "session_id" simulates the provider session changing under the pane (e.g. /clear).
     const sid = p.session_id || SESSION;
     const env = { ...process.env, CLAUDE_CODE_SESSION_ID: sid, ANTIGRAVITY_CONVERSATION_ID: sid, CODEX_THREAD_ID: sid };
-    const out = execFileSync(process.env.REX_WF_BIN, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env });
+    const out = execFileSync(process.env.REX_WF_BIN, args, { encoding: 'utf8', stdio: 'pipe', input: stdin, env });
     log({ ev: 'done', ticket, out: out.trim() });
   } catch (e) {
     log({ ev: 'done_failed', ticket, err: String(e.stderr || e.message) });

@@ -3,9 +3,9 @@ import path from 'node:path';
 import { headSha } from '../engine/git.ts';
 import { exists, nowIso, readJson, writeFileAtomic, writeJsonAtomic } from '../engine/fsutil.ts';
 import { connectDaemon } from '../engine/ipcClient.ts';
-import { ITER_FILES, RunPaths } from '../engine/paths.ts';
+import { ITER_FILES } from '../engine/paths.ts';
 import { sessionIdFromEnv } from '../engine/providers/index.ts';
-import { findRunRepo } from '../engine/runsIndex.ts';
+import { findRunRepo, runPathsOf } from '../engine/runsIndex.ts';
 import { type InputJson, InputJsonSchema, type ResultJson, checkDoneRequest, effectiveVerdicts, parseTicket } from '../schema/io.ts';
 
 export interface DoneArgs {
@@ -36,11 +36,22 @@ export const CONSUMED_MARKER = 'result.consumed';
  * so an agent gets immediate, actionable errors in its own pane.
  */
 export async function runDone(a: DoneArgs, stdin: () => Promise<string>): Promise<string> {
+  try {
+    return await record(a, stdin);
+  } catch (e) {
+    // An attached agent's own sandbox (codex's default) may only write below its folder, which outside Git never holds the run.
+    const { code, path: file } = e as NodeJS.ErrnoException;
+    if (!file || (code !== 'EPERM' && code !== 'EACCES' && code !== 'EROFS')) throw e;
+    throw new DoneError(`nothing was recorded: this agent may not write to ${path.dirname(file)} (${code}). If you run in a sandbox, run the same command again outside it (ask the user to approve that). Do not write the files elsewhere.`);
+  }
+}
+
+async function record(a: DoneArgs, stdin: () => Promise<string>): Promise<string> {
   const t = parseTicket(a.ticket);
   if (!t) throw new DoneError(`invalid ticket "${a.ticket}" (expected <run>:<node>:<iter>)`);
   const repo = findRunRepo(t.runId);
   if (!repo) throw new DoneError(`run "${t.runId}" not found (no runs.json entry and no .rex-wf/runs/${t.runId} above ${process.cwd()})`);
-  const paths = new RunPaths(repo, t.runId);
+  const paths = runPathsOf(repo, t.runId);
   const iterDir = paths.iterDir(t.nodeId, t.iter);
   if (exists(path.join(iterDir, ITER_FILES.superseded))) {
     throw new DoneError(`ticket ${a.ticket} was SUPERSEDED by a newer iteration; stop working on it. Your result was not recorded.`, 3);

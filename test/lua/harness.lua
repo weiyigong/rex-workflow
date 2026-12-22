@@ -702,8 +702,21 @@ local function fake_preview(argv, o)
   local t = spec:match("^template:(.+)$")
   local name = t or spec:match("^workflow:(.+)$") or spec
   local nodes = TEMPLATE_NODES[t or "solo"]
+  local slots = attach and { "agent_a", "agent_b" } or {}
+  if t == "panel" and attach then
+    -- One slot per --coders entry, else per bound pane; the synthesis reuses a slot unless it is "new".
+    local n = 0
+    for _ in (coders or ""):gmatch("[^,]+") do n = n + 1 end
+    while n == 0 or (coders == nil and binds["panel_" .. (n + 1)] ~= nil) do n = n + 1 end
+    slots, nodes = {}, {}
+    for i = 1, n do slots[i], nodes[i] = "panel_" .. i, "panel_" .. i end
+  end
+  local is_slot = {}
+  for _, s in ipairs(slots) do is_slot[s] = true end
   local p = {
-    version = 1, ok = true, repo = REPO,
+    version = 1, ok = true, repo = o.not_repo and "/real/Projects" or REPO,
+    workspace_kind = o.not_repo and "non-git" or nil,
+    location = o.not_repo and "mac · ~/Projects · non-Git directory" or nil,
     source = { kind = t and "template" or "file", name = name },
     workflow = { name = name, lands_code = HAS_TESTS[t or "solo"] == true },
     providers = {
@@ -722,7 +735,7 @@ local function fake_preview(argv, o)
   if not o.no_plan_sha then p.plan_sha = "plan:" .. spec .. ":" .. table.concat(flags, " ") end
   local first_coder = coders and coders:match("^([^,]+)") or nil
   for _, n in ipairs(nodes) do
-    local slot = attach and n:match("^agent_[ab]$") or nil
+    local slot = is_slot[n] and n or nil
     local pane = slot and binds[slot] and pane_by_block(o.panes, binds[slot]) or nil
     local prov = roles[n] or (pane and pane.provider) or first_coder or "claude"
     p.roles[#p.roles + 1] = { node = n, provider = prov, agent = prov, placement = slot and "attach" or "worktree", session = "new", slot = slot }
@@ -741,7 +754,7 @@ local function fake_preview(argv, o)
     end
   end
   if attach then
-    for _, slot in ipairs({ "agent_a", "agent_b" }) do
+    for _, slot in ipairs(slots) do
       p.attach[#p.attach + 1] = { slot = slot, nodes = { slot }, block_id = binds[slot], status = binds[slot] and "ok" or "unbound" }
       if not binds[slot] then
         p.ok = false
@@ -767,6 +780,8 @@ local function run_fake(o)
     if argv[1] == "git" then
       if o.not_repo then return { ok = false, code = 128, stdout = "", stderr = "fatal: not a git repository" } end
       return { ok = true, code = 0, stdout = (o.repo or REPO) .. "\n", stderr = "" }
+    elseif argv[1] == "/bin/pwd" then
+      return { ok = true, code = 0, stdout = "/real/Projects\n", stderr = "" }
     elseif argv[1] == "/bin/ls" then
       if o.workflows == nil then return { ok = false, code = 1, stdout = "", stderr = "No such file or directory" } end
       return { ok = true, code = 0, stdout = o.workflows, stderr = "" }
@@ -843,7 +858,7 @@ do -- the action takes the scripted args of the design
   local fake = new_fake()
   load_module(fake).setup({ bin = BIN })
   local a = fake.actions.workflow_run.args or {}
-  for _, k in ipairs({ "cwd", "workflow", "preset", "coders", "test_cmd", "input", "confirm", "save_as", "attach", "bind_a", "bind_b" }) do
+  for _, k in ipairs({ "cwd", "workflow", "preset", "coders", "test_cmd", "input", "confirm", "save_as", "attach", "synthesizer", "bind", "bind_a", "bind_b" }) do
     check("run: arg " .. k, a[k] == "string?", tostring(a[k]))
   end
 end
@@ -1194,10 +1209,69 @@ do -- More templates…, and a pool keeps its size when one provider runs everyt
   check("more: second pick", ids(fake.picks[2].items) == "team,gated,race,lead", ids(fake.picks[2].items))
   check("more: race on codex", argv_str(res.args or {}) == "template:race --coders=codex,codex,codex --role=judge=codex", argv_str(res.args or {}))
 
-  res, fake = run_with({ picks = { "panel", "mix", "start" }, inputs = { "t" } })
+  res, fake = run_with({ picks = { "panel", "new", "mix", "start" }, inputs = { "t" } })
   check("panel: template default keeps the mix", argv_str(res.args or {}) == "template:panel", argv_str(res.args or {}))
   check("panel: mix needs no re-preview", #cli_execs(fake, "preview") == 1)
-  check("panel: no test command to edit", ids(fake.picks[3].items) == "start,role:panel_1,role:panel_2,role:panel_3,role:synthesize,edit,save,cancel" and (fake.picks[3].items[6] or {}).subtitle == "change the agents", ids(fake.picks[3].items))
+  check("panel: no test command to edit", ids(fake.picks[4].items) == "start,role:panel_1,role:panel_2,role:panel_3,role:synthesize,edit,save,cancel" and (fake.picks[4].items[6] or {}).subtitle == "change the agents", ids(fake.picks[4].items))
+end
+
+do -- Ask open agents: any number of panes, no agent names or block ids typed, then who synthesizes
+  local BINDS = "--bind=panel_1=block:p1 --bind=panel_2=block:p2 --bind=panel_3=block:p3"
+  local res, fake = run_with({ picks = { "panel", "open", "1", "1", "1", "panel_2", "start" }, inputs = { "t" }, panes = PANES })
+  check("ask: mode pick", ids(fake.picks[2].items) == "open,new", ids(fake.picks[2].items))
+  check("ask: no way to stop before two agents", ids(fake.picks[4].items) == "1,2", ids(fake.picks[4].items))
+  check("ask: done offered from the third pick on", ids(fake.picks[5].items) == "done,1" and fake.picks[5].items[1].title == "Ask these 2 agents", ids(fake.picks[5].items))
+  check("ask: no pane left ends the picking; the synthesizer is asked", ids(fake.picks[6].items) == "panel_1,panel_2,panel_3,new" and fake.picks[6].items[2].title == "codex", ids(fake.picks[6].items))
+  check("ask: panes give the agents", argv_str(res.args or {}) == "template:panel --coders=claude,codex,claude --attach --synthesizer=panel_2 " .. BINDS, argv_str(res.args or {}))
+  check("ask: listed once, one preview, re-checked at Start", argv_str(fake.ran) == "panes preview panes", argv_str(fake.ran))
+
+  res, fake = run_with({ picks = { "panel", "open", "2", "1", "done", "new", "start" }, inputs = { "t" }, panes = PANES })
+  check("ask: two agents and a new synthesizer", argv_str(res.args or {}) == "template:panel --coders=codex,claude --attach --synthesizer=new --bind=panel_1=block:p2 --bind=panel_2=block:p1", argv_str(res.args or {}))
+
+  for _, c in ipairs({ { "a pane pick", { "panel", "open", "1" } }, { "the synthesizer pick", { "panel", "open", "1", "1", "done" } } }) do
+    res, fake = run_with({ picks = c[2], panes = PANES })
+    check("ask: cancel at " .. c[1] .. " → nothing started", res.cancelled == true and started_nothing(fake) and #cli_execs(fake, "preview") == 0, tostring(res.message))
+  end
+
+  -- Scripted: block ids in slot order, or slot=block in any order; no prompt.
+  for _, bind in ipairs({ "block:p1, block:p2,block:p3", "panel_3=block:p3,panel_1=block:p1,panel_2=block:p2" }) do
+    res, fake = run_with({ panes = PANES }, nil, CTX, { cwd = REPO, preset = "panel", attach = "open", bind = bind, synthesizer = "panel_3", input = "x", confirm = "start" })
+    check("ask scripted: no prompts", #fake.picks == 0 and #fake.inputs == 0)
+    check("ask scripted: binds", argv_str(res.args or {}) == "template:panel --attach --synthesizer=panel_3 " .. BINDS, argv_str(res.args or {}))
+  end
+  res, fake = run_with({ panes = PANES }, nil, CTX, { cwd = REPO, preset = "panel", attach = "open", bind = "block:p1,block:p1", input = "x", confirm = "start" })
+  check("ask scripted: one pane twice → refused", res.failed == true and res.message:find("both bound to pane block:p1", 1, true) ~= nil and started_nothing(fake), res.message)
+
+  -- The last choice keeps the number of agents and the synthesizer, never the panes: they are asked again.
+  local state = DIR .. "/state-last" -- the cases above are done with it
+  write_file(state .. "/choices.json", real_json.encode({ [REPO] = { source = "template:panel", coders = { "claude", "codex" }, attach = true, synthesizer = "panel_2" } }))
+  res, fake = run_with({ picks = { "last", "2", "1", "start" }, inputs = { "t" }, panes = PANES }, { state_dir = state })
+  check("ask last: label", fake.picks[1].items[1].title == "Last: Panel (open agents; claude, codex)", fake.picks[1].items[1].title)
+  check("ask last: one pick per slot", argv_str(res.args or {}) == "template:panel --coders=claude,codex --attach --synthesizer=panel_2 --bind=panel_1=block:p2 --bind=panel_2=block:p1", argv_str(res.args or {}))
+end
+
+do -- outside a git repository: open agents only, and nothing can be saved there
+  local out = { cwd = "/tmp/Projects" }
+  local res, fake = run_with({ not_repo = true, picks = { "panel", "1", "1", "done", "panel_1", "start" }, inputs = { "t" }, panes = PANES }, nil, CTX, out)
+  check("non-git: offered", ids(fake.picks[1].items) == "panel,discuss,sample", ids(fake.picks[1].items))
+  check("non-git: no new synthesizer", ids(fake.picks[5].items) == "panel_1,panel_2", ids(fake.picks[5].items))
+  check("non-git: confirmation says where, offers no save", ids(fake.picks[6].items) == "start,where,role:panel_1,role:panel_2,repick,cancel" and fake.picks[6].items[2].title == "Runs in mac · ~/Projects · non-Git directory", ids(fake.picks[6].items))
+  check("non-git: runs in the real folder", res.repo == "/real/Projects" and fake.windows[1].layout.block.options.cwd == "/real/Projects", res.repo)
+  check("non-git: started", argv_str(res.args or {}) == "template:panel --coders=claude,codex --attach --synthesizer=panel_1 --bind=panel_1=block:p1 --bind=panel_2=block:p2", argv_str(res.args or {}))
+
+  res, fake = run_with({ not_repo = true, picks = { "discuss", "1", "1", "start" }, inputs = { "t" }, panes = PANES }, nil, CTX, out)
+  check("non-git: discuss uses open agents without asking", argv_str(res.args or {}) == "template:discuss --attach --bind=agent_a=block:p1 --bind=agent_b=block:p2", argv_str(res.args or {}))
+
+  res, fake = run_with({ not_repo = true, panes = PANES }, nil, CTX, { cwd = "/tmp/Projects", preset = "panel", bind = "block:p1,block:p2", input = "x", confirm = "save", save_as = "p" })
+  check("non-git: save refused", res.failed == true and res.message:find("needs a git repository", 1, true) ~= nil and started_nothing(fake), res.message)
+
+  -- What needs a repository is refused by rex-wf's own preview, with its reason.
+  local needs = function(p)
+    p.ok = false
+    p.diagnostics[#p.diagnostics + 1] = { level = "error", code = "not_a_repo", message = "solo needs one: worker starts an agent in a new worktree" }
+  end
+  res, fake = run_with({ not_repo = true, mutate = needs }, nil, CTX, { cwd = "/tmp/Projects", preset = "solo", coders = "codex", input = "x", confirm = "start" })
+  check("non-git: solo refused with the reason", res.failed == true and res.message:find("new worktree", 1, true) ~= nil and started_nothing(fake), res.message)
 end
 
 for _, outside in ipairs({ false, true }) do

@@ -580,8 +580,8 @@ describe('Home navigation and actions', () => {
     await a.onKey(named('enter'));
     expect(a.mode.kind).toBe('launch');
     // Every line of the preview (its start: the summary wraps), the test commands and the base above all.
-    const wanted = ['test: npm test', 'lint: make lint', `Base: main @ ${sha.slice(0, 10)}`];
-    const all = [...new Set([...wanted, ...previewLines(a.mode.l.preview).map((l) => l.trimEnd().slice(0, 40)).filter(Boolean)])];
+    const wanted = ['test: npm test', 'lint: make lint', `main@${sha.slice(0, 10)}`];
+    const all = [...new Set([...wanted, ...previewLines(a.mode.l.preview).filter((l) => !l.startsWith('Runs in')).map((l) => l.trimEnd().slice(0, 40)).filter(Boolean)])];
     const seen = new Set<string>();
     const look = () => {
       const t = dump(a).join('\n');
@@ -655,10 +655,10 @@ describe('Home navigation and actions', () => {
     await a.onKey(ch('r'));
     // Not a git repo: the box says why and Start is refused.
     expect(a.mode.kind).toBe('launch');
-    expect(dump(a).map((l) => l.replace(/^.*│ | *│$/g, '')).join(' ')).toMatch(/✗ \S+my-app is not inside a\s+git repository/);
+    expect(dump(a).map((l) => l.replace(/^.*│ | *│$/g, '')).join(' ')).toMatch(/✗ \S+my-app is not in a Git repository, and solo\s+needs one: worker starts an agent in a new worktree/);
     await a.onKey(ch('S'));
     expect(a.mode.kind).toBe('launch');
-    expect(a.message).toMatchObject({ error: true, text: expect.stringMatching(/^cannot start: .*not inside a git repository/) });
+    expect(a.message).toMatchObject({ error: true, text: expect.stringMatching(/^cannot start: .*is not in a Git repository/) });
     await a.onKey(named('esc'));
     expect(a.mode.kind).toBe('normal');
     expect(a.closed).toBe(false);
@@ -873,6 +873,82 @@ describe('Home navigation and actions', () => {
     const r = a.result as Extract<HomeExit, { kind: 'exec' }>;
     expect(r.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:discuss', '--attach', '--bind=agent_a=b-cl', '--bind=agent_b=b-new', `--expect-plan=${sha}`, '--input=split the API?', `--run-id=${r.runId}`]);
     expect(repoState()).toBe(before);
+  });
+
+  /** From the first pane picker: pick panes in listed order `n` times. */
+  const pickPanes = async (a: any, n: number) => {
+    for (let i = 0; i < n; i++) {
+      expect(a.mode.kind).toBe('panes');
+      await a.mode.picker.refresh();
+      await a.onKey(named('enter'));
+    }
+  };
+
+  it('Panel, ask open agents: panes one by one until d, then who synthesizes; no agent is named and no block id typed', async () => {
+    gitRepo();
+    const { rex, live } = fakePanes();
+    live.set('b-ag', { block: 'b-ag', session: 's1', label: 'Agy', fg: 'agy', state: 'idle', pid: 7 });
+    const before = repoState();
+    const { a } = home({ opts: { detect: only('claude'), panes: rex } });
+    await select(a, 'From template…');
+    await a.onKey(named('enter'));
+    await a.onKey(ch('4')); // panel
+    await a.onKey(ch('1')); // Ask open agents
+    await pickPanes(a, 1);
+    await a.mode.picker.refresh();
+    await a.onKey(ch('d')); // not with one agent
+    expect(a.mode.picker.title).toBe('Ask open agents: pick agent 2');
+    await a.onKey(named('enter'));
+    expect(a.mode.picker.title).toBe('Ask open agents: pick agent 3, or d when done (2 chosen)');
+    await a.onKey(ch('d'));
+    expect(a.mode).toMatchObject({ kind: 'menu', title: 'Who writes the synthesis?' });
+    expect(a.mode.items.map((i: any) => i.label)).toEqual(['panel_1: Claude', 'panel_2: Codex', 'A new agent']);
+    await a.onKey(ch('2'));
+    expect(a.mode.kind).toBe('launch');
+    expect(a.mode.l.preview.ok).toBe(true);
+    const box = dump(a).join('\n').replace(/\s*│\n\s*│?\s*/g, ' ');
+    expect(box).toContain('2 open agents + synthesis (Codex, reuses panel_2) · report only');
+    expect(box).toMatch(/Runs in: .*my-app · main@[0-9a-f]{10}/);
+    expect(box).toContain("written by panel_2's open agent, which also judges its own answer");
+    // Edit settings: another synthesizer.
+    await a.onKey(ch('e'));
+    expect(a.mode.items.map((i: any) => i.label)).toEqual(['synthesizer']);
+    await a.onKey(ch('1'));
+    await a.onKey(ch('3')); // A new agent
+    expect(a.mode.l.preview.roles.at(-1)).toMatchObject({ node: 'synthesize', placement: 'scratch' });
+    expect(a.mode.l.preview.diagnostics).toEqual([]);
+    const sha = a.mode.l.preview.plan_sha;
+    await a.onKey(named('enter'));
+    await type(a, 'why?');
+    await a.onKey(named('enter'));
+    const r = a.result as Extract<HomeExit, { kind: 'exec' }>;
+    expect(r.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:panel', '--coders=claude,codex', '--attach', '--synthesizer=new', '--bind=panel_1=b-cl', '--bind=panel_2=b-cx', `--expect-plan=${sha}`, '--input=why?', `--run-id=${r.runId}`]);
+    expect(repoState()).toBe(before);
+  });
+
+  it('outside Git: open agents can be asked and discuss, nothing else is offered or saved', async () => {
+    const { rex } = fakePanes();
+    const { a } = home({ repo: null, opts: { detect: only('claude'), panes: rex, workdir: repo } });
+    a.render();
+    expect(a.rows.filter((r: any) => r.section === 'create' && r.selectable).map((r: any) => r.text)).toEqual(['Ask open agents…', 'Discuss between open agents…', 'Try demo']);
+    await select(a, 'Ask open agents…');
+    await a.onKey(named('enter'));
+    await pickPanes(a, 2);
+    await a.onKey(ch('d'));
+    expect(a.mode.items.map((i: any) => i.label)).toEqual(['panel_1: Claude', 'panel_2: Codex']); // a new one needs a repo
+    await a.onKey(ch('1'));
+    expect(a.mode.l.preview).toMatchObject({ ok: true, workspace_kind: 'non-git' });
+    // The box wraps lines: join its rows (between the two borders) again.
+    const box = dump(a).map((l) => l.match(/│(.*)│/)?.[1]!.trim() ?? l).join(' ').replace(/\s+/g, ' ');
+    expect(box).toMatch(/Runs in: .* · \S+my-app · non-Git directory/);
+    expect(box).not.toContain('Save as workflow');
+    await a.onKey(ch('w'));
+    expect(a.message).toMatchObject({ error: true, text: expect.stringContaining('needs a git repo') });
+    await a.onKey(named('enter'));
+    await type(a, 'why?');
+    await a.onKey(named('enter'));
+    expect(a.result).toMatchObject({ kind: 'exec', cwd: repo, then: 'canvas' });
+    expect(fs.readdirSync(repo)).toEqual([]);
   });
 
   const discussBox = async (a: any) => {

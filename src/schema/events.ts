@@ -7,6 +7,9 @@
  * by `*_intent` / `*_done` / `*_failed` records (write-ahead intent logging).
  */
 
+/** What a run was launched in: a Git repository, or a plain folder (attach-only report runs). */
+export type WorkspaceKind = 'git' | 'non-git';
+
 export interface Arrival {
   /** Edge id `<from>.<port>-><to>`. */
   edge: string;
@@ -56,7 +59,10 @@ export type HoldReason =
 export interface RunMeta {
   run_id: string;
   workflow_name: string;
+  /** The run's working directory: the repo root, or the launch folder when `workspace_kind` is `non-git`. */
   repo: string;
+  /** Absent for Git runs. Outside Git there is no base: `base_branch` and `base_sha` are empty. */
+  workspace_kind?: WorkspaceKind;
   base_branch: string;
   base_sha: string;
   input: string;

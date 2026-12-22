@@ -10,7 +10,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { type AgentDefinition, resolveAgent } from '../schema/agents.ts';
-import type { Arrival, HoldReason, NewEvent, RunEvent, TestStatus, Usage } from '../schema/events.ts';
+import type { Arrival, HoldReason, NewEvent, RunEvent, TestStatus, Usage, WorkspaceKind } from '../schema/events.ts';
+import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, formatTicket } from '../schema/io.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { isNoopTestCmd, parseTemplate, renderParamsOnly } from '../schema/template.ts';
@@ -23,7 +24,7 @@ import { EventLog, readEvents } from './eventLog.ts';
 import { exists, nowIso, readJson, sha256, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
 import { commitCount, currentBranch, diffRange, git, gitOut, headSha, revParse, snapshot, workingTree } from './git.ts';
 import { binPath, daemonEnv } from './ipcClient.ts';
-import { ITER_FILES, RunPaths } from './paths.ts';
+import { ITER_FILES, RunPaths, nonGitRunDir } from './paths.ts';
 import { type ProcRow, descendants, isShellName, psSnapshot, toolSubprocesses } from './procs.ts';
 import { buildPrompt, instructionsFilePath, nudgeText, pointer, roleHeader } from './prompt.ts';
 import { findAgyConversations } from './providers/agy.ts';
@@ -32,7 +33,7 @@ import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
 import { approvedTestStatus, landingText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
-import { reserveRunId, sameDir, updateRunsIndex } from './runsIndex.ts';
+import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { killGroup, readShellExit, startShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
 
@@ -162,7 +163,7 @@ export class RunHost {
   private firstEventAt: string | null;
 
   static open(repo: string, runId: string, opts: HostOptions): RunHost {
-    const probe = new RunPaths(repo, runId);
+    const probe = runPathsOf(repo, runId);
     const frozen = readJson<FrozenWorkflow>(probe.frozenWorkflow);
     if (!frozen) throw new Error(`run ${runId}: missing ${probe.frozenWorkflow}`);
     const wf = WorkflowSchema.parse(frozen.workflow);
@@ -171,7 +172,7 @@ export class RunHost {
     // (or its creation failed). A host opened now would have no metadata and never re-read the log.
     const started = events.find((e) => e.t === 'run_started');
     if (!started || started.t !== 'run_started') throw new Error(`run ${runId}: not started yet (no run_started in ${probe.eventsFile})`);
-    const paths = new RunPaths(repo, runId, started.worktrees_root);
+    const paths = new RunPaths(repo, runId, started.worktrees_root, started.workspace_kind === 'non-git' ? probe.runDir : null);
     let changed = false;
     if (frozen.source && frozen.source_sha256) {
       try {
@@ -653,8 +654,10 @@ export class RunHost {
         cwd = r.dir;
       }
     }
-    // Attached panes keep their own working directory; the pack is built from the main checkout.
+    // Attached panes keep their own working directory; the pack is built from the main checkout. Outside
+    // Git there is no checkout: nothing lists or reads the launch folder (it may be all of ~/Projects).
     const attach = this.isAttach(node);
+    const nonGit = this.meta().workspace_kind === 'non-git';
     if (!cwd && attach) cwd = this.paths.repo;
     if (!cwd) throw new Error(`node ${node.id}: no checkout`);
     if (!attach) {
@@ -686,12 +689,12 @@ export class RunHost {
     // no reference. A task that already shows the arrivals does not get them a second time from the pack.
     const tpl = revision && node.reentry_prompt ? node.reentry_prompt : node.prompt;
     const showsArrivals = parseTemplate(tpl).some((r) => r.ok && r.ref.kind === 'arrivals');
-    const packItems = this.packItems(node).filter((i) => i !== 'arrivals' || !showsArrivals);
+    const packItems = this.packItems(node).filter((i) => (i !== 'arrivals' || !showsArrivals) && !(nonGit && (i === 'repo_map' || i === 'instruction_bridge')));
     const arrivalsText = formatArrivals(this.core, this.paths, arrivals);
     let packTexts: string[] = [];
     if (packItems.length) {
       const items = await buildPack({
-        checkout: cwd,
+        checkout: nonGit ? null : cwd,
         nativeFiles: adapter.nativeInstructionFiles,
         items: packItems,
         budgetKb: this.wf.context.pack.budget_kb,
@@ -721,6 +724,7 @@ export class RunHost {
       ticket,
       bin: this.meta().bin,
       iterDir,
+      attached: attach,
       cwd: attach && !ws ? null : cwd,
       workspaceKind: attach && !ws ? null : ws,
       pack: packTexts,
@@ -1387,7 +1391,7 @@ export class RunHost {
           try {
             // The process that reported idle must still be the foreground right before typing.
             if ((await this.rex.process(block)).foreground?.pid !== fg!.pid) continue;
-            await this.rex.sendSubmit(block, nudgeText(this.ticketOf(n.id, n.iter), this.meta().bin));
+            await this.rex.sendSubmit(block, nudgeText(this.ticketOf(n.id, n.iter), this.meta().bin, this.isAttach(node)));
             this.emit({ t: 'nudge_sent', node: n.id, iter: n.iter });
             l.nudgedAt = now;
             l.idleSince = null;
@@ -1499,10 +1503,10 @@ export class RunHost {
     if (runPath) env.PATH = runPath; // the test command finds the tools the launch did
     Object.assign(env, {
       WF_RUN_ID: this.runId,
-      WF_BASE: meta.base_branch,
-      WF_BASE_SHA: this.baseSha(),
-      WF_INTEGRATION_BRANCH: this.paths.integrationBranch,
-      WF_INTEGRATION_DIR: this.paths.integrationDir,
+      // Outside Git there is no base and no integration checkout: unset beats a value that names nothing.
+      ...(meta.workspace_kind === 'non-git'
+        ? {}
+        : { WF_BASE: meta.base_branch, WF_BASE_SHA: this.baseSha(), WF_INTEGRATION_BRANCH: this.paths.integrationBranch, WF_INTEGRATION_DIR: this.paths.integrationDir }),
       WF_NODES_DIR: this.paths.nodesDir,
       WF_NODE_ITER_DIR: this.paths.iterDir(node.id, iter),
       REX_WF_BIN: meta.bin,
@@ -2267,7 +2271,8 @@ export class RunHost {
     if (runPath) env.PATH = runPath; // what the canvas's own children resolve (see paneEnv)
     const server = this.rex.server ?? process.env.REX_SERVER;
     if (server) env.REX_SERVER = server;
-    for (const k of ['REX_WF_STATE_DIR', 'REX_WF_REX_SERVER']) if (process.env[k]) env[k] = process.env[k]!;
+    // The canvas may be what starts the next daemon, so it gets the e2e hook too.
+    for (const k of ['REX_WF_STATE_DIR', 'REX_WF_REX_SERVER', 'REX_WF_FAKE_AGENT']) if (process.env[k]) env[k] = process.env[k]!;
     // After `q` the pane drops to a login shell, so the engine can relaunch the canvas in place.
     const argv = ['/bin/sh', '-c', '"$0" canvas --run "$1"; exec "${SHELL:-/bin/zsh}" -l', this.meta().bin, this.runId];
     return shellBlock({ label: 'rex-wf canvas', argv, cwd: this.paths.repo, env, keepOpen: true });
@@ -2337,7 +2342,7 @@ export class RunHost {
       '',
       `- workflow: ${meta.workflow_name}`,
       `- outcome: ${s.ended?.outcome ?? 'running'}${s.ended?.node ? ` (${s.ended.node})` : ''}`,
-      `- base: ${meta.base_branch} @ ${meta.base_sha.slice(0, 10)}`,
+      meta.workspace_kind === 'non-git' ? `- directory: ${meta.repo} (not in a Git repository)` : `- base: ${meta.base_branch} @ ${meta.base_sha.slice(0, 10)}`,
       `- started: ${s.startedAt}`,
       `- ended: ${s.ended?.at ?? '-'}`,
       ...(s.startedAt && s.ended ? [`- duration: ${fmt(Date.parse(s.ended.at) - Date.parse(s.startedAt))}`] : []),
@@ -2564,7 +2569,10 @@ export interface ExpectedPlan {
 
 /** Helpers for `rex-wf run`: freeze the workflow and log `run_started` (no daemon needed). */
 export async function createRun(o: {
+  /** The working directory: the repo root, or any folder when `workspaceKind` is `non-git`. */
   repo: string;
+  /** Default `git`. Outside Git the workflow must need no repository, and nothing is written to `repo`. */
+  workspaceKind?: WorkspaceKind;
   runId: string;
   workflow: Workflow;
   agents: Record<string, AgentDefinition>;
@@ -2582,15 +2590,19 @@ export async function createRun(o: {
    */
   expect?: ExpectedPlan;
 }): Promise<RunPaths> {
-  const paths = new RunPaths(o.repo, o.runId, o.worktreesRoot);
+  const nonGit = o.workspaceKind === 'non-git';
+  const refusal = nonGit ? nonGitRefusal(o.workflow, o.repo) : null;
+  if (refusal) throw new Error(refusal);
+  const place = nonGit ? { workspace_kind: 'non-git' as const, artifacts_dir: nonGitRunDir(o.runId) } : {};
+  const paths = new RunPaths(o.repo, o.runId, o.worktreesRoot, place.artifacts_dir);
   // Claims the id atomically across repos and creates paths.runDir; throws if the id is taken.
   // (Synchronous, first: nothing else may write into a just-deleted folder of the same id before it is claimed.)
-  reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot });
+  reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot, ...place });
   try {
     // Read (and check) everything the run is pinned to before anything is written; drift throws,
     // and the catch below unregisters the id and removes the folder: nothing is left behind.
-    const branch = await currentBranch(o.repo);
-    const baseSha = await headSha(o.repo);
+    const branch = nonGit ? null : await currentBranch(o.repo);
+    const baseSha = nonGit ? '' : await headSha(o.repo);
     const base = o.expect?.base;
     if (base && base.branch !== branch) throw new PlanDriftError('base branch', base.branch ?? 'a detached HEAD', branch ?? 'a detached HEAD');
     if (base && base.sha !== baseSha) throw new PlanDriftError('base commit', base.sha ?? 'no commits', baseSha);
@@ -2614,7 +2626,7 @@ export async function createRun(o: {
     }
     fs.mkdirSync(paths.engineDir, { recursive: true });
     fs.mkdirSync(paths.contextDir, { recursive: true });
-    const baseBranch = branch ?? 'HEAD';
+    const baseBranch = nonGit ? '' : (branch ?? 'HEAD');
     const frozen: FrozenWorkflow = { workflow: o.workflow, agents: o.agents, source: o.source, source_sha256: o.source ? sha256(fs.readFileSync(o.source)) : null, instructions };
     writeJsonAtomic(paths.frozenWorkflow, frozen);
     writeJsonAtomic(paths.bindingsFile, o.bindings);
@@ -2625,6 +2637,7 @@ export async function createRun(o: {
         run_id: o.runId,
         workflow_name: o.workflow.name,
         repo: o.repo,
+        ...(nonGit ? { workspace_kind: 'non-git' as const } : {}),
         base_branch: baseBranch,
         base_sha: baseSha,
         input: o.input,

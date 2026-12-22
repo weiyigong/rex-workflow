@@ -1,11 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { WorkspaceKind } from '../schema/events.ts';
 import { readJson, withFileLock, writeJsonAtomic } from './fsutil.ts';
-import { runsIndexFile } from './paths.ts';
+import { RunPaths, runsIndexFile } from './paths.ts';
 
 export interface RunIndexEntry {
   run_id: string;
+  /** The run's working directory: the repo root, or the launch folder when `workspace_kind` is `non-git`. */
   repo: string;
+  /** Absent for Git runs (as in every entry written before non-Git runs existed). */
+  workspace_kind?: WorkspaceKind;
+  /** Where the run's artifacts are, when not `<repo>/.rex-wf/runs/<id>` (runs outside Git). */
+  artifacts_dir?: string;
   workflow: string;
   status: 'active' | 'ended';
   started_at: string;
@@ -44,7 +50,17 @@ export function updateRunsIndex<T = void>(fn: (runs: Record<string, RunIndexEntr
   });
 }
 
-const runDirOf = (repo: string, runId: string) => path.join(repo, '.rex-wf', 'runs', runId);
+const gitRunDir = (repo: string, runId: string) => path.join(repo, '.rex-wf', 'runs', runId);
+const runDirOf = (e: RunIndexEntry) => e.artifacts_dir ?? gitRunDir(e.repo, e.run_id);
+
+/** The paths of a registered run. */
+export const entryPaths = (e: RunIndexEntry): RunPaths => new RunPaths(e.repo, e.run_id, e.worktrees_root, e.artifacts_dir);
+
+/** The paths of run `runId` of `repo`: where runs.json says its artifacts are, else the Git layout. */
+export function runPathsOf(repo: string, runId: string): RunPaths {
+  const e = readRunsIndex()[runId];
+  return e && sameDir(e.repo, repo) ? entryPaths(e) : new RunPaths(repo, runId);
+}
 
 /** Same repo folder (symlinks resolved). */
 export function sameDir(a: string, b: string): boolean {
@@ -63,21 +79,22 @@ export function sameDir(a: string, b: string): boolean {
  */
 export function indexedRunRepo(runId: string): string | null {
   const entry = readRunsIndex()[runId];
-  return entry && fs.existsSync(runDirOf(entry.repo, runId)) ? entry.repo : null;
+  return entry && fs.existsSync(runDirOf(entry)) ? entry.repo : null;
 }
 
 /**
  * Atomically claim `entry.run_id` for `entry.repo`: under the index lock, refuse an id whose run
  * still exists in any repo (this one or another), then create the run folder and register the entry.
- * Throws when the id is taken; on success the caller owns `<repo>/.rex-wf/runs/<id>/` (already created).
+ * Throws when the id is taken; on success the caller owns the run folder (already created).
  */
 export function reserveRunId(entry: RunIndexEntry): void {
   updateRunsIndex((runs) => {
     const prev = runs[entry.run_id];
-    if (prev && !sameDir(prev.repo, entry.repo) && fs.existsSync(runDirOf(prev.repo, entry.run_id))) {
+    const dir = runDirOf(entry);
+    // Compared by run folder: one directory can hold a run from before and after it became a Git repo.
+    if (prev && fs.existsSync(runDirOf(prev)) && !sameDir(runDirOf(prev), dir)) {
       throw new Error(`run id "${entry.run_id}" is already used by ${prev.repo}; pick another --run-id`);
     }
-    const dir = runDirOf(entry.repo, entry.run_id);
     fs.mkdirSync(path.dirname(dir), { recursive: true });
     try {
       fs.mkdirSync(dir); // non-recursive: EEXIST is the same-repo claim check
@@ -99,10 +116,10 @@ export function findRunRepo(runId: string, cwd = process.cwd()): string | null {
   const indexed = indexedRunRepo(runId);
   if (indexed) return indexed;
   const envDir = process.env.REX_WF_RUN_REPO;
-  if (envDir && fs.existsSync(runDirOf(envDir, runId))) return envDir;
+  if (envDir && fs.existsSync(gitRunDir(envDir, runId))) return envDir;
   let dir = path.resolve(cwd);
   for (;;) {
-    if (fs.existsSync(runDirOf(dir, runId))) return dir;
+    if (fs.existsSync(gitRunDir(dir, runId))) return dir;
     const parent = path.dirname(dir);
     if (parent === dir) return null;
     dir = parent;

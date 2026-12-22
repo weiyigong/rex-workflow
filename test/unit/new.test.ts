@@ -310,10 +310,12 @@ describe('generateWorkflow — flag misuse', () => {
   it('rejects unknown templates', () => {
     expect(() => generateWorkflow('nope', {})).toThrow(/unknown template/);
   });
-  it('--attach only on discuss', () => {
-    for (const t of TEMPLATE_NAMES.filter((t) => t !== 'discuss')) {
-      expect(() => generateWorkflow(t, { attach: true })).toThrow(/--attach only applies to discuss/);
+  it('--attach only on discuss and panel, --synthesizer only on an attached panel', () => {
+    for (const t of TEMPLATE_NAMES.filter((t) => t !== 'discuss' && t !== 'panel')) {
+      expect(() => generateWorkflow(t, { attach: true })).toThrow(/--attach only applies to discuss and panel/);
     }
+    expect(() => generateWorkflow('discuss', { attach: true, synthesizer: 'new' })).toThrow(/--synthesizer only applies to panel --attach/);
+    expect(() => generateWorkflow('panel', { synthesizer: 'new' })).toThrow(/--synthesizer only applies to panel --attach/);
   });
   it('--plan only on race', () => {
     for (const t of TEMPLATE_NAMES.filter((t) => t !== 'race')) {

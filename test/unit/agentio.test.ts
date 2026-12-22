@@ -7,7 +7,7 @@ import { CONSUMED_MARKER, type DoneArgs, DoneError, runDone } from '../../src/cl
 import { BRIDGE_LABEL, type PackItem, fitBudget, instructionBridge, selectWarm } from '../../src/engine/contextPack.ts';
 import { sha256 } from '../../src/engine/fsutil.ts';
 import { ITER_FILES, RunPaths } from '../../src/engine/paths.ts';
-import { buildPrompt, type PromptParts } from '../../src/engine/prompt.ts';
+import { buildPrompt, nudgeText, type PromptParts } from '../../src/engine/prompt.ts';
 import { agyAdapter, agyRowUsage, pbDecode } from '../../src/engine/providers/agy.ts';
 import { claudeAdapter, parseClaudeUsage } from '../../src/engine/providers/claude.ts';
 import { codexAdapter, parseCodexUsage } from '../../src/engine/providers/codex.ts';
@@ -1175,6 +1175,18 @@ describe('buildPrompt', () => {
     expect(p).toContain('- `--data owner=<planner|worker>`');
     expect(p).toContain('- `--data level=<lo|hi>`');
     expect(p).toContain('- `--data who=<node id>`');
+  });
+
+  it('an attached agent hands its output to `done`, which writes the files for it', () => {
+    const one = buildPrompt(parts({ attached: true, cwd: null, workspaceKind: null }));
+    expect(one).toContain("done r1:worker:1 --summary \"<one line>\" --output-stdin <<'REX_WF_OUTPUT'\n<your complete output>\nREX_WF_OUTPUT\n```");
+    expect(one).toContain('which writes `output.md` to `/repo/.rex-wf/runs/r1/nodes/worker/iter-1` for you');
+    expect(one).not.toContain('write `output.md` there');
+    const two = buildPrompt(parts({ attached: true, verdicts: { agree: VerdictSpecSchema.parse({}), reply: VerdictSpecSchema.parse({}) } }));
+    expect(two).toContain("--verdict <VERDICT> --summary \"<one line>\" --output-stdin <<'REX_WF_OUTPUT'");
+    expect(two).toContain('Allowed verdicts:');
+    expect(nudgeText('r1:worker:1', 'rex-wf', true)).toContain('--output-stdin');
+    expect(nudgeText('r1:worker:1', 'rex-wf')).toContain('write output.md');
   });
 
   it('includes brief instructions when writes_brief: required on the first iteration, optional later', () => {

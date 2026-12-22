@@ -653,6 +653,13 @@ local function repo_root(dir)
   return nil
 end
 
+-- dir with symlinks resolved (the key choices.json uses for a folder outside Git), else dir as it is.
+local function real_dir(dir)
+  local r = rex.exec({ "/bin/pwd", "-P" }, { timeout = 10, cwd = dir })
+  if r ~= nil and r.ok and trim(r.stdout) ~= "" then return trim(r.stdout) end
+  return dir
+end
+
 local function list_workflows(repo)
   local dir = repo .. "/.rex-wf/workflows"
   local r = rex.exec({ "/bin/ls", "-1", dir }, { timeout = 10 })
@@ -810,6 +817,7 @@ local function template_flags(L)
   if L.gates ~= nil and #L.gates > 0 then out[#out + 1] = "--gates=" .. table.concat(L.gates, ",") end
   if L.plan then out[#out + 1] = "--plan" end
   if L.attach then out[#out + 1] = "--attach" end
+  if L.synthesizer ~= nil then out[#out + 1] = "--synthesizer=" .. L.synthesizer end
   return out
 end
 
@@ -852,6 +860,7 @@ local function last_launch(repo)
     L.gates = string_list(c.gates)
     L.plan = c.plan == true
     L.attach = c.attach == true
+    L.synthesizer = str(c.synthesizer)
   else
     local ref = c.source:match("^workflow:(.+)$")
     if ref == nil then return nil end
@@ -1095,8 +1104,9 @@ local function pane_item(id, p)
 end
 
 -- Ask which open pane attach slot `slot` binds to; a pane bound to another slot is not offered.
--- Returns the block id, or nil and the result the action returns.
-local function pick_pane(L, slot, panes, title)
+-- Returns the block id and its pane, or nil and the result the action returns. With `done` (a first
+-- item that ends the picking), returns nil and nil when it is chosen or no other pane is left.
+local function pick_pane(L, slot, panes, title, done)
   local taken = {}
   for s, b in pairs(L.bindings) do
     if s ~= slot then taken[b] = true end
@@ -1108,28 +1118,78 @@ local function pick_pane(L, slot, panes, title)
       items[#items + 1] = pane_item(tostring(#choices), p)
     end
   end
+  if done ~= nil then
+    if #choices == 0 then return nil, nil end
+    table.insert(items, 1, done)
+  end
   if #choices == 0 then
     local other = next(taken) ~= nil and "other " or ""
     return nil, inform("rex-wf: no " .. other .. "agent panes are open for " .. slot .. ". Start an agent (claude, codex, agy) in a Rex pane, then run this again")
   end
   local id, reason = pick({ title = title, items = items })
   if id == nil then return nil, prompt_result(reason) end
+  if done ~= nil and id == done.id then return nil, nil end
   local p = choices[tonumber(id)]
   if p == nil then return nil, { cancelled = true } end
   L.labels = L.labels or {}
   L.labels[p.block_id] = str(p.label)
   L.pane_sessions = L.pane_sessions or {}
   L.pane_sessions[p.block_id] = str(p.session_label) or str(p.session_id)
-  return p.block_id
+  return p.block_id, p
 end
 
--- Bind every attach slot of preview p: bind_a / bind_b name the first two slots' panes, the rest
--- are picked from `rex-wf panes --json` (listed once). Returns nil, or a result to return.
+-- The panes named by action args: `bind` is a comma list of block ids in slot order, or of
+-- slot=block entries; bind_a / bind_b name the first two slots. Returns by position, by slot name.
+local function given_panes(args)
+  local by_pos, by_slot = { str(args.bind_a), str(args.bind_b) }, {}
+  for i, part in ipairs(split_list(str(args.bind) or "")) do
+    local slot, block = part:match("^([%w_]+)=(.+)$")
+    if slot ~= nil then by_slot[slot] = block else by_pos[i] = part end
+  end
+  return by_pos, by_slot
+end
+
+local MAX_PANELISTS = 8 -- MAX_CODERS in src/cli/new.ts
+
+-- "Ask open agents": pick panes until the user says done; each becomes the next numbered slot
+-- (panel_1, panel_2, …) and its agent is that slot's agent. Then who writes the synthesis: one of
+-- them or (in a repo) a new agent. Returns nil, or a result to return.
+local function pick_panelists(repo, L, in_git, ask_synthesizer)
+  local panes, err = list_panes(repo)
+  if panes == nil then return inform(err) end
+  L.coders = {}
+  local names = {}
+  while #names < MAX_PANELISTS do
+    local n = #names + 1
+    local done = #names >= 2 and { id = "done", title = "Ask these " .. #names .. " agents", subtitle = table.concat(names, ", ") } or nil
+    local block, p = pick_pane(L, "panel_" .. n, panes, "Ask open agents: pick agent " .. n, done)
+    if block == nil then
+      if p ~= nil then return p end
+      break
+    end
+    L.bindings["panel_" .. n] = block
+    L.coders[n] = str(p.provider) or "claude"
+    names[n] = str(p.label) or block
+  end
+  if not ask_synthesizer then return nil end
+  local items = {}
+  for i, name in ipairs(names) do
+    items[i] = { id = "panel_" .. i, title = name, subtitle = "this open agent; it also judges its own answer" }
+  end
+  if in_git then items[#items + 1] = { id = "new", title = "A new agent", subtitle = "rex-wf starts a separate one in a scratch checkout" } end
+  local id, reason = pick({ title = "Who writes the synthesis?", items = items })
+  if id == nil then return prompt_result(reason) end
+  L.synthesizer = id
+  return nil
+end
+
+-- Bind every attach slot of preview p: panes named by the action args first, the rest are picked
+-- from `rex-wf panes --json` (listed once). Returns nil, or a result to return.
 local function bind_slots(repo, L, p, args)
   local slots = attach_slots(p)
-  local given = { args.bind_a, args.bind_b }
+  local by_pos, by_slot = given_panes(args)
   for i, slot in ipairs(slots) do
-    if L.bindings[slot] == nil and str(given[i]) ~= nil then L.bindings[slot] = given[i] end
+    if L.bindings[slot] == nil then L.bindings[slot] = by_slot[slot] or by_pos[i] end
   end
   -- Each slot needs its own pane (the pickers never offer a taken one; scripted args could).
   local owner = {}
@@ -1276,6 +1336,7 @@ end
 local function confirm_items(L, p)
   local items = {}
   if p.ok == true then items[1] = { id = "start", title = "Start", subtitle = tests_line(p) } end
+  if str(p.location) ~= nil then items[#items + 1] = { id = "where", title = "Runs in " .. p.location } end
   for i, d in ipairs(p.diagnostics or {}) do
     if type(d) == "table" and d.code ~= "tests_skipped" then
       local is_error = d.level == "error"
@@ -1307,7 +1368,7 @@ local function confirm_items(L, p)
   if #attach_slots(p) > 0 then
     items[#items + 1] = { id = "repick", title = "Pick other panes", subtitle = "choose the open agent panes again" }
   end
-  if L.kind == "template" then
+  if L.kind == "template" and p.workspace_kind ~= "non-git" then
     items[#items + 1] = { id = "save", title = "Save as workflow", subtitle = "write .rex-wf/workflows/<name>.json instead of starting" }
   end
   items[#items + 1] = { id = "cancel", title = "Cancel", subtitle = "start nothing, write nothing" }
@@ -1371,6 +1432,7 @@ end
 -- Save as workflow: `rex-wf new <template> <flags> --out <repo>/.rex-wf/workflows/<name>.json`
 -- (it refuses to overwrite). Returns the result to return, or nil to go back to the confirmation.
 local function save_workflow(repo, L, p, args)
+  if p.workspace_kind == "non-git" then return refuse("rex-wf: saving a workflow needs a git repository; nothing is written to " .. repo) end
   local scripted = args.confirm ~= nil
   local name = args.save_as
   if type(name) ~= "string" or name == "" then
@@ -1473,7 +1535,7 @@ local function launch(ctx, repo, L, p, input)
 end
 
 -- workflow_run. Every prompt can be answered by an action arg (cwd, workflow, preset (or "last"), coders,
--- test_cmd, input, confirm, save_as, attach, bind_a, bind_b), for scripts and the e2e tests.
+-- test_cmd, input, confirm, save_as, attach, synthesizer, bind, bind_a, bind_b), for scripts and the e2e tests.
 local function start_run(ctx, args)
   cfg_or_fail()
   ctx = ctx or {}
@@ -1490,27 +1552,44 @@ local function start_run(ctx, args)
     return inform("rex-wf: run this from a pane inside your repo (its folder is unknown), or pass cwd")
   end
   local repo = repo_root(dir)
-  if repo == nil then
-    local msg = "rex-wf: " .. dir .. " is not inside a git repository; run workflows from a repo"
-    if args.workflow or args.preset then return inform(msg) end
-    local id, reason = pick({ title = msg, items = { sample } })
-    if id == "sample" then return open_sample(dir) end
-    local result = prompt_result(reason)
-    result.message = msg
-    return result
+  local in_git = repo ~= nil
+  local L, res
+  if not in_git then
+    -- Outside Git only open agents can be asked: they need no checkout and nothing is written here.
+    repo = real_dir(dir)
+    if args.workflow == nil and args.preset == nil then
+      local msg = "rex-wf: " .. dir .. " is not inside a git repository; here you can ask agents that are already open"
+      local last = last_launch(repo)
+      local items = {
+        { id = "panel", title = "Ask open agents", subtitle = "agents open in Rex answer; one of them writes the report" },
+        { id = "discuss", title = "Discuss between open agents", subtitle = "two agents open in Rex talk it through; report only" },
+        sample,
+      }
+      if last ~= nil then table.insert(items, 1, { id = "last", title = "Last: " .. launch_label(last), subtitle = table.concat(launch_args(last), " ") }) end
+      local id, reason = pick({ title = msg, items = items })
+      if id == "sample" then return open_sample(dir) end
+      if id == nil then
+        local result = prompt_result(reason)
+        result.message = msg
+        return result
+      end
+      L = id == "last" and last or template_launch(id)
+    end
+  end
+  if L == nil then
+    L, res = choose_source(repo, args)
+    if L == nil then return res end
   end
 
-  local L, res = choose_source(repo, args)
-  if L == nil then return res end
-
-  if L.kind == "template" and L.name == "discuss" and not L.from_last then
-    local mode = args.attach
+  if L.kind == "template" and (L.name == "discuss" or L.name == "panel") and not L.from_last then
+    local mode = args.attach or (not in_git and "open") or nil
     if mode == nil then
+      local two = L.name == "discuss"
       local id, reason = pick({
-        title = "Discuss: which agents?",
+        title = TEMPLATE_TITLES[L.name] .. ": which agents?",
         items = {
-          { id = "open", title = "Use open agents", subtitle = "two agents already running in Rex panes talk it through" },
-          { id = "new", title = "Start new agents", subtitle = "rex-wf opens two new agent panes" },
+          { id = "open", title = two and "Use open agents" or "Ask open agents", subtitle = two and "two agents already running in Rex panes talk it through" or "pick the agents already running in Rex panes" },
+          { id = "new", title = "Start new agents", subtitle = two and "rex-wf opens two new agent panes" or "rex-wf opens a new pane per agent" },
         },
       })
       if id == nil then return prompt_result(reason) end
@@ -1522,6 +1601,17 @@ local function start_run(ctx, args)
   if str(args.coders) ~= nil then
     if L.kind ~= "template" then return refuse("rex-wf: coders applies to templates only; " .. L.name .. " is a saved workflow") end
     L.coders = split_list(args.coders)
+  end
+  if str(args.synthesizer) ~= nil then L.synthesizer = args.synthesizer end
+  if L.kind == "template" and L.name == "panel" and L.attach and not L.from_last and str(args.coders) == nil then
+    -- One slot per pane: named by the args, or picked here before there is anything to preview.
+    local by_pos, by_slot = given_panes(args)
+    for i, block in pairs(by_pos) do L.bindings["panel_" .. i] = block end
+    for slot, block in pairs(by_slot) do L.bindings[slot] = block end
+    if next(L.bindings) == nil then
+      local pres = pick_panelists(repo, L, in_git, L.synthesizer == nil)
+      if pres ~= nil then return pres end
+    end
   end
   if type(args.test_cmd) == "string" then L.params.test_cmd = args.test_cmd end
 
@@ -1630,6 +1720,8 @@ local ACTIONS = {
       ["confirm"] = "string?",
       ["save_as"] = "string?",
       ["attach"] = "string?",
+      ["synthesizer"] = "string?",
+      ["bind"] = "string?",
       ["bind_a"] = "string?",
       ["bind_b"] = "string?",
     },

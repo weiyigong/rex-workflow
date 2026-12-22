@@ -117,9 +117,10 @@ choose:
   overwrites a file.
 - `Esc` cancels.
 
-For Discuss, Home first asks whether to use agents already open in Rex panes or start new ones.
-For agents already open, and for any workflow with attach slots, you pick a pane for each slot from
-a list of open agent panes across your Rex sessions. Each slot needs a different pane. Before the
+For Discuss and Panel, Home first asks whether to use agents already open in Rex panes or start new
+ones. For agents already open, and for any workflow with attach slots, you pick a pane for each slot
+from a list of open agent panes across your Rex sessions. A panel has as many slots as you pick
+panes: press `d` when done, then choose who writes the synthesis. Each slot needs a different pane. Before the
 run starts, each picked pane is checked again; if it has closed, the list opens again so you can
 pick another.
 
@@ -140,6 +141,9 @@ Other run options:
 - `--layout stage-splits|tabs`.
 - `--run-id <id>`.
 
+Outside a Git repository, Home offers **Ask open agents…** and **Discuss between open agents…**. See
+[runs outside Git](#runs-outside-git).
+
 `rex-wf run` refuses to start inside a workflow node, where `REX_WF_NODE` is set, so agents
 cannot start nested runs.
 
@@ -147,6 +151,7 @@ Where things live:
 - `.rex-wf/workflows/`: your workflows.
 - `.rex-wf/runs/<run>/`: run state, events and each node's `prompt.md`, `input.json`, `output.md`
   and `result.json`. rex-wf adds it to `.git/info/exclude`.
+- `~/.local/state/rex-wf/runs/<run>/`: the same for a run [outside Git](#runs-outside-git).
 - `../.rex-wf-worktrees/<repo>/<run>/`: agent worktrees, kept outside the repo so watchers
   ignore them. Override with `REX_WF_WORKTREES`.
 
@@ -180,13 +185,14 @@ an agent CLI that is not installed, a repo with no commits, an unknown `--param`
 is unbound or whose pane is gone. Tests count as skipped only when every test step is a no-op
 (`true`, an empty command); one real command among them is the plan. `--json` prints the same as a
 `version: 1` object, including the exact `workflow_json` that `run` would start, each test step
-under `tests.nodes`, and `plan_sha`, a fingerprint of the workflow, params, pane bindings, base
-commit and each agent's resolved definition. It creates no files, worktrees or panes.
+under `tests.nodes`, and `plan_sha`, a fingerprint of the workflow, params, pane bindings, folder,
+base commit and each agent's resolved definition. It also says where the run would happen:
+`host · dir · branch@HEAD`, or `non-Git directory`. It creates no files, worktrees or panes.
 
 `run` and `preview` take the same flags. A bare name is a saved workflow first
 (`.rex-wf/workflows/<name>.json` or a path), else a template; `template:<name>` and
 `workflow:<name>` force one. Templates take the `new` flags (`--coders`, `--role id=agent`,
-`--gates`, `--plan`, `--attach`), and `--param` sets their defaults. `run` goes through the preview
+`--gates`, `--plan`, `--attach`, `--synthesizer`), and `--param` sets their defaults. `run` goes through the preview
 and refuses to start when it reports an error. `run --expect-plan=<plan_sha>` (what Home, the editor
 and the palette pass after you confirm) also refuses, with exit code 3 and the plan as it is now, if
 anything in the plan changed since that preview, e.g. the saved workflow, a `.rex-wf/agents/` file or
@@ -202,7 +208,7 @@ names are reported).
 
 With open agents (`--attach`), each slot follows the agent already running in the pane picked for
 it, and the preview refuses a pane that runs another agent than its slot's, or one pane picked for
-two slots. A code-landing workflow is refused on a detached `HEAD`: check out a branch first.
+two slots. A panel started with `--bind` and without `--coders` has one panelist per bound slot. A code-landing workflow is refused on a detached `HEAD`: check out a branch first.
 
 ## The canvas
 
@@ -263,7 +269,7 @@ you drag. Set `REX_WF_DOUBLE_CLICK_MS` (100–3000, default 400) if double-click
 
 ## Templates
 
-`rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach] [--param k=v]... [--out file] [--force]`
+`rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach] [--synthesizer panel_<n>|new] [--param k=v]... [--out file] [--force]`
 generates and validates a ready-to-run workflow. Without `--out` it prints to stdout.
 
 | Template | Kind | What it does |
@@ -271,7 +277,7 @@ generates and validates a ready-to-run workflow. Without `--out` it prints to st
 | `solo` | lands code | One agent in a worktree → check loop (max 3) → land gate → land |
 | `pair` | lands code | Coder + reviewer on a different model, revise loop → test → land gate → land |
 | `discuss` | report | Two agents trade bounded rounds (`reply` / `agree`) → synthesize → gate → report. `--attach` borrows your panes |
-| `panel` | report | Several agents review or research in parallel → synthesize → report |
+| `panel` | report | Several agents review or research in parallel → synthesize → report. `--attach` asks agents you have open |
 | `team` | lands code | Planner → parallel worktree coders → reviewer (targeted revise loops) → integrate → test → land gate → land |
 | `race` | lands code | Several models solve the same task in parallel (optional `--plan`) → judge picks a winner → integrate → test → land |
 | `lead` | lands code | A head agent dispatches a fixed helper pool each round → per-round integrate → 8-round cap → land |
@@ -344,6 +350,18 @@ rex-wf run template:discuss --attach --input "Should we split the API package?" 
   --bind agent_a=<block id of pane A> --bind agent_b=<block id of pane B>
 ```
 
+`rex-wf new panel --attach` asks agents you already have open the same question. Its slots are
+`panel_1`, `panel_2` and so on, one per `--coders` entry or per bound pane:
+
+```sh
+rex-wf run template:panel --attach --input "Which parser should we use?" \
+  --bind panel_1=<block id> --bind panel_2=<block id> --bind panel_3=<block id>
+```
+
+The synthesis goes to one of the panelists, by default `panel_1`. That agent then judges its own
+answer too, so the preview and the report both say so. `--synthesizer panel_2` picks another one, and
+`--synthesizer new` starts a separate agent (only in a Git repository).
+
 Every slot must be bound when the run starts, to a live pane with an agent in the foreground. A
 pane showing a bare shell is refused. Home, the editor's `R` and **Workflow: Run…** in the Rex
 palette let you pick the panes from a list instead of typing block ids; block ids are never saved
@@ -356,6 +374,21 @@ If a borrowed pane dies, rebind the slot from the canvas: `r`, then **Rebind slo
 pane from the list. Or run `rex-wf recover --run <id> <node> rebind --block <block_id>`.
 
 `rex-wf clean` never closes attached panes.
+
+### Runs outside Git
+
+A report workflow between open agents also runs in a plain folder, for example `~/Projects`:
+`discuss --attach`, `panel --attach` with a panelist as synthesizer, or your own workflow whose
+agents are all attached. rex-wf writes nothing into that folder and does not scan it: run files go to
+`~/.local/state/rex-wf/runs/<run>/`, and prompts carry no repo map and no bridged instruction files.
+Anything that needs a repository (new agents, worktrees, integration, landing) is refused with the
+nodes that need it, before anything is created.
+
+Attached agents pass their answer to `rex-wf done … --output-stdin`, and rex-wf writes the files.
+The command still runs inside the agent's own sandbox. Codex's default sandbox only allows writes
+below its folder, so outside Git it blocks `done`, which then tells the agent to ask you to approve
+running it outside the sandbox. To avoid the question, start that Codex with
+`codex --add-dir ~/.local/state/rex-wf/runs`; it can then write to the files of every run outside Git.
 
 ## Landing safety
 
@@ -408,7 +441,7 @@ background process, and it changes no Rex settings. It adds six palette actions 
 |---|---|
 | `workflow_open` (**Workflow: Open**) | The main entry point. Opens the rex-wf home screen (`rex-wf` with no arguments) in a new window, in the focused pane's folder, or focuses the Home pane an earlier `workflow_open` placed in this session (a `workflow_canvas` pane that fell back to Home is not reused). Home lists what needs you, running runs, this repo's workflows, templates and recent runs. |
 | `workflow_canvas` | Opens `rex-wf canvas` in this session, or focuses it if it is already open. Unless exactly one run is active, that shows Home. |
-| `workflow_run` | Works in any git repo, even one with no `.rex-wf` yet. It lists this repo's last started choice first ("Last: Solo (codex)"), then the saved `.rex-wf/workflows/*.json`, then Solo, Pair, Discuss, Panel, More templates… (team, gated, race, lead) and Try a sample run. It shows `rex-wf preview --json` before anything is written. If more than one agent CLI is installed, it asks which one runs the template. For Discuss it asks "Use open agents" (pick two different open agent panes; their ids are passed as `--bind` and never saved) or "Start new agents". Then it asks for the task and shows a confirmation titled with the preview summary, with one row per role naming its agent and, for open agents, the pane picked for it (`agent_a → Codex · pane "work"`; a node reusing another's session says `shares worker's worktree`): **Start**, **Edit settings** (agent, and the test command when a test step is exactly one `{{params.<name>}}`, the first such step even when other test steps run fixed commands; leave the command empty to skip tests), **Save as workflow** (`rex-wf new … --out .rex-wf/workflows/<name>.json`, which never overwrites; agents inferred from picked panes are saved as `--role`, the panes are not) or **Cancel**. Start re-checks the chosen panes (a pane that is gone is picked again) and runs `rex-wf run … --expect-plan=<plan_sha>` in a new window, so the run refuses to start if the plan changed since you confirmed it. The window closes when the run starts and stays open as a shell if the run fails. Once the engine has created the run's session, it switches you to it. Sessions on another host are refused. |
+| `workflow_run` | Works in any folder, and in a git repo with no `.rex-wf` yet. It lists this repo's last started choice first ("Last: Solo (codex)"), then the saved `.rex-wf/workflows/*.json`, then Solo, Pair, Discuss, Panel, More templates… (team, gated, race, lead) and Try a sample run. It shows `rex-wf preview --json` before anything is written. If more than one agent CLI is installed, it asks which one runs the template. For Discuss it asks "Use open agents" (pick two different open agent panes; their ids are passed as `--bind` and never saved) or "Start new agents". For Panel it asks "Ask open agents" (pick two or more panes, then who writes the synthesis) or new agents. Outside a Git repository it offers only these two with open agents, and the sample run. Then it asks for the task and shows a confirmation titled with the preview summary, with one row per role naming its agent and, for open agents, the pane picked for it (`agent_a → Codex · pane "work"`; a node reusing another's session says `shares worker's worktree`): **Start**, **Edit settings** (agent, and the test command when a test step is exactly one `{{params.<name>}}`, the first such step even when other test steps run fixed commands; leave the command empty to skip tests), **Save as workflow** (`rex-wf new … --out .rex-wf/workflows/<name>.json`, which never overwrites; agents inferred from picked panes are saved as `--role`, the panes are not) or **Cancel**. Start re-checks the chosen panes (a pane that is gone is picked again) and runs `rex-wf run … --expect-plan=<plan_sha>` in a new window, so the run refuses to start if the plan changed since you confirmed it. The window closes when the run starts and stays open as a shell if the run fails. Once the engine has created the run's session, it switches you to it. Sessions on another host are refused. |
 | `workflow_gates` | Selects the exact pending gate and iteration in its canvas. Decisions stay in the canvas. |
 | `workflow_needs_you` (**Workflow: Needs You…**) | Shows blocked, quiet and held nodes and pending gates across runs with repo, workflow, reason and destination. |
 | `workflow_focus_blocked` | Focuses the next pane that needs you: first blocked or held agents, then quiet agents, then the canvas for pending gates. Press it again to cycle. Attached panes in other sessions work too. |
@@ -478,8 +511,8 @@ Limits of the Rex Lua API (Rex 1.0.2-preview.3):
   after the agent or pane picks), with short exec timeouts (`preview_timeout`, `panes_timeout`,
   `save_timeout` setup options). Each prompt can also be answered by an action argument (`cwd`,
   `workflow`, `preset` (a template, or `last` for the repo's remembered choice), `coders`,
-  `test_cmd`, `input`, `confirm` = start|save|cancel, `save_as`, `attach` = open|new, `bind_a`,
-  `bind_b`). When no app is connected to answer a prompt, it returns
+  `test_cmd`, `input`, `confirm` = start|save|cancel, `save_as`, `attach` = open|new, `synthesizer`,
+  `bind` = the panes' block ids in slot order, comma-separated; `bind_a` and `bind_b` still work). When no app is connected to answer a prompt, it returns
   `{ failed = true, reason = "no_client" }` and starts nothing. A scripted call (`rex do`) never
   switches sessions; from the palette, the app moves to the new run's session.
 - The gate and Needs You pickers select the item in an existing canvas and bring its pane forward.

@@ -9,15 +9,15 @@ import { formatDiagnostic } from '../schema/validate.ts';
 import { replay } from '../engine/core.ts';
 import { readEvents } from '../engine/eventLog.ts';
 import { readJson } from '../engine/fsutil.ts';
-import { currentBranch, repoRoot } from '../engine/git.ts';
+import { currentBranch, repoRoot, workspaceAt } from '../engine/git.ts';
 import { binPath, connectDaemon } from '../engine/ipcClient.ts';
-import { RunPaths, defaultWorktreesRoot } from '../engine/paths.ts';
+import { defaultWorktreesRoot } from '../engine/paths.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { PlanDriftError, createRun, ensureRunsExcluded } from '../engine/reconciler.ts';
 import { RexClient } from '../engine/rexClient.ts';
-import { findRunRepo, readRunsIndex } from '../engine/runsIndex.ts';
+import { findRunRepo, readRunsIndex, runPathsOf } from '../engine/runsIndex.ts';
 import { DoneError, runDone } from './done.ts';
-import { runNew } from './new.ts';
+import { PANEL_SLOT, runNew } from './new.ts';
 import { runInitLua } from './initLua.ts';
 import { WorkflowSchema } from '../schema/workflow.ts';
 import { cleanTargets, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
@@ -43,9 +43,10 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
                              (what a run would do: agents, worktrees, tests, landing; writes nothing)
   rex-wf run <workflow|template> [--input "..." | --input-file f] [template flags] [--param k=v]... [--bind slot=block]... [--layout stage-splits|tabs] [--run-id id] [--expect-plan sha] | run --last ...
                              (a bare name is a saved workflow first; template:<name> / workflow:<name> force it;
-                              template flags: --coders, --role, --gates, --plan, --attach, as for new;
-                              --expect-plan: preview's plan_sha; exit 3 and start nothing if the plan changed)
-  rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--attach] [--plan] [--param k=v]... [--out file] [--force]
+                              template flags: --coders, --role, --gates, --plan, --attach, --synthesizer, as for new;
+                              --expect-plan: preview's plan_sha; exit 3 and start nothing if the plan changed;
+                              outside Git only report workflows between open agents run: discuss --attach, panel --attach)
+  rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--attach [--synthesizer panel_n|new]] [--plan] [--param k=v]... [--out file] [--force]
   rex-wf validate <workflow.json>
   rex-wf panes [--json] [--session S]   (open agent panes an attach slot can bind to)
   rex-wf status [--run <id>] [--json]
@@ -99,12 +100,13 @@ async function openHome(): Promise<number> {
   const branch = repo ? await currentBranch(repo).catch(() => null) : null;
   const { HomeApp, defaultHomeSteps, runHome } = await import('../canvas/homeApp.ts');
   const bin = binPath();
-  const sig = await runHome(new HomeApp({ repo, branch, bin }), defaultHomeSteps({ repo, bin }));
+  const workdir = await workspaceAt(process.cwd()).then((w) => w.dir, () => undefined);
+  const sig = await runHome(new HomeApp({ repo, branch, bin, ...(workdir ? { workdir } : {}) }), defaultHomeSteps({ repo, bin }));
   return sig ? 128 + (os.constants.signals[sig] ?? 0) : 0;
 }
 
 function loadCore(repo: string, runId: string) {
-  const p = new RunPaths(repo, runId);
+  const p = runPathsOf(repo, runId);
   const frozen = readJson<{ workflow: unknown }>(p.frozenWorkflow);
   if (!frozen) throw new CliError(`run ${runId}: no frozen workflow`);
   const wf = WorkflowSchema.parse(frozen.workflow);
@@ -164,13 +166,13 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case 'preview': {
-      const repo = await repoRoot(process.cwd()).catch(() => process.cwd());
+      const repo = await workspaceAt(process.cwd()).then((w) => w.dir, () => process.cwd());
       return runPreviewCli(expandLastArgs(repo, rest));
     }
 
     case 'run': {
       if (process.env.REX_WF_NODE) throw new CliError('refusing to start a workflow run from inside a workflow node (REX_WF_NODE is set)', 2);
-      const repo = await repoRoot(process.cwd());
+      const { dir: repo, kind: workspaceKind } = await workspaceAt(process.cwd());
       const a = parseLaunchArgs(expandLastArgs(repo, rest));
       if (a.json) throw new CliError('--json applies to rex-wf preview only', 2);
       if (!a.spec) throw new CliError('usage: rex-wf run <workflow|template> --input "..."', 2);
@@ -197,8 +199,8 @@ async function main(argv: string[]): Promise<number> {
       // createRun refuses, registering nothing, when they changed in between.
       const confirmed = { ...(preview.base.sha ? { base: { branch: preview.base.branch, sha: preview.base.sha } } : {}), instructions: preview.instructions_digests };
       try {
-        await ensureRunsExcluded(repo);
-        await createRun({ repo, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo), expect: confirmed });
+        if (workspaceKind === 'git') await ensureRunsExcluded(repo);
+        await createRun({ repo, workspaceKind, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo), expect: confirmed });
       } catch (e) {
         c.close();
         if (e instanceof PlanDriftError) throw new CliError(e.message, 3);
@@ -222,6 +224,10 @@ async function main(argv: string[]): Promise<number> {
       process.stdout.write(`started ${runId}${snap?.rex_session ? ` in Rex session "${wf.name} ${runId}" (${snap.rex_session})` : ''}\n`);
       process.stdout.write(`  open it: rex-wf canvas --run ${runId}\n`);
       try {
+        // An attached panel is remembered by the agents its panes ran (the panes themselves never are).
+        if (source.kind === 'template' && source.name === 'panel' && source.opts.attach) {
+          source.opts = { ...source.opts, coders: preview.roles.filter((r) => PANEL_SLOT.test(r.node)).map((r) => r.provider ?? r.agent) };
+        }
         rememberChoice(repo, choiceFor(repo, source, a.params, a.layout));
       } catch {
         /* a lost "last choice" must not fail a started run */
@@ -390,7 +396,7 @@ async function main(argv: string[]): Promise<number> {
       if (!id) throw new CliError(`usage: rex-wf ${cmd} <node>`, 2);
       const { runId, repo } = await pickRun(values.run);
       const core = loadCore(repo, runId);
-      const paths = new RunPaths(repo, runId);
+      const paths = runPathsOf(repo, runId);
       const isWorktree = (nid: string) => worksInWorktree(core, nid);
       if (!core.state.nodes.has(id)) throw new CliError(`unknown node "${id}"`);
       if (cmd === 'branch') {
@@ -425,7 +431,7 @@ async function main(argv: string[]): Promise<number> {
     case 'clean': {
       const { values } = parseArgs({ args: rest, options: { run: { type: 'string' }, yes: { type: 'boolean' } } });
       const { runId, repo } = await pickRun(values.run);
-      const spawned = cleanTargets(readEvents(new RunPaths(repo, runId).eventsFile));
+      const spawned = cleanTargets(readEvents(runPathsOf(repo, runId).eventsFile));
       if (!values.yes) {
         process.stdout.write(`would close ${spawned.length} spawned pane(s) of ${runId}; re-run with --yes to confirm (branches and worktrees are kept)\n`);
         return 0;

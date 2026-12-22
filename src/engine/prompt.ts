@@ -9,6 +9,8 @@ export interface PromptParts {
   ticket: string;
   bin: string;
   iterDir: string;
+  /** An agent the user had open already: its sandbox may not allow writes to `iterDir`, so `done` writes for it. */
+  attached?: boolean;
   /** Working checkout, or null for attach nodes (their own cwd). */
   cwd: string | null;
   workspaceKind: string | null;
@@ -71,22 +73,22 @@ function finishProtocol(p: PromptParts): string {
   lines.push('## Finish protocol (rex-wf)');
   lines.push('');
   lines.push('You are one node in a workflow; do not start other agents, panes, or workflow runs.');
-  lines.push(`- Your output folder: \`${p.iterDir}\` — write \`${ITER_FILES.output}\` there. End it with a \`## Handoff\` section: what you did, what the next node needs, open issues.`);
+  const handoff = 'with a `## Handoff` section: what you did, what the next node needs, open issues.';
+  if (p.attached) lines.push(`- Your output: pass it to the finish command below, which writes \`${ITER_FILES.output}\` to \`${p.iterDir}\` for you (you may not be allowed to write there). Where the task says to write \`${ITER_FILES.output}\`, this is how. End it ${handoff}`);
+  else lines.push(`- Your output folder: \`${p.iterDir}\` — write \`${ITER_FILES.output}\` there. End it ${handoff}`);
   if (p.cwd) lines.push(`- Your working checkout (${p.workspaceKind}): \`${p.cwd}\`${p.workspaceKind === 'scratch' ? ' — disposable: uncommitted edits are discarded when this node runs again; keep notes in your output folder' : ''}.`);
-  if (p.notes) lines.push(`- Keep a persistent scratchpad in \`${p.notesPath}\` (plan, decisions, progress) so a fresh session can pick up where you left off.`);
+  if (p.notes) lines.push(`- Keep a persistent scratchpad in \`${p.notesPath}\` (plan, decisions, progress) so a fresh session can pick up where you left off${p.attached ? '; skip this if you may not write there' : ''}.`);
   if (p.writesBrief) lines.push(`- Also write \`${path.join(p.iterDir, ITER_FILES.brief)}\`${p.firstIteration ? ' (required)' : ' (optional update)'}: context for implementers — \`path + symbol\` references, invariants, build/test commands, ruled-out approaches.`);
   for (const f of p.requiresFiles) lines.push(`- Required file: \`${path.join(p.iterDir, f)}\`.`);
   lines.push('');
   lines.push('When you are completely finished, run exactly one command:');
   lines.push('');
-  if (names.length === 1) {
-    lines.push('```sh');
-    lines.push(`${p.bin} done ${p.ticket} --summary "<one line>"`);
-    lines.push('```');
-  } else {
-    lines.push('```sh');
-    lines.push(`${p.bin} done ${p.ticket} --verdict <VERDICT> --summary "<one line>"`);
-    lines.push('```');
+  const finish = `${p.bin} done ${p.ticket}${names.length === 1 ? '' : ' --verdict <VERDICT>'} --summary "<one line>"`;
+  lines.push('```sh');
+  if (p.attached) lines.push(`${finish} --output-stdin <<'REX_WF_OUTPUT'`, '<your complete output>', 'REX_WF_OUTPUT');
+  else lines.push(finish);
+  lines.push('```');
+  if (names.length !== 1) {
     lines.push('');
     lines.push('Allowed verdicts:');
     for (const [v, spec] of Object.entries(p.verdicts)) {
@@ -105,7 +107,8 @@ function finishProtocol(p: PromptParts): string {
     for (const [k, f] of data) lines.push(`- \`--data ${k}=<${f.type === 'node_ref' ? (f.of ?? []).join('|') || 'node id' : f.of?.join('|') || 'text'}>\``);
   }
   lines.push('');
-  lines.push(`Alternatively pipe your output with \`--output-stdin\` instead of writing ${ITER_FILES.output}.`);
+  if (p.attached) lines.push('If your output is in a file already, pipe that instead: end the command with `--output-stdin < <file>`.');
+  else lines.push(`Alternatively pipe your output with \`--output-stdin\` instead of writing ${ITER_FILES.output}.`);
   lines.push(`If you cannot complete the task, run: \`${p.bin} done ${p.ticket} --error "<reason>"\`.`);
   lines.push('If the command rejects your call, fix what it reports and run it again.');
   return lines.join('\n');
@@ -128,8 +131,8 @@ export function buildPrompt(p: PromptParts): string {
   return out.join('\n');
 }
 
-export function nudgeText(ticket: string, bin: string): string {
-  return `[rex-wf ${ticket}] You have not called \`${bin} done ${ticket}\` yet. If you are finished, write output.md and run it now; if you are still working, continue and call it when done.`;
+export function nudgeText(ticket: string, bin: string, attached = false): string {
+  return `[rex-wf ${ticket}] You have not called \`${bin} done ${ticket}\` yet. If you are finished, ${attached ? 'run it now with your output on stdin (--output-stdin)' : 'write output.md and run it now'}; if you are still working, continue and call it when done.`;
 }
 
 export function reentryPointer(ticket: string, iterDir: string): string {

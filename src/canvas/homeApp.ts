@@ -12,14 +12,14 @@ import path from 'node:path';
 import { attentionReason, needsAttention } from '../schema/attention.ts';
 import type { FocusTarget, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
-import { RunPaths } from '../engine/paths.ts';
+import type { RunPaths } from '../engine/paths.ts';
 import { type PaneRex, recheckPane } from '../engine/panes.ts';
 import type { ProviderProbe } from '../engine/providers/detect.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { RexClient } from '../engine/rexClient.ts';
-import { type RunIndexEntry, readRunsIndex } from '../engine/runsIndex.ts';
+import { type RunIndexEntry, entryPaths, readRunsIndex } from '../engine/runsIndex.ts';
 import { PROVIDERS } from '../schema/agents.ts';
-import { TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName } from '../cli/new.ts';
+import { MAX_CODERS, TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName } from '../cli/new.ts';
 import { type LaunchPreview, type PreviewSource, buildPreview, previewArgs } from '../cli/preview.ts';
 import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId, validateFile } from '../cli/workflowFiles.ts';
 import { Screen, fit, fitTail, textWidth } from './buffer.ts';
@@ -43,6 +43,8 @@ export type HomeIpc = Pick<IpcClient, 'call' | 'onEvent' | 'close'>;
 export interface HomeOptions {
   /** Git root of the cwd, or null outside a repo (Home then lists runs of every repo). */
   repo: string | null;
+  /** The folder Home was started in when it is outside Git: open agents can still be asked from there. */
+  workdir?: string;
   branch?: string | null;
   bin: string;
   connect?: () => Promise<HomeIpc>;
@@ -532,7 +534,13 @@ export class HomeApp {
     if (repo) {
       item({ key: 'create:new', section: 'create', text: '+ New workflow', sub: 'name it, then draw it on the canvas editor', enter: () => this.newWorkflow() });
       item({ key: 'create:template', section: 'create', text: 'From template…', sub: TEMPLATE_NAMES.join(', '), enter: () => this.templateMenu() });
-    } else info('create', 'Creating workflows needs a git repo: cd into one first.');
+    } else {
+      info('create', 'Creating workflows needs a git repo: cd into one first.');
+      if (this.o.workdir) {
+        item({ key: 'create:ask', section: 'create', text: 'Ask open agents…', sub: 'agents open in Rex answer; one of them writes the report', enter: () => this.askOpenAgents() });
+        item({ key: 'create:discuss', section: 'create', text: 'Discuss between open agents…', sub: 'two agents open in Rex trade rounds → report', enter: () => this.openLaunch({ kind: 'template', name: 'discuss', opts: { attach: true } }, 'discuss') });
+      }
+    }
     item({ key: 'create:demo', section: 'create', text: 'Try demo', sub: 'a sample run with fake agents', enter: () => ({ kind: 'exec', argv: [this.o.bin, 'demo'], cwd: repo ?? process.cwd() }) });
 
     // 5. Recent
@@ -629,7 +637,7 @@ export class HomeApp {
   }
 
   private templateMenu(): void {
-    const items: MenuItem[] = TEMPLATE_NAMES.map((t) => ({ selectable: true, label: t, hint: TEMPLATE_HINTS[t], run: () => (t === 'discuss' ? this.discussMenu() : this.openLaunch({ kind: 'template', name: t, opts: {} }, t)) }));
+    const items: MenuItem[] = TEMPLATE_NAMES.map((t) => ({ selectable: true, label: t, hint: TEMPLATE_HINTS[t], run: () => (t === 'discuss' ? this.discussMenu() : t === 'panel' ? this.panelMenu() : this.openLaunch({ kind: 'template', name: t, opts: {} }, t)) }));
     this.mode = { kind: 'menu', title: 'New workflow from a template', items, list: newList() };
     this.render();
   }
@@ -644,9 +652,79 @@ export class HomeApp {
     this.render();
   }
 
+  /** Panel: ask agents already open in Rex panes (one numbered slot each), or start new ones. */
+  private panelMenu(): void {
+    const items: MenuItem[] = [
+      { selectable: true, label: 'Ask open agents', hint: 'pick the agent panes already running in Rex', run: () => this.askOpenAgents() },
+      { selectable: true, label: 'Start new agents', hint: 'rex-wf starts every panelist in a new pane', run: () => this.openLaunch({ kind: 'template', name: 'panel', opts: {} }, 'panel') },
+    ];
+    this.mode = { kind: 'menu', title: 'Panel: which agents?', items, list: newList(), back: () => this.templateMenu() };
+    this.render();
+  }
+
+  /** `panel --attach`: pick panes until `d`, then who writes the synthesis, then the usual confirmation. */
+  private askOpenAgents(): void {
+    if (this.nested()) return;
+    const l: Launch = { source: { kind: 'template', name: 'panel', opts: { attach: true } }, title: 'panel', params: {}, bindings: {}, labels: {}, preview: null as unknown as LaunchPreview, task: null };
+    this.pickPanelist(l, []);
+  }
+
+  private pickPanelist(l: Launch, agents: string[]): void {
+    const slot = `panel_${agents.length + 1}`;
+    const enough = agents.length >= 2;
+    const picker = new PanePicker({
+      rex: this.paneRex(),
+      title: `Ask open agents: pick agent ${agents.length + 1}${enough ? `, or d when done (${agents.length} chosen)` : ''}`,
+      exclude: Object.values(l.bindings),
+      actions: enough ? [{ key: 'd', hint: `done: ask these ${agents.length}` }] : [],
+      onChange: () => this.render(),
+    });
+    const chosen = (list: string[]) => {
+      if (l.source.kind === 'template') l.source.opts.coders = list;
+      this.synthesizerMenu(l);
+    };
+    this.mode = {
+      kind: 'panes',
+      picker,
+      done: (r) => {
+        if (r.kind === 'action') return chosen(agents);
+        if (r.kind !== 'pick') return this.flash(CANCELLED);
+        l.bindings[slot] = r.pane.block_id;
+        l.labels[slot] = r.pane.label;
+        const next = [...agents, r.pane.provider ?? 'claude'];
+        return next.length < MAX_CODERS ? this.pickPanelist(l, next) : chosen(next);
+      },
+    };
+    void picker.refresh();
+    this.render();
+  }
+
+  /** Who writes an attached panel's synthesis: one of its open agents or (in a Git repo) a new one. */
+  private synthesizerMenu(l: Launch, back?: () => void): void {
+    if (l.source.kind !== 'template') return;
+    const opts = l.source.opts;
+    const set = (synthesizer: string) => {
+      opts.synthesizer = synthesizer;
+      if (synthesizer !== 'new' && opts.roles) delete opts.roles.synthesize;
+      return this.showLaunch(l);
+    };
+    const items: MenuItem[] = (opts.coders ?? []).map((c, i) => {
+      const slot = `panel_${i + 1}`;
+      return { selectable: true, label: `${slot}: ${l.labels[slot] ?? c}`, hint: 'this open agent; it also judges its own answer', run: () => set(slot) };
+    });
+    if (this.o.repo) items.push({ selectable: true, label: 'A new agent', hint: 'rex-wf starts a separate one in a scratch checkout', run: () => set('new') });
+    this.mode = { kind: 'menu', title: 'Who writes the synthesis?', items, list: newList(), ...(back ? { back } : {}) };
+    this.render();
+  }
+
   // ---------------------------------------------------------------------------
   // Launch: preview → panes for attach slots → confirm (Start / Edit settings / Save as workflow)
   // ---------------------------------------------------------------------------
+
+  /** Where launches run: the repo, or the folder Home was started in. */
+  private dir(): string {
+    return this.o.repo ?? this.o.workdir ?? process.cwd();
+  }
 
   private paneRex(): PaneRex {
     return (this.paneClient ??= this.o.panes ?? new RexClient({ autostart: false }));
@@ -664,7 +742,7 @@ export class HomeApp {
     this.render();
     let p: LaunchPreview;
     try {
-      p = await buildPreview({ repo: this.o.repo!, source: l.source, params: l.params, bindings: l.bindings, rex: this.paneRex(), ...(this.o.detect ? { detect: this.o.detect } : {}) });
+      p = await buildPreview({ repo: this.dir(), source: l.source, params: l.params, bindings: l.bindings, rex: this.paneRex(), ...(this.o.detect ? { detect: this.o.detect } : {}) });
     } catch (e) {
       if (seq === this.launchSeq && this.mode.kind === 'busy' && !this.closed) {
         this.mode = { kind: 'normal' };
@@ -787,7 +865,7 @@ export class HomeApp {
     const opts = l.source.kind === 'template' ? l.source.opts : {};
     const runId = newRunId(l.preview.workflow.name);
     const argv = [this.o.bin, 'run', ...previewArgs(l.source, opts, l.params, l.bindings), `--expect-plan=${l.preview.plan_sha}`, `--input=${l.task}`, `--run-id=${runId}`];
-    return { kind: 'exec', argv, cwd: this.o.repo!, then: 'canvas', runId };
+    return { kind: 'exec', argv, cwd: this.dir(), then: 'canvas', runId };
   }
 
   /** Edit settings: the agent per role (templates), the coders, the test command; each re-previews. */
@@ -802,7 +880,8 @@ export class HomeApp {
         if (r?.placement === 'attach') continue;
         item(role, `${src.opts.roles?.[role] ?? r?.provider ?? r?.agent ?? '?'} (change the agent)`, () => this.providerMenu(l, role));
       }
-      if (SCALED.has(src.name)) {
+      if (src.name === 'panel' && src.opts.attach) item('synthesizer', `${src.opts.synthesizer ?? 'panel_1'} (who writes the synthesis)`, () => this.synthesizerMenu(l, () => this.settingsMenu(l)));
+      else if (SCALED.has(src.name)) {
         const coders = src.opts.coders ?? p.roles.filter((r) => CODER_NODE.test(r.node)).map((r) => r.provider ?? r.agent);
         item('coders', `${coders.join(', ') || '?'} (the parallel agents)`, () => this.codersPrompt(l, coders));
       }
@@ -869,6 +948,7 @@ export class HomeApp {
   /** Save as workflow: writes exactly the previewed workflow_json (never over an existing file), then edits it. */
   private saveAs(l: Launch): void {
     if (l.source.kind !== 'template') return this.flash(`${l.title} is already a saved workflow (e edits it)`, true);
+    if (!this.o.repo) return this.flash('saving a workflow needs a git repo: nothing is written to this folder', true);
     const wf = l.preview.workflow_json;
     if (!wf) return this.flash(`nothing to save: ${firstError(l.preview)}`, true);
     this.mode = {
@@ -904,9 +984,9 @@ export class HomeApp {
   }
 
   private viewRecent(e: RunIndexEntry): HomeExit | void {
-    const paths = new RunPaths(e.repo, e.run_id, e.worktrees_root);
+    const paths = entryPaths(e);
     const files = [paths.summaryFile, ...reportFiles(paths)].filter((f) => fs.existsSync(f));
-    if (!files.length) return this.flash(`${e.run_id}: no summary yet (${path.relative(e.repo, paths.summaryFile)})`, true);
+    if (!files.length) return this.flash(`${e.run_id}: no summary yet (${e.artifacts_dir ? paths.summaryFile : path.relative(e.repo, paths.summaryFile)})`, true);
     return { kind: 'pager', files };
   }
 
@@ -1181,7 +1261,7 @@ const HELP = [
 
 function launchKeys(l: Launch): string {
   const keys = ['[S/Enter] Start', '[E] Edit settings'];
-  if (l.source.kind === 'template') keys.push('[W] Save as workflow');
+  if (l.source.kind === 'template' && l.preview.workspace_kind === 'git') keys.push('[W] Save as workflow');
   keys.push('[Esc] cancel');
   return keys.join(' · ');
 }

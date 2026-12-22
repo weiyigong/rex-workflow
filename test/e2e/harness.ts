@@ -4,6 +4,7 @@
  */
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { RunEvent } from '../../src/schema/events.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
@@ -63,6 +64,15 @@ export function makeEnv(name: string, workflow: object, plan: object = {}, extra
   delete env.REX_WF_NODE;
   delete env.REX_WF_RUN;
   return { dir, repo, env, fakeLog };
+}
+
+/** `e` with everything (panes, commands) in a plain folder outside any Git repository, next to another project. */
+export function outsideGit(e: Env): Env {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-plain-')));
+  const repo = path.join(dir, 'Projects');
+  fs.mkdirSync(path.join(repo, 'other-project'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'AGENTS.md'), 'not for this run\n');
+  return { ...e, repo };
 }
 
 export function cli(e: Env, args: string[], timeoutMs = 60_000): Promise<{ code: number; stdout: string; stderr: string }> {
@@ -194,6 +204,7 @@ export function attachedPanes(e: Env, labels: string[], layout: 'splits' | 'tabs
     REX_WF_BIN: BIN,
     FAKE_PLAN: e.env.FAKE_PLAN ?? '{}',
     FAKE_LOG: e.fakeLog,
+    REX_WF_FAKE_AGENT: FAKE, // `done` in the pane may be what starts the next daemon
     REX_WF_STATE_DIR: e.env.REX_WF_STATE_DIR!,
     REX_WF_REX_SERVER: SERVER,
     REX_SERVER: SERVER,

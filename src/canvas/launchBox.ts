@@ -96,7 +96,7 @@ export function previewLines(p: LaunchPreview, labels: Readonly<Record<string, s
   else lines.push(`Tests: ${p.tests.nodes.length > 1 ? p.tests.reason : p.tests.cmd}`);
   // Several steps: each on its own line, so no command hides behind the first (or the summary's cut).
   if (p.tests.nodes.length > 1) for (const t of p.tests.nodes) lines.push(`  ${t.node}: ${t.status === 'planned' ? t.cmd : `skipped (no-op ${JSON.stringify(t.cmd)})`}`);
-  if (p.base.branch || p.base.sha) lines.push(`Base: ${p.base.branch ?? 'HEAD'}${p.base.sha ? ` @ ${p.base.sha.slice(0, 10)}` : ''}`);
+  if (p.location) lines.push(`Runs in: ${p.location}`);
   const diags = p.diagnostics.filter((d) => d.code !== 'tests_skipped');
   if (diags.length) lines.push('', ...diags.map(diagnosticLine));
   return lines;

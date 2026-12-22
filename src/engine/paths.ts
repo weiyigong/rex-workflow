@@ -11,23 +11,30 @@ export const daemonPidFile = () => path.join(stateDir(), 'daemon.pid');
 export const daemonLogFile = () => path.join(stateDir(), 'daemon.log');
 export const runsIndexFile = () => path.join(stateDir(), 'runs.json');
 
+/** Artifact folder of a run launched outside Git: under the state dir, never in the launch folder. */
+export const nonGitRunDir = (runId: string): string => path.resolve(stateDir(), 'runs', runId);
+
 /** All filesystem locations of one run. */
 export class RunPaths {
+  /** The working directory: the repo root, or (outside Git) the folder the run was launched in. */
   readonly repo: string;
   readonly runId: string;
   readonly worktreesRoot: string;
+  /** Set for a run outside Git, whose artifacts live apart from its working directory. */
+  private readonly artifactsDir: string | null;
 
-  constructor(repo: string, runId: string, worktreesRoot?: string) {
+  constructor(repo: string, runId: string, worktreesRoot?: string, artifactsDir?: string | null) {
     this.repo = repo;
     this.runId = runId;
     this.worktreesRoot = worktreesRoot ?? defaultWorktreesRoot(repo);
+    this.artifactsDir = artifactsDir ?? null;
   }
 
   get wfDir() {
     return path.join(this.repo, '.rex-wf');
   }
   get runDir() {
-    return path.join(this.wfDir, 'runs', this.runId);
+    return this.artifactsDir ?? path.join(this.wfDir, 'runs', this.runId);
   }
   get nodesDir() {
     return path.join(this.runDir, 'nodes');

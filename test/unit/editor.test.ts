@@ -967,7 +967,7 @@ describe('EditorApp R (launch preview + pane picker)', () => {
     await type(a, 'go');
     await a.onKey(named('enter'));
     expect(a.mode.kind).toBe('launch');
-    const all = [...new Set(['test: npm test', 'lint: make lint', `Base: main @ ${sha.slice(0, 10)}`, ...previewLines(a.mode.l.preview).map((l) => l.trimEnd().slice(0, 40)).filter(Boolean)])];
+    const all = [...new Set(['test: npm test', 'lint: make lint', `main@${sha.slice(0, 10)}`, ...previewLines(a.mode.l.preview).filter((l) => !l.startsWith('Runs in')).map((l) => l.trimEnd().slice(0, 40)).filter(Boolean)])];
     const seen = new Set<string>();
     const look = () => {
       a.render();

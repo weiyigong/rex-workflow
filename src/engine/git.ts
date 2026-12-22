@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { WorkspaceKind } from '../schema/events.ts';
 
 export class GitError extends Error {
   readonly args: string[];
@@ -52,6 +53,20 @@ export async function gitOut(cwd: string, args: string[], opts?: GitOpts): Promi
 
 export async function repoRoot(cwd: string): Promise<string> {
   return gitOut(cwd, ['rev-parse', '--show-toplevel']);
+}
+
+/**
+ * The canonical working directory of a launch from `cwd`: its repo root, or the folder itself when no
+ * parent is a Git repository. Any other git failure (git missing, a repo it refuses to read, a bare
+ * repo) throws: such a folder must never be taken for a plain one.
+ */
+export async function workspaceAt(cwd: string): Promise<{ dir: string; kind: WorkspaceKind }> {
+  try {
+    return { dir: await gitOut(cwd, ['rev-parse', '--show-toplevel'], { env: { LC_ALL: 'C' } }), kind: 'git' };
+  } catch (e) {
+    if (e instanceof GitError && /not a git repository \(or any/.test(e.stderr)) return { dir: fs.realpathSync(cwd), kind: 'non-git' };
+    throw e;
+  }
 }
 
 export async function currentBranch(repo: string): Promise<string | null> {

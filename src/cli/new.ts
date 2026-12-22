@@ -31,6 +31,11 @@ export interface NewOptions {
   plan?: boolean;
   attach?: boolean;
   /**
+   * panel --attach: who writes the synthesis. `panel_<n>` (default `panel_1`) reuses that panelist's open
+   * pane; `new` starts a fresh agent in a scratch checkout (needs a Git repository).
+   */
+  synthesizer?: string;
+  /**
    * Installed providers in preference order (detectProviders). Defaults that are not installed get
    * replaced (see Picker); absent = every default as written (the fixtures).
    */
@@ -50,6 +55,17 @@ export const TEMPLATE_ROLES: Record<TemplateName, readonly string[]> = {
   race: ['judge'],
   lead: ['lead', 'researcher'],
 };
+
+/** An attached panel's slots and node ids: `panel_1`, `panel_2`, … */
+export const PANEL_SLOT = /^panel_([1-9]\d*)$/;
+
+/**
+ * The roles `--role` can set for this launch: the template's own, plus one per numbered slot of an
+ * attached panel (each open pane is its own agent; the pane's provider becomes the slot's role).
+ */
+export function isTemplateRole(template: TemplateName, id: string, opts: Pick<NewOptions, 'attach'>): boolean {
+  return TEMPLATE_ROLES[template].includes(id) || (template === 'panel' && !!opts.attach && Number(PANEL_SLOT.exec(id)?.[1] ?? 0) <= MAX_CODERS && PANEL_SLOT.test(id));
+}
 
 /** Bad template name, flag or `--coders` list (a usage error, exit code 2). */
 export class NewError extends Error {}
@@ -419,13 +435,36 @@ function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Jso
   };
 }
 
-/** Panelists stack 100 apart from y=40; the main row sits at the middle of the stack. */
 function panel(coders: string[] | undefined, pk: Picker): Json {
   const list = scaledRoles('panel', pk.defaults(['claude', 'agy', 'codex']), coders);
   const r = new Roster(pk);
-  const panelists = ids('panel', list.length);
   const agents = list.map((c) => r.shared(c));
-  const synth = r.shared(pk.role('synthesize', 'claude'));
+  return panelGraph(r, agents, () => ({ workspace: 'scratch' }), { agent: r.shared(pk.role('synthesize', 'claude')), workspace: 'scratch' });
+}
+
+/**
+ * `panel --attach` ("Ask open agents"): every panelist is an open pane bound to its own numbered slot.
+ * The synthesis reuses one of those panes unless `--synthesizer new` starts a fresh agent. A reused
+ * panelist judges its own answer, so the prompt and the report say which one it is.
+ */
+function attachedPanel(o: NewOptions, pk: Picker): Json {
+  const list = scaledRoles('panel', pk.defaults(['claude', 'agy', 'codex']), o.coders);
+  const slots = ids('panel', list.length);
+  const beyond = Object.keys(o.roles ?? {}).find((k) => PANEL_SLOT.test(k) && !slots.includes(k));
+  if (beyond) throw new NewError(`--role ${beyond}: this panel has ${list.length} open agent${list.length === 1 ? '' : 's'} (${slots.join(', ')}); name one agent per pane with --coders`);
+  const by = o.synthesizer ?? 'panel_1';
+  if (by !== 'new' && !slots.includes(by)) throw new NewError(`--synthesizer: "${by}" is not one of this panel's open agents (${slots.join(', ')}) or "new"`);
+  if (by !== 'new' && o.roles?.synthesize) throw new NewError(`--role synthesize: ${by}'s open agent writes the synthesis; pass --synthesizer new to start a separate one`);
+  const r = new Roster(pk);
+  const agents = slots.map((id, i) => r.shared(pk.override(id) ?? list[i]!));
+  const synth: Json = by === 'new' ? { agent: r.shared(pk.role('synthesize', 'claude')), workspace: 'scratch' } : { agent: agents[slots.indexOf(by)]!, target: 'attach', slot: by };
+  return panelGraph(r, agents, (slot) => ({ target: 'attach', slot }), synth, by === 'new' ? null : by);
+}
+
+/** Panelists stack 100 apart from y=40; the main row sits at the middle of the stack. `own`: the panelist that also synthesizes. */
+function panelGraph(r: Roster, agents: unknown[], placement: (id: string) => Json, synth: Json, own: string | null = null): Json {
+  const list = agents;
+  const panelists = ids('panel', agents.length);
   const mid = 40 + (list.length - 1) * 50;
   return {
     version: 1,
@@ -437,7 +476,7 @@ function panel(coders: string[] | undefined, pk: Picker): Json {
         id,
         type: 'agent',
         agent: agents[i],
-        workspace: 'scratch',
+        ...placement(id),
         prompt: 'Question / review target: {{run.input}}\n\nProvide an independent analysis in output.md.',
         ui: ui(220, 40 + i * 100),
       })),
@@ -445,16 +484,16 @@ function panel(coders: string[] | undefined, pk: Picker): Json {
       {
         id: 'synthesize',
         type: 'agent',
-        agent: synth,
-        workspace: 'scratch',
-        prompt:
-          'Question: {{run.input}}\n\nPanel submissions:\n{{arrivals}}\n\nSynthesize consensus points, key disagreements, and ranked recommendations into output.md.',
+        ...synth,
+        prompt: `Question: {{run.input}}\n\nPanel submissions:\n{{arrivals}}\n\nSynthesize consensus points, key disagreements, and ranked recommendations into output.md.${
+          own ? ` Say which panelist each point comes from. One of the submissions (${own}) is your own: hold it to the same standard as the others, and do not drop a disagreement with it.` : ''
+        }`,
         ui: ui(580, mid),
       },
       {
         id: 'report',
         type: 'report',
-        template: `# Panel Report ({{run.id}})\n\n- **Synthesis:** {{nodes.synthesize.path}}\n- **Panelists:** ${panelists.map((p) => `{{nodes.${p}.path}}`).join(', ')}\n`,
+        template: `# Panel Report ({{run.id}})\n\n- **Synthesis:** {{nodes.synthesize.path}}\n- **Panelists:** ${panelists.map((p) => `{{nodes.${p}.path}}`).join(', ')}\n${own ? `- **Synthesis by:** ${own}, one of the panelists (it judged its own answer too)\n` : ''}`,
         ui: ui(760, mid),
       },
       done(920, mid),
@@ -936,10 +975,10 @@ function checkCoders(coders: string[] | undefined): void {
   }
 }
 
-function checkRoles(template: TemplateName, roles: Record<string, string> | undefined): void {
-  const allowed = TEMPLATE_ROLES[template];
-  for (const [k, v] of Object.entries(roles ?? {})) {
-    if (!allowed.includes(k)) throw new NewError(`--role: ${template} has no role "${k}" (roles: ${allowed.join(', ')})`);
+function checkRoles(template: TemplateName, opts: NewOptions): void {
+  const allowed = [...TEMPLATE_ROLES[template], ...(template === 'panel' && opts.attach ? ['panel_1, panel_2, …'] : [])];
+  for (const [k, v] of Object.entries(opts.roles ?? {})) {
+    if (!isTemplateRole(template, k, opts)) throw new NewError(`--role: ${template} has no role "${k}" (roles: ${allowed.join(', ')})`);
     if (!CODER_NAME_RE.test(v)) throw new NewError(`--role ${k}: "${v}" is not a provider (${PROVIDERS.join(', ')}) or a valid agent name`);
   }
 }
@@ -956,7 +995,8 @@ function checkGates(gates: string[]): Set<GateName> {
 /** Build the workflow JSON for a built-in template. Throws NewError on a bad template, flag or coder list. */
 export function generateWorkflow(template: string, opts: NewOptions = {}): Record<string, unknown> {
   if (!isTemplate(template)) throw new NewError(`unknown template "${template}" (choose from ${TEMPLATE_NAMES.join(', ')})`);
-  if (opts.attach && template !== 'discuss') throw new NewError(`--attach only applies to discuss (not ${template})`);
+  if (opts.attach && template !== 'discuss' && template !== 'panel') throw new NewError(`--attach only applies to discuss and panel (not ${template})`);
+  if (opts.synthesizer !== undefined && !(template === 'panel' && opts.attach)) throw new NewError('--synthesizer only applies to panel --attach');
   if (opts.plan && template !== 'race') {
     throw new NewError(`--plan only applies to race (not ${template})${template === 'team' || template === 'gated' ? `; ${template} always has a planner` : ''}`);
   }
@@ -968,7 +1008,7 @@ export function generateWorkflow(template: string, opts: NewOptions = {}): Recor
     );
   }
   checkCoders(opts.coders);
-  checkRoles(template, opts.roles);
+  checkRoles(template, opts);
   if (opts.providers && !opts.providers.length) throw new NewError(`no agent CLI found (${PROVIDERS.join(', ')}) on PATH`);
   const pk = new Picker(opts);
   switch (template) {
@@ -979,7 +1019,7 @@ export function generateWorkflow(template: string, opts: NewOptions = {}): Recor
     case 'discuss':
       return discuss(opts.coders, opts.attach === true, pk);
     case 'panel':
-      return panel(opts.coders, pk);
+      return opts.attach ? attachedPanel(opts, pk) : panel(opts.coders, pk);
     case 'team':
       return team(opts.coders, checkGates(opts.gates ?? []), pk);
     case 'gated':
@@ -1002,18 +1042,22 @@ export function setParamDefaults(wf: Record<string, unknown>, params: Readonly<R
   return unknown;
 }
 
-export const NEW_USAGE = `usage: rex-wf new <${TEMPLATE_NAMES.join('|')}> [--coders claude,agy,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach] [--param k=v]... [--out <file>] [--force]
+export const NEW_USAGE = `usage: rex-wf new <${TEMPLATE_NAMES.join('|')}> [--coders claude,agy,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach [--synthesizer panel_1|...|new]] [--param k=v]... [--out <file>] [--force]
 
   --coders  agents for the coder roles, in order: claude, agy, codex, or the name of an
             agent defined in .rex-wf/agents/<name>.json (panel/team/race/lead: 1..${MAX_CODERS})
             (default: the template's agents, swapping in an installed CLI for a missing one)
   --role    the agent for one role (repeatable): solo worker; pair coder, reviewer;
-            discuss agent_a, agent_b; panel synthesize; team/gated planner, reviewer;
+            discuss agent_a, agent_b; panel synthesize (--attach: panel_1, ...); team/gated planner, reviewer;
             race judge; lead lead, researcher
   --param   default for a workflow param, e.g. --param test_cmd="pnpm test"
   --gates   team only: human gates to add (gated = team --gates plan,escalate,land)
   --plan    race only: add a planner before the competing coders
-  --attach  discuss only: bind both debaters to already-running Rex panes
+  --attach  discuss, panel: ask agents already running in open Rex panes. Slots: discuss agent_a,
+            agent_b; panel panel_1, panel_2, ... (one per --coders entry). The panes are bound when
+            the workflow is run (--bind slot=<block_id>) and never saved
+  --synthesizer  panel --attach only: panel_<n> has that open agent also write the synthesis (default
+            panel_1; it judges its own answer), new starts a separate agent (needs a Git repository)
   --out     write to this file (parent folders are created) instead of stdout
   --force   overwrite an existing --out file
 `;
@@ -1061,7 +1105,7 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
     return code;
   };
 
-  let values: { coders?: string; role?: string[]; gates?: string; plan?: boolean; attach?: boolean; param?: string[]; out?: string; force?: boolean; help?: boolean };
+  let values: { coders?: string; role?: string[]; gates?: string; plan?: boolean; attach?: boolean; synthesizer?: string; param?: string[]; out?: string; force?: boolean; help?: boolean };
   let positionals: string[];
   try {
     ({ values, positionals } = parseArgs({
@@ -1074,6 +1118,7 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
         gates: { type: 'string' },
         plan: { type: 'boolean' },
         attach: { type: 'boolean' },
+        synthesizer: { type: 'string' },
         param: { type: 'string', multiple: true },
         out: { type: 'string', short: 'o' },
         force: { type: 'boolean', short: 'f' },
@@ -1116,6 +1161,7 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
       gates: values.gates === undefined ? undefined : splitList(values.gates),
       plan: values.plan,
       attach: values.attach,
+      ...(values.synthesizer !== undefined ? { synthesizer: values.synthesizer } : {}),
       ...(providers.length ? { providers } : {}),
       ...(Object.keys(roles).length ? { roles } : {}),
     });

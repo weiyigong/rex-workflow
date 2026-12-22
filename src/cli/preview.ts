@@ -6,21 +6,24 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { type AgentDefinition, type Provider, agentRefName, resolveAgent } from '../schema/agents.ts';
+import type { WorkspaceKind } from '../schema/events.ts';
+import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { Graph } from '../schema/graph.ts';
 import { isNoopTestCmd, parseTemplate, renderParamsOnly } from '../schema/template.ts';
 import { type Diagnostic, formatDiagnostic, validateWorkflow } from '../schema/validate.ts';
 import { type Workflow, agentWorkspace } from '../schema/workflow.ts';
-import { currentBranch, repoRoot, revParse } from '../engine/git.ts';
+import { currentBranch, revParse, workspaceAt } from '../engine/git.ts';
 import { type ProviderProbe, detectProviders, noProviderReason, providerOverride, providerOverrideWarning } from '../engine/providers/detect.ts';
 import { FORK_PROVIDERS, adapterFor } from '../engine/providers/index.ts';
 import { providerOfProcess } from '../engine/panes.ts';
 import { instructionsFilePath } from '../engine/prompt.ts';
 import { isShellName } from '../engine/procs.ts';
 import { RexClient } from '../engine/rexClient.ts';
-import { NewError, type NewOptions, TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName, generateWorkflow, setParamDefaults } from './new.ts';
+import { MAX_CODERS, NewError, type NewOptions, PANEL_SLOT, TEMPLATE_NAMES, type TemplateName, generateWorkflow, isTemplateRole, setParamDefaults } from './new.ts';
 import { CliError, kv, loadRepoAgents, resolveWorkflowFile } from './workflowFiles.ts';
 
 export type PreviewSource =
@@ -102,7 +105,13 @@ export interface PreviewTests {
 export interface LaunchPreview {
   version: 1;
   ok: boolean;
+  /** The machine the run and its panes are on (a run never spans hosts). */
+  host: string;
+  /** Where the run works: the repo root, or the launch folder (canonical path) outside Git. */
   repo: string;
+  workspace_kind: WorkspaceKind;
+  /** `host · dir · branch@HEAD`, or `host · dir · non-Git directory`. */
+  location: string;
   source: { kind: 'template' | 'file'; name: string; file: string | null };
   workflow: { name: string; lands_code: boolean };
   base: { branch: string | null; sha: string | null };
@@ -140,6 +149,7 @@ const LAUNCH_OPTIONS = {
   gates: { type: 'string' },
   plan: { type: 'boolean' },
   attach: { type: 'boolean' },
+  synthesizer: { type: 'string' },
   param: { type: 'string', multiple: true },
   bind: { type: 'string', multiple: true },
   layout: { type: 'string' },
@@ -154,7 +164,7 @@ const LAUNCH_OPTIONS = {
 export interface LaunchArgs {
   /** `template:<name>`, `workflow:<name>`, a bare name or a path; null when only `--last` was given. */
   spec: string | null;
-  /** Template flags only (coders, roles, gates, plan, attach). */
+  /** Template flags only (coders, roles, gates, plan, attach, synthesizer). */
   opts: NewOptions;
   params: Record<string, string>;
   bindings: Record<string, string>;
@@ -190,6 +200,7 @@ export function parseLaunchArgs(args: readonly string[]): LaunchArgs {
     ...(v.gates !== undefined ? { gates: splitList(v.gates).filter(Boolean) } : {}),
     ...(v.plan ? { plan: true } : {}),
     ...(v.attach ? { attach: true } : {}),
+    ...(v.synthesizer !== undefined ? { synthesizer: v.synthesizer } : {}),
   };
   return {
     spec: positionals[0] ?? null,
@@ -206,7 +217,7 @@ export function parseLaunchArgs(args: readonly string[]): LaunchArgs {
   };
 }
 
-const hasTemplateFlags = (o: NewOptions) => o.coders !== undefined || !!o.roles || o.gates !== undefined || !!o.plan || !!o.attach;
+const hasTemplateFlags = (o: NewOptions) => o.coders !== undefined || !!o.roles || o.gates !== undefined || !!o.plan || !!o.attach || o.synthesizer !== undefined;
 const isTemplateName = (s: string): s is TemplateName => (TEMPLATE_NAMES as readonly string[]).includes(s);
 
 /**
@@ -219,7 +230,7 @@ export function resolveSource(repo: string, spec: string, opts: NewOptions = {})
     return { kind: 'template', name, opts };
   };
   const file = (p: string): PreviewSource => {
-    if (hasTemplateFlags(opts)) throw new CliError(`--coders, --role, --gates, --plan and --attach apply to templates only; ${spec} is a saved workflow${isTemplateName(spec) ? ` (use template:${spec} for the template)` : ''}`, 2);
+    if (hasTemplateFlags(opts)) throw new CliError(`--coders, --role, --gates, --plan, --attach and --synthesizer apply to templates only; ${spec} is a saved workflow${isTemplateName(spec) ? ` (use template:${spec} for the template)` : ''}`, 2);
     return { kind: 'file', path: p };
   };
   // A plain name means .rex-wf/workflows/<name>(.json) only: a stray file called `race` in the
@@ -273,6 +284,7 @@ export function previewArgs(
   if (opts.gates !== undefined) out.push(`--gates=${opts.gates.join(',')}`);
   if (opts.plan) out.push('--plan');
   if (opts.attach) out.push('--attach');
+  if (opts.synthesizer !== undefined) out.push(`--synthesizer=${opts.synthesizer}`);
   for (const [k, v] of Object.entries(params)) out.push(`--param=${k}=${v}`);
   for (const [k, v] of Object.entries(bindings)) out.push(`--bind=${k}=${v}`);
   if (layout) out.push(`--layout=${layout}`);
@@ -382,7 +394,7 @@ async function paneRoles(name: TemplateName, opts: NewOptions, bindings: Readonl
   const out: Record<string, string> = {};
   if (!opts.attach) return out;
   for (const [slot, block] of Object.entries(bindings)) {
-    if (!block || !TEMPLATE_ROLES[name].includes(slot) || opts.roles?.[slot]) continue;
+    if (!block || !isTemplateRole(name, slot, opts) || opts.roles?.[slot]) continue;
     const fg = await probe.process(block).then(
       (r) => r.foreground?.name ?? null,
       () => null,
@@ -392,6 +404,23 @@ async function paneRoles(name: TemplateName, opts: NewOptions, bindings: Readonl
   }
   return out;
 }
+
+/**
+ * The options a template launch is generated from: an attached panel started without `--coders` has one
+ * panelist per pane bound to it (`--bind panel_1=… --bind panel_2=…`), so nobody has to name agents
+ * that their panes already tell. `fromPanes` then says which agent each slot is.
+ */
+function boundPanelOptions(name: TemplateName, opts: NewOptions, bindings: Readonly<Record<string, string>>): NewOptions {
+  if (name !== 'panel' || !opts.attach || opts.coders) return opts;
+  const n = Math.max(0, ...Object.keys(bindings).map((k) => Number(PANEL_SLOT.exec(k)?.[1] ?? 0)));
+  return n && n <= MAX_CODERS ? { ...opts, coders: Array.from({ length: n }, () => 'claude') } : opts;
+}
+
+/** `/Users/me/x` as `~/x`. */
+const tilde = (dir: string): string => {
+  const home = os.homedir();
+  return dir === home || dir.startsWith(home + path.sep) ? `~${dir.slice(home.length)}` : dir;
+};
 
 // ---------------------------------------------------------------------------
 // the preview
@@ -423,28 +452,32 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
   // Read-only: never start a Rex server just to look at panes.
   const probe = memoProbe(() => i.rex ?? new RexClient({ autostart: false }));
 
-  // Base commit (read-only git queries).
+  // Working directory and base commit (read-only git queries).
   let repo = i.repo;
+  let kind: WorkspaceKind = 'git';
   let branch: string | null = null;
   let sha: string | null = null;
   try {
-    repo = await repoRoot(i.repo);
-    branch = await currentBranch(repo);
-    sha = await revParse(repo, 'HEAD');
-    if (!sha) err('no_commits', `${repo} has no commits yet; commit something first (runs start from a commit)`);
-  } catch {
-    err('not_a_repo', `${i.repo} is not inside a git repository`);
+    ({ dir: repo, kind } = await workspaceAt(i.repo));
+    if (kind === 'git') {
+      branch = await currentBranch(repo);
+      sha = await revParse(repo, 'HEAD');
+      if (!sha) err('no_commits', `${repo} has no commits yet; commit something first (runs start from a commit)`);
+    }
+  } catch (e) {
+    err('not_a_repo', `cannot tell whether ${i.repo} is in a Git repository: ${(e as Error).message.split('\n')[0]}`);
   }
 
   // The workflow JSON that Start would run / Save would write.
   let raw: Record<string, unknown> | null = null;
   let declared: Record<string, string> = {};
   if (i.source.kind === 'template') {
-    const fromPanes = await paneRoles(i.source.name, i.source.opts, bindings, probe);
+    const opts = boundPanelOptions(i.source.name, i.source.opts, bindings);
+    const fromPanes = await paneRoles(i.source.name, opts, bindings, probe);
     const roles = { ...fromPanes, ...i.source.opts.roles };
     try {
       raw = generateWorkflow(i.source.name, {
-        ...i.source.opts,
+        ...opts,
         ...(Object.keys(roles).length ? { roles } : {}),
         ...(available.length ? { providers: available } : { providers: undefined }),
       });
@@ -548,6 +581,12 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
   const { attach, diagnostics: attachDiags } = workflow ? await checkAttachSlots(workflow, bindings, () => probe, providerOf) : { attach: [], diagnostics: [] };
   diagnostics.push(...attachDiags);
 
+  // Outside Git only an attach-only report workflow runs: say what needs the repository, before anything is created.
+  const refusal = kind === 'non-git' && workflow ? nonGitRefusal(workflow, repo) : null;
+  if (refusal) err('not_a_repo', refusal);
+  const own = ownSynthesis(roles);
+  if (own) diagnostics.push({ level: 'warning', code: 'synthesis_bias', message: `the synthesis is written by ${own}'s open agent, which also judges its own answer; ${kind === 'git' ? '--synthesizer new starts a separate agent instead' : 'a separate synthesizer needs a Git repository'}`, at: 'synthesize' });
+
   const tests = testPlan(workflow, effective, declared);
   if (tests.status === 'skipped') {
     diagnostics.push({ level: 'warning', code: 'tests_skipped', message: skippedTestsNote(tests, workflow), ...(tests.node ? { at: tests.node } : {}) });
@@ -572,7 +611,10 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
   const preview: Omit<LaunchPreview, 'plan_sha'> = {
     version: 1,
     ok: !diagnostics.some((d) => d.level === 'error'),
+    host: os.hostname().replace(/\.local$/, ''),
     repo,
+    workspace_kind: kind,
+    location: '',
     source,
     workflow: { name, lands_code: landsCode },
     base: { branch, sha },
@@ -589,7 +631,14 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     args: previewArgs(i.source, i.source.kind === 'template' ? stripProviders(i.source.opts) : {}, params, bindings, i.layout),
     workflow_json: raw,
   };
+  preview.location = [preview.host, tilde(repo), kind === 'non-git' ? 'non-Git directory' : `${branch ?? 'HEAD'}@${sha?.slice(0, 10) ?? 'no commits'}`].join(' · ');
   return { preview: { ...preview, plan_sha: planSha(preview) }, ...(workflow ? { workflow } : {}), agents };
+}
+
+/** The panelist whose open pane also writes an attached panel's synthesis (`panel_1`), or null. */
+function ownSynthesis(roles: readonly PreviewRole[]): string | null {
+  const s = roles.find((r) => r.node === 'synthesize' && r.placement === 'attach');
+  return roles.find((r) => r !== s && r.slot !== null && r.slot === s?.slot && PANEL_SLOT.test(r.node))?.node ?? null;
 }
 
 /** Whether the provider's CLI is on the real PATH (REX_WF_PROVIDERS and the fake agent aside). */
@@ -605,15 +654,17 @@ function canonicalJson(v: unknown): string {
 }
 
 /**
- * sha256 of what a confirmation agreed to: the workflow, effective params, pane bindings, base
+ * sha256 of what a confirmation agreed to: the working directory and its kind, the workflow, effective params, pane bindings, base
  * commit, each agent node's resolved definition and instructions file contents, and the roles. A
  * launcher passes it to `run --expect-plan`, which refuses if a saved workflow, repo agent,
  * instructions file, base commit or detected provider changed in between. Works on a preview read
  * back from JSON.
  */
-export function planSha(p: Pick<LaunchPreview, 'workflow_json' | 'params' | 'attach' | 'base' | 'agents' | 'roles' | 'instructions_digests'>): string {
+export function planSha(p: Pick<LaunchPreview, 'repo' | 'workspace_kind' | 'workflow_json' | 'params' | 'attach' | 'base' | 'agents' | 'roles' | 'instructions_digests'>): string {
   const bindings = Object.fromEntries(p.attach.flatMap((a) => (a.block_id ? [[a.slot, a.block_id]] : [])));
   const plan = {
+    workdir: p.repo,
+    workspace_kind: p.workspace_kind,
     workflow_json: p.workflow_json,
     params: p.params.effective,
     bindings,
@@ -716,7 +767,11 @@ function summarize(s: {
       break;
     case 'panel': {
       const p = many(/^panel_\d+$/);
-      if (p.length && has('synthesize')) who = `${plural(p.length, 'panelist')} + synthesis (${label(by.get('synthesize'))})`;
+      if (!p.length || !has('synthesize')) break;
+      const own = ownSynthesis(s.roles);
+      const attached = p[0]!.placement === 'attach';
+      placed = attached;
+      who = `${plural(p.length, attached ? 'open agent' : 'panelist')} + synthesis (${own ? `${label(by.get('synthesize'))}, reuses ${own}` : `${attached ? 'new ' : ''}${label(by.get('synthesize'))}`})`;
       break;
     }
     case 'team':
@@ -769,8 +824,7 @@ export function refusalCode(p: LaunchPreview): number {
 
 /** Human-readable preview (summary, roles, tests, attach slots, diagnostics). */
 export function formatPreview(p: LaunchPreview): string {
-  const short = p.base.sha ? p.base.sha.slice(0, 10) : 'no commits';
-  const lines = [`${p.workflow.name} (${p.source.kind === 'template' ? 'template' : p.source.file}) in ${p.repo}, base ${p.base.branch ?? 'HEAD'} @ ${short}`, `  ${p.summary}`];
+  const lines = [`${p.workflow.name} (${p.source.kind === 'template' ? 'template' : p.source.file}) in ${p.location}`, `  ${p.summary}`];
   if (p.roles.length) {
     lines.push('roles:');
     const w = Math.max(...p.roles.map((r) => r.node.length));
@@ -811,7 +865,7 @@ export async function runPreviewCli(args: readonly string[], io: PreviewIO = {})
   const cwd = io.cwd ?? process.cwd();
   const a = parseLaunchArgs(args);
   if (!a.spec) throw new CliError('usage: rex-wf preview <workflow|template> [--coders a,b] [--role k=p]... [--param k=v]... [--bind slot=block]... [--json] | preview --last', 2);
-  const repo = await repoRoot(cwd).catch(() => cwd);
+  const repo = await workspaceAt(cwd).then((w) => w.dir, () => cwd);
   const source = resolveSource(repo, a.spec, a.opts);
   const p = await buildPreview({ repo, source, params: a.params, bindings: a.bindings, ...(a.layout ? { layout: a.layout } : {}), ...(io.detect ? { detect: io.detect } : {}), ...(io.rex ? { rex: io.rex } : {}) });
   await out(a.json ? JSON.stringify(p, null, 2) + '\n' : formatPreview(p));

@@ -51,7 +51,8 @@ A task pointer looks like this:
 
 ## 3. Write your results in the iteration folder
 
-- **`output.md`** is required unless you pipe it with `--output-stdin`. End it with a
+- **`output.md`** is required unless you pipe it with `--output-stdin`. In an attached pane pipe it:
+  your sandbox may not let you write there, and the run may live outside your folder. End it with a
   `## Handoff` section that says what you did, what the next node needs, and any open issues. The
   next nodes see this section.
 - **`brief.md`** is needed only when `writes_brief` is `true`. On iteration 1 it must be non-empty;
@@ -93,7 +94,7 @@ How `done` responds:
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | Recorded. | Stop. Wait for the next pointer. |
-| 2 | Rejected: an unknown verdict, missing `--data`, a missing file, an empty brief, or a bad ticket. | Fix exactly what it lists and run `done` again. |
+| 2 | Rejected: an unknown verdict, missing `--data`, a missing file, an empty brief, a bad ticket, or your sandbox may not write to the run folder. | Fix exactly what it lists and run `done` again. For the sandbox, ask the user to approve running it outside. |
 | 3 | The ticket was **SUPERSEDED** by a newer iteration. | Stop working on it. Nothing was recorded. |
 | 4 | It is already done, or the engine already used the result. | Do not retry. See `--amend` below. |
 
