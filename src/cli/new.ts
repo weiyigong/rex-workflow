@@ -380,7 +380,7 @@ function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Jso
         agent: agentA,
         ...(attach ? { target: 'attach', slot: 'agent_a' } : { workspace: 'scratch', session: 'reuse:agent_a' }),
         prompt:
-          'The discussion has ended.\nLatest arrivals:\n{{arrivals}}\n\nWrite a clean, converged summary (agreements, remaining trade-offs, concrete recommendations) to output.md.',
+          'The discussion has ended: {{discussion.reason}} (consensus: {{discussion.consensus}}; completed exchanges: {{discussion.exchanges}}).\nLatest arrivals:\n{{arrivals}}\n\nWrite a clean summary (agreements, open disagreements, remaining trade-offs, concrete recommendations) to output.md. If the consensus is unresolved, say so first and set out each position; do not present it as agreed.',
         ui: ui(600, 120),
       },
       {
@@ -398,7 +398,7 @@ function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Jso
         id: 'report',
         type: 'report',
         template:
-          '# Discussion Converged ({{run.id}})\n\n- **Synthesis:** {{nodes.synthesize.path}}\n- **Last A:** {{nodes.agent_a.path}}\n- **Last B:** {{nodes.agent_b.path}}\n',
+          '# Discussion Report ({{run.id}})\n\n- **Ended:** {{discussion.reason}}\n- **Consensus:** {{discussion.consensus}}\n- **Completed exchanges:** {{discussion.exchanges}}\n- **Synthesis:** {{nodes.synthesize.path}}\n- **Last A:** {{nodes.agent_a.path}}\n- **Last B:** {{nodes.agent_b.path}}\n',
         ui: ui(960, 80),
       },
       done(1120, 80),

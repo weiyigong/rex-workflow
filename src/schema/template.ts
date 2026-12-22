@@ -21,8 +21,13 @@ export type RunField = (typeof RUN_FIELDS)[number];
 export const NODE_FIELDS = ['path', 'dir', 'diff', 'log', 'ref', 'branch'] as const;
 export type NodeField = (typeof NODE_FIELDS)[number];
 
+/** How a discussion ended (Graph.discussion): completed exchanges, why it ended, whether the agents agreed. */
+export const DISCUSSION_FIELDS = ['exchanges', 'reason', 'consensus'] as const;
+export type DiscussionField = (typeof DISCUSSION_FIELDS)[number];
+
 export type TemplateRef =
   | { kind: 'run'; field: RunField }
+  | { kind: 'discussion'; field: DiscussionField }
   | { kind: 'param'; key: string }
   | { kind: 'node_id' }
   | { kind: 'iter' }
@@ -44,6 +49,9 @@ export function parseRef(path: string): { ok: true; ref: TemplateRef } | { ok: f
     case 'run':
       if (parts.length === 2 && (RUN_FIELDS as readonly string[]).includes(a!)) return { ok: true, ref: { kind: 'run', field: a as RunField } };
       return bad(`unknown run variable "{{${path}}}" (expected run.${RUN_FIELDS.join('|')})`);
+    case 'discussion':
+      if (parts.length === 2 && (DISCUSSION_FIELDS as readonly string[]).includes(a!)) return { ok: true, ref: { kind: 'discussion', field: a as DiscussionField } };
+      return bad(`unknown discussion variable "{{${path}}}" (expected discussion.${DISCUSSION_FIELDS.join('|')})`);
     case 'params':
       if (parts.length === 2) return { ok: true, ref: { kind: 'param', key: a! } };
       return bad(`malformed params variable "{{${path}}}"`);

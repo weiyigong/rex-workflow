@@ -227,6 +227,19 @@ export class Graph {
   }
 
   /**
+   * The bounded discussion loop of this workflow, if it has one (`discuss` and graphs of that shape): a
+   * replier whose loop edge runs out into the same node its `agree` verdict goes to. `opener` starts each
+   * exchange, `replier` completes it, `conclusion` runs when the discussion ends either way.
+   */
+  discussion(): { opener: string; replier: string; conclusion: string } | null {
+    for (const e of this.edges) {
+      if (!e.loop || !e.onExhausted || this.nodes.get(e.from)?.type !== 'agent') continue;
+      if (this.outEdges(e.from, 'agree').some((x) => !x.loop && x.to === e.onExhausted)) return { opener: e.to, replier: e.from, conclusion: e.onExhausted };
+    }
+    return null;
+  }
+
+  /**
    * Gate choices from which a `role: "land"` shell is reachable without passing another gate, including
    * through the choice's own exhausted loop (engine-enforced 2-step confirm + pinned WF_APPROVED_SHA;
    * SPEC §2.3 gate rule).

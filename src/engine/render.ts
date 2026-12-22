@@ -4,6 +4,7 @@ import type { Arrival } from '../schema/events.ts';
 import { NONE, renderTemplate, type TemplateRef } from '../schema/template.ts';
 import { type WorkflowNode, agentWorkspace } from '../schema/workflow.ts';
 import type { RunCore } from './core.ts';
+import { discussionOf, exchangesText } from './discussion.ts';
 import { ITER_FILES, type RunPaths } from './paths.ts';
 
 /** Info about the latest completed iteration of a node, as exposed to templates / input.json. */
@@ -170,6 +171,10 @@ export function resolver(ctx: RenderContext): (ref: TemplateRef) => string | nul
             return approvedTestStatus(core);
         }
         return null;
+      case 'discussion': {
+        const d = discussionOf(core);
+        return d ? (ref.field === 'exchanges' ? exchangesText(d) : d[ref.field]) : null;
+      }
       case 'param':
         return meta && Object.hasOwn(meta.params, ref.key) ? (meta.params[ref.key] ?? null) : null;
       case 'node_id':

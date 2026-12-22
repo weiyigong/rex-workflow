@@ -13,11 +13,12 @@ import { type AgentDefinition, resolveAgent } from '../schema/agents.ts';
 import type { Arrival, HoldReason, NewEvent, RunEvent, TestStatus, Usage } from '../schema/events.ts';
 import { type InputJson, ResultJsonSchema, formatTicket } from '../schema/io.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../schema/ipc.ts';
-import { isNoopTestCmd, renderParamsOnly } from '../schema/template.ts';
+import { isNoopTestCmd, parseTemplate, renderParamsOnly } from '../schema/template.ts';
 import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, parseSession } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
 import { ROUTING_HOLDS, RunCore } from './core.ts';
+import { discussionText } from './discussion.ts';
 import { EventLog, readEvents } from './eventLog.ts';
 import { exists, nowIso, readJson, sha256, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
 import { commitCount, currentBranch, diffRange, git, gitOut, headSha, revParse, snapshot, workingTree } from './git.ts';
@@ -681,7 +682,11 @@ export class RunHost {
     const revision = (this.recoveryOf.get(`${node.id}:${iter}`) ?? iter) > 1;
     const cold = attach ? this.slotWork(node).length === 0 : delivery === 'spawn' && !resuming;
     const firstIteration = !revision || node.on_reentry === 'fresh' || cold;
-    const packItems = this.packItems(node);
+    // The template as written, never the rendered task: an input that happens to contain "{{arrivals}}" is
+    // no reference. A task that already shows the arrivals does not get them a second time from the pack.
+    const tpl = revision && node.reentry_prompt ? node.reentry_prompt : node.prompt;
+    const showsArrivals = parseTemplate(tpl).some((r) => r.ok && r.ref.kind === 'arrivals');
+    const packItems = this.packItems(node).filter((i) => i !== 'arrivals' || !showsArrivals);
     const arrivalsText = formatArrivals(this.core, this.paths, arrivals);
     let packTexts: string[] = [];
     if (packItems.length) {
@@ -705,7 +710,6 @@ export class RunHost {
     if (session.kind === 'fork') await this.recordForkParent(node, iter);
     const nativeRole = def.provider === 'claude' && adapter.nativeInstructions && delivery === 'spawn' && !forking && !resuming;
     const role = nativeRole && iter === 1 ? null : this.roleOf(node, def);
-    const tpl = revision && node.reentry_prompt ? node.reentry_prompt : node.prompt;
     const task = render(tpl, { core: this.core, paths: this.paths, node, iter, arrivals });
     // A revision round in a session that never saw the task: the original task (with its original
     // input) comes along, since the re-entry prompt alone only says what to change.
@@ -1737,6 +1741,8 @@ export class RunHost {
       for (const o of this.core.state.overrides) lines.push(`Override: ${o.kind} ${o.node}${o.sha ? ` @ ${o.sha.slice(0, 10)}` : ''}${o.note ? ` (${o.note})` : ''}`);
       lines.push('');
     }
+    const discussion = discussionText(this.core);
+    if (discussion) lines.push(`Discussion: ${discussion}`, '');
     const show = this.gateShowFiles(node);
     if (show.length) lines.push('## Review', '', ...show.map((x) => `- ${x.label}: ${x.file}`), '');
     lines.push('## Arrivals', '', formatArrivals(this.core, this.paths, arrivals), '');
@@ -2323,6 +2329,7 @@ export class RunHost {
   summary(): string {
     const s = this.core.state;
     const meta = s.meta!;
+    const discussion = discussionText(this.core);
     const fmt = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.floor(ms / 60_000)}m${String(Math.round((ms % 60_000) / 1000)).padStart(2, '0')}s`);
     const tok = (n: number) => (n < 0 ? 'n/a' : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
     const lines = [
@@ -2335,6 +2342,7 @@ export class RunHost {
       `- ended: ${s.ended?.at ?? '-'}`,
       ...(s.startedAt && s.ended ? [`- duration: ${fmt(Date.parse(s.ended.at) - Date.parse(s.startedAt))}`] : []),
       ...(s.approvedSha ? [`- approved SHA: ${s.approvedSha}`, `- tests at approved SHA: ${approvedTestStatus(this.core)}`] : []),
+      ...(discussion ? [`- discussion: ${discussion}`] : []),
       `- input: ${meta.input.split('\n')[0]?.slice(0, 200)}`,
       '',
       '| node | type | iter | status | time | input | cache read | cache write | output |',
@@ -2397,7 +2405,11 @@ export class RunHost {
       if (n.phase === 'active' && s.ended) status = 'cancelled';
       else if (n.phase === 'active') {
         if (holds.length) status = 'needs you';
-        else if (def.type === 'gate') status = 'waiting on you';
+        else if (def.type === 'gate') {
+          status = 'waiting on you';
+          const discussion = discussionText(this.core);
+          if (discussion) detail = `discussion: ${discussion}`;
+        }
         else if (def.type === 'agent') {
           status = l?.status === 'blocked' ? 'needs you' : l?.status === 'quiet' ? 'quiet' : l?.status === 'done' || l?.status === 'idle' ? 'idle' : 'working';
           detail = l?.detail ?? null;

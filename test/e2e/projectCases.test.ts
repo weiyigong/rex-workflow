@@ -64,7 +64,7 @@ describe.skipIf(!isolatedServerOk())('Workflow behavioral cases', { timeout: 150
     await t.ended('completed');
     const blocks = t.log().flatMap(x => x.t === 'spawn_done' ? [x.block_id] : []);
     expect(new Set(blocks).size).toBe(4);
-    for (const pick of picks) expect(t.artifact('synthesize')).toContain(handoff(pick));
+    for (const pick of picks) expect(t.artifact('synthesize').split(handoff(pick)), pick).toHaveLength(2); // exactly one copy
     t.unchanged();
   });
 
@@ -151,6 +151,8 @@ describe.skipIf(!isolatedServerOk())('Workflow behavioral cases', { timeout: 150
     for (const debater of ['agent_a', 'agent_b']) expect(t.artifact(debater)).toContain(text);
     t.choose('gate', 'another_round', 'Check the +0.5 offset control.');
     await t.gate('gate', 2);
+    expect(t.artifact('gate', 1, 'gate.md')).toContain('Discussion: agreed; consensus: converged; completed exchanges: 1');
+    expect(t.artifact('gate', 2, 'gate.md')).toContain('completed exchanges: 1 (2 in total)');
     expect(t.artifact('agent_a', 2)).toContain('nodes/gate/iter-1/feedback.md');
     expect(t.artifact('gate', 1, 'feedback.md')).toContain('Check the +0.5 offset control.');
     expect(t.count('agent_b')).toBe(2);

@@ -593,6 +593,9 @@ function validateTemplate(
     }
     const ref = r.ref;
     if (ref.kind === 'param' && !Object.hasOwn(wf.params, ref.key)) err('template_param', `{{params.${ref.key}}} is not declared in params`, at);
+    if (ref.kind === 'discussion' && !g.discussion()) {
+      err('template_discussion', `{{${r.raw}}} needs a discussion loop (an agent whose loop edge and \`agree\` verdict end at the same node)`, at);
+    }
     if (ref.kind === 'nodes' || ref.kind === 'nodes_data') {
       const src = g.nodes.get(ref.node);
       if (!src) {
