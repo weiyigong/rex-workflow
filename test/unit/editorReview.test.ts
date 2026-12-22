@@ -280,7 +280,7 @@ describe('M6 review: UX', () => {
       const bx = (id: string) => h.a.scene.boxes.get(id);
       expect(bx('agent_1').x).toBeGreaterThan(bx('start').x + bx('start').w);
       expect(bx('done').x).toBeGreaterThan(bx('agent_1').x + bx('agent_1').w);
-      expect(h.dump()).toContain('■ done');
+      expect(h.dump()).toMatch(/║ ■ ║[^]*done/);
       expect(h.a.message.text).toContain('inserted agent_1');
       await h.key(ch('u'));
       expect(h.a.doc.text()).toBe(before);

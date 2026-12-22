@@ -54,11 +54,12 @@ async function target(b: string, id: string): Promise<void> {
   throw new Error(`could not target ${id}:\n${capture(b)}`);
 }
 
-/** Screen cell of a node box's title (`<icon> <id>`), from the captured screen. */
+/** Screen cell where a node's name starts, from the captured screen. */
 function titleCell(b: string, id: string): { x: number; y: number } {
   const lines = capture(b).split('\n');
   for (let y = 0; y < lines.length; y++) {
-    const x = [...lines[y]!].findIndex((_, i, a) => a.slice(i, i + id.length + 2).join('').endsWith(` ${id}`) && /[^\s\w]/.test(a[i]!));
+    const row = [...lines[y]!];
+    const x = row.findIndex((_, i) => row.slice(i, i + id.length).join('') === id && !/\w/.test(row[i - 1] ?? ' ') && !/\w/.test(row[i + id.length] ?? ' '));
     if (x >= 0) return { x, y };
   }
   throw new Error(`${id} not on screen`);

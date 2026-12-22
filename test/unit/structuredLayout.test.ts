@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { LAYOUT_MODES, layoutIn } from '../../src/canvas/autoLayout.ts';
 import { type Box, routeCells } from '../../src/canvas/layout.ts';
+import { midRow } from '../../src/canvas/shapes.ts';
 import { type Scene, buildScene, fitScene } from '../../src/canvas/renderer.ts';
 import { TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
@@ -28,7 +29,9 @@ function snapOf(wf: Raw, traversals = 0): RunSnapshot {
 
 const width = (s: Scene) => s.width - Math.min(...[...s.boxes.values()].map((b) => b.x));
 const hits = (a: Box, b: Box) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
-const row = (b: Box) => b.y + Math.floor(b.h / 2);
+const row = (b: Box) => b.y + midRow(b);
+/** Widths of the hand-placed templates before Phase 3b (commit 0f3b8e7), with that release's boxes. */
+const BEFORE: Record<string, number> = { solo: 155, pair: 177, discuss: 147, panel: 122, team: 232, race: 207, lead: 226, gated: 301 };
 
 /** Everything the milestone forbids: overlapping boxes, lines through boxes, covered or colliding labels. */
 function problems(s: Scene): string[] {
@@ -56,12 +59,12 @@ const geometry = (s: Scene) => ({ boxes: [...s.boxes.values()], routes: s.routes
 describe('structured layout: built-in templates', () => {
   for (const name of TEMPLATE_NAMES) {
     it(`${name}: clean, deterministic and no wider than its hand-placed version at 80-160 columns`, () => {
-      const old = width(buildScene(snapOf(manual(name))));
+      expect(buildScene(snapOf(manual(name))).mode).toBe('manual'); // those files still open as they were
       for (const cols of [...COLS, undefined]) {
         const s = buildScene(snapOf(template(name)), { cols });
         expect(s.mode).not.toBe('manual');
         expect(problems(s), `${name} @${cols}`).toEqual([]);
-        expect(width(s), `${name} @${cols}`).toBeLessThanOrEqual(old);
+        expect(width(s), `${name} @${cols}`).toBeLessThanOrEqual(BEFORE[name]!);
         expect(geometry(buildScene(snapOf(template(name)), { cols }))).toEqual(geometry(s));
       }
     });

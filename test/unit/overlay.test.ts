@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { Screen } from '../../src/canvas/buffer.ts';
 import type { Handle, Rect } from '../../src/canvas/interaction.ts';
 import { type Box, type Route, boxSize, routeCells } from '../../src/canvas/layout.ts';
+import { exitLead, midRow } from '../../src/canvas/shapes.ts';
 import { NO_INSERT, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand } from '../../src/canvas/overlay.ts';
 import { type Scene, type ViewState, buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
 import { screenView, toScreen } from '../../src/canvas/viewport.ts';
@@ -91,7 +92,7 @@ const LOOPED: Raw = {
 
 const by = (hs: Handle[], node: string) => hs.filter((h) => h.node === node).map((h) => ({ port: h.port, y: h.y, connected: h.connected }));
 const box = (s: Scene, id: string) => s.boxes.get(id)!;
-const mid = (b: Box) => b.y + Math.floor(b.h / 2);
+const mid = (b: Box) => b.y + midRow(b);
 
 function variants(): [string, Raw][] {
   const out: [string, Raw][] = [];
@@ -243,7 +244,7 @@ describe('drawHandles', () => {
   const g: Rect = { x: 13, y: 1, w: 100, h: 25 };
   const v: ViewState = { ox: 0, oy: 0, selected: null };
 
-  it('drawHandles cells: ├─● for unconnected, ├ only for connected, ╟ on gate; never overwrites a non-blank cell (a blocked one is ● on the border)', () => {
+  it('drawHandles cells: ├─● for unconnected, ├ only for connected, a gate line leaves its diamond; never overwrites a non-blank cell (a blocked one is ● on the border)', () => {
     const { scr, scene, sv, hs } = paint(BASIC, g, v, false);
     const scrOf = (h: Handle) => toScreen(v, g, h.x, h.y);
     const agentErr = hs.find((h) => h.node === 'agent_1' && h.port === 'error')!;
@@ -254,7 +255,7 @@ describe('drawHandles', () => {
     const start = scrOf(hs.find((h) => h.node === 'start')!);
     expect(at(scr, start.x, start.y)).toBe('├');
     expect(at(scr, start.x + 1, start.y)).toBe('─'); // the route itself, untouched
-    for (const [id, port, tee] of [['agent_1', 'done', '├'], ['shell_1', 'ok', '├'], ['shell_1', 'fail', '├'], ['gate_1', 'approved', '╟'], ['gate_1', 'rejected', '╟']] as const) {
+    for (const [id, port, tee] of [['agent_1', 'done', '├'], ['shell_1', 'ok', '├'], ['shell_1', 'fail', '├'], ['gate_1', 'approved', '─'], ['gate_1', 'rejected', '─']] as const) {
       const s = scrOf(hs.find((h) => h.node === id && h.port === port)!);
       expect(row(scr, s.y).slice(s.x, s.x + 3), `${id}.${port}`).toBe(`${tee}─●`);
     }
@@ -316,18 +317,24 @@ describe('drawHandles', () => {
     expect(n.scr.dump()).not.toContain('●');
   });
 
-  it('drawHandles pixels: only ● at x+w, no ─ │', () => {
+  it('drawHandles pixels: only ● at x+w and the dotted lead of a gate, no ─ │', () => {
     for (const wf of [BASIC, HUB, LOOPED]) {
       const { scr, scene, sv, hs } = paint(wf, g, v, true);
       const before = scr.dump();
       drawHandles(scr, p, hs, sv, g, { pixels: true, selected: null, scene });
       const after = scr.dump();
       expect(after).not.toMatch(/[─│╭╮╰╯├╟]/);
-      // Every change is a ● at x+w of an unconnected handle; connected handles draw nothing.
+      // Every change is a ● at x+w of an unconnected handle, or the ┄ leading to it from a gate's diamond;
+      // connected handles draw nothing.
       const changed: string[] = [];
       const b = before.split('\n');
       after.split('\n').forEach((l, y) => [...l].forEach((ch, x) => ch !== ([...(b[y] ?? '')][x] ?? ' ') && changed.push(`${x},${y},${ch}`)));
       const want = hs.filter((h) => !h.connected).map((h) => toScreen(v, g, h.x + (h.blocked ? 0 : 1), h.y)).map((s) => `${s.x},${s.y},●`);
+      for (const h of hs) {
+        const b = box(scene, h.node);
+        const lead = h.connected || h.blocked ? null : exitLead(b, h.y - b.y);
+        if (lead) for (let x = b.x + lead[0]; x <= b.x + lead[1]; x++) want.push(`${toScreen(v, g, x, h.y).x},${toScreen(v, g, x, h.y).y},┄`);
+      }
       expect(changed.sort()).toEqual(want.sort());
     }
     // Selected: the port name follows the dot, still no line glyphs.

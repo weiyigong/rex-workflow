@@ -44,13 +44,13 @@ function findText(b: string, text: string, maxX = Infinity): Cell | null {
   return null;
 }
 
-/** A node box's title cell (`<icon> <id>`). */
+/** The first cell of a node's name (under a circle, beside a gate's diamond, after the icon elsewhere). */
 function titleCell(b: string, id: string): Cell {
   const rs = rows(b);
-  for (let y = 0; y < rs.length; y++) {
+  for (let y = 1; y < ruleRow(rs); y++) {
     const r = rs[y]!;
-    for (let x = 0; x + id.length + 2 <= r.length; x++)
-      if (/[^\s\w]/.test(r[x]!) && r[x + 1] === ' ' && r.slice(x + 2, x + 2 + id.length).join('') === id && !/[\w]/.test(r[x + 2 + id.length] ?? ' ') && x >= TOOLBOX) return { x, y };
+    for (let x = TOOLBOX; x + id.length <= r.length; x++)
+      if (r.slice(x, x + id.length).join('') === id && !/\w/.test(r[x - 1] ?? ' ') && !/\w/.test(r[x + id.length] ?? ' ')) return { x, y };
   }
   throw new Error(`${id} not on screen:\n${capture(b)}`);
 }
@@ -70,24 +70,15 @@ function toolCell(b: string, label: string): Cell {
   return c;
 }
 
-/**
- * A cell on the line leaving `id`'s right side (cells tier): on the box's rows, past its right border
- * (`│ ║ ├ ╟`), the `+` of the first line of ≥ 3 cells, or its middle.
- */
+/** The `+` on the line leaving `id`: the nearest one right of its name, on the box's own rows. */
 function lineAfter(b: string, id: string): Cell {
   const t = titleCell(b, id);
   const rs = rows(b);
-  for (const dy of [0, 1, -1, 2]) {
-    const r = rs[t.y + dy];
-    if (!r) continue;
-    let x = t.x;
-    while (x < r.length && !/[│║├╟]/.test(r[x]!)) x++;
-    x++;
-    let n = 0;
-    while (/[─●+]/.test(r[x + n] ?? '')) n++;
-    if (n >= 3) return { x: x + Math.max(r.slice(x, x + n).indexOf('+'), Math.floor(n / 2)), y: t.y + dy };
-  }
-  throw new Error(`no line after ${id}:\n${capture(b)}`);
+  const plus: Cell[] = [];
+  for (const dy of [-2, -1, 0, 1, 2]) (rs[t.y + dy] ?? []).forEach((ch, x) => ch === '+' && x > t.x + id.length - 1 && plus.push({ x, y: t.y + dy }));
+  plus.sort((p, q) => p.x - q.x);
+  if (!plus.length) throw new Error(`no + after ${id}:\n${capture(b)}`);
+  return plus[0]!;
 }
 
 /** A blank cell of the graph with blank neighbours, away from every box and line. */
@@ -189,7 +180,7 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
       const rs = rows(ed);
       for (const dy of [0, 1, -1, 2]) {
         const r = rs[gt.y + dy] ?? [];
-        for (let x = gt.x; x < r.length - 2; x++) if (/[║╟]/.test(r[x]!) && r[x + 1] === '─' && r[x + 2] === '●') return { x: x + 2, y: gt.y + dy };
+        for (let x = gt.x; x < r.length - 2; x++) if (r[x] === '─' && r[x + 1] === '─' && r[x + 2] === '●') return { x: x + 2, y: gt.y + dy };
       }
       throw new Error(`no free handle on gate_1:\n${capture(ed)}`);
     })();
@@ -301,7 +292,7 @@ async function pixelCheck(
   }
   const s = titleCell(ed, 'start');
   const d = titleCell(ed, 'done');
-  const target = { x: Math.round((s.x + 8 + d.x) / 2), y: s.y }; // the start → done line runs on the title row
+  const target = { x: Math.round((s.x + 5 + d.x) / 2), y: s.y - 2 }; // the start → done line runs between the circles, over their names
   const tool = toolCell(ed, '◉  Agent');
   ev(session, ed, 'press', tool);
   for (let i = 1; i <= 5; i++) ev(session, ed, 'motion', { x: Math.round(tool.x + ((target.x - tool.x) * i) / 5), y: Math.round(tool.y + ((target.y - tool.y) * i) / 5) });

@@ -2,8 +2,9 @@
  * Scene geometry: node boxes (the structured layout, or a legacy file's own coordinates) and
  * orthogonal edge routes on a line-bit grid.
  */
-import { type Box, type Corridor, type LEdge, type LNode, type LayoutMode, PX_PER_COL, PX_PER_ROW, boxSize, isManualLayout, structuredLayout } from './autoLayout.ts';
+import { type Box, type Corridor, type LEdge, type LNode, type LayoutMode, PX_PER_COL, PX_PER_ROW, isManualLayout, structuredLayout } from './autoLayout.ts';
 import { textWidth } from './buffer.ts';
+import { CLEARANCE, bottomSpan, boxSize, midRow } from './shapes.ts';
 
 export { type Box, type LEdge, type LNode, boxSize, ranks } from './autoLayout.ts';
 
@@ -37,7 +38,7 @@ export function placeNodes(nodes: LNode[], edges: LEdge[], cols?: number): Place
   const boxes = new Map<string, Box>();
   for (const n of nodes) {
     const { w, h } = boxSize(n);
-    boxes.set(n.id, { id: n.id, x: Math.max(1, Math.round(n.ui!.x! / PX_PER_COL)), y: Math.max(1, Math.round(n.ui!.y! / PX_PER_ROW)), w, h });
+    boxes.set(n.id, { id: n.id, x: Math.max(1, Math.round(n.ui!.x! / PX_PER_COL)), y: Math.max(1, Math.round(n.ui!.y! / PX_PER_ROW)), w, h, type: n.type });
   }
   return { mode: 'manual', boxes, rank: new Map() };
 }
@@ -47,7 +48,7 @@ export function layoutBoxes(nodes: LNode[], edges: LEdge[], cols?: number): Map<
 }
 
 function midY(b: Box): number {
-  return b.y + Math.floor(b.h / 2);
+  return b.y + midRow(b);
 }
 
 function midX(b: Box): number {
@@ -132,10 +133,11 @@ export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: S
   for (const [id, list] of attach) {
     const b = boxes.get(id)!;
     list.sort((p, q) => p.far - q.far || (p.key < q.key ? -1 : 1));
-    const inner = Math.max(1, b.w - 2);
+    const [lo, hi] = bottomSpan(b, list.length);
+    const inner = Math.max(1, hi - lo + 1);
     const step = list.length > 1 ? Math.max(1, Math.min(3, Math.floor((inner - 1) / (list.length - 1)))) : 0;
-    const x0 = b.x + 1 + Math.max(0, Math.floor((inner - step * (list.length - 1)) / 2));
-    list.forEach((p, k) => bottomX.set(p.key, Math.min(b.x + b.w - 2, x0 + k * step)));
+    const x0 = b.x + lo + Math.max(0, Math.floor((inner - step * (list.length - 1)) / 2));
+    list.forEach((p, k) => bottomX.set(p.key, Math.min(b.x + hi, x0 + k * step)));
   }
 
   const lanes = structured ? loopLanes(loops, bottomX, boxes, corridors) : null;
@@ -285,7 +287,7 @@ class RouteGrid {
   constructor(boxes: Map<string, Box>, approach: number) {
     for (const b of boxes.values()) {
       for (let y = b.y; y < b.y + b.h; y++) for (let x = b.x; x < b.x + b.w; x++) this.walls.add(this.k(x, y));
-      for (let y = b.y - 1; y <= b.y + b.h; y++) for (let x = b.x - 1; x <= b.x + b.w; x++) this.near.add(this.k(x, y));
+      for (let y = b.y - CLEARANCE; y < b.y + b.h + CLEARANCE; y++) for (let x = b.x - CLEARANCE; x < b.x + b.w + CLEARANCE; x++) this.near.add(this.k(x, y));
       for (let x = b.x - approach; x < b.x; x++) this.approach.add(this.k(x, midY(b)));
     }
   }

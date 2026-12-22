@@ -6,6 +6,9 @@
  * `ui.x`/`ui.y` is a legacy manual layout and keeps its coordinates (see `layoutBoxes` in layout.ts).
  */
 import { textWidth } from './buffer.ts';
+import { type Box, boxSize, midRow } from './shapes.ts';
+
+export { type Box, boxSize } from './shapes.ts';
 
 export interface LNode {
   id: string;
@@ -24,14 +27,6 @@ export interface LEdge {
   on_exhausted?: string | null;
   /** A loop's label text when it differs from ` port ↺ ` (the router keeps that much room clear). */
   text?: string;
-}
-
-export interface Box {
-  id: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
 }
 
 /** Legacy manual coordinates: 8 px per column, 20 px per row. */
@@ -55,15 +50,6 @@ const DENSITY: Record<LayoutMode, Density> = {
   compact: { gap: 3, rowGap: 1, maxLabelBox: 22 },
   narrow: { gap: 3, rowGap: 1, maxLabelBox: 16 },
 };
-
-const isTerminalType = (type: string) => type === 'start' || type === 'end' || type === 'join';
-
-/** A node's box. `ports`: how many labelled exits its right side carries (each needs its own row). */
-export function boxSize(n: LNode, ports = 1, maxW = 22): { w: number; h: number } {
-  const len = textWidth(n.label);
-  if (isTerminalType(n.type)) return { w: Math.max(9, Math.min(maxW, len + 5)), h: 3 };
-  return { w: Math.max(14, Math.min(maxW, len + 5)), h: Math.max(4, ports + 2) };
-}
 
 /** Longest-path ranks over non-loop edges (stable for cycles by ignoring loop edges). */
 export function ranks(nodes: LNode[], edges: LEdge[]): Map<string, number> {
@@ -100,6 +86,9 @@ interface Item {
   rank: number;
   w: number;
   h: number;
+  type?: string;
+  /** The row lines enter it on, from its top. */
+  mid: number;
   /** Free rows to keep below it. */
   below: number;
   order: number | null;
@@ -221,7 +210,7 @@ function layoutComponent(mode: LayoutMode, nodes: LNode[], edges: LEdge[]): Omit
   for (const n of nodes) {
     const { w, h } = boxSize(n, ports.get(n.id)?.length ?? 1, d.maxLabelBox);
     const order = typeof n.ui?.order === 'number' ? n.ui.order : null;
-    items.set(n.id, { id: n.id, rank: rank.get(n.id)!, w, h, below: d.rowGap + loopRows(n.id), order, corridor: false, y: 0 });
+    items.set(n.id, { id: n.id, rank: rank.get(n.id)!, w, h, type: n.type, mid: midRow({ w, h, type: n.type }), below: d.rowGap + loopRows(n.id), order, corridor: false, y: 0 });
   }
 
   // Lines that skip ranks get a corridor in each (lines to one target share it).
@@ -235,7 +224,7 @@ function layoutComponent(mode: LayoutMode, nodes: LNode[], edges: LEdge[]): Omit
     let at = (list.indexOf(e.port) + 1) / (list.length + 1);
     for (let r = a.rank + 1; r <= b.rank; r++) {
       const id = r === b.rank ? b.id : `→${b.id}@${r}`;
-      const to: Item = items.get(id) ?? { id, target: b.id, rank: r, w: 0, h: 1, below: 1, order: null, corridor: true, y: 0 };
+      const to: Item = items.get(id) ?? { id, target: b.id, rank: r, w: 0, h: 1, mid: 0, below: 1, order: null, corridor: true, y: 0 };
       items.set(id, to);
       const key = `${from.id}|${from === a ? e.port : ''}|${id}`;
       if (!linked.has(key)) links.push({ from, to, at, port: from === a ? e.port : '', row: 0 });
@@ -261,7 +250,7 @@ function layoutComponent(mode: LayoutMode, nodes: LNode[], edges: LEdge[]): Omit
   }
   for (const l of links) {
     const list = ports.get(l.from.id) ?? [];
-    l.row = l.from.corridor || list.length < 2 ? Math.floor(l.from.h / 2) : 1 + list.indexOf(l.port);
+    l.row = l.from.corridor || list.length < 2 ? l.from.mid : 1 + list.indexOf(l.port);
   }
   placeRows(cols, links);
 
@@ -277,7 +266,7 @@ function layoutComponent(mode: LayoutMode, nodes: LNode[], edges: LEdge[]): Omit
         continue;
       }
       const bx = x + Math.floor((w - it.w) / 2);
-      boxes.set(it.id, { id: it.id, x: bx, y: it.y, w: it.w, h: it.h });
+      boxes.set(it.id, { id: it.id, x: bx, y: it.y, w: it.w, h: it.h, type: it.type });
       // A port label rides its line just outside the box: the label, a turn, and the arrow approach.
       if (labelled.has(it.id)) for (const p of ports.get(it.id) ?? []) gap = Math.max(gap, bx + it.w + textWidth(p) + 3 - (x + w));
     }
@@ -335,7 +324,7 @@ function turnColumns(links: Link[]): number {
 }
 
 /** The row lines enter a box on. */
-const entryRow = (it: Item) => it.y + Math.floor(it.h / 2);
+const entryRow = (it: Item) => it.y + it.mid;
 
 function crossings(cols: Item[][], links: Link[]): number {
   const pos = new Map(cols.flatMap((c) => c.map((it, i) => [it, i] as const)));
@@ -416,7 +405,7 @@ function placeRows(cols: Item[][], links: Link[]): void {
     const want = col.map((it) => {
       const near: number[] = [];
       for (const l of links) {
-        if (side !== 'to' && l.to === it) near.push(l.from.y + l.row - Math.floor(it.h / 2));
+        if (side !== 'to' && l.to === it) near.push(l.from.y + l.row - it.mid);
         if (side !== 'from' && l.from === it) near.push(entryRow(l.to) - l.row);
       }
       return near.length ? (Math.min(...near) + Math.max(...near)) / 2 : null;

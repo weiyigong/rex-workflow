@@ -7,8 +7,9 @@
 import type { NodeType } from '../schema/workflow.ts';
 import { type Screen, type Style, clusterWidth, fit, graphemes, textWidth } from './buffer.ts';
 import type { Handle, Rect, Slot } from './interaction.ts';
-import { LineGrid, boxSize, routeCells } from './layout.ts';
+import { LineGrid, routeCells } from './layout.ts';
 import { ICON, type Palette, type Scene, type ViewState } from './renderer.ts';
+import { boxSize, exitLead, midRow, portRows, textSpots } from './shapes.ts';
 import { inRect } from './viewport.ts';
 
 // ---------------------------------------------------------------------------
@@ -72,8 +73,8 @@ export function handlesOf(scene: Scene, portsOf: (id: string) => string[]): Hand
       out.push({ node: b.id, port: r.edge.port, x, y, connected: true });
     }
     const free: number[] = [];
-    for (let y = b.y + 1; y <= b.y + b.h - 2; y++) if (!used.has(y)) free.push(y);
-    const mid = b.y + Math.floor(b.h / 2);
+    for (const r of portRows(b)) if (!used.has(b.y + r)) free.push(b.y + r);
+    const mid = b.y + midRow(b);
     let first = true;
     for (const port of ports) {
       if (connected.has(port)) continue;
@@ -99,10 +100,11 @@ export function handleAt(hs: readonly Handle[], sceneX: number, sceneY: number):
 }
 
 /**
- * Draw handles. Cells tier: `├` (`╟` on a gate's `║`) replaces the right border on the handle row
- * (inner rows only, so corners stay); an unconnected handle adds `─●`. Pixel tier: sprites own the
- * border and lines, so a connected handle draws nothing and an unconnected one only `●` at x+w (no
- * `─`/`│`, which m3b forbids above the rule). `─●` and the selected node's port name are drawn only
+ * Draw handles. Cells tier: `├` replaces the right border on the handle row (inner rows only, so
+ * corners stay; a gate has no right border: its line leaves the diamond); an unconnected handle adds
+ * `─●`. Pixel tier: sprites own the border and lines, so a connected handle draws nothing and an
+ * unconnected one only `●` at x+w, with a dotted lead from a gate's diamond (no `─`/`│`, which m3b
+ * forbids above the rule). `─●` and the selected node's port name are drawn only
  * on blank cells outside every box, and everything is clipped to `g`.
  */
 export function drawHandles(scr: Screen, p: Palette, hs: readonly Handle[], sv: ViewState, g: Rect, o: { pixels: boolean; selected: string | null; scene: Scene }): void {
@@ -120,14 +122,17 @@ export function drawHandles(scr: Screen, p: Palette, hs: readonly Handle[], sv: 
     const onBorder = !h.connected && (h.blocked || (!o.pixels && held(sx + 1)) || held(dot));
     if (onBorder) {
       const cur = inRect(g, sx, sy) ? scr.get(sx, sy) : '';
-      if (inRect(g, sx, sy) && (o.pixels || cur === '│' || cur === '║')) scr.put(sx, sy, '●', { ...st, bg: sel ? p.selBg : null });
+      if (inRect(g, sx, sy) && (o.pixels || /[│> ]/.test(cur))) scr.put(sx, sy, '●', { ...st, bg: sel ? p.selBg : null });
       continue;
     }
     if (!o.pixels && inRect(g, sx, sy)) {
       const cur = scr.get(sx, sy);
-      if (cur === '│' || cur === '║') scr.put(sx, sy, cur === '║' ? '╟' : '├', { ...st, bg: sel ? p.selBg : null });
+      if (cur === '│') scr.put(sx, sy, '├', { ...st, bg: sel ? p.selBg : null });
     }
     if (h.connected) continue;
+    const b = o.scene.boxes.get(h.node);
+    const lead = b && exitLead(b, h.y - b.y);
+    if (b && lead) for (let x = b.x + lead[0]; x <= b.x + lead[1]; x++) putIn(scr, g, x - sv.ox, sy, o.pixels ? '┄' : '─', st);
     if ((!o.pixels && !free(sx + 1)) || !free(dot)) continue; // clipped
     if (!o.pixels) scr.put(sx + 1, sy, '─', st);
     scr.put(dot, sy, '●', st);
@@ -317,7 +322,9 @@ export function drawGhost(scr: Screen, p: Palette, type: NodeType, label: string
     putIn(scr, g, x, j, '┆', st);
     putIn(scr, g, x + w - 1, j, '┆', st);
   }
-  textIn(scr, g, x + 2, y + 1, fit(`${ICON[type] ?? '·'} ${label}`, w - 4), st);
+  const icon = textSpots({ w, h, type }).icon; // a circle: too small for a name, which the bar shows
+  if (icon) textIn(scr, g, x + icon.x, y + icon.y, ICON[type] ?? '·', st);
+  else textIn(scr, g, x + 2, y + 1, fit(`${ICON[type] ?? '·'} ${label}`, w - 4), st);
 }
 
 /**
@@ -349,5 +356,5 @@ export function drawEdgeHighlight(scr: Screen, p: Palette, scene: Scene, sv: Vie
 export function drawTargetMark(scr: Screen, p: Palette, scene: Scene, sv: ViewState, g: Rect, id: string, ok: boolean): void {
   const b = scene.boxes.get(id);
   if (!b) return;
-  putIn(scr, g, b.x - 1 - sv.ox, b.y + Math.floor(b.h / 2) - sv.oy, ok ? '▶' : '✕', { fg: ok ? p.gate : p.error, bold: true });
+  putIn(scr, g, b.x - 1 - sv.ox, b.y + midRow(b) - sv.oy, ok ? '▶' : '✕', { fg: ok ? p.gate : p.error, bold: true });
 }

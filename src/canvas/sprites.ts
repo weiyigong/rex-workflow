@@ -11,7 +11,8 @@ import type { RunSnapshot } from '../schema/ipc.ts';
 import { textWidth } from './buffer.ts';
 import { deleteImage, deletePlacement, encodePayload, place, transmitPayload } from './kitty.ts';
 import { type LineStyle, routeCells } from './layout.ts';
-import { type Palette, type Scene, type ViewState, statusStyle } from './renderer.ts';
+import { type Palette, type Scene, type ViewState, accentOf } from './renderer.ts';
+import { outlineGlyphs } from './shapes.ts';
 import { type EdgeSpriteSpec, type Pt, type RectPx, type Rgb, type Rgba, pixelScale, rasterEdge, rasterNode, smoothRoute } from './sdf.ts';
 
 // ---------------------------------------------------------------------------
@@ -170,7 +171,7 @@ export function sceneToSprites(snap: RunSnapshot, scene: Scene, view: ViewState,
     const b = scene.boxes.get(n.id);
     if (!b) continue;
     const sel = view.selected === n.id;
-    const col = sgrToRgb(statusStyle(n, p).color, fg);
+    const col = sgrToRgb(accentOf(n, p), fg);
     const fillA = n.status === 'not reached' ? (sel ? 0.12 : 0) : sel ? 0.22 : theme.dark ? 0.1 : 0.08;
     let notch: [number, number] | null = null;
     if (n.type === 'agent' && n.provider && b.h >= 4) {
@@ -234,7 +235,7 @@ export function oversizedEdges(scene: Scene, cell: CellSize): Set<string> {
 }
 
 /**
- * Scene cells whose box-drawing glyphs the sprites replace (keys `"x,y"`): every node border cell,
+ * Scene cells whose box-drawing glyphs the sprites replace (keys `"x,y"`): every node outline cell,
  * every edge line cell and every arrow head. In pixel mode the cells renderer skips its `put` for
  * these and keeps all text (titles, badges, provider tags, edge labels). Edges in `glyphEdges`
  * (too large for a sprite) are not covered: they stay cell glyphs.
@@ -242,14 +243,7 @@ export function oversizedEdges(scene: Scene, cell: CellSize): Set<string> {
 export function coveredCells(scene: Scene, glyphEdges: ReadonlySet<string> = new Set()): Set<string> {
   const s = new Set<string>();
   for (const b of scene.boxes.values()) {
-    for (let x = b.x; x < b.x + b.w; x++) {
-      s.add(`${x},${b.y}`);
-      s.add(`${x},${b.y + b.h - 1}`);
-    }
-    for (let y = b.y; y < b.y + b.h; y++) {
-      s.add(`${b.x},${y}`);
-      s.add(`${b.x + b.w - 1},${y}`);
-    }
+    for (const g of outlineGlyphs(b)) s.add(`${b.x + g.x},${b.y + g.y}`);
   }
   for (const r of scene.routes) {
     if (glyphEdges.has(r.edge.id)) continue;

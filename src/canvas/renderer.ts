@@ -1,10 +1,12 @@
 /**
- * Cells-tier flowchart renderer: distinct glyphs per node type, status colours and badges,
- * solid / dashed (loop) / dotted (on_exhausted) edges, scrollable viewport.
+ * Cells-tier flowchart renderer. A node's outline and icon say what it is (its shape, and the colour of
+ * its type or provider); its badge says how it is doing (an icon and words, then colour).
+ * Solid / dashed (loop) / dotted (on_exhausted) edges, scrollable viewport.
  */
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type Screen, type Style, fit } from './buffer.ts';
 import { type Box, LineGrid, type Placement, type Route, extent, placeNodes, routeEdges } from './layout.ts';
+import { exitLead, figureSpan, hits, outlineGlyphs, textSpots } from './shapes.ts';
 
 export interface Palette {
   fg: string | null;
@@ -19,7 +21,13 @@ export interface Palette {
   queued: string;
   barBg: string;
   selBg: string;
+  /** Identity colours, by node type and by agent provider. */
+  type: Record<string, string>;
+  provider: Record<string, string>;
 }
+
+const rgb = (hex: string) => `38;2;${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(';')}`;
+const PROVIDER = { claude: rgb('#D97757'), codex: rgb('#568BD8'), agy: rgb('#9873D8') };
 
 export function palette(dark: boolean): Palette {
   return dark
@@ -36,6 +44,8 @@ export function palette(dark: boolean): Palette {
         queued: '38;5;246',
         barBg: '48;5;236',
         selBg: '48;5;238',
+        type: { start: rgb('#6FCF9F'), end: rgb('#94A3B8'), agent: rgb('#A3ACBA'), shell: rgb('#7F9DBC'), gate: rgb('#E0A83A'), join: rgb('#A98BE8'), report: rgb('#4FB8AC') },
+        provider: PROVIDER,
       }
     : {
         fg: null,
@@ -50,6 +60,8 @@ export function palette(dark: boolean): Palette {
         queued: '38;5;243',
         barBg: '48;5;254',
         selBg: '48;5;252',
+        type: { start: rgb('#2C9468'), end: rgb('#64748B'), agent: rgb('#6B7685'), shell: rgb('#55718F'), gate: rgb('#A9720C'), join: rgb('#7A5AC8'), report: rgb('#1B857A') },
+        provider: PROVIDER,
       };
 }
 
@@ -134,31 +146,24 @@ export function statusStyle(n: NodeView, p: Palette): { color: string; badge: st
   return { color: p.ok, badge: `✓ ${s}` };
 }
 
+/** A node's identity colour: its provider's for an agent, else its type's. Never says how it is doing. */
+export function accentOf(n: Pick<NodeView, 'type' | 'provider'>, p: Palette): string {
+  return (n.type === 'agent' && n.provider && p.provider[n.provider]) || (p.type[n.type] ?? p.accent);
+}
+
+/** The icon of a badge, for shapes too small for its words; null when there is nothing to say yet. */
+export function stateIcon(n: NodeView, badge: string): string | null {
+  return n.status.startsWith('@') || n.status === 'not reached' ? null : (badge.split(' ')[0] ?? null);
+}
+
 export const ICON: Record<string, string> = {
   agent: '◉',
-  shell: '$',
+  shell: '>_',
   gate: '◇',
   report: '≡',
   join: '⊕',
   start: '▶',
   end: '■',
-};
-
-interface BorderSet {
-  tl: string;
-  tr: string;
-  bl: string;
-  br: string;
-  h: string;
-  v: string;
-}
-
-const BORDERS: Record<string, BorderSet> = {
-  agent: { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│' },
-  shell: { tl: '┌', tr: '┐', bl: '└', br: '┘', h: '─', v: '│' },
-  report: { tl: '╒', tr: '╕', bl: '└', br: '┘', h: '═', v: '│' },
-  gate: { tl: '╔', tr: '╗', bl: '╚', br: '╝', h: '═', v: '║' },
-  pill: { tl: '╭', tr: '╮', bl: '╰', br: '╯', h: '─', v: '│' },
 };
 
 export interface ViewState {
@@ -177,7 +182,14 @@ export function drawGraph(scr: Screen, snap: RunSnapshot, scene: Scene, view: Vi
   const px = !!opts.pixels;
   const glyph = (id: string) => !px || !!opts.glyphEdges?.has(id);
   const grid = new LineGrid();
-  scene.routes.forEach((r) => glyph(r.edge.id) && grid.add(r, r.edge.from));
+  scene.routes.forEach((r) => {
+    if (!glyph(r.edge.id)) return;
+    grid.add(r, r.edge.from);
+    const b = scene.boxes.get(r.edge.from);
+    const [x, y] = r.points[0] ?? [NaN, NaN];
+    const lead = b && !r.edge.loop && x === b.x + b.w ? exitLead(b, y - b.y) : null;
+    if (b && lead) grid.add({ ...r, points: [[b.x + lead[0], y], [x, y]] }, r.edge.from);
+  });
   const selectedEdges = new Set(scene.routes.filter((r) => r.edge.from === view.selected || r.edge.to === view.selected).map((r) => r.edge.id));
   const put = (x: number, y: number, ch: string, st: Style) => {
     const sx = x - view.ox;
@@ -202,53 +214,43 @@ export function drawGraph(scr: Screen, snap: RunSnapshot, scene: Scene, view: Vi
     const b = scene.boxes.get(n.id);
     if (!b) continue;
     const { color, badge } = statusStyle(n, p);
+    const accent = accentOf(n, p);
     const sel = view.selected === n.id;
-    const kind = n.type === 'start' || n.type === 'end' || n.type === 'join' ? 'pill' : n.type;
-    const bs = BORDERS[kind] ?? BORDERS.agent!;
-    const active = ['working', 'needs you', 'waiting on you', 'quiet', 'idle'].includes(n.status);
-    const border: Style = {
-      fg: active || sel ? color : n.status === 'not reached' ? p.dim : color,
-      bold: sel,
-      bg: sel && !px ? p.selBg : null,
-    };
-    const inner: Style = { bg: sel && !px ? p.selBg : null };
+    const idle = n.status === 'not reached';
+    const bg = sel && !px ? p.selBg : null;
+    const outline: Style = { fg: accent, bold: sel, dim: idle && !sel, bg };
     if (!px) {
-      put(b.x, b.y, bs.tl, border);
-      put(b.x + b.w - 1, b.y, bs.tr, border);
-      put(b.x, b.y + b.h - 1, bs.bl, border);
-      put(b.x + b.w - 1, b.y + b.h - 1, bs.br, border);
-      for (let x = b.x + 1; x < b.x + b.w - 1; x++) {
-        put(x, b.y, bs.h, border);
-        put(x, b.y + b.h - 1, bs.h, border);
+      for (let y = 0; y < b.h; y++) {
+        const span = figureSpan(b, y);
+        if (span) for (let x = span[0]; x <= span[1]; x++) put(b.x + x, b.y + y, ' ', { bg });
       }
-      for (let y = b.y + 1; y < b.y + b.h - 1; y++) {
-        put(b.x, y, bs.v, border);
-        put(b.x + b.w - 1, y, bs.v, border);
-        for (let x = b.x + 1; x < b.x + b.w - 1; x++) put(x, y, ' ', inner);
-      }
+      for (const g of outlineGlyphs(b)) put(b.x + g.x, b.y + g.y, g.ch, outline);
     }
-    // Text starts two cells in. Use the last cell before the right border
-    // so a box sized for its label plus the icon shows the whole label.
-    const iw = b.w - 3;
-    const title = `${ICON[n.type] ?? '·'} ${n.label}`;
-    text(b.x + 2, b.y + 1, fit(title, iw), {
-      ...inner,
-      bold: true,
-      fg: n.status === 'not reached' ? p.dim : p.fg,
-    });
-    if (b.h >= 4) {
-      const iter = n.iter > 1 ? ` ×${n.iter}` : '';
-      text(b.x + 2, b.y + 2, fit(badge + iter, iw), { ...inner, fg: color });
-    } else if (kind === 'pill' && n.status !== 'not reached' && n.type !== 'start') {
-      // pills show state via border colour only
+    const at = textSpots(b);
+    const icon = ICON[n.type] ?? '·';
+    const state = stateIcon(n, badge);
+    const title: Style = { bg, bold: true, fg: idle ? p.dim : p.fg };
+    if (at.icon) {
+      // A circle: its icon inside, then its state and name underneath.
+      text(b.x + at.icon.x, b.y + at.icon.y, icon, outline);
+      const lead = state && (n.type !== 'start' || n.status.startsWith('!')) ? `${state} ` : '';
+      text(b.x + at.title.x, b.y + at.title.y, fit(lead + n.label, at.title.w), title);
+      if (lead) text(b.x + at.title.x, b.y + at.title.y, state!, { bg, fg: color }, at.title.w);
+    } else if (at.badge) {
+      const lead = b.type === 'gate' ? '' : `${icon} `;
+      text(b.x + at.title.x, b.y + at.title.y, fit(lead + n.label, at.title.w), title);
+      if (lead) text(b.x + at.title.x, b.y + at.title.y, icon, outline, at.title.w);
+      const calls = n.status === 'needs you' || n.status === 'waiting on you';
+      text(b.x + at.badge.x, b.y + at.badge.y, fit(badge + (n.iter > 1 ? ` ×${n.iter}` : ''), at.badge.w), { bg, fg: color, bold: calls });
+    } else {
+      // One row of text: the state icon takes the type icon's place (the shape still says the type).
+      text(b.x + at.title.x, b.y + at.title.y, fit(`${state ?? icon} ${n.label}`, at.title.w), title);
+      text(b.x + at.title.x, b.y + at.title.y, state ?? icon, state ? { bg, fg: color } : outline, at.title.w);
     }
     const open = n.block_id && opts.openPanes?.has(n.block_id) ? '↗' : '';
     if (n.type === 'agent' && (n.provider || open) && b.h >= 4) {
       const tag = ` ${[n.provider, open].filter(Boolean).join(' ')} `;
-      text(b.x + b.w - 1 - tag.length, b.y, tag, {
-        fg: p.dim,
-        bg: sel && !px ? p.selBg : null,
-      });
+      text(b.x + b.w - 1 - tag.length, b.y, tag, { ...outline, bold: sel || !!open });
     }
   }
 }
@@ -292,9 +294,7 @@ export function neighbour(scene: Scene, from: string | null, dir: 'up' | 'down' 
 
 export function hitTest(scene: Scene, view: ViewState, x: number, y: number): string | null {
   for (const b of scene.boxes.values()) {
-    const bx = b.x - view.ox;
-    const by = b.y - view.oy;
-    if (x >= bx && x < bx + b.w && y >= by && y < by + b.h) return b.id;
+    if (hits(b, x + view.ox - b.x, y + view.oy - b.y)) return b.id;
   }
   return null;
 }

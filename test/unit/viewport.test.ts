@@ -166,7 +166,7 @@ describe('drop placement and pixels', () => {
     const at = dropCell({ x: 40, y: 10 }, agent, true);
     expect(at).toEqual({ x: 38, y: 10 - Math.floor(agent.h / 2) });
     expect(at.y + Math.floor(agent.h / 2)).toBe(10);
-    expect(dropCell({ x: 40, y: 10 }, end, true)).toEqual({ x: 38, y: 9 });
+    expect(dropCell({ x: 40, y: 10 }, end, true)).toEqual({ x: 38, y: 8 });
     // Clamped to ≥ 1 on both axes.
     expect(dropCell({ x: 0, y: 0 }, agent, false)).toEqual({ x: 1, y: 1 });
     expect(dropCell({ x: -20, y: 1 }, agent, true)).toEqual({ x: 1, y: 1 });

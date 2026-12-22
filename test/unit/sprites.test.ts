@@ -434,7 +434,7 @@ describe('scene integration helpers', () => {
     run_id: 'r1', repo: '/x', workflow: 'wf', state: 'running', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false,
     nodes: [
       { id: 'start', type: 'start', status: 'done', iter: 1, label: 'start' },
-      { id: 'impl', type: 'agent', status: 'working', iter: 1, label: 'implement', provider: 'claude' },
+      { id: 'impl', type: 'agent', status: 'working', iter: 1, label: 'implement the change', provider: 'claude' },
       { id: 'review', type: 'gate', status: 'not reached', iter: 0, label: 'review' },
     ],
     edges: [
@@ -450,7 +450,7 @@ describe('scene integration helpers', () => {
     const p = palette(true);
     const f = sceneToSprites(snap, scene, { ox: 0, oy: 0, selected: 'impl' }, p, { dark: true }, { cols: 120, rows: 30 });
     const impl = f.nodes.find((n) => n.id === 'impl')!;
-    expect(impl.stroke).toMatchObject(sgrToRgb(p.working, { r: 0, g: 0, b: 0 }));
+    expect(impl.stroke).toMatchObject(sgrToRgb(p.provider.claude, { r: 0, g: 0, b: 0 }));
     expect(impl.bold).toBe(true);
     expect(impl.notch).not.toBe(null);
     expect(f.nodes.find((n) => n.id === 'review')!.fill).toBe(null);
@@ -465,7 +465,7 @@ describe('scene integration helpers', () => {
     expect(out.length).toBeGreaterThan(0);
   });
 
-  it('coveredCells lists border, line and arrow-head cells but not node interiors', () => {
+  it('coveredCells lists outline, line and arrow-head cells but not node interiors', () => {
     const scene = buildScene(snap);
     const cov = coveredCells(scene);
     const b = scene.boxes.get('impl')!;

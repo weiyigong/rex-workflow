@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { midRow } from '../../src/canvas/shapes.ts';
 import { MANUAL, savedFile as savedFileOf } from './helpers/editorHarness.ts';
 import { structuredLayout } from '../../src/canvas/autoLayout.ts';
 import { edgeId, parseEdgeFrom } from '../../src/schema/workflow.ts';
@@ -177,7 +178,7 @@ describe('autoLayout', () => {
     expect(pos.get('a')!.x).toBe(pos.get('b')!.x);
     expect(Math.abs(pos.get('a')!.y - pos.get('b')!.y)).toBeGreaterThanOrEqual(5);
     // The one before and the one after a pair sit on the pair's middle.
-    const mid = (id: string) => pos.get(id)!.y + Math.floor(pos.get(id)!.h / 2);
+    const mid = (id: string) => pos.get(id)!.y + midRow(pos.get(id)!);
     expect(Math.abs(mid('s') - (mid('a') + mid('b')) / 2)).toBeLessThanOrEqual(0.5);
     expect(mid('j')).toBe(mid('s'));
     expect(pos.get('s')!.x).toBeLessThan(pos.get('a')!.x);
