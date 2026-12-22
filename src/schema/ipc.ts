@@ -12,6 +12,13 @@ import type { TestStatus } from './events.ts';
  */
 export const PROTOCOL_VERSION = 4;
 
+/**
+ * What a daemon of this protocol may or may not do yet (`hello`). `reply_sources`: it never binds a run to
+ * a tab the run's replies were copied from, even when `inputs/manifest.json` is lost.
+ */
+export const DAEMON_FEATURES = ['notify', 'reply_sources'] as const;
+export type DaemonFeature = (typeof DAEMON_FEATURES)[number];
+
 export interface RunRef {
   run_id: string;
 }
@@ -89,7 +96,8 @@ export type NodeView = {
   block_id?: string | null;
   session_id?: string | null;
   detail?: string | null;
-  holds?: { id: string; reason: string; detail: string }[];
+  /** `seq`: which raising of this hold it is (absent from older daemons). */
+  holds?: { id: string; seq?: number; reason: string; detail: string }[];
   manual_ports?: string[];
   /** A finished node whose completion routing stopped (nothing went downstream) in the current round: Retry/Restart apply. */
   rerunnable?: boolean;
@@ -116,7 +124,7 @@ export interface RunSnapshot {
   workflow_changed: boolean;
   nodes: NodeView[];
   edges: { id: string; from: string; port: string; to: string; loop: boolean; max: number | null; traversals: number; on_exhausted: string | null }[];
-  holds: { id: string; node: string; reason: string; detail: string }[];
+  holds: { id: string; seq?: number; node: string; reason: string; detail: string }[];
   overrides: string[];
   /** Setup warnings (e.g. a copy_untracked file that is not gitignored), once each. */
   warnings?: string[];

@@ -1076,6 +1076,48 @@ describe('Home navigation and actions', () => {
       expect(a.mode.review.text()).toBe(text);
     });
 
+    it('copies that cannot be removed never keep Home from closing and restoring the terminal', async () => {
+      const { rex } = fakePanes();
+      const { a, term } = home({ repo: null, opts: { detect: only('claude'), panes: rex, workdir: repo } });
+      await select(a, 'Combine replies…');
+      await a.onKey(named('enter'));
+      await pickFirst(a);
+      await a.onKey(named('enter'));
+      await a.mode.picker.refresh();
+      await a.onKey(ch('d'));
+      const said = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      fs.chmodSync(a.draft, 0o500);
+      const dir = a.draft as string;
+      try {
+        a.quit();
+        expect([a.closed, term.left]).toEqual([true, 1]);
+        expect(said.mock.calls.join('')).toContain('could not be removed');
+        expect(fs.existsSync(dir)).toBe(true);
+      } finally {
+        said.mockRestore();
+        fs.chmodSync(dir, 0o700);
+      }
+    });
+
+    it('a tab that shows only its input box gives nothing until lines are picked', async () => {
+      gitRepo();
+      const { rex } = fakePanes();
+      const text = '› Unsubmitted draft\n\n  model · ~/x';
+      const { a } = home({ opts: { detect: only('claude'), panes: { ...rex, capture: async () => text, screen: async () => 'primary' } } });
+      await select(a, 'Combine replies…');
+      await a.onKey(named('enter'));
+      await a.mode.picker.refresh();
+      await a.onKey(named('down'));
+      await a.onKey(named('enter'));
+      expect(dump(a).join('\n')).toContain('This tab shows no answer above its input box. [x] leaves it out, [a] takes all.');
+      expect(dump(a)[0]).toContain('keeping 0 of 3 lines, 0 B');
+      await a.onKey(named('enter'));
+      expect([a.mode.kind, a.mode.review.text()]).toEqual(['review', '']);
+      await a.onKey(ch('a'));
+      expect(dump(a).join('\n')).not.toContain('no answer');
+      expect(a.mode.review.text()).toBe(text);
+    });
+
     it('outside Git an open agent combines them, never one that gave a reply; leaving removes the copies', async () => {
       const { rex, live } = fakePanes();
       const { a } = home({ repo: null, opts: { detect: only('claude'), panes: rex, workdir: repo } });

@@ -211,7 +211,8 @@ names are reported).
 template or a saved workflow. The task text names each copy; the agents open the ones they need. The
 copies are taken when the run starts and are part of the plan you confirm, so a file that changes after
 the preview stops the start. A file that is missing, not UTF-8 text or too big (256 KB each, 1 MB and 20
-files together) is an error in the preview. `--last` does not repeat `--include`.
+files together) is an error in the preview. `--last` does not repeat `--include`. The folder of such a run can
+only be opened by your account.
 
 With open agents (`--attach`), each slot follows the agent already running in the pane picked for
 it, and the preview refuses a pane that runs another agent than its slot's, or one pane picked for
@@ -262,7 +263,8 @@ rex-wf notify --gate rex --finish rex                 # back to the default: Rex
 you turn them on; they come from the background process, so they also work with the canvas closed, and
 once per event however many canvases are open. Changes apply at once. macOS shows the notifications as
 coming from Script Editor and may first ask you to allow them. A notification that fails is only logged
-in the state folder; the run goes on.
+in the state folder; the run goes on. What you have been told is written to the run's folder first. While that
+is not possible, nothing is sent; it is tried again as the run goes on. A hold that is cleared and raised again is told again.
 
 ### Live logs
 
@@ -489,7 +491,15 @@ The copy, the preview and the prompt then say that the reply **may be cut off**.
 The last answer is found by the marks Claude Code, Codex and Agy draw around prompts and the input box.
 If its start is not recognised, everything before it is kept and the copy says so: read it before you
 start, since a whole session can hold your account's email and earlier prompts. The number of lines kept
-and copied is shown in the copy, the preview and the prompt.
+and copied is shown in the copy, the preview and the prompt. A tab that shows nothing above its input box has
+no answer: an unsent draft in the box is never taken for one. `a` in Home and `--all` below still copy
+everything. If the agent in a tab is replaced or started again during the copy, you are asked to pick it again.
+
+The run keeps the copies in its results, so its folder can only be opened by your account. Two refusals
+protect the tabs the answers came from:
+- An open agent is not started on the replies while a rex-wf daemon from before this was added is running. The
+  message says how to stop it; its runs go on once it restarts.
+- A run that has lost the record of where its replies came from takes no other pane.
 
 From the command line:
 

@@ -6,7 +6,7 @@
 import type { Provider } from '../schema/agents.ts';
 
 export interface Excerpt {
-  /** The lines proposed, both included. */
+  /** The lines proposed, both included; none (`to` before `from`) when all there is, is the input box. */
   from: number;
   to: number;
   /** `from` is where the latest answer starts; false: that was not recognised, and `from` is 0. */
@@ -26,7 +26,8 @@ export function lastAnswer(lines: readonly string[], provider: Provider | null):
   const box = inputBox(lines, prompt, provider);
   let to = (box ?? lines.length) - 1;
   while (to > 0 && blank(lines[to]!)) to--;
-  if (to < 0 || blank(lines[to]!)) return { from: 0, to: last, found: false };
+  // Nothing above the input box: what is in the box is a draft nobody sent, not an answer.
+  if (to < 0 || blank(lines[to]!)) return { from: 0, to: box === null ? last : -1, found: false };
 
   let sent = -1;
   for (let i = to; i >= 0 && sent < 0; i--) if (typed(lines[i]!, prompt)) sent = i;

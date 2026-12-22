@@ -85,9 +85,10 @@ export function indexedRunRepo(runId: string): string | null {
 /**
  * Atomically claim `entry.run_id` for `entry.repo`: under the index lock, refuse an id whose run
  * still exists in any repo (this one or another), then create the run folder and register the entry.
- * Throws when the id is taken; on success the caller owns the run folder (already created).
+ * Throws when the id is taken; on success the caller owns the run folder (already created; with
+ * `onlyMe`, closed to other accounts, and so is everything that is ever written in it).
  */
-export function reserveRunId(entry: RunIndexEntry): void {
+export function reserveRunId(entry: RunIndexEntry, o: { onlyMe?: boolean } = {}): void {
   updateRunsIndex((runs) => {
     const prev = runs[entry.run_id];
     const dir = runDirOf(entry);
@@ -97,7 +98,7 @@ export function reserveRunId(entry: RunIndexEntry): void {
     }
     fs.mkdirSync(path.dirname(dir), { recursive: true });
     try {
-      fs.mkdirSync(dir); // non-recursive: EEXIST is the same-repo claim check
+      fs.mkdirSync(dir, { mode: o.onlyMe ? 0o700 : 0o777 }); // non-recursive: EEXIST is the same-repo claim check
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`run ${entry.run_id} already exists`);
       throw e;

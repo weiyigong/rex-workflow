@@ -78,6 +78,8 @@ export interface NodeRun {
 
 export interface Hold {
   id: string;
+  /** Number of the event that raised it: another one when the same hold is raised again, the same on replay. */
+  seq: number;
   node: string;
   iter: number;
   reason: HoldReason;
@@ -377,7 +379,7 @@ export class RunCore {
         return;
       }
       case 'hold':
-        s.holds.set(ev.id, { id: ev.id, node: ev.node, iter: ev.iter, reason: ev.reason, detail: ev.detail, edge: ev.edge, at: ev.at });
+        s.holds.set(ev.id, { id: ev.id, seq: s.eventCount, node: ev.node, iter: ev.iter, reason: ev.reason, detail: ev.detail, edge: ev.edge, at: ev.at });
         return;
       case 'slot_bound':
         s.bindings.set(ev.slot, ev.block_id);
@@ -498,6 +500,7 @@ export class RunCore {
           const id = `${nodeId}:${c.iter}:unconnected:${port}`;
           s.holds.set(id, {
             id,
+            seq: s.eventCount,
             node: nodeId,
             iter: c.iter,
             reason: 'unconnected_port',
@@ -516,7 +519,7 @@ export class RunCore {
           } else {
             const id = `${nodeId}:${c.iter}:exhausted:${e.id}`;
             const also = suppressed.length ? `; not taken with it: ${suppressed.join(', ')}` : '';
-            s.holds.set(id, { id, node: nodeId, iter: c.iter, reason: 'loop_exhausted', detail: `loop ${e.id} reached max_traversals ${max}${also}`, edge: e.id, at: c.at });
+            s.holds.set(id, { id, seq: s.eventCount, node: nodeId, iter: c.iter, reason: 'loop_exhausted', detail: `loop ${e.id} reached max_traversals ${max}${also}`, edge: e.id, at: c.at });
           }
           continue;
         }

@@ -45,7 +45,10 @@ export interface Notice {
 
 const plain = (s: string) => plainLine(s.replace(/\s+/g, ' ')).trim().slice(0, 200);
 
-/** What in this snapshot is worth telling, by a key that is the same after a restart or a replay. */
+/**
+ * What in this snapshot is worth telling, by a key that is the same after a restart or a replay. A hold's
+ * ends in the number of the event that raised it: cleared and raised again, however fast, it is another one.
+ */
 export function noticesOf(s: RunSnapshot): Map<string, Notice> {
   const out = new Map<string, Notice>();
   const add = (key: string, event: NotifyEvent, body: string) => out.set(key, { event, title: plain(`rex-wf · ${s.workflow}`), body: plain(body) });
@@ -55,7 +58,7 @@ export function noticesOf(s: RunSnapshot): Map<string, Notice> {
   }
   for (const n of s.nodes) {
     if (n.type === 'gate' && n.status === 'waiting on you') add(`gate/${n.id}/${n.iter}`, 'gate', `${n.label}: your decision`);
-    for (const h of n.holds ?? []) add(`hold/${h.id}`, 'hold', `${n.label}: ${h.reason.replace(/_/g, ' ')}`);
+    for (const h of n.holds ?? []) add(`hold/${h.id}${h.seq === undefined ? '' : `#${h.seq}`}`, 'hold', `${n.label}: ${h.reason.replace(/_/g, ' ')}`);
   }
   if (s.state === 'paused' && s.detail === 'stalled') add('stalled', 'hold', `Run ${s.run_id} is stalled`);
   return out;
@@ -81,11 +84,13 @@ const systemSender: NotifySender = (channel, n) =>
 /**
  * Sends each notice once. What a run has already been told is kept next to its events
  * (`engine/notified.json`), whatever the preferences are, and before anything is sent: a restart, a
- * replay or a channel turned on later repeats nothing. A notice that went away (a cleared hold) is
- * forgotten, so the same thing happening again is told again.
+ * replay or a channel turned on later repeats nothing. What cannot be recorded is not sent; the next
+ * update tries again.
  */
 export class Notifier {
   private readonly told = new Map<string, ReadonlySet<string>>();
+  /** Records that could not be written last time: said once, not on every pass. */
+  private readonly unwritable = new Set<string>();
   private readonly send: NotifySender;
   private readonly log: (msg: string) => void;
 
@@ -98,9 +103,22 @@ export class Notifier {
   follow(engineDir: string): void {
     const file = path.join(engineDir, 'notified.json');
     try {
-      if (!fs.existsSync(file)) writeJsonAtomic(file, []);
+      if (fs.existsSync(file)) return;
+    } catch {
+      return;
+    }
+    if (!this.record(file, [])) this.told.set(engineDir, new Set()); // what happens from here on is news all the same
+  }
+
+  private record(file: string, keys: string[]): boolean {
+    try {
+      writeJsonAtomic(file, keys);
+      this.unwritable.delete(file);
+      return true;
     } catch (e) {
-      this.log(`notifications: cannot write ${file}: ${(e as Error).message}`);
+      if (!this.unwritable.has(file)) this.log(`notifications: cannot write ${file}, so nothing is sent until it can be: ${(e as Error).message}`);
+      this.unwritable.add(file);
+      return false;
     }
   }
 
@@ -111,15 +129,11 @@ export class Notifier {
       const now = noticesOf(s);
       // No record of a run that is over: it ended before anyone kept count, and that is no news.
       const told = this.told.get(engineDir) ?? this.saved(file) ?? (s.state === 'ended' ? new Set(now.keys()) : new Set<string>());
-      const fresh = [...now].filter(([k]) => !told.has(k));
+      // Records of the version before name a hold without its number.
+      const fresh = [...now].filter(([k]) => !told.has(k) && !(k.startsWith('hold/') && told.has(k.replace(/#\d+$/, ''))));
+      const same = told.size === now.size && [...now.keys()].every((k) => told.has(k));
+      if (!same && !this.record(file, [...now.keys()])) return;
       this.told.set(engineDir, new Set(now.keys()));
-      if (fresh.length || told.size !== now.size) {
-        try {
-          writeJsonAtomic(file, [...now.keys()]);
-        } catch (e) {
-          this.log(`notifications: cannot write ${file}: ${(e as Error).message}`);
-        }
-      }
       if (!fresh.length) return;
       const prefs = readNotifyPrefs();
       const notices = fresh.map(([, n]) => n);

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { RUN_ID_RE } from '../schema/io.ts';
-import type { FocusTarget, RunSnapshot } from '../schema/ipc.ts';
+import type { DaemonFeature, FocusTarget, RunSnapshot } from '../schema/ipc.ts';
 import { formatDiagnostic } from '../schema/validate.ts';
 import { replay } from '../engine/core.ts';
 import { readEvents } from '../engine/eventLog.ts';
@@ -201,6 +201,12 @@ async function main(argv: string[]): Promise<number> {
       } catch (e) {
         throw new CliError(`could not start run ${runId}: ${(e as Error).message}`);
       }
+      // A daemon that runs since before this was known would take a tab a reply came from on a rebind.
+      const guard: DaemonFeature = 'reply_sources';
+      if (inputs.some((x) => x.kind === 'reply') && wf.nodes.some((n) => n.type === 'agent' && n.target === 'attach') && !c.daemon.features.includes(guard)) {
+        c.close();
+        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know which tabs to keep out of when an open agent combines replies. Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again; in a Git repository a new agent can combine them without that`);
+      }
       // The base and instructions files were previewed (and confirmed) before the daemon was reached:
       // createRun refuses, registering nothing, when they changed in between.
       const confirmed = { ...(preview.base.sha ? { base: { branch: preview.base.branch, sha: preview.base.sha } } : {}), instructions: preview.instructions_digests };
@@ -223,7 +229,8 @@ async function main(argv: string[]): Promise<number> {
         const why = (e as Error).message.endsWith(suffix) ? (e as Error).message.slice(0, -suffix.length) : (e as Error).message;
         throw new CliError(`could not start run ${runId}: ${why}\n${how}`);
       }
-      if (a.files.replies) dropDraft(a.files.replies); // the run holds its own copy now
+      const left = a.files.replies ? dropDraft(a.files.replies) : null; // the run holds its own copy now
+      if (left) process.stderr.write(`warning: ${left}\n`);
       const st = await c.call('status', { run_id: runId });
       c.close();
       const snap = st.runs[0];

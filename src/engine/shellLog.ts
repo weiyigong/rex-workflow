@@ -47,6 +47,9 @@ export class LogTail {
   private offset = 0;
   private ino = 0;
   private rest = '';
+  /** UTF-8 size of each held line with its newline, and of all of them. */
+  private sizes: number[] = [];
+  private held = 0;
   private decoder = new StringDecoder('utf8');
 
   constructor(file: string, o: { maxBytes?: number; maxLines?: number } = {}) {
@@ -84,8 +87,8 @@ export class LogTail {
       const n = fs.readSync(fd, buf, 0, buf.length, this.offset);
       this.offset += n;
       let text = this.decoder.write(buf.subarray(0, n));
-      // The first line after a jump is almost certainly half a line.
-      if (jump && text.includes('\n')) text = text.slice(text.indexOf('\n') + 1);
+      // The first line after a jump is almost certainly half a line: dropped, unless it is all there is.
+      if (jump) text = text.slice(text.indexOf('\n') + 1) || text;
       this.add(text);
       return true;
     } finally {
@@ -96,19 +99,31 @@ export class LogTail {
   private restart(offset: number): void {
     this.offset = offset;
     this.lines = [];
+    this.sizes = [];
+    this.held = 0;
     this.rest = '';
     this.decoder = new StringDecoder('utf8');
   }
 
   private add(text: string): void {
-    if (this.rest) this.lines.pop(); // the unfinished line: added again below, longer
+    if (this.rest) {
+      this.lines.pop(); // the unfinished line: added again below, longer
+      this.held -= this.sizes.pop()!;
+    }
     const parts = (this.rest + text).split('\n');
     this.rest = parts.pop()!.slice(-MAX_LINE);
-    for (const l of parts) this.lines.push(plainLine(l.slice(-MAX_LINE)));
-    if (this.rest) this.lines.push(plainLine(this.rest));
-    const over = this.lines.length - this.maxLines;
+    for (const l of this.rest ? [...parts, this.rest] : parts) {
+      const line = plainLine(l.slice(-MAX_LINE));
+      const size = Buffer.byteLength(line) + 1;
+      this.lines.push(line);
+      this.sizes.push(size);
+      this.held += size;
+    }
+    let over = 0;
+    while (this.lines.length - over > this.maxLines || (this.held > this.maxBytes && this.lines.length - over > 1)) this.held -= this.sizes[over++]!;
     if (over > 0) {
       this.lines.splice(0, over);
+      this.sizes.splice(0, over);
       this.first += over;
       this.cut = true;
     }

@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import { attentionNode } from '../schema/attention.ts';
-import { type CanvasFocus, type CanvasFocusEvent, type CanvasFocusResult, type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
+import { type CanvasFocus, type CanvasFocusEvent, type CanvasFocusResult, DAEMON_FEATURES, type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
 import { tryLock } from './fsutil.ts';
 import { Notifier, type NotifySender } from './notify.ts';
 import { daemonLogFile, daemonPidFile, daemonSocket, stateDir } from './paths.ts';
@@ -272,7 +272,7 @@ export class Daemon {
     this.lastBusy = Date.now();
     switch (method) {
       case 'hello':
-        return { protocol: PROTOCOL_VERSION, pid: process.pid, version: VERSION, features: ['notify'] };
+        return { protocol: PROTOCOL_VERSION, pid: process.pid, version: VERSION, features: [...DAEMON_FEATURES] };
       case 'wake': {
         const p = params as IpcMethods['wake']['params'];
         if (p.run_id) {

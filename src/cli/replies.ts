@@ -4,7 +4,7 @@
  * holds. The tabs are only read; all are copied or nothing is written.
  */
 import { parseArgs } from 'node:util';
-import { NOT_FOUND, type ReplyRex, answerLines, captureReply, captureSize, saveReplies } from '../engine/replies.ts';
+import { NOT_FOUND, NO_ANSWER, type ReplyRex, answerLines, captureReply, captureSize, saveReplies } from '../engine/replies.ts';
 import { paneAgent } from '../engine/panes.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { MAX_REPLIES, plainName, size } from '../engine/runInputs.ts';
@@ -27,6 +27,8 @@ export async function runReplies(args: readonly string[], io: { rex?: ReplyRex; 
   const rex = io.rex ?? new RexClient({ autostart: false });
   const captures = await Promise.all(blocks.map((b) => captureReply(rex, b).catch((e: Error) => Promise.reject(new CliError(`${b}: ${e.message}; nothing was copied`)))));
   const kept = captures.map((c) => (parsed.values.all ? c.lines : answerLines(c)));
+  const none = kept.findIndex((k) => !k.length);
+  if (none >= 0) throw new CliError(`${blocks[none]}: "${plainName(captures[none]!.pane.label)}" ${NO_ANSWER} (--all copies everything it holds); nothing was copied`);
   let files: string[];
   try {
     files = saveReplies(dir, captures.map((capture, i) => ({ capture, text: kept[i]!.join('\n') })));

@@ -71,8 +71,8 @@ type Handler = (method: string, params: unknown, sock: net.Socket) => unknown;
  * A daemon stand-in that answers `hello` with the given protocol and everything else through
  * `handle`. Rejects (instead of hanging until the test times out) when the socket cannot listen.
  */
-async function fakeDaemon(protocol: number, pid = 4242, handle?: Handler): Promise<void> {
-  const hello = { protocol, pid, version: '0.1.0' };
+async function fakeDaemon(protocol: number, pid = 4242, handle?: Handler, features?: string[]): Promise<void> {
+  const hello = { protocol, pid, version: '0.1.0', ...(features ? { features } : {}) };
   const srv = net.createServer((sock) => {
     conns.add(sock);
     sock.setEncoding('utf8');
@@ -120,9 +120,9 @@ function cliEnv(): NodeJS.ProcessEnv {
 }
 
 /** Async: the stand-in daemon lives in this process and must keep answering. */
-function runCli(cwd: string, args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function runCli(cwd: string, args: string[], more: NodeJS.ProcessEnv = {}): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = execFile(BIN, args, { cwd, env: cliEnv() }, (_e, stdout, stderr) => resolve({ code: child.exitCode, stdout, stderr }));
+    const child = execFile(BIN, args, { cwd, env: { ...cliEnv(), ...more } }, (_e, stdout, stderr) => resolve({ code: child.exitCode, stdout, stderr }));
     children.add(child);
   });
 }
@@ -193,6 +193,80 @@ describe('daemon protocol negotiation', () => {
       fs.rmSync(repo, { recursive: true, force: true });
     }
   }, 30_000);
+
+  describe('replies combined by an open agent', () => {
+    /** A Rex with the open agent `c`, and copies of two others' replies as Home leaves them (a draft). */
+    function openAgent(): { env: NodeJS.ProcessEnv; dir: string; draft: string } {
+      const dir = path.join(stateDir, 'plain');
+      const draft = path.join(stateDir, 'drafts', 'replies-1');
+      fs.mkdirSync(dir);
+      fs.mkdirSync(draft, { recursive: true });
+      const text = 'Use a lexer.';
+      fs.writeFileSync(path.join(draft, '1-ada.txt'), text);
+      fs.writeFileSync(path.join(draft, 'replies.json'), JSON.stringify({ version: 1, replies: [{ file: '1-ada.txt', name: 'Ada', agent: 'codex', source: 'a', captured_at: '2026-01-01T00:00:00Z', cut: null, sha256: '0' }] }));
+      const rex = path.join(stateDir, 'rex');
+      const answers = {
+        size: {},
+        process: { foreground: { pid: 7, name: 'codex' } },
+        program_status: { records: [{ state: 'idle', updated_at: '2026-01-01T00:00:00Z', owner: { pid: 7, name: 'codex' } }] },
+        'session.list': { sessions: [{ session_id: 's', label: 'work' }] },
+        'session.list_blocks': { blocks: [{ block_id: 'c', label: 'Cyd' }] },
+        'session.view': { windows: [] },
+        'target.resolve': { results: [{ status: 'resolved', target: { session_id: 's' } }] },
+      };
+      fs.writeFileSync(rex, `#!${process.execPath}\nconst a = ${JSON.stringify(answers)};\nconsole.log(JSON.stringify(a[process.argv.at(-2)] ?? {}));\n`, { mode: 0o755 });
+      return { env: { REX_WF_REX_BIN: rex, REX_WF_REX_SERVER: '' }, dir, draft };
+    }
+    const args = (draft: string, attach: boolean) => ['run', 'template:synthesize', ...(attach ? ['--attach', '--bind', 'synthesize=c'] : []), '--replies', draft, '--input', 'x', '--run-id=syn'];
+
+    // Phase 3c review, 2: such a daemon would bind a later rebind to a tab a reply came from.
+    it('are not handed to a running daemon that does not know which tabs to keep out of: nothing is registered', async ({ skip }) => {
+      skip(!!noSockets, noSockets ?? undefined);
+      const { env, dir, draft } = openAgent();
+      const methods: string[] = [];
+      await fakeDaemon(PROTOCOL_VERSION, 4242, (m) => void methods.push(m), ['notify']);
+      const r = await runCli(dir, args(draft, true), env);
+      expect(r.code).not.toBe(0);
+      expect(r.stderr).toMatch(/could not start run syn: .*older version.*kill 4242 .*restarts on demand/);
+      expect(methods).toEqual(['hello']);
+      expect(fs.existsSync(path.join(stateDir, 'runs', 'syn'))).toBe(false);
+      expectNotRegistered(dir, 'syn');
+      expect(fs.existsSync(draft)).toBe(true);
+    }, 30_000);
+
+    it('are by a new agent, whatever the daemon knows', async ({ skip }) => {
+      skip(!!noSockets, noSockets ?? undefined);
+      const { env, draft } = openAgent();
+      const methods: string[] = [];
+      await fakeDaemon(PROTOCOL_VERSION, 4242, (m) => (methods.push(m), { ok: true, runs: [] }), ['notify']);
+      const { repo } = gitRepo();
+      try {
+        const r = await runCli(repo, args(draft, false), env);
+        expect([r.code, r.stdout]).toEqual([0, expect.stringContaining('started syn')]);
+        expect(methods).toContain('start_run');
+        expect(fs.existsSync(draft)).toBe(false);
+      } finally {
+        fs.rmSync(repo, { recursive: true, force: true });
+      }
+    }, 30_000);
+
+    // Phase 3c review, 13.
+    it('a run that started is reported as started, even if the copies cannot be removed', async ({ skip }) => {
+      skip(!!noSockets, noSockets ?? undefined);
+      const { env, dir, draft } = openAgent();
+      const features = (await new Daemon({ idleExitMs: 0 } as never)['handle']('hello', {} as never, null as never)) as { features: string[] };
+      await fakeDaemon(PROTOCOL_VERSION, 4242, () => ({ ok: true, runs: [] }), features.features);
+      fs.chmodSync(draft, 0o500);
+      try {
+        const r = await runCli(dir, args(draft, true), env);
+        expect([r.code, r.stdout]).toEqual([0, expect.stringContaining('started syn')]);
+        expect(r.stderr).toMatch(/warning: .*drafts.replies-1.* could not be removed/);
+        expect(fs.existsSync(path.join(draft, '1-ada.txt'))).toBe(true);
+      } finally {
+        fs.chmodSync(draft, 0o700);
+      }
+    }, 30_000);
+  });
 
   // Test-environment finding: without an `error` handler a sandbox that refuses `listen` (EPERM)
   // left every socket test waiting for its 30 s timeout with an uncaught error.

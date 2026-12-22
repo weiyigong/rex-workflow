@@ -78,6 +78,8 @@ export interface RunMeta {
    * without its empty and relative entries, which provider detection ignores. Absent in older runs.
    */
   path?: string | null;
+  /** The tabs whose replies the run was given (none: empty): never a pane of this run. Absent in older runs. */
+  reply_sources?: { name: string; source: string }[];
 }
 
 type At = { at: string };

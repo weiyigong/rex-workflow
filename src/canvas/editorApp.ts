@@ -178,7 +178,7 @@ export class EditorApp {
   /** The last press: where and when (for telling a double-click's second half). */
   private press: { x: number; y: number; at: number } | null = null;
   /** Fields open in `$EDITOR` (`node.field`): what is saved there replaces the field, so nothing else edits it. */
-  private readonly inEditor = new Set<string>();
+  private readonly inEditor = new Set<unknown>();
   /** The last variable inserted: the next one into the same text starts after it. */
   private lastRef: { at: string; text: string; pos: number } | null = null;
   /**
@@ -2181,7 +2181,7 @@ export class EditorApp {
       this.mode = { kind: 'normal' };
       m.back();
     } else {
-      void this.openEditor('role instructions', 'instructions.md', r.text, (text) => {
+      void this.openEditor(m.form, 'role instructions', 'instructions.md', r.text, (text) => {
         if (editorText(text) === editorText(r.text)) return null; // looked, changed nothing: an instructions_file stays
         if (this.mode !== m) throw new Error('the agent form was closed');
         m.form.setInstructions(editorText(text));
@@ -2277,8 +2277,7 @@ export class EditorApp {
   private async editInEditor(n: RawNode, f: Field, back: () => void): Promise<void> {
     const orig = String(fieldValue(n, f, this.doc.agentOf(n.id)) ?? '');
     const at = `${n.id}.${f.key}`;
-    const opened = await this.openEditor(at, `${at}.md`, orig, (written) => (this.applyEditorText(n.id, f, orig, written, back) === 'updated' ? `${at} updated` : null), () => this.inEditor.delete(at));
-    if (opened) return void this.inEditor.add(at);
+    if (await this.openEditor(at, at, `${at}.md`, orig, (written) => (this.applyEditorText(n.id, f, orig, written, back) === 'updated' ? `${at} updated` : null))) return;
     // Not inside Rex: edit on the bar (newlines as \n).
     this.mode = {
       kind: 'input',
@@ -2295,9 +2294,21 @@ export class EditorApp {
 
   /**
    * `text` in `$EDITOR`, in a split right of the canvas; `apply` gets what was saved once it closes (its
-   * result is flashed). False when there is no Rex pane to split.
+   * result is flashed). False when there is no Rex pane to split. `field`: what is being edited. It is taken
+   * from before the pane opens until it closes, so a second editor can never overwrite what the first saved.
    */
-  private async openEditor(what: string, fileName: string, text: string, apply: (written: string) => string | null, onClosed?: () => void): Promise<boolean> {
+  private async openEditor(field: unknown, what: string, fileName: string, text: string, apply: (written: string) => string | null): Promise<boolean> {
+    if (this.inEditor.has(field)) return this.flash(`${what} is open in your editor: save and close it there first`, true), true;
+    this.inEditor.add(field);
+    let opened = false;
+    try {
+      return (opened = await this.splitEditor(field, what, fileName, text, apply));
+    } finally {
+      if (!opened) this.inEditor.delete(field);
+    }
+  }
+
+  private async splitEditor(field: unknown, what: string, fileName: string, text: string, apply: (written: string) => string | null): Promise<boolean> {
     const block = process.env.REX_BLOCK;
     const session = block ? await this.rex.sessionOf(block).catch(() => null) : null;
     if (!block || !session) return false;
@@ -2312,7 +2323,7 @@ export class EditorApp {
       if (this.closed) return clearInterval(poll);
       if (ed && (await this.rex.blockExists(ed).catch(() => false))) return;
       clearInterval(poll);
-      onClosed?.(); // whatever becomes of the text
+      this.inEditor.delete(field); // whatever becomes of the text
       try {
         const done = apply(fs.readFileSync(file, 'utf8'));
         fs.rmSync(dir, { recursive: true, force: true });

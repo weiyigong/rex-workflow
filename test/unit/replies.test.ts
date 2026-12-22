@@ -157,7 +157,7 @@ describe('the latest answer', () => {
     // Another program's screen, a prompt with nothing after it, an input box alone.
     expect(lastAnswer(lines, null)).toEqual({ from: 0, to: lines.length - 1, found: false });
     expect(at([...s.before, ...s.after]).found).toBe(false);
-    expect(at(s.after)).toEqual({ found: false, text: s.after });
+    expect(at(s.after)).toEqual({ found: false, text: [] });
   });
 
   it('text that only looks like an input box stays', () => {

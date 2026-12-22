@@ -18,6 +18,8 @@ export class IpcClient {
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private listeners: ((e: IpcEvent) => void)[] = [];
   private closed = false;
+  /** Who answered `hello`, and what it can do. */
+  daemon: { pid: number; features: readonly string[] } = { pid: 0, features: [] };
 
   private constructor(sock: net.Socket) {
     this.sock = sock;
@@ -137,6 +139,7 @@ async function helloDaemon(): Promise<IpcClient> {
     const age = h.protocol < PROTOCOL_VERSION ? 'an older' : 'a newer';
     throw new DaemonVersionError(`rex-wf daemon is ${age} version (protocol ${h.protocol}, this rex-wf needs ${PROTOCOL_VERSION}); stop it: kill ${h.pid} (it restarts on demand)`);
   }
+  c.daemon = { pid: h.pid, features: h.features ?? [] };
   return c;
 }
 

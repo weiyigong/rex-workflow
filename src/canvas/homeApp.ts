@@ -313,9 +313,10 @@ export class HomeApp {
   private quit(): void {
     if (this.closed) return;
     this.closed = true;
-    if (this.result.kind !== 'exec') this.dropDraft(); // else the started command still reads it
+    const left = this.result.kind !== 'exec' ? this.dropDraft() : null; // else the started command still reads it
     this.term.leave();
     this.resolveClosed();
+    if (left) process.stderr.write(`rex-wf: ${left}\n`);
   }
 
   private exit(e: HomeExit): void {
@@ -777,7 +778,8 @@ export class HomeApp {
 
   /** Freeze the kept texts, then a new agent or (always outside Git) an open one that gave none of them. */
   private combineMenu(kept: { capture: Capture; text: string }[]): ActResult | Promise<ActResult> {
-    this.dropDraft();
+    const left = this.dropDraft();
+    if (left) this.flash(left, true);
     const dir = (this.draft = newDraftDir());
     saveReplies(dir, kept);
     const go = (attach: boolean) => {
@@ -793,9 +795,11 @@ export class HomeApp {
     this.render();
   }
 
-  private dropDraft(): void {
-    if (this.draft) dropDraft(this.draft);
+  /** Returns what to warn of when it is still there. */
+  private dropDraft(): string | null {
+    const left = this.draft ? dropDraft(this.draft) : null;
     this.draft = null;
+    return left;
   }
 
   // ---------------------------------------------------------------------------

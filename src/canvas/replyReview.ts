@@ -3,7 +3,7 @@
  * Only the copy is shown and trimmed; the tab it came from is not involved any more.
  */
 import { paneAgent } from '../engine/panes.ts';
-import { type Capture, NOT_FOUND, captureSize } from '../engine/replies.ts';
+import { type Capture, NOT_FOUND, NO_ANSWER, captureSize } from '../engine/replies.ts';
 import { plainName } from '../engine/runInputs.ts';
 import { type Screen, fit, wrap } from './buffer.ts';
 import { cutRows } from './logView.ts';
@@ -88,7 +88,8 @@ export class ReplyReview {
     const all = kept.length === lines.length;
     scr.text(1, 0, fit(`Reply from "${plainName(pane.label)}" (${paneAgent(pane)}) · keeping ${all ? 'all' : `${kept.length} of`} ${captureSize(all ? lines : kept).replace(/^\d+ lines?/, `${lines.length} line${lines.length === 1 ? '' : 's'}`)}`, w - 2), { ...bar, bold: true });
     const { found, from, to } = this.capture.answer;
-    const said = found ? (this.from === from && this.to === to ? 'The last answer is selected; the rest, dimmed, is left out. [a] takes all.' : null) : `! ${NOT_FOUND[0]!.toUpperCase()}${NOT_FOUND.slice(1)}.`;
+    const none = to < from; // no answer on it: nothing is kept until the user picks lines
+    const said = none ? (kept.length ? null : `! This tab ${NO_ANSWER}. [x] leaves it out, [a] takes all.`) : found ? (this.from === from && this.to === to ? 'The last answer is selected; the rest, dimmed, is left out. [a] takes all.' : null) : `! ${NOT_FOUND[0]!.toUpperCase()}${NOT_FOUND.slice(1)}.`;
     const warn = [...(cut ? wrap(`! May be cut off: ${cut}`, w - 2).slice(0, 2) : []), ...(said ? wrap(said, w - 2).slice(0, 2) : [])];
     warn.forEach((l, i) => scr.text(1, 1 + i, l, { fg: p.needs, bold: true }));
     this.bodyY = 1 + warn.length;

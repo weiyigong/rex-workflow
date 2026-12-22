@@ -23,7 +23,7 @@ export interface Capture {
   lines: string[];
   captured_at: string;
   cut: string | null;
-  /** The part proposed to be kept: the latest answer when it was found. */
+  /** The part proposed to be kept: the latest answer when it was found; nothing when there is none (`NO_ANSWER`). */
   answer: Excerpt;
 }
 
@@ -45,13 +45,16 @@ export async function captureReply(rex: ReplyRex, block: string, label?: string)
   };
   const pane = await check();
   const [screen, text] = await Promise.all([rex.screen(block).catch(() => null), rex.capture(block)]);
-  await check(); // it may have started on something else meanwhile: that is not a reply
+  // It may have started on something else meanwhile (that is not a reply), or be another agent by now.
+  const now = await check();
+  if (now.pid !== pane.pid || now.foreground !== pane.foreground || paneAgent(now) !== paneAgent(pane)) throw new Error(`"${pane.label}" changed while it was copied (another agent, or the same one started again): pick it again`);
   let cut: string | null = null;
   // A full-screen program draws its own scrolling: Rex has only what is on the screen now.
   if (screen === 'alternate') cut = 'this agent is full-screen, so only its visible screen could be copied';
   else if (screen === null) cut = 'Rex did not say whether this is all the tab has';
-  let lines = (text.length > LOG_TAIL_BYTES ? text.slice(-LOG_TAIL_BYTES) : text).split('\n').map((l) => plainLine(l).trimEnd());
-  if (lines.length > LOG_TAIL_LINES || text.length > LOG_TAIL_BYTES) {
+  const tail = lastBytes(text, LOG_TAIL_BYTES);
+  let lines = tail.split('\n').map((l) => plainLine(l).trimEnd());
+  if (lines.length > LOG_TAIL_LINES || tail.length < text.length) {
     lines = lines.slice(-LOG_TAIL_LINES);
     cut ??= `only the last ${lines.length.toLocaleString('en-US')} lines were copied`;
   }
@@ -59,6 +62,15 @@ export async function captureReply(rex: ReplyRex, block: string, label?: string)
   while (lines.length && !lines[0]) lines.shift();
   if (!lines.length) throw new Error(`"${pane.label}" shows nothing to copy`);
   return { pane, lines, captured_at: nowIso(), cut, answer: lastAnswer(lines, pane.provider) };
+}
+
+/** At most the last `max` bytes of `s` in UTF-8, starting at a whole character. */
+function lastBytes(s: string, max: number): string {
+  const bytes = Buffer.from(s);
+  if (bytes.length <= max) return s;
+  let at = bytes.length - max;
+  while ((bytes[at]! & 0xc0) === 0x80) at++;
+  return bytes.subarray(at).toString();
 }
 
 interface Saved {
@@ -136,19 +148,30 @@ export function newDraftDir(now = Date.now()): string {
   for (const d of fs.readdirSync(draftsDir())) {
     const f = path.join(draftsDir(), d);
     const st = fs.lstatSync(f, { throwIfNoEntry: false });
-    if (st && now - st.mtimeMs > DRAFT_MAX_AGE_MS) fs.rmSync(f, { recursive: true, force: true });
+    if (st && now - st.mtimeMs > DRAFT_MAX_AGE_MS) dropDraft(f); // one that cannot go must not stop this one
   }
   return fs.mkdtempSync(path.join(draftsDir(), 'replies-'));
 }
 
-/** Remove a draft once a run holds its copy. A folder the user made is theirs, and stays. */
-export function dropDraft(dir: string): void {
-  if (path.dirname(path.resolve(dir)) === path.resolve(draftsDir())) fs.rmSync(dir, { recursive: true, force: true });
+/**
+ * Remove a draft once a run holds its copy. A folder the user made is theirs, and stays. Never throws:
+ * returns what to warn of when the draft is still there (`newDraftDir` tries again when it is old).
+ */
+export function dropDraft(dir: string): string | null {
+  if (path.dirname(path.resolve(dir)) !== path.resolve(draftsDir())) return null;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return null;
+  } catch (e) {
+    return `the copied replies in ${dir} could not be removed (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`;
+  }
 }
 
 /** `84 lines, 3.1 KB` */
 export const captureSize = (lines: readonly string[]): string => `${lines.length} line${lines.length === 1 ? '' : 's'}, ${size(Buffer.byteLength(lines.join('\n')))}`;
 /** The proposed part of a copy. */
 export const answerLines = (c: Pick<Capture, 'lines' | 'answer'>): string[] => c.lines.slice(c.answer.from, c.answer.to + 1);
+/** The tab shows an input box and no answer: nothing is proposed. */
+export const NO_ANSWER = 'shows no answer above its input box';
 /** Said wherever a proposal is shown that could not be cut down to the latest answer. */
 export const NOT_FOUND = 'where the last answer starts was not recognised, so everything before it is kept too';

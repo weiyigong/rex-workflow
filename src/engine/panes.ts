@@ -16,6 +16,8 @@ export interface PaneInfo {
   session_id: string;
   session_label: string | null;
   label: string;
+  /** Process id of the foreground program. */
+  pid?: number;
   /** Foreground program name as Rex reports it (e.g. `claude`, `node`). */
   foreground: string;
   /** From the foreground name (real adapters only), else the pane's own status record `app`. */
@@ -62,7 +64,7 @@ async function inspect(rex: PaneRex, b: { block_id: string; label?: string }, se
   const app = rec?.app ?? rec?.effective_app ?? null;
   const fromApp = app && (PROVIDERS as readonly string[]).includes(app) ? (app as Provider) : null;
   const state = rec && STATES.has(rec.state as PaneState) ? (rec.state as PaneState) : 'unknown';
-  return { block_id: b.block_id, session_id: session, session_label: sessionLabel, label: b.label || b.block_id, foreground: fg.name, provider: providerOfProcess(fg.name) ?? fromApp, app, state };
+  return { block_id: b.block_id, session_id: session, session_label: sessionLabel, label: b.label || b.block_id, pid: fg.pid, foreground: fg.name, provider: providerOfProcess(fg.name) ?? fromApp, app, state };
 }
 
 /** What Rex calls a pane and a tab that nobody named. */

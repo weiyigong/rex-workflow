@@ -33,7 +33,7 @@ import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
 import { approvedTestStatus, landingText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
-import { type RunInput, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
+import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
 import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { killGroup, readShellExit, startShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
@@ -2122,7 +2122,7 @@ export class RunHost {
           }
         };
         assertFree();
-        const source = sourcePaneRefusal(this.paths, opts.block_id);
+        const source = sourcePaneRefusal(this.paths, this.meta(), opts.block_id);
         if (source) throw new Error(source);
         if (!(await this.rex.blockExists(opts.block_id).catch(() => false))) throw new Error(`pane ${opts.block_id} does not exist`);
         const fg = (await this.rex.process(opts.block_id)).foreground;
@@ -2414,7 +2414,7 @@ export class RunHost {
       const l = this.live.get(def.id);
       // An ended run waits on nobody: its open gates and holds are no longer actionable (or notified),
       // and what was still running is no longer tracked (agents are never killed: SPEC §3).
-      const holds = s.ended ? [] : [...s.holds.values()].filter((h) => h.node === def.id).map((h) => ({ id: h.id, reason: h.reason, detail: h.detail }));
+      const holds = s.ended ? [] : [...s.holds.values()].filter((h) => h.node === def.id).map((h) => ({ id: h.id, seq: h.seq, reason: h.reason, detail: h.detail }));
       let status: string = n.phase;
       let detail: string | null = null;
       if (n.phase === 'active' && s.ended) status = 'cancelled';
@@ -2471,7 +2471,7 @@ export class RunHost {
       workflow_changed: this.workflowChanged,
       nodes,
       edges: this.core.graph.edges.map((e) => ({ id: e.id, from: e.from, port: e.port, to: e.to, loop: e.loop, max: e.maxTraversals ?? null, traversals: s.traversals.get(e.id) ?? 0, on_exhausted: e.onExhausted ?? null })),
-      holds: [...s.holds.values()].map((h) => ({ id: h.id, node: h.node, reason: h.reason, detail: h.detail })),
+      holds: [...s.holds.values()].map((h) => ({ id: h.id, seq: h.seq, node: h.node, reason: h.reason, detail: h.detail })),
       warnings: [...this.warnings],
       paused: s.paused,
       ...(s.bindings.size ? { bindings: Object.fromEntries(s.bindings) } : {}),
@@ -2609,8 +2609,9 @@ export async function createRun(o: {
   const place = nonGit ? { workspace_kind: 'non-git' as const, artifacts_dir: nonGitRunDir(o.runId) } : {};
   const paths = new RunPaths(o.repo, o.runId, o.worktreesRoot, place.artifacts_dir);
   // Claims the id atomically across repos and creates paths.runDir; throws if the id is taken.
+  // What the run is given besides its task ends up in its event log, prompts and results: the folder is private.
   // (Synchronous, first: nothing else may write into a just-deleted folder of the same id before it is claimed.)
-  reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot, ...place });
+  reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot, ...place }, { onlyMe: !!o.inputs?.length });
   try {
     // Read (and check) everything the run is pinned to before anything is written; drift throws,
     // and the catch below unregisters the id and removes the folder: nothing is left behind.
@@ -2655,6 +2656,7 @@ export async function createRun(o: {
         base_branch: baseBranch,
         base_sha: baseSha,
         input: runInputText(o.input, o.inputs ?? [], paths),
+        reply_sources: replySources(o.inputs ?? []),
         params: { ...o.workflow.params, ...o.params },
         bindings: o.bindings,
         rex_session: null,

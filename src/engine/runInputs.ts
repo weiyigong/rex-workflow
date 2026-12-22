@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readJson, sha256 } from './fsutil.ts';
+import type { RunMeta } from '../schema/events.ts';
 import type { RunPaths } from './paths.ts';
 import { plainLine } from './shellLog.ts';
 
@@ -157,19 +158,28 @@ export function writeRunInputs(paths: Pick<RunPaths, 'runDir' | 'nodesDir'>, inp
   fs.writeFileSync(manifest(paths.runDir), JSON.stringify({ version: 1, inputs: inputInfos(inputs) }, null, 2) + '\n', { mode: 0o600 });
 }
 
-/** What a run was given besides its task; empty for most runs. */
-export const runInputInfos = (paths: Pick<RunPaths, 'runDir'>): RunInputInfo[] => readJson<{ inputs: RunInputInfo[] }>(manifest(paths.runDir))?.inputs ?? [];
-
-/** Why `block` may not become a pane of this run: its reply is one of the run's inputs. null: it may. */
-export function sourcePaneRefusal(paths: Pick<RunPaths, 'runDir'>, block: string): string | null {
-  let inputs: RunInputInfo[];
+/** What a run was given besides its task, as far as its manifest can tell; empty for most runs. */
+export function runInputInfos(paths: Pick<RunPaths, 'runDir'>): RunInputInfo[] {
   try {
-    inputs = runInputInfos(paths);
-  } catch (e) {
-    return `cannot tell which tabs this run copied replies from (${(e as Error).message.split('\n')[0]})`;
+    const list = readJson<{ inputs?: unknown } | null>(manifest(paths.runDir))?.inputs;
+    return Array.isArray(list) ? (list as RunInputInfo[]).filter((x) => x?.kind === 'file' || (x?.kind === 'reply' && typeof x.source === 'string')) : [];
+  } catch {
+    return [];
   }
-  const hit = inputs.find((x) => x.kind === 'reply' && x.source === block);
-  return hit ? sourceRefusal(hit) : null;
+}
+
+/** The tabs replies came from, for the run's `run_started`: the event log is what a replay goes by. */
+export const replySources = (inputs: readonly RunInputInfo[]): { name: string; source: string }[] => inputs.flatMap((x) => (x.kind === 'reply' ? [{ name: x.name, source: x.source }] : []));
+
+/** Why `block` may not become a pane of this run: its reply is one of the run's inputs, or that cannot be told. null: it may. */
+export function sourcePaneRefusal(paths: Pick<RunPaths, 'runDir'>, run: Pick<RunMeta, 'input' | 'reply_sources'>, block: string): string | null {
+  const sources = run.reply_sources ?? replySources(runInputInfos(paths));
+  const hit = sources.find((x) => x.source === block);
+  if (hit) return sourceRefusal(hit);
+  // A run of an earlier version has only the manifest: all the replies its input quotes must be in it.
+  const quoted = run.reply_sources ? 0 : (run.input.match(/^BEGIN REPLY \d+ \[[0-9a-f]{12}\]: /gm)?.length ?? 0);
+  if (sources.length < quoted) return `cannot tell which tabs this run copied replies from (${manifest(paths.runDir)} is missing or damaged), so it takes no other tab; stop the run and combine the replies again`;
+  return null;
 }
 
 export const sourceRefusal = (x: Pick<ReplyInfo, 'name'>): string => `tab "${x.name}" is one of the tabs the replies were copied from, and nothing is ever typed into those; pick another agent`;

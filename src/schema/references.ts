@@ -5,7 +5,7 @@
  */
 import { gitNeeds } from './gitNeeds.ts';
 import { Graph } from './graph.ts';
-import { DISCUSSION_FIELDS, type DiscussionField, NODE_FIELDS, type NodeField, RUN_FIELDS, type RunField, SHELL_RUN_VARS, type ShellRunVar, type TemplateRef, nodeShellVar } from './template.ts';
+import { DISCUSSION_FIELDS, type DiscussionField, NODE_FIELDS, type NodeField, RUN_FIELDS, type RunField, SHELL_RUN_VARS, type ShellRunVar, type TemplateRef, nodeShellVar, parseTemplate } from './template.ts';
 import { TEMPLATED_FIELDS, refProblems, shellRefDiagnostics } from './validate.ts';
 import { type Workflow, type WorkflowNode, agentVerdicts } from './workflow.ts';
 
@@ -75,10 +75,13 @@ export function referencesFor(wf: Workflow, id: string): Reference[] {
   const out: Reference[] = [];
   const shell: Reference[] = [];
   const add = (ref: TemplateRef, path: string, group: string, detail: string) => {
-    if (refProblems(ref, path, n, g).length) return;
-    out.push({ text: `{{${path}}}`, group, detail });
+    // A key may hold what the grammar cannot carry (a dot, a brace): read it back as a run would.
+    const text = `{{${path}}}`;
+    const [read] = parseTemplate(text);
+    if (!read?.ok || read.raw !== path || refProblems(ref, path, n, g).length) return;
+    out.push({ text, group, detail });
     const name = n.type === 'shell' ? nodeShellVar(ref) : null;
-    if (name) addShell(name, detail);
+    if (name && /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) addShell(name, detail);
   };
   const addShell = (name: string, detail: string) => {
     // The command under test alone: what other commands of the workflow get wrong is not about this name.

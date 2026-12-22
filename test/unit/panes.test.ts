@@ -83,7 +83,7 @@ describe('listPanes', () => {
       .session('s2', undefined, { block_id: 'b-cx', label: 'Codex', placement: 'placed', fg: { pid: 6, name: '/opt/bin/codex' }, records: [rec(6, 'working')] }, { block_id: 'b-empty', label: 'empty', fg: null });
     const panes = await listPanes(rex, { self: 'b-me' });
     expect(panes.map((p) => p.block_id)).toEqual(['b-cl', 'b-vim', 'b-cx']); // agents first within a session; session order kept
-    expect(panes[0]).toEqual({ block_id: 'b-cl', session_id: 's1', session_label: 'work', label: 'Claude', foreground: 'claude', provider: 'claude', app: null, state: 'idle' });
+    expect(panes[0]).toEqual({ block_id: 'b-cl', session_id: 's1', session_label: 'work', label: 'Claude', pid: 3, foreground: 'claude', provider: 'claude', app: null, state: 'idle' });
     expect(panes[1]).toMatchObject({ provider: null, state: 'unknown' });
     expect(panes[2]).toMatchObject({ session_label: null, provider: 'codex', state: 'working' });
     expect(paneAgent(panes[1]!)).toBe('vim');
@@ -174,7 +174,7 @@ describe('recheckPane', () => {
   const rex = () => new FakeRex().session('s1', 'work', { block_id: 'b-ok', label: 'Claude', fg: { pid: 3, name: 'claude' }, records: [rec(3, 'idle')] }, { block_id: 'b-sh', label: 'term', fg: { pid: 4, name: 'zsh' } }, { block_id: 'b-none', fg: null });
 
   it('ok for a live agent pane, with its current info', async () => {
-    expect(await recheckPane(rex(), 'b-ok')).toEqual({ ok: true, pane: { block_id: 'b-ok', session_id: 's1', session_label: 'work', label: 'Claude', foreground: 'claude', provider: 'claude', app: null, state: 'idle' } });
+    expect(await recheckPane(rex(), 'b-ok')).toEqual({ ok: true, pane: { block_id: 'b-ok', session_id: 's1', session_label: 'work', label: 'Claude', pid: 3, foreground: 'claude', provider: 'claude', app: null, state: 'idle' } });
   });
 
   it('names why a pane cannot be bound: gone, only a shell, nothing running, Rex unreachable', async () => {

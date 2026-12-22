@@ -151,8 +151,8 @@ describe('Notifier', () => {
     const blocked = notifier();
     blocked.n.update(file, snap([gate()]));
     blocked.n.update(file, snap([gate()]));
-    expect(blocked.sent).toHaveLength(2); // macos and sound, once
-    expect(blocked.log[0]).toMatch(/cannot write/);
+    expect(blocked.sent).toEqual([]); // no record, no notification: it could be sent again after a restart
+    expect(blocked.log).toEqual([expect.stringMatching(/cannot write/)]);
   });
 });
 
