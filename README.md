@@ -246,23 +246,72 @@ and holds also appear in Rex’s Activity sidebar through OSC 7501.
 `rex-wf canvas --edit <workflow>` (or `Edit` on Home) opens the editor. Everything below also has a
 key; `?` lists both.
 
+The editor lays the graph out for you after every change. Positions are worked out when the graph is
+drawn, to suit the width of the pane, and are not saved: opening or resizing never changes the file.
+
 - **Toolbar** (top row): `[ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]`. Each
   button is its key (`u` `U` `L` `0` `V` `R` `?`). A button acts when you release on it.
-- **Add nodes** (left toolbox): drag an item onto the canvas to add it there, or click it to add it
-  next to the selection. Drop it onto a line to insert it into that edge (the boxes in its way move
-  right to make room). `t` (or the `«` / `»` row)
-  collapses and expands the toolbox; it starts collapsed in narrow panes.
+- **Insert**: click a `+` on a line to put a step there, or the `+` under a box to add a branch
+  beside it. Each change, with its connections, is one undo step.
+- **Add nodes** (left toolbox): drag an item onto a line or a `+`, or click it to add it next to the
+  selection. `t` (or the `«` / `»` row) collapses and expands the toolbox; it starts collapsed in
+  narrow panes. The items are starting points for the same few node types:
+
+  | Group | Items |
+  |---|---|
+  | AI | **Agent** · **Custom Agent** (pick or create one) · **Existing Agent** (a pane you already have open) |
+  | Automation | **Command** · **Script** (several lines) · **Test** (its result shows at the land gate) |
+  | Control | **Human Gate** · **Join** |
+  | Output | **Report** · **End** |
 - **Connect**: drag a node's `├─●` handle onto another node. Each handle is one output port (`●`
   on the border when a line runs right next to it). A connection that closes a cycle becomes a loop
   and asks for its bound.
-- **Move**: drag a node. Drag a node with no edges onto a line to insert it into that edge.
+- **Reorder**: drag a node up or down among its parallel siblings (`J` / `K`). Drag a node with no
+  edges onto a line to insert it into that edge.
 - **Inspect**: double-click a node. In the inspector, click a field to select it and click it again
-  to edit it. Click empty canvas to close the inspector.
+  to edit it. An agent has a field each for provider, native agent or profile, model, effort,
+  instructions, prompt, workspace and session. Click empty canvas to close the inspector.
 - **Pan**: drag empty space, use the wheel, or drag with the middle button. `0` or `[ Fit ]` fits the
   graph in the pane (there is no zoom). Panning is never saved.
 - **Prompts and menus**: `[1]`, `[Enter] ok`, `[y] yes` and the other bracketed keys are
   clickable. A click outside a menu closes it.
-- `Esc` while dragging cancels the drag. A cancelled move puts the node back.
+- `Esc` while dragging cancels the drag.
+- **Older files** in which every node has saved coordinates keep them, and dragging moves a node
+  freely. `L` (**Layout**) switches such a file to automatic layout in one undo step.
+
+### Custom agents
+
+Wherever you choose an agent, in the editor or for a role on Home, the same list opens. Type to
+search it. It holds the workflow's own agents, the project library in `.rex-wf/agents/`, and each
+provider's default and installed agents or profiles.
+
+**+ Create custom agent** asks for a name, provider, model, effort, permissions and role instructions
+and saves `.rex-wf/agents/<name>.json`, ready for any workflow in the repo. In the inspector, **save
+reusable** does the same with a node's current settings. Settings the form does not show, such as
+`env` and `mcp_config`, are kept when you save an agent again.
+
+### Shapes and pixels
+
+Shape and colour say what a node is; the badge and its icon say how it is doing, in words as well as
+colour.
+
+| Node | Looks like |
+|---|---|
+| start, end | mint circle `▶`, slate double circle `■` |
+| agent | rounded card in its provider's colour: Claude coral, Codex blue, Agy lavender |
+| command, script, test | blue-gray box with cut corners, `>_` |
+| gate | amber diamond beside its label |
+| join | violet hexagon `⊕` |
+| report | teal page with a folded corner |
+
+`g` switches between text characters (**cells**) and drawn shapes (**pixels**), in terminals with
+Kitty graphics. `REX_WF_PIXELS` sets how a canvas starts:
+
+| Value | Starts in |
+|---|---|
+| `auto` (default) | cells for now, until the pixel shapes have been checked by eye in the Rex app |
+| `1` | pixels, if the terminal supports them |
+| `0` | cells |
 
 The canvas gets mouse events per cell, with no hover, so handles and targets are shown only while
 you drag. Set `REX_WF_DOUBLE_CLICK_MS` (100–3000, default 400) if double-clicks are missed.
