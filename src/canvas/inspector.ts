@@ -3,13 +3,14 @@
  * pickers (native agents per provider, attachable Rex panes). The canvas draws it; this is pure
  * except for the discovery helpers, which read the filesystem / ask Rex.
  */
-import { adapterFor } from '../engine/providers/index.ts';
 import { type PaneRex, listPanes } from '../engine/panes.ts';
+import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, PROVIDERS, PROVIDER_EFFORTS, agentRefName } from '../schema/agents.ts';
 import type { RawNode } from './editor.ts';
 
-export type FieldKind = 'text' | 'multiline' | 'enum' | 'bool' | 'int' | 'agent' | 'list' | 'json';
+export type FieldKind = 'text' | 'multiline' | 'enum' | 'bool' | 'int' | 'agent' | 'native' | 'save' | 'list' | 'json';
 
 export interface Field {
+  /** A node field, or `agent.<setting>`: a setting of the node's agent (see `agentSetting`). */
   key: string;
   label: string;
   kind: FieldKind;
@@ -25,8 +26,15 @@ const COMMON: Field[] = [
 
 const BY_TYPE: Record<string, Field[]> = {
   agent: [
-    { key: 'agent', label: 'agent', kind: 'agent' },
-    { key: 'prompt', label: 'prompt', kind: 'multiline' },
+    { key: 'agent', label: 'agent', kind: 'agent', placeholder: '(pick one)' },
+    { key: 'agent.provider', label: 'provider', kind: 'enum', options: PROVIDERS },
+    { key: 'agent.native', label: 'native agent', kind: 'native', placeholder: '(none)' },
+    { key: 'agent.model', label: 'model', kind: 'text', placeholder: '(provider default)' },
+    { key: 'agent.effort', label: 'effort', kind: 'enum', placeholder: '(provider default)' },
+    { key: 'agent.mode', label: 'permissions', kind: 'enum', options: ['auto', 'manual'], placeholder: 'auto' },
+    { key: 'agent.instructions', label: 'instructions', kind: 'multiline', placeholder: '(none)' },
+    { key: 'agent.save', label: 'save reusable', kind: 'save', placeholder: '.rex-wf/agents/<name>.json …' },
+    { key: 'prompt', label: 'task prompt', kind: 'multiline' },
     { key: 'reentry_prompt', label: 're-entry prompt', kind: 'multiline', placeholder: '(prompt)' },
     { key: 'target', label: 'target', kind: 'enum', options: ['spawn', 'attach'], placeholder: 'spawn' },
     { key: 'slot', label: 'slot', kind: 'text', placeholder: '(none)' },
@@ -59,19 +67,54 @@ const BY_TYPE: Record<string, Field[]> = {
   start: [],
 };
 
-export function inspectorFields(node: RawNode): Field[] {
-  const fields = [...COMMON, ...(BY_TYPE[node.type] ?? [])];
+/** Settings an attach node cannot have: its agent is already running, in a pane of its own. */
+const SPAWN_ONLY = ['agent.native', 'agent.model', 'agent.effort', 'agent.mode', 'workspace', 'session'];
+
+/** The agent setting an `agent.<setting>` field edits, or null. */
+export function agentSetting(f: Field): (typeof AGENT_SCALAR_OVERRIDE_KEYS)[number] | null {
+  const k = f.key.startsWith('agent.') ? f.key.slice(6) : '';
+  return (AGENT_SCALAR_OVERRIDE_KEYS as readonly string[]).includes(k) ? (k as 'model') : null;
+}
+
+/** `agent`: the settings the node's agent runs with; they pick what its provider offers. */
+export function inspectorFields(node: RawNode, agent?: AgentDefinition): Field[] {
+  let fields = [...COMMON, ...(BY_TYPE[node.type] ?? [])];
+  if (node.type === 'agent') {
+    const attach = node.target === 'attach';
+    const efforts = agent ? PROVIDER_EFFORTS[agent.provider] : [];
+    fields = fields.filter((f) => {
+      if (f.key === 'agent.effort' && !efforts.length) return false;
+      // A misplaced value stays reachable, or the user could not take it out.
+      if (attach && SPAWN_ONLY.includes(f.key)) return f.key.startsWith('agent.') ? overrides(node, f) : node[f.key] !== undefined;
+      return f.key !== 'slot' || attach || node.slot !== undefined;
+    });
+    fields = fields.map((f) => (f.key === 'agent.effort' ? { ...f, options: efforts } : f.key === 'agent.native' && agent?.provider === 'codex' ? { ...f, label: 'profile' } : f));
+  }
   // Object-form verdicts ({"approved": {"exclusive": true}, …}) are edited as JSON, never split as a list.
   const v = node.verdicts;
   if (typeof v === 'object' && v !== null && !Array.isArray(v)) return fields.map((f) => (f.key === 'verdicts' ? { ...f, kind: 'json' as const } : f));
   return fields;
 }
 
+/** Whether the node itself sets this agent setting (rather than the definition it names). */
+export function overrides(node: RawNode, f: Field): boolean {
+  const k = agentSetting(f);
+  return !!k && typeof node.agent === 'object' && node.agent !== null && (node.agent as Record<string, unknown>)[k] !== undefined;
+}
+
+/** A field's value: the node's own, or for an agent setting the one the node's agent runs with. */
+export function fieldValue(node: RawNode, f: Field, agent?: AgentDefinition): unknown {
+  if (f.key === 'agent.provider') return agent?.provider;
+  const k = agentSetting(f);
+  return k ? agent?.[k] : node[f.key];
+}
+
 /** One-line display of a field's value (multiline values show their first line and a line count). */
-export function formatValue(node: RawNode, f: Field): string {
-  const v = node[f.key];
+export function formatValue(node: RawNode, f: Field, agent?: AgentDefinition): string {
+  const v = fieldValue(node, f, agent);
+  if (f.key === 'agent.instructions' && !v && agent?.instructions_file) return `(from ${agent.instructions_file})`;
   if (v === undefined || v === null || v === '') return f.placeholder ?? '';
-  if (f.kind === 'agent' && typeof v === 'object') return JSON.stringify(v);
+  if (f.kind === 'agent' && typeof v === 'object') return `${agentRefName(v as { use: string })}  (+ this node's settings)`;
   if (typeof v === 'string') {
     const lines = v.split('\n');
     return lines.length > 1 ? `${lines[0]}  (+${lines.length - 1} lines)` : v;
@@ -119,38 +162,6 @@ function parseJson(t: string): unknown {
   } catch (e) {
     throw new Error(`JSON: ${(e as Error).message}`);
   }
-}
-
-export interface AgentChoice {
-  /** Name to store in the node's `agent` field. */
-  name: string;
-  label: string;
-  /** Definition to add to the workflow's `agents` when it is not defined yet. */
-  def?: { provider: 'claude' | 'agy' | 'codex'; native?: string; effort?: string };
-}
-
-/** The agent picker: workflow agents, repo agents, then installed native agents/profiles per provider. */
-export function agentChoices(repo: string, workflowAgents: Record<string, { provider?: string; native?: string }>, repoAgents: Record<string, { provider?: string; native?: string }>): AgentChoice[] {
-  const out: AgentChoice[] = [];
-  const seen = new Set<string>();
-  const add = (c: AgentChoice) => {
-    if (seen.has(c.name)) return;
-    seen.add(c.name);
-    out.push(c);
-  };
-  for (const [name, d] of Object.entries(workflowAgents)) add({ name, label: `${name}  (${d.provider ?? '?'}${d.native ? `: ${d.native}` : ''})` });
-  for (const [name, d] of Object.entries(repoAgents)) add({ name, label: `${name}  (${d.provider ?? '?'}${d.native ? `: ${d.native}` : ''}, repo)` });
-  for (const provider of ['claude', 'agy', 'codex'] as const) {
-    add({ name: provider, label: `${provider}  (default)`, def: { provider, ...(provider === 'codex' ? {} : { effort: 'high' }) } });
-    let natives: string[] | null = null;
-    try {
-      natives = adapterFor(provider).nativeAgents(repo);
-    } catch {
-      natives = null;
-    }
-    for (const n of natives ?? []) add({ name: `${provider}_${n.replace(/[^A-Za-z0-9_.-]/g, '_')}`, label: `${provider}: ${n}  (native)`, def: { provider, native: n } });
-  }
-  return out;
 }
 
 export interface PaneChoice {

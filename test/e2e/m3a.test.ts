@@ -58,14 +58,14 @@ async function target(b: string, id: string): Promise<void> {
 function titleCell(b: string, id: string): { x: number; y: number } {
   const lines = capture(b).split('\n');
   for (let y = 0; y < lines.length; y++) {
-    const x = [...lines[y]!].findIndex((_, i, a) => a.slice(i, i + id.length + 2).join('').endsWith(` ${id}`) && /[◉$◇≡⊕▶■]/.test(a[i]!));
+    const x = [...lines[y]!].findIndex((_, i, a) => a.slice(i, i + id.length + 2).join('').endsWith(` ${id}`) && /[^\s\w]/.test(a[i]!));
     if (x >= 0) return { x, y };
   }
   throw new Error(`${id} not on screen`);
 }
 
 describe.skipIf(!ok)('M3a acceptance (isolated Rex server)', () => {
-  it('authors start→agent→shell→gate→end with two loops, drags a node, validates, undoes L, and runs it', async () => {
+  it('authors start→agent→shell→gate→end with two loops, validates, undoes and redoes, and runs it', async () => {
     const e = makeEnv('m3a', { version: 1, name: 'wf', nodes: [{ id: 'start', type: 'start' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'done' }] }, { agent_1: { delay: 0.3 } });
     const file = path.join(e.repo, '.rex-wf', 'workflows', 'mine.json');
     const env = Object.fromEntries(Object.entries(e.env).filter(([k, v]) => v !== undefined && /^(REX_WF_|REX_SERVER|FAKE_|PATH|HOME|SHELL|TERM|USER|LANG)/.test(k))) as Record<string, string>;
@@ -86,7 +86,7 @@ describe.skipIf(!ok)('M3a acceptance (isolated Rex server)', () => {
     await waitFor('editor up', () => capture(ed).includes('editing mine.json'), 20_000);
     expect(fs.existsSync(file)).toBe(true);
 
-    // Replace start → done with: start → agent_1 → shell_1 → gate_1 → done, plus two loops.
+    // Replace start → done with: start → agent_1 → command_1 → gate_1 → done, plus two loops.
     await select(ed, 'start');
     typeKeys(ed, 'x');
     await sleep(200);
@@ -94,10 +94,10 @@ describe.skipIf(!ok)('M3a acceptance (isolated Rex server)', () => {
     await sleep(200);
     typeKeys(ed, '1'); // Delete edge
     await sleep(200);
-    for (const k of ['1', '2', '3']) {
+    for (const k of ['1', '4', '7']) {
       typeKeys(ed, 'a');
       await sleep(200);
-      typeKeys(ed, k); // agent, shell, gate
+      typeKeys(ed, k); // agent, command, gate
       await sleep(300);
     }
     const connect = async (from: string, portKey: string | null, to: string, loop = false) => {
@@ -116,37 +116,38 @@ describe.skipIf(!ok)('M3a acceptance (isolated Rex server)', () => {
       }
     };
     await connect('start', null, 'agent_1');
-    await connect('agent_1', '1', 'shell_1'); // done
-    await connect('shell_1', '1', 'gate_1'); // ok
-    await connect('shell_1', '2', 'agent_1', true); // fail ↺
+    await connect('agent_1', '1', 'command_1'); // done
+    await connect('command_1', '1', 'gate_1'); // ok
+    await connect('command_1', '2', 'agent_1', true); // fail ↺
     await connect('gate_1', '1', 'done'); // approved
     await connect('gate_1', '2', 'agent_1', true); // rejected ↺
     const saved = () => JSON.parse(fs.readFileSync(file, 'utf8')) as { nodes: { id: string; ui?: { x: number; y: number } }[]; edges: { from: string; to: string; loop?: boolean; max_traversals?: number }[] };
     await waitFor('six edges saved', () => saved().edges.length === 6, 5000);
-    expect(saved().nodes.map((n) => n.id).sort()).toEqual(['agent_1', 'done', 'gate_1', 'shell_1', 'start']);
-    expect(saved().edges.filter((x) => x.loop).map((x) => `${x.from}->${x.to}`).sort()).toEqual(['gate_1.rejected->agent_1', 'shell_1.fail->agent_1']);
+    expect(saved().nodes.map((n) => n.id).sort()).toEqual(['agent_1', 'command_1', 'done', 'gate_1', 'start']);
+    expect(saved().edges.filter((x) => x.loop).map((x) => `${x.from}->${x.to}`).sort()).toEqual(['command_1.fail->agent_1', 'gate_1.rejected->agent_1']);
     expect(saved().edges.find((x) => x.loop)!.max_traversals).toBe(3);
 
-    // Mouse: drag gate_1 six columns right and two rows down.
-    const before = saved().nodes.find((n) => n.id === 'gate_1')!.ui!;
+    // Mouse: a node with no sibling has no other place to go: dragging it changes nothing on disk.
+    const text = () => fs.readFileSync(file, 'utf8');
+    const before = text();
     const c = titleCell(ed, 'gate_1');
     mouse(session, ed, 'press', c.x, c.y);
     for (let i = 1; i <= 6; i++) mouse(session, ed, 'motion', c.x + i, c.y + (i > 4 ? 2 : 0));
     mouse(session, ed, 'release', c.x + 6, c.y + 2);
-    await waitFor('drag saved', () => saved().nodes.find((n) => n.id === 'gate_1')!.ui!.x === before.x + 6 * 8, 5000);
-    expect(saved().nodes.find((n) => n.id === 'gate_1')!.ui!.y).toBe(before.y + 2 * 20);
+    await sleep(500);
+    expect(text()).toBe(before);
+    expect(saved().nodes.every((n) => !n.ui)).toBe(true);
 
     // Validate.
     typeKeys(ed, 'V');
     await waitFor('valid', () => capture(ed).includes('valid ✓'), 5000);
     execFileSync(BIN, ['validate', file], { cwd: e.repo, env: e.env, encoding: 'utf8' });
 
-    // L auto-layout, then undo restores every position.
-    const pre = JSON.stringify(saved().nodes.map((n) => [n.id, n.ui]));
-    typeKeys(ed, 'L');
-    await waitFor('layout saved', () => JSON.stringify(saved().nodes.map((n) => [n.id, n.ui])) !== pre, 5000);
+    // Undo takes the last connection back; redo restores the file.
     typeKeys(ed, 'u');
-    await waitFor('undo saved', () => JSON.stringify(saved().nodes.map((n) => [n.id, n.ui])) === pre, 5000);
+    await waitFor('undo saved', () => saved().edges.length === 5, 5000);
+    typeKeys(ed, 'U');
+    await waitFor('redo saved', () => text() === before, 5000);
 
     // Run it from the editor (R → task input → preview confirmation (M5b) → a split runs `rex-wf run`).
     typeKeys(ed, 'R');
@@ -166,6 +167,6 @@ describe.skipIf(!ok)('M3a acceptance (isolated Rex server)', () => {
     await waitFor('run ended', () => events(e, runId).find((x) => x.t === 'run_ended'), 30_000);
     expect(events(e, runId).find((x) => x.t === 'run_ended')).toMatchObject({ outcome: 'completed', end_node: 'done' });
     const order = events(e, runId).filter((x) => x.t === 'node_activated').map((x) => (x as { node: string }).node);
-    expect(order).toEqual(['agent_1', 'shell_1', 'gate_1']);
+    expect(order).toEqual(['agent_1', 'command_1', 'gate_1']);
   }, 180_000);
 });

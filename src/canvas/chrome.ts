@@ -5,7 +5,6 @@
  * Pixel-tier rule (m3b): nothing drawn here uses `─ │ ╭ ╮ ╰ ╯`, and no two of `─│┌┐└┘▶▲` touch, so
  * the idle editor above the info rule stays free of line glyphs once sprites own the borders.
  */
-import type { NodeType } from '../schema/workflow.ts';
 import { type Screen, type Style, textWidth } from './buffer.ts';
 import {
   type Button,
@@ -20,13 +19,13 @@ import {
   TOOLBOX_CLOSED_W,
   TOOLBOX_HIDE_COLS,
   TOOLBOX_OPEN_W,
-  TOOLBOX_TYPES,
   type Target,
   type ToolAction,
   type ToolboxState,
 } from './interaction.ts';
 import type { Key } from './term.ts';
-import { ICON, type Palette } from './renderer.ts';
+import { type PresetId, toolboxRows } from './presets.ts';
+import type { Palette } from './renderer.ts';
 
 /** Below this many screen rows there is no toolbar (the graph starts on row 0). */
 const MIN_TOOLBAR_SCREEN_ROWS = 10;
@@ -60,18 +59,11 @@ const COMPACT: Record<ToolAction, string> = {
 /** Buttons that go first when the toolbar is too narrow (their keys still work); Run goes last. */
 const DROP_ORDER: readonly ToolAction[] = ['help', 'fit', 'layout', 'redo', 'validate', 'undo'];
 
-const TOOL_NAME: Record<string, string> = { agent: 'Agent', shell: 'Shell', gate: 'Gate', join: 'Join', report: 'Report', end: 'End' };
-
 function toolboxState(cols: number, pref: 'auto' | 'open' | 'collapsed', inspector: boolean): ToolboxState {
   if (cols < TOOLBOX_HIDE_COLS) return 'hidden';
   let s: ToolboxState = pref === 'auto' ? (cols >= TOOLBOX_AUTO_OPEN_COLS ? 'open' : 'collapsed') : pref;
   if (s === 'open' && inspector && cols - INSPECTOR_W - TOOLBOX_OPEN_W < MIN_GRAPH_W) s = 'collapsed';
   return s;
-}
-
-/** Toolbox rows above the items: the « / » toggle row, unless the pane is too short for it and all six items. */
-export function toolboxHeadRows(h: number): number {
-  return h >= TOOLBOX_TYPES.length + 1 ? 1 : 0;
 }
 
 /** The document's save state, as the header shows it. */
@@ -168,7 +160,7 @@ export function drawChrome(scr: Screen, p: Palette, L: EditorLayout, st: {
   canUndo: boolean; canRedo: boolean;
   valid: 'ok' | 'warn' | 'error';
   pressed: ToolAction | null;   // drawn reversed while the mouse is held on it
-  activeTool: NodeType | null;  // the toolbox item being dragged (selBg)
+  activeTool: PresetId | null;  // the toolbox item being dragged (selBg)
   headColor: string;
 }): void {
   const bar: Style = { bg: p.barBg };
@@ -190,23 +182,17 @@ export function drawChrome(scr: Screen, p: Palette, L: EditorLayout, st: {
   scr.fill(tb.x, tb.y, tb.w, tb.h, ' ', bar);
   const open = tb.state === 'open';
   const inner = tb.w - 1; // the last column is a blank gutter
-  const row = (i: number, s: string, style: Style) => {
-    if (i < tb.h) scr.text(tb.x, tb.y + i, s, style, inner);
-  };
-  const head = toolboxHeadRows(tb.h);
-  if (head) row(0, open ? ' Add nodes «' : ' »', { ...bar, fg: p.accent, bold: true });
-  TOOLBOX_TYPES.forEach((type, k) => {
-    const i = k + head;
-    if (i >= tb.h) return;
-    const bg = st.activeTool === type ? p.selBg : p.barBg;
-    if (bg !== p.barBg) scr.fill(tb.x, tb.y + i, inner, 1, ' ', { bg });
-    const x = scr.text(tb.x + 1, tb.y + i, ICON[type] ?? '?', { bg, fg: p.accent, bold: true }, inner - 1);
-    if (open) scr.text(x + 1, tb.y + i, TOOL_NAME[type] ?? type, { bg, fg: p.fg, bold: st.activeTool === type }, Math.max(0, tb.x + inner - x - 1));
+  toolboxRows(tb.h, open).forEach((r, i) => {
+    const y = tb.y + i;
+    if (r.kind === 'toggle') return void scr.text(tb.x, y, open ? ' Add nodes «' : ' »', { ...bar, fg: p.accent, bold: true }, inner);
+    if (r.kind === 'group') return void scr.text(tb.x, y, ` ${r.name}`, { ...bar, fg: p.dim, bold: true }, inner);
+    if (r.kind === 'hint') return void scr.text(tb.x, y, ` ${r.text}`, { ...bar, fg: p.dim }, inner);
+    const active = st.activeTool === r.preset.id;
+    const bg = active ? p.selBg : p.barBg;
+    if (active) scr.fill(tb.x, y, inner, 1, ' ', { bg });
+    scr.text(tb.x + 1, y, r.preset.icon, { bg, fg: p.accent, bold: true }, inner - 1);
+    if (open) scr.text(tb.x + 4, y, r.preset.label, { bg, fg: p.fg, bold: active }, Math.max(0, inner - 4));
   });
-  if (open && tb.h >= 11) {
-    row(8, ' drag onto', { ...bar, fg: p.dim });
-    row(9, ' the canvas', { ...bar, fg: p.dim });
-  }
 }
 
 const inside = (r: Rect, x: number, y: number) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
@@ -225,12 +211,9 @@ export function hitChrome(L: EditorLayout, x: number, y: number): Target | null 
   }
   const tb = L.toolbox;
   if (tb.state !== 'hidden' && tb.w > 0 && inside(tb, x, y)) {
-    const head = toolboxHeadRows(tb.h);
-    const i = y - tb.y;
-    if (head && i === 0) return { kind: 'toolboxToggle' };
-    const type = TOOLBOX_TYPES[i - head];
-    if (type) return { kind: 'tool', type };
-    return { kind: 'inert' };
+    const r = toolboxRows(tb.h, tb.state === 'open')[y - tb.y];
+    if (r?.kind === 'toggle') return { kind: 'toolboxToggle' };
+    return r?.kind === 'item' ? { kind: 'tool', preset: r.preset.id } : { kind: 'inert' };
   }
   return null;
 }

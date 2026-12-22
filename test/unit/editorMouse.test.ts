@@ -6,11 +6,11 @@ import fs from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { boxSize } from '../../src/canvas/layout.ts';
 import { type NodeType } from '../../src/schema/workflow.ts';
-import { TOOLBOX_TYPES, type ToolAction } from '../../src/canvas/interaction.ts';
+import { type ToolAction } from '../../src/canvas/interaction.ts';
 import { cellToPx, dropCell, fitView, toScene } from '../../src/canvas/viewport.ts';
 import { launcherArgv } from '../../src/cli/launch.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
-import { type Cell, type Harness, afterAutosave, ch, editorHarness, launchSetup, named, savedFile, until } from './helpers/editorHarness.ts';
+import { type Cell, type Harness, afterAutosave, ch, editorHarness, launchSetup, named, savedFile, toolCell, until } from './helpers/editorHarness.ts';
 
 let apps: Harness[] = [];
 const prevBlock = process.env.REX_BLOCK;
@@ -27,10 +27,6 @@ const open = (wf?: object, o: { cols?: number; rows?: number } = {}): Harness =>
 };
 const tick = () => new Promise((r) => setImmediate(r));
 
-const toolCell = (h: Harness, type: NodeType): Cell => {
-  const L = h.a.layout();
-  return { x: L.toolbox.x + 1, y: L.toolbox.y + 1 + TOOLBOX_TYPES.indexOf(type) };
-};
 const buttonCell = (h: Harness, action: ToolAction): Cell => {
   const b = h.a.layout().buttons.find((q: { action: string }) => q.action === action);
   if (!b) throw new Error(`no button ${action}`);
@@ -82,7 +78,7 @@ describe('M6 toolbox', () => {
     const mid = h.dump();
     expect(mid).toMatch(/┌┄+┐/);
     expect(mid).toContain('┆ ◉ agent');
-    expect(barLine(h)).toContain('Add agent: release on the canvas');
+    expect(barLine(h)).toContain('Add Agent: release on the canvas');
     const c = toScene(h.a.view, h.a.layout().graph, EMPTY.x, EMPTY.y);
     h.release(EMPTY.x, EMPTY.y);
     expect(h.a.doc.node('agent_1').ui).toEqual(cellToPx(dropCell(c, boxSize({ id: '', type: 'agent', label: 'agent' }), false)));
@@ -102,21 +98,21 @@ describe('M6 toolbox', () => {
     expect(h.a.doc.text()).toBe(before);
     expect(h.a.message).toMatchObject({ text: 'drag onto the canvas to add', error: true });
     h.a.message = null;
-    h.drag(toolCell(h, 'shell'), { x: 40, y: 0 });
+    h.drag(toolCell(h, 'command'), { x: 40, y: 0 });
     expect(h.a.doc.text()).toBe(before);
     expect(h.a.message.text).toBe('drag onto the canvas to add');
   });
 
-  it('toolbox drag of $ Shell onto the start→done line inserts: start.out->shell_1, shell_1.ok->done; one u restores the exact text; U redoes', async () => {
+  it('toolbox drag of >_ Command onto the start→done line inserts: start.out->command_1, command_1.ok->done; one u restores the exact text; U redoes', async () => {
     const h = open();
     const before = h.a.doc.text();
     const at = h.edgeCell('start.out->done');
-    h.drag(toolCell(h, 'shell'), at, { noRelease: true });
+    h.drag(toolCell(h, 'command'), at, { noRelease: true });
     const mid = h.dump();
     expect(mid).toContain('✚'); // the line it goes into is highlighted
     h.release(at.x, at.y);
-    expect(edges(h)).toEqual(['start.out->shell_1', 'shell_1.ok->done']);
-    expect(h.a.message.text).toBe('inserted shell_1 into start.out → done (u undoes)');
+    expect(edges(h)).toEqual(['start.out->command_1', 'command_1.ok->done']);
+    expect(h.a.message.text).toBe('inserted command_1 into start.out → done (u undoes)');
     const after = h.a.doc.text();
     await h.key(ch('u'));
     expect(h.a.doc.text()).toBe(before);
@@ -136,36 +132,23 @@ describe('M6 toolbox', () => {
     expect(h.a.message).toMatchObject({ error: true, text: expect.stringContaining('an end node has no outputs') });
   });
 
-  it('toolbox drop on a partly positioned doc pins every node (layout does not jump) in the same undo step', async () => {
-    const h = open({ version: 1, name: 'mine', nodes: [{ id: 'start', type: 'start' }, { id: 'w', type: 'shell', cmd: 'true' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'w' }, { from: 'w.ok', to: 'done' }] });
-    const before = h.a.doc.text();
-    const pos = new Map([...h.a.scene.boxes.values()].map((b: any) => [b.id, [b.x, b.y]]));
-    h.drag(toolCell(h, 'agent'), { x: 60, y: 25 });
-    expect(h.a.doc.node('agent_1')).toBeTruthy();
-    for (const [id, xy] of pos) expect([h.a.scene.boxes.get(id).x, h.a.scene.boxes.get(id).y]).toEqual(xy);
-    expect(h.a.doc.json.nodes.every((n: any) => typeof n.ui?.x === 'number')).toBe(true);
-    await h.key(ch('u'));
-    expect(h.a.doc.text()).toBe(before);
-    expect(h.a.doc.canUndo).toBe(false);
-  });
-
-  it('toolbox toggle: « collapses (graph x 13→3), » expands, t key toggles; 60-col pane starts collapsed', async () => {
+  it('toolbox toggle: « collapses (graph x 19→4), » expands, t key toggles; 60-col pane starts collapsed', async () => {
     const h = open();
     const L = () => h.a.layout();
-    expect(L().graph.x).toBe(13);
+    expect(L().graph.x).toBe(19);
     expect(h.dump().split('\n')[1]).toContain('Add nodes «');
     h.click({ x: 5, y: L().toolbox.y });
-    expect(L().graph.x).toBe(3);
+    expect(L().graph.x).toBe(4);
     expect(h.dump().split('\n')[1]).toMatch(/^ »/);
     h.click({ x: 1, y: L().toolbox.y });
-    expect(L().graph.x).toBe(13);
+    expect(L().graph.x).toBe(19);
     await h.key(ch('t'));
-    expect(L().graph.x).toBe(3);
+    expect(L().graph.x).toBe(4);
     await h.key(ch('t'));
-    expect(L().graph.x).toBe(13);
+    expect(L().graph.x).toBe(19);
     const small = open(undefined, { cols: 60, rows: 24 });
     expect(small.a.layout().toolbox.state).toBe('collapsed');
-    expect(small.a.layout().graph.x).toBe(3);
+    expect(small.a.layout().graph.x).toBe(4);
     expect(h.a.doc.canUndo).toBe(false); // toggling is not an edit
   });
 });
@@ -558,7 +541,7 @@ describe('M6 gesture edges', () => {
     await h.esc();
     h.release(to.x, to.y);
     expect(h.a.doc.text()).toBe(t1);
-    h.drag(toolCell(h, 'shell'), EMPTY, { noRelease: true });
+    h.drag(toolCell(h, 'command'), EMPTY, { noRelease: true });
     await h.esc();
     h.release(EMPTY.x, EMPTY.y);
     expect(h.a.doc.text()).toBe(t1);
@@ -669,7 +652,7 @@ describe('M6 gesture edges', () => {
     h.a.pixels = { on: true, frame: (_s: unknown, _sc: unknown, _v: unknown, _p: unknown, area: unknown) => (areas.push(area), ''), glyphEdges: () => new Set(), invalidate() {}, clear: () => '', toggle: () => '' };
     add(h, 'agent', 120, 300);
     const g = h.a.layout().graph;
-    expect(areas.at(-1)).toEqual({ cols: g.w, rows: g.h, left: 13, top: 1 });
+    expect(areas.at(-1)).toEqual({ cols: g.w, rows: g.h, left: 19, top: 1 });
     const idle = ruleText(h);
     expect(idle).not.toMatch(/[─│╭╮╰╯]/);
     expect(idle).not.toMatch(/[─│┌┐└┘▶▲]{2,}/);
@@ -682,8 +665,8 @@ describe('M6 gesture edges', () => {
     h.release(to.x, to.y);
     expect(edges(h)).toContain('agent_1.done->done');
     // 41: drop a shell onto a line.
-    h.drag(toolCell(h, 'shell'), h.edgeCell('start.out->done'));
-    expect(edges(h)).toEqual(['start.out->shell_1', 'shell_1.ok->done', 'agent_1.done->done']);
+    h.drag(toolCell(h, 'command'), h.edgeCell('start.out->done'));
+    expect(edges(h)).toEqual(['start.out->command_1', 'command_1.ok->done', 'agent_1.done->done']);
     // 39: drop an agent onto empty canvas.
     h.drag(toolCell(h, 'agent'), { x: 100, y: 30 });
     expect(h.a.doc.node('agent_2')).toBeTruthy();

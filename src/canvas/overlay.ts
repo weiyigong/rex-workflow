@@ -6,7 +6,7 @@
  */
 import type { NodeType } from '../schema/workflow.ts';
 import { type Screen, type Style, clusterWidth, fit, graphemes, textWidth } from './buffer.ts';
-import type { Handle, Rect } from './interaction.ts';
+import type { Handle, Rect, Slot } from './interaction.ts';
 import { LineGrid, boxSize, routeCells } from './layout.ts';
 import { ICON, type Palette, type Scene, type ViewState } from './renderer.ts';
 import { inRect } from './viewport.ts';
@@ -176,6 +176,64 @@ export function edgeAt(idx: Map<string, string>, x: number, y: number, exclude?:
     if (id !== undefined && id !== NO_INSERT && !exclude?.(id)) return id;
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// Insert slots
+// ---------------------------------------------------------------------------
+
+/**
+ * The `+` slots of a scene: one on each forward line, on a cell only that line uses (a straight stretch,
+ * else a bend, else the first cell of its exit), and for each node in `branches` one in the free row
+ * under it. A line that shares every cell but its arrow head has its slot there, with no `+` drawn.
+ */
+export function slotsOf(scene: Scene, branches: readonly string[]): Slot[] {
+  const uses = new Map<string, number>();
+  const held = new Set<string>();
+  const at = (x: number, y: number) => `${x},${y}`;
+  for (const r of scene.routes) {
+    for (const [x, y] of routeCells(r.points)) uses.set(at(x, y), (uses.get(at(x, y)) ?? 0) + 1);
+    held.add(at(r.head.x, r.head.y));
+    if (r.label) for (let i = 0; i < textWidth(r.label.text); i++) held.add(at(r.label.x + i, r.label.y));
+  }
+  const out: Slot[] = [];
+  for (const r of scene.routes) {
+    if (r.edge.loop || r.edge.id.includes('~')) continue;
+    const cells = routeCells(r.points);
+    const own = cells.map((c, i) => ({ c, i })).filter(({ c: [x, y] }) => uses.get(at(x, y)) === 1 && !held.has(at(x, y)) && !inAnyBox(scene, x, y));
+    const straight = own.filter(({ c, i }) => i > 0 && [cells[i - 1], cells[i + 1]].every((n) => !n || n[1] === c[1]));
+    const free = straight.length ? straight : own.some((o) => o.i > 0) ? own.filter((o) => o.i > 0) : own;
+    const [x, y] = free[Math.floor(free.length / 2)]?.c ?? [r.head.x, r.head.y];
+    out.push({ kind: 'edge', edge: r.edge.id, x, y, ...(free.length ? {} : { onHead: true }) });
+  }
+  for (const id of branches) {
+    const b = scene.boxes.get(id);
+    if (!b) continue;
+    const y = b.y + b.h;
+    const mid = b.x + Math.floor(b.w / 2);
+    const xs = Array.from({ length: b.w - 2 }, (_, i) => b.x + 1 + i).sort((p, q) => Math.abs(p - mid) - Math.abs(q - mid) || p - q);
+    const x = xs.find((c) => [-1, 0, 1].every((d) => !uses.has(at(c + d, y)) && !held.has(at(c + d, y)) && !inAnyBox(scene, c + d, y)));
+    if (x !== undefined) out.push({ kind: 'branch', beside: id, x, y });
+  }
+  return out;
+}
+
+/** The slot on a scene cell; `near` also takes the cells left and right of it. */
+export function slotAt(slots: readonly Slot[], x: number, y: number, near = false): Slot | null {
+  return slots.find((s) => s.x === x && s.y === y) ?? (near ? (slots.find((s) => s.y === y && Math.abs(s.x - x) === 1) ?? null) : null);
+}
+
+/** `+` on every slot; those that touch the selected node stand out. */
+export function drawSlots(scr: Screen, p: Palette, slots: readonly Slot[], sv: ViewState, g: Rect, lit: (s: Slot) => boolean): void {
+  for (const s of slots) if (!s.onHead) putIn(scr, g, s.x - sv.ox, s.y - sv.oy, '+', { fg: lit(s) ? p.accent : p.dim, bold: true });
+}
+
+/** Where a dragged sibling would land: a dashed bar above `before`, or below `after` when it goes last. */
+export function drawDropBar(scr: Screen, p: Palette, scene: Scene, sv: ViewState, g: Rect, at: { before: string } | { after: string }): void {
+  const b = scene.boxes.get('before' in at ? at.before : at.after);
+  if (!b) return;
+  const y = ('before' in at ? b.y - 1 : b.y + b.h) - sv.oy;
+  for (let x = b.x; x < b.x + b.w; x++) putIn(scr, g, x - sv.ox, y, '┄', { fg: p.gate, bold: true });
 }
 
 // ---------------------------------------------------------------------------

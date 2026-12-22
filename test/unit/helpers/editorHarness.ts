@@ -10,6 +10,7 @@ import path from 'node:path';
 import { WorkflowDoc } from '../../../src/canvas/editor.ts';
 import { EditorApp } from '../../../src/canvas/editorApp.ts';
 import { routeCells } from '../../../src/canvas/layout.ts';
+import { type PresetId, toolboxRows } from '../../../src/canvas/presets.ts';
 import { type Key, Term } from '../../../src/canvas/term.ts';
 import { toScreen } from '../../../src/canvas/viewport.ts';
 import type { ProviderProbe } from '../../../src/engine/providers/detect.ts';
@@ -20,14 +21,33 @@ export const opts = { forkProviders: ['claude'] as const };
 
 export const tmpFile = (): string => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-m6-')), '.rex-wf', 'workflows', 'mine.json');
 
+/** start → done as a pre-3b file saved it: hand-placed (drags move boxes). */
+export const MANUAL = {
+  version: 1,
+  name: 'mine',
+  nodes: [
+    { id: 'start', type: 'start', ui: { x: 16, y: 40 } },
+    { id: 'done', type: 'end', ui: { x: 240, y: 40 } },
+  ],
+  edges: [{ from: 'start.out', to: 'done' }],
+};
+
+/** Screen cell of a toolbox item (its icon). */
+export function toolCell(h: Harness, preset: PresetId): Cell {
+  const T = h.a.layout().toolbox;
+  const i = toolboxRows(T.h, T.state === 'open').findIndex((r) => r.kind === 'item' && r.preset.id === preset);
+  return { x: T.x + 1, y: T.y + i };
+}
+
 /** A saved workflow file: `wf`, or the fresh start → done document. */
 export function savedFile(wf?: object): string {
   const file = tmpFile();
   if (wf) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(wf, null, 2) + '\n');
-  } else WorkflowDoc.create(file, 'mine', opts).save();
-  return file;
+    return file;
+  }
+  return savedFile(MANUAL);
 }
 
 export const ch = (c: string): Key => ({ kind: 'char', ch: c, ctrl: false, alt: false });

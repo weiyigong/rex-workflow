@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { Screen } from '../../src/canvas/buffer.ts';
 import { drawChrome, editorLayout, hitChrome, hotspotAt, scanHotspots, toolbarButtons } from '../../src/canvas/chrome.ts';
-import { type EditorLayout, TOOLBOX_TYPES, type ToolAction } from '../../src/canvas/interaction.ts';
+import { type EditorLayout, type ToolAction } from '../../src/canvas/interaction.ts';
 import { PixelTier } from '../../src/canvas/pixels.ts';
+import { PRESETS } from '../../src/canvas/presets.ts';
 import { buildScene, palette } from '../../src/canvas/renderer.ts';
 import type { SpriteFrame } from '../../src/canvas/sprites.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
@@ -20,25 +21,25 @@ const rowText = (scr: Screen, y: number): string => scr.dump().split('\n')[y] ??
 const label = (L: EditorLayout, a: ToolAction) => L.buttons.find((b) => b.action === a);
 
 describe('M6 chrome', () => {
-  it('editorLayout: 180x45 open toolbox, toolbar row 0, graph {13,1,167,41}, rule/info/bar rows 42/43/44', () => {
+  it('editorLayout: 180x45 open toolbox, toolbar row 0, graph {19,1,161,41}, rule/info/bar rows 42/43/44', () => {
     const L = layout(180, 45);
     expect(L.toolbar).toEqual({ x: 0, y: 0, w: 180, h: 1 });
-    expect(L.toolbox).toEqual({ x: 0, y: 1, w: 13, h: 41, state: 'open' });
-    expect(L.graph).toEqual({ x: 13, y: 1, w: 167, h: 41 });
+    expect(L.toolbox).toEqual({ x: 0, y: 1, w: 19, h: 41, state: 'open' });
+    expect(L.graph).toEqual({ x: 19, y: 1, w: 161, h: 41 });
     expect(L.inspector).toBe(null);
     expect([L.ruleRow, L.infoRow, L.barRow]).toEqual([42, 43, 44]);
     expect([L.cols, L.rows]).toEqual([180, 45]);
   });
 
-  it('editorLayout: inspector open at 100 cols → graph {13,1,41,26}; at 80 cols toolbox collapses to keep ≥ 30', () => {
+  it('editorLayout: inspector open at 100 cols → graph {19,1,35,26}; at 80 cols toolbox collapses to keep ≥ 30', () => {
     const L = layout(100, 30, { inspector: true });
-    expect(L.graph).toEqual({ x: 13, y: 1, w: 41, h: 26 });
+    expect(L.graph).toEqual({ x: 19, y: 1, w: 35, h: 26 });
     expect(L.toolbox.state).toBe('open');
     expect(L.inspector).toEqual({ x: 54, y: 0, w: 46, h: 27 });
     expect(L.toolbar).toEqual({ x: 0, y: 0, w: 54, h: 1 });
     const N = layout(80, 30, { inspector: true });
     expect(N.toolbox.state).toBe('collapsed');
-    expect(N.graph).toEqual({ x: 3, y: 1, w: 31, h: 26 });
+    expect(N.graph).toEqual({ x: 4, y: 1, w: 30, h: 26 });
     expect(N.graph.w).toBeGreaterThanOrEqual(30);
     // An explicit 'open' preference is still forced to collapse; without the inspector it stays open.
     expect(layout(80, 30, { inspector: true, toolbox: 'open' }).toolbox.state).toBe('collapsed');
@@ -48,8 +49,8 @@ describe('M6 chrome', () => {
   it('editorLayout: <70 cols collapsed, <40 cols hidden, <10 rows no toolbar (graph.y = 0)', () => {
     expect(layout(70, 30).toolbox.state).toBe('open');
     const c = layout(69, 30);
-    expect(c.toolbox).toMatchObject({ state: 'collapsed', w: 3 });
-    expect(c.graph).toEqual({ x: 3, y: 1, w: 66, h: 26 });
+    expect(c.toolbox).toMatchObject({ state: 'collapsed', w: 4 });
+    expect(c.graph).toEqual({ x: 4, y: 1, w: 65, h: 26 });
     expect(layout(60, 30, { toolbox: 'open' }).toolbox.state).toBe('open');
     expect(layout(80, 30, { toolbox: 'collapsed' }).toolbox.state).toBe('collapsed');
     const h = layout(39, 30, { toolbox: 'open' });
@@ -59,7 +60,7 @@ describe('M6 chrome', () => {
     expect(s.toolbar).toBe(null);
     expect(s.buttons).toEqual([]);
     expect(s.header).toBe(null);
-    expect(s.graph).toEqual({ x: 13, y: 0, w: 107, h: 6 });
+    expect(s.graph).toEqual({ x: 19, y: 0, w: 101, h: 6 });
     expect(s.toolbox).toMatchObject({ y: 0, h: 6 });
     expect(layout(120, 10).toolbar).not.toBe(null);
   });
@@ -126,18 +127,18 @@ describe('M6 chrome', () => {
     }
   });
 
-  it('toolbox: a pane too short for the toggle row and six items drops the toggle row, never an item', () => {
+  it('toolbox: a short pane drops the headings, then the toggle row, before any item', () => {
     for (const rows of [9, 8]) {
       const L = layout(100, rows);
       expect(L.toolbox.h).toBe(rows - 3);
-      const items = TOOLBOX_TYPES.slice(0, L.toolbox.h);
-      items.forEach((type, i) => expect(hitChrome(L, 1, L.toolbox.y + i)).toEqual({ kind: 'tool', type }));
+      PRESETS.slice(0, L.toolbox.h).forEach((t, i) => expect(hitChrome(L, 1, L.toolbox.y + i)).toEqual({ kind: 'tool', preset: t.id }));
     }
-    const T = layout(100, 11);
+    const T = layout(100, 15); // 11 rows: the toggle and all ten items, no headings
     expect(hitChrome(T, 1, T.toolbox.y)).toEqual({ kind: 'toolboxToggle' });
+    PRESETS.forEach((t, i) => expect(hitChrome(T, 1, T.toolbox.y + 1 + i)).toEqual({ kind: 'tool', preset: t.id }));
   });
 
-  it('hitChrome: each button span, header, toggle row, all six tool rows (open and collapsed), inert blanks, null inside graph', () => {
+  it('hitChrome: each button span, header, toggle row, every tool row (open and collapsed), inert blanks, null inside graph', () => {
     const L = layout(180, 45, { head: ' mine · editing mine.json · CONFLICT (s to resolve) ', status: 'conflict' });
     for (const b of L.buttons) {
       expect(hitChrome(L, b.x, 0)).toEqual({ kind: 'button', action: b.action });
@@ -155,8 +156,9 @@ describe('M6 chrome', () => {
       const T = layout(180, 45, { toolbox: st });
       for (let x = 0; x < T.toolbox.w; x++) {
         expect(hitChrome(T, x, 1)).toEqual({ kind: 'toolboxToggle' });
-        TOOLBOX_TYPES.forEach((type, i) => expect(hitChrome(T, x, 2 + i)).toEqual({ kind: 'tool', type }));
-        expect(hitChrome(T, x, 8)).toEqual({ kind: 'inert' });
+        const rows = Array.from({ length: 40 }, (_, y) => hitChrome(T, x, 2 + y)!);
+        expect(rows.filter((t) => t.kind === 'tool')).toEqual(PRESETS.map((t) => ({ kind: 'tool', preset: t.id })));
+        expect(hitChrome(T, x, 2)).toEqual(st === 'open' ? { kind: 'inert' } : { kind: 'tool', preset: 'agent' }); // the AI heading
         expect(hitChrome(T, x, 41)).toEqual({ kind: 'inert' });
       }
       expect(hitChrome(T, T.toolbox.w, 2)).toBe(null); // first graph column
@@ -189,25 +191,33 @@ describe('M6 chrome', () => {
         }
       }
     }
-    // The toolbox rows as specified, and `◉` (Agent) on screen row 2 (never row 4, where m3b finds hub).
+    // The toolbox as specified: four groups of presets.
     const L = layout(180, 45);
     const scr = new Screen(180, 45);
     drawChrome(scr, p, L, ST);
-    const tb = scr.dump().split('\n').slice(1, 11).map((l) => l.slice(0, 13).trimEnd());
-    expect(tb).toEqual([' Add nodes «', ' ◉ Agent', ' $ Shell', ' ◇ Gate', ' ⊕ Join', ' ≡ Report', ' ■ End', '', ' drag onto', ' the canvas']);
+    const tb = scr.dump().split('\n').slice(1, 19).map((l) => l.slice(0, 19).trimEnd());
+    expect(tb).toEqual([
+      ' Add nodes «',
+      ' AI', ' ◉  Agent', ' ◈  Custom Agent', ' ↗  Existing Agent',
+      ' Automation', ' >_ Command', ' #! Script', ' ✓  Test',
+      ' Control', ' ◇  Human Gate', ' ⊕  Join',
+      ' Output', ' ≡  Report', ' ◎  End',
+      '', ' drag onto a line', ' or click a +',
+    ]);
     expect(rowText(scr, 0)).toContain('[ Run ▶ ]');
     expect(rowText(scr, 0)).toContain('editing mine.json');
     const C = layout(180, 45, { toolbox: 'collapsed' });
     const sc = new Screen(180, 45);
     drawChrome(sc, p, C, ST);
-    expect(sc.dump().split('\n').slice(1, 8).map((l) => l.slice(0, 3).trimEnd())).toEqual([' »', ' ◉', ' $', ' ◇', ' ⊕', ' ≡', ' ■']);
-    // Short toolbox: no hint rows, nothing past h.
-    const S = layout(180, 12);
-    const ss = new Screen(180, 12);
+    expect(sc.dump().split('\n').slice(1, 12).map((l) => l.slice(0, 4).trimEnd())).toEqual([' »', ' ◉', ' ◈', ' ↗', ' >_', ' #!', ' ✓', ' ◇', ' ⊕', ' ≡', ' ◎']);
+    // Short toolbox: no headings or hints, nothing past h.
+    const S = layout(180, 15);
+    const ss = new Screen(180, 15);
     drawChrome(ss, p, S, ST);
-    expect(S.toolbox.h).toBe(8);
-    expect(ss.dump()).not.toContain('drag onto');
-    expect(rowText(ss, 9).slice(0, 13).trim()).toBe('');
+    expect(S.toolbox.h).toBe(11);
+    expect(ss.dump()).not.toMatch(/drag onto|Automation/);
+    expect(ss.dump()).toContain('◎  End');
+    expect(rowText(ss, 12).slice(0, 19).trim()).toBe('');
     // Hidden: nothing drawn in the graph rows.
     const H = layout(39, 20);
     const sh = new Screen(39, 20);
@@ -243,11 +253,11 @@ describe('M6 chrome', () => {
     expect(pressed('undo')).toContain(p.barBg);
     // Header in its colour; the active tool row in selBg.
     const scr = new Screen(180, 45);
-    drawChrome(scr, p, L, { ...ST, headColor: p.needs, activeTool: 'shell' });
+    drawChrome(scr, p, L, { ...ST, headColor: p.needs, activeTool: 'command' });
     expect(sgrAt(scr, L.header!.x + 2, 0)).toContain(p.needs);
-    expect(sgrAt(scr, 3, 3)).toContain(p.selBg); // " $ Shell" row
-    expect(sgrAt(scr, 3, 2)).not.toContain(p.selBg);
-    expect(sgrAt(scr, 12, 3)).toContain(p.barBg); // the gutter column stays barBg
+    expect(sgrAt(scr, 5, 7)).toContain(p.selBg); // " >_ Command" row
+    expect(sgrAt(scr, 5, 6)).not.toContain(p.selBg);
+    expect(sgrAt(scr, 18, 7)).toContain(p.barBg); // the gutter column stays barBg
   });
 
   it('scanHotspots: "[1] done" full-row, "[Enter/S] Start   [Esc] cancel" two spans, "[y] yes   [n/Esc] no" → y/n, "[Enter] ok" → enter; "[ Undo ]" ignored', () => {

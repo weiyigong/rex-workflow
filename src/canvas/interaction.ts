@@ -4,6 +4,7 @@
  * Owned by the integration role; other modules import from here and never edit it.
  */
 import type { NodeType } from '../schema/workflow.ts';
+import type { PresetId } from './presets.ts';
 import type { Key } from './term.ts';
 import type { Rect } from './widgets.ts';
 
@@ -12,8 +13,8 @@ export type { Rect };
 // Geometry constants (cells)
 export const TOOLBAR_ROWS = 1;              // screen row 0 (0 rows when scr.rows < 10)
 export const FOOTER_ROWS = 3;               // ─ rule, info line, key bar (unchanged)
-export const TOOLBOX_OPEN_W = 13;           // " ◉ Agent     " incl. a blank barBg gutter column
-export const TOOLBOX_CLOSED_W = 3;          // " ◉ "
+export const TOOLBOX_OPEN_W = 19;           // " ↗  Existing Agent " incl. a blank barBg gutter column
+export const TOOLBOX_CLOSED_W = 4;          // " ◉  " (icons are one or two cells)
 export const TOOLBOX_AUTO_OPEN_COLS = 70;   // auto: open at ≥ 70 cols, collapsed below
 export const TOOLBOX_HIDE_COLS = 40;        // < 40 cols: hidden (w = 0)
 export const MIN_GRAPH_W = 30;              // inspector open: collapse the toolbox to keep ≥ 30 graph cols
@@ -22,7 +23,6 @@ export const PAN_KEEP_COLS = 6;             // a pan keeps ≥ 6 cols / 3 rows o
 export const PAN_KEEP_ROWS = 3;
 export const WHEEL_ROWS = 2;                // as today
 export const DOUBLE_CLICK_MS = 400;         // env REX_WF_DOUBLE_CLICK_MS (clamped 100..3000) overrides
-export const TOOLBOX_TYPES: readonly NodeType[] = ['agent', 'shell', 'gate', 'join', 'report', 'end'];
 
 export type ToolAction = 'undo' | 'redo' | 'layout' | 'fit' | 'validate' | 'run' | 'help';
 /** Every button sends exactly this key through EditorApp.onKey (buttons ARE key events). */
@@ -59,7 +59,8 @@ export type Target =
   | { kind: 'button'; action: ToolAction }
   | { kind: 'header' }                                    // CONFLICT header → 's'
   | { kind: 'toolboxToggle' }
-  | { kind: 'tool'; type: NodeType }
+  | { kind: 'tool'; preset: PresetId }
+  | { kind: 'slot'; slot: Slot }                          // a `+` on a line or under a branch
   | { kind: 'hotspot'; key: Key }                         // a "[k] …" token in a box or the bar
   | { kind: 'inspectorRow'; field: number }
   | { kind: 'handle'; node: string; port: string | null } // port null = legacy right-border press
@@ -71,12 +72,13 @@ export type Target =
 /**
  * Identity of a target for double-click detection: kind plus node/port/action/type/field.
  * E.g. `node:agent_1`, `handle:agent_1.done`, `handle:agent_1` (legacy border, port null),
- * `button:undo`, `tool:shell`, `inspectorRow:3`, `hotspot:enter`, `canvas`.
+ * `button:undo`, `tool:command`, `inspectorRow:3`, `hotspot:enter`, `canvas`.
  */
 export function targetKey(t: Target): string {
   switch (t.kind) {
     case 'button': return `button:${t.action}`;
-    case 'tool': return `tool:${t.type}`;
+    case 'tool': return `tool:${t.preset}`;
+    case 'slot': return `slot:${t.slot.kind === 'edge' ? t.slot.edge : t.slot.beside}`;
     case 'hotspot': return `hotspot:${t.key.kind === 'char' ? t.key.ch : t.key.name}`;
     case 'inspectorRow': return `inspectorRow:${t.field}`;
     case 'handle': return t.port === null ? `handle:${t.node}` : `handle:${t.node}.${t.port}`;
@@ -96,6 +98,9 @@ export interface Handle {
   /** Unconnected, but a line (or a box) holds the cells right of the border: drawn as `●` on the border, hit there only. */
   blocked?: boolean;
 }
+
+/** A clickable `+` (scene cell): puts a node on a line, or a branch beside a node. */
+export type Slot = { x: number; y: number; /** On an arrow head, which stays drawn. */ onHead?: true } & ({ kind: 'edge'; edge: string } | { kind: 'branch'; beside: string });
 
 export interface Hotspot { x: number; y: number; w: number; key: Key }
 

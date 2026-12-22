@@ -152,13 +152,15 @@ export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: S
     const d = (f: typeof p) => Math.abs(boxes.get(f.e.to)!.x - f.sx) + Math.abs(midY(boxes.get(f.e.to)!) - f.sy);
     return d(p) - d(q);
   });
+  // Lines fanning out turn a column early when there is room, so each has a stretch of its own (its `+`).
+  const fans = new Set(forward.filter((f) => structured && forward.some((o) => o !== f && o.group === f.group)).map((f) => f.group));
   for (const f of order) {
     const b = boxes.get(f.e.to)!;
     const tx = b.x - 1;
     const ty = midY(b);
     // No stub when another port's label starts right at this exit (more ports than rows): turn at once.
     const stub = stubs.get(f.group) ?? (grid.labelOf(f.sx + 1, f.sy) !== undefined ? 0 : 1);
-    const pts = grid.route({ x: f.sx, y: f.sy, dir: R_, stub }, { x: tx, y: ty, dir: R_ }, f.group, f.e.to, false, corridorFor(f.e, boxes, corridors)) ?? fallbackForward(f.sx, f.sy, boxes.get(f.e.from)!, b);
+    const pts = grid.route({ x: f.sx, y: f.sy, dir: R_, stub }, { x: tx, y: ty, dir: R_ }, f.group, f.e.to, false, corridorFor(f.e, boxes, corridors), fans.has(f.group)) ?? fallbackForward(f.sx, f.sy, boxes.get(f.e.from)!, b);
     grid.claim(pts, f.group, f.e.to, false);
     out.set(f.e, { edge: f.e, style: f.e.on_exhausted ? 'dotted' : 'solid', points: pts, head: { x: tx, y: ty, ch: '▶' }, label: f.label });
   }
@@ -259,7 +261,7 @@ const OVER_LABEL = 400; // drawing through a label (all but forbidden)
 const OFF_LANE = 12; // running sideways outside the lane or corridor reserved for this line
 const MARGIN = 16; // search window around the two endpoints, in cells
 const H_WEIGHT = 1.5; // greedier than admissible A*: near-best routes, far fewer cells explored
-const MAX_POPS = 60_000; // search budget per edge; past it the edge takes the fixed-shape fallback
+const MAX_POPS = 200_000; // search budget per edge; past it the edge takes the fixed-shape fallback
 
 const DX = [1, -1, 0, 0];
 const DY = [0, 0, 1, -1];
@@ -352,7 +354,7 @@ class RouteGrid {
    * Cheapest orthogonal path from `from` (leaving in from.dir, going straight for from.stub cells)
    * to `to` (arriving moving in to.dir). Null when no path exists inside the search window.
    */
-  route(from: { x: number; y: number; dir: number; stub: number }, to: { x: number; y: number; dir: number }, group: string, target: string, loop: boolean, guide?: Guide): [number, number][] | null {
+  route(from: { x: number; y: number; dir: number; stub: number }, to: { x: number; y: number; dir: number }, group: string, target: string, loop: boolean, guide?: Guide, turnEarly = false): [number, number][] | null {
     if (this.walls.has(this.k(from.x, from.y)) || this.walls.has(this.k(to.x, to.y))) return null;
     // The stub: straight out of the box (it carries the port label), as long as it is clear.
     const path: [number, number][] = [[from.x, from.y]];
@@ -402,7 +404,7 @@ class RouteGrid {
         if (nx === to.x && ny === to.y && nd !== to.dir) continue; // the head is entered from behind only
         const c = this.cost(nx, ny, nd >> 1, group, target, loop);
         if (c === Infinity) continue;
-        const ng = g[cur]! + c + (nd === d ? 0 : BEND) + (guide && nd < 2 && ny !== (guide.at(nx) ?? ny) ? OFF_LANE : 0);
+        const ng = g[cur]! + c + (nd === d ? 0 : BEND) + (turnEarly && nd >= 2 && nx === to.x - 1 ? 1 : 0) + (guide && nd < 2 && ny !== (guide.at(nx) ?? ny) ? OFF_LANE : 0);
         const ni = idx(nx, ny, nd);
         if (ng < g[ni]!) {
           g[ni] = ng;

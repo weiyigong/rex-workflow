@@ -6,11 +6,11 @@ import fs from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { toolbarButtons } from '../../src/canvas/chrome.ts';
 import { inspectorFields } from '../../src/canvas/inspector.ts';
-import { TOOLBOX_TYPES } from '../../src/canvas/interaction.ts';
+import { PRESETS } from '../../src/canvas/presets.ts';
 import { PanePicker } from '../../src/canvas/panePicker.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { type NodeType } from '../../src/schema/workflow.ts';
-import { type Cell, type Harness, afterAutosave, ch, editorHarness, launchSetup, named, savedFile, until } from './helpers/editorHarness.ts';
+import { type Cell, type Harness, afterAutosave, ch, editorHarness, launchSetup, named, savedFile, toolCell, until } from './helpers/editorHarness.ts';
 
 let apps: Harness[] = [];
 const prevBlock = process.env.REX_BLOCK;
@@ -26,11 +26,6 @@ const open = (wf?: object, o: { cols?: number; rows?: number } = {}): Harness =>
   return h;
 };
 const tick = () => new Promise((r) => setImmediate(r));
-const toolCell = (h: Harness, type: NodeType): Cell => {
-  const L = h.a.layout();
-  const head = L.toolbox.h >= 7 ? 1 : 0;
-  return { x: L.toolbox.x + 1, y: L.toolbox.y + head + TOOLBOX_TYPES.indexOf(type) };
-};
 const barLine = (h: Harness): string => h.dump().split('\n')[h.a.layout().barRow]!;
 const edges = (h: Harness): string[] => h.a.doc.json.edges.map((e: { from: string; to: string }) => `${e.from}->${e.to}`);
 type B = { id: string; x: number; y: number; w: number; h: number };
@@ -85,7 +80,7 @@ describe('M6 review: correctness', () => {
     h.a.rebuild();
     h.a.view.selected = 'agent_1';
     await h.key(named('enter'));
-    const fields = inspectorFields(h.a.doc.node('agent_1'));
+    const fields = inspectorFields(h.a.doc.node('agent_1'), h.a.doc.agentOf('agent_1'));
     const L = h.a.layout();
     const rowOf = (key: string): Cell => ({ x: L.inspector.x + 5, y: L.inspector.y + 2 + fields.findIndex((f) => f.key === key) });
     const bool = rowOf('writes_brief');
@@ -186,10 +181,10 @@ describe('M6 review: correctness', () => {
     h.click(toolCell(h, 'agent'));
     expect(h.a.view.selected).toBe('agent_1');
     expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'agent_1' });
-    h.drag(toolCell(h, 'shell'), { x: 60, y: 30 });
-    expect(h.a.view.selected).toBe('shell_1');
-    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'shell_1' });
-    expect(h.dump()).toContain('Inspect shell_1 (shell)');
+    h.drag(toolCell(h, 'command'), { x: 60, y: 30 });
+    expect(h.a.view.selected).toBe('command_1');
+    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'command_1' });
+    expect(h.dump()).toContain('Inspect command_1 (shell)');
   });
 });
 
@@ -265,7 +260,7 @@ describe('M6 review: regression', () => {
 
   it('the default key bar is the contract text and always keeps "q quit  ? help" in view', () => {
     const wide = open(undefined, { cols: 180, rows: 45 });
-    expect(barLine(wide).trim()).toBe('a add  d delete  e inspect  c connect  x edges  L layout  0 fit  u undo  U redo  V validate  R run  q quit  ? help');
+    expect(barLine(wide).trim()).toBe('a add  i insert  b branch  d delete  e inspect  c connect  x edges  L layout  0 fit  u undo  U redo  V validate  R run  q quit  ? help');
     for (const cols of [60, 80, 100, 110, 120]) {
       const h = open(undefined, { cols, rows: 24 });
       expect(barLine(h).trimEnd(), `${cols}`).toMatch(/q quit {2}\? help$/);
@@ -295,11 +290,11 @@ describe('M6 review: UX', () => {
   it('a move-insert makes room too', async () => {
     const h = open(undefined, { cols: 100, rows: 30 });
     h.drag(toolCell(h, 'agent'), h.edgeCell('start.out->done'));
-    h.drag(toolCell(h, 'shell'), { x: 40, y: 20 });
+    h.drag(toolCell(h, 'command'), { x: 40, y: 20 });
     expect(edges(h)).toEqual(['start.out->agent_1', 'agent_1.done->done']);
     const e = h.edgeCell('agent_1.done->done');
-    h.drag(h.cellOf('shell_1'), e);
-    expect(edges(h)).toEqual(['start.out->agent_1', 'agent_1.done->shell_1', 'shell_1.ok->done']);
+    h.drag(h.cellOf('command_1'), e);
+    expect(edges(h)).toEqual(['start.out->agent_1', 'agent_1.done->command_1', 'command_1.ok->done']);
     expect(overlapping(h)).toEqual([]);
   });
 
@@ -332,7 +327,7 @@ describe('M6 review: UX', () => {
     const h = open(undefined, { cols: 80, rows: 24 });
     await h.key(ch('?'));
     const d = h.dump();
-    for (const s of ['press any key', 'q ', 'R ', 'V ', 's ', 'double-click', 'Backspace']) expect(d, s).toContain(s);
+    for (const s of ['press any key', 'q ', 'R ', 'V ', 's ', 'double-click', 'd del']) expect(d, s).toContain(s);
   });
 
   it('toolbar buttons: full labels only when all seven fit; narrower, compact ones, and Run is never dropped before Validate', () => {
@@ -362,10 +357,10 @@ describe('M6 review: UX', () => {
 
   it('during a link drag exits stay drawn and the band never overwrites an existing line', () => {
     const h = open(undefined, { cols: 180, rows: 45 });
-    h.drag(toolCell(h, 'shell'), { x: 60, y: 25 });
+    h.drag(toolCell(h, 'command'), { x: 60, y: 25 });
     const route = h.edgeCell('start.out->done');
     const before = [...h.dump().split('\n')[route.y]!];
-    h.drag(h.handleCell('shell_1', 'ok'), h.cellOf('start'), { noRelease: true });
+    h.drag(h.handleCell('command_1', 'ok'), h.cellOf('start'), { noRelease: true });
     const mid = h.dump().split('\n');
     expect(mid.slice(0, h.a.layout().ruleRow).join('\n')).toContain('├'); // start's connected exit
     const row = [...mid[route.y]!];
@@ -373,11 +368,11 @@ describe('M6 review: UX', () => {
     h.release(h.cellOf('start').x, h.cellOf('start').y);
   });
 
-  it('a short pane lists all six toolbox items; » with no room for the toolbox says why', async () => {
-    const h = open(undefined, { cols: 100, rows: 9 });
+  it('a 15-row pane lists all ten toolbox items; » with no room for the toolbox says why', async () => {
+    const h = open(undefined, { cols: 100, rows: 15 });
     const d = h.dump();
-    for (const icon of ['◉', '$', '◇', '⊕', '≡', '■']) expect(d.split('\n').slice(0, 6).some((l) => l.startsWith(` ${icon}`)), icon).toBe(true);
-    expect(h.a.hitAt(1, toolCell(h, 'end').y)).toEqual({ kind: 'tool', type: 'end' });
+    for (const { icon } of PRESETS) expect(d.split('\n').slice(0, 12).some((l) => l.startsWith(` ${icon}`)), icon).toBe(true);
+    expect(h.a.hitAt(1, toolCell(h, 'end').y)).toEqual({ kind: 'tool', preset: 'end' });
     const w = open(undefined, { cols: 80, rows: 24 });
     await w.key(ch('e'));
     const L = w.a.layout();

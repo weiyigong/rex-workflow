@@ -18,12 +18,15 @@ import type { ProviderProbe } from '../engine/providers/detect.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { type RunIndexEntry, entryPaths, readRunsIndex } from '../engine/runsIndex.ts';
-import { PROVIDERS } from '../schema/agents.ts';
+import { type AgentDefinitionInput, PROVIDERS } from '../schema/agents.ts';
 import { MAX_CODERS, TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName } from '../cli/new.ts';
 import { type LaunchPreview, type PreviewSource, buildPreview, previewArgs } from '../cli/preview.ts';
 import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId, validateFile } from '../cli/workflowFiles.ts';
 import { Screen, fit, fitTail, textWidth } from './buffer.ts';
 import { blockingErrors, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
+import { type AgentEntry, agentEntries, installedAgents, projectAgents, saveProjectAgent } from './agentLibrary.ts';
+import { AgentForm, type AgentFormResult } from './agentForm.ts';
+import { AgentPicker, type AgentPick } from './agentPicker.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Palette, palette, statusStyle } from './renderer.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark } from './term.ts';
@@ -104,6 +107,9 @@ type Mode =
   | { kind: 'input'; title: string; buf: string; required?: string; back?: () => void; submit: (text: string) => ActResult | 'stay' | Promise<ActResult | 'stay'> }
   | { kind: 'busy'; text: string }
   | { kind: 'panes'; picker: PanePicker; done: (r: Exclude<PickResult, null>) => ActResult | Promise<ActResult> }
+  | { kind: 'agents'; picker: AgentPicker; done: (r: Exclude<AgentPick, null>) => ActResult | Promise<ActResult> }
+  /** `save` throws to keep the form open (its message shows there). */
+  | { kind: 'agentForm'; form: AgentForm; save: (name: string, def: AgentDefinitionInput) => ActResult | Promise<ActResult>; back: () => void }
   /** `scroll`: the confirmation's position when it does not fit (↑↓ PgUp PgDn, the wheel). */
   | { kind: 'launch'; l: Launch; scroll: BoxScroll };
 
@@ -878,7 +884,7 @@ export class HomeApp {
       for (const role of TEMPLATE_ROLES[src.name]) {
         const r = p.roles.find((x) => x.node === role);
         if (r?.placement === 'attach') continue;
-        item(role, `${src.opts.roles?.[role] ?? r?.provider ?? r?.agent ?? '?'} (change the agent)`, () => this.providerMenu(l, role));
+        item(role, `${src.opts.roles?.[role] ?? r?.provider ?? r?.agent ?? '?'} (change the agent)`, () => this.roleMenu(l, role));
       }
       if (src.name === 'panel' && src.opts.attach) item('synthesizer', `${src.opts.synthesizer ?? 'panel_1'} (who writes the synthesis)`, () => this.synthesizerMenu(l, () => this.settingsMenu(l)));
       else if (SCALED.has(src.name)) {
@@ -895,21 +901,49 @@ export class HomeApp {
     this.render();
   }
 
-  private providerMenu(l: Launch, role: string): void {
+  /** The agent for a template role: the same library the editor offers (a template has no agents of its own). */
+  private roleMenu(l: Launch, role: string): void {
     if (l.source.kind !== 'template') return;
+    const repo = this.o.repo;
+    if (!repo) return this.flash('new agents need a Git repository', true);
     const opts = l.source.opts;
     const installed = new Set(l.preview.providers.detected.filter((d) => d.installed).map((d) => d.provider));
-    const items: MenuItem[] = PROVIDERS.map((pv) => ({
-      selectable: true,
-      label: pv,
-      hint: installed.has(pv) ? 'installed' : 'not installed',
-      run: () => {
-        opts.roles = { ...opts.roles, [role]: pv };
-        return this.showLaunch(l);
+    const natives = installedAgents(repo);
+    const use = (name: string) => {
+      opts.roles = { ...opts.roles, [role]: name };
+      return this.showLaunch(l);
+    };
+    const picker = new AgentPicker({
+      title: `Agent for ${role}`,
+      entries: agentEntries({ project: projectAgents(repo), natives, installed: (p) => installed.has(p) }),
+      current: opts.roles?.[role] ?? l.preview.roles.find((r) => r.node === role)?.provider ?? null,
+    });
+    const create = (name: string) => {
+      const form = new AgentForm({ title: `New custom agent for ${role}`, name, natives });
+      const save = (n: string, def: AgentDefinitionInput) => {
+        saveProjectAgent(repo, n, def);
+        return use(n);
+      };
+      this.mode = { kind: 'agentForm', form, save, back: () => this.settingsMenu(l) };
+    };
+    this.mode = {
+      kind: 'agents',
+      picker,
+      done: (r) => {
+        if (r.kind === 'cancel') return this.settingsMenu(l);
+        if (r.kind === 'create') return create(r.name);
+        return use(this.roleAgent(repo, r.entry));
       },
-    }));
-    this.mode = { kind: 'menu', title: `Agent for ${role}`, items, list: newList(), back: () => this.settingsMenu(l) };
+    };
     this.render();
+  }
+
+  /** The name `--role` takes for an entry: a native agent becomes a project agent first. */
+  private roleAgent(repo: string, e: AgentEntry): string {
+    if (!e.native || !e.def) return e.name;
+    saveProjectAgent(repo, e.name, e.def);
+    this.flash(`added .rex-wf/agents/${e.name}.json for the native agent "${e.native}"`);
+    return e.name;
   }
 
   private codersPrompt(l: Launch, current: string[]): void {
@@ -983,6 +1017,29 @@ export class HomeApp {
     this.render();
   }
 
+  private async onAgentPick(m: Extract<Mode, { kind: 'agents' }>, r: AgentPick): Promise<void> {
+    if (this.mode !== m || !r) return this.render();
+    this.mode = { kind: 'normal' };
+    await this.act(() => m.done(r));
+    this.render();
+  }
+
+  private async onAgentForm(m: Extract<Mode, { kind: 'agentForm' }>, r: AgentFormResult): Promise<void> {
+    if (this.mode !== m || !r) return this.render();
+    if (r.kind === 'cancel') {
+      this.mode = { kind: 'normal' };
+      m.back();
+    } else if (r.kind === 'save') {
+      try {
+        await this.act(() => m.save(r.name, r.def));
+      } catch (e) {
+        this.mode = m;
+        m.form.error = (e as Error).message;
+      }
+    }
+    this.render();
+  }
+
   private viewRecent(e: RunIndexEntry): HomeExit | void {
     const paths = entryPaths(e);
     const files = [paths.summaryFile, ...reportFiles(paths)].filter((f) => fs.existsSync(f));
@@ -1019,7 +1076,8 @@ export class HomeApp {
     if (this.mode.kind === 'help') drawBox(scr, p, HELP, { keepLast: true });
     if (this.mode.kind === 'menu') this.drawMenu(this.mode);
     if (this.mode.kind === 'busy') drawBox(scr, p, [this.mode.text, '', 'Esc cancel'], { wrap: true });
-    if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
+    if (this.mode.kind === 'panes' || this.mode.kind === 'agents') this.mode.picker.draw(scr, p);
+    if (this.mode.kind === 'agentForm') this.mode.form.draw(scr, p);
     if (this.mode.kind === 'launch') this.drawLaunch(this.mode.l, this.mode.scroll);
     const out = scr.flush();
     if (out) this.term.write(out);
@@ -1078,7 +1136,7 @@ export class HomeApp {
       text = '↑↓ select  ·  Enter pick  ·  Esc cancel';
     } else if (m.kind === 'busy') {
       text = `${m.text}  ·  Esc cancel`;
-    } else if (m.kind === 'panes') {
+    } else if (m.kind === 'panes' || m.kind === 'agents') {
       text = m.picker.title;
       style = { ...bar, fg: p.accent, bold: true };
     } else if (m.kind === 'launch') {
@@ -1126,6 +1184,8 @@ export class HomeApp {
   // ---------------------------------------------------------------------------
 
   private onPaste(text: string): void {
+    if (this.mode.kind === 'agents') return this.mode.picker.paste(text), this.render();
+    if (this.mode.kind === 'agentForm') return this.mode.form.paste(text), this.render();
     if (this.mode.kind !== 'input') return this.flash('paste ignored: only a text prompt takes pasted text', true);
     this.mode.buf += cleanPaste(text, false);
     this.render();
@@ -1157,6 +1217,10 @@ export class HomeApp {
         .then((r) => this.onPicked(mode, r))
         .catch((e: Error) => this.flash(e.message, true));
       return;
+    }
+    if (mode.kind === 'agents' || mode.kind === 'agentForm') {
+      const done = mode.kind === 'agents' ? this.onAgentPick(mode, mode.picker.mouse(m)) : this.onAgentForm(mode, mode.form.mouse(m));
+      return void done.catch((e: Error) => this.flash(e.message, true));
     }
     if (mode.kind === 'launch') {
       if (!m.wheel) return;
@@ -1224,6 +1288,8 @@ export class HomeApp {
       return;
     }
     if (m.kind === 'panes') return this.onPicked(m, await m.picker.key(k));
+    if (m.kind === 'agents') return this.onAgentPick(m, m.picker.key(k));
+    if (m.kind === 'agentForm') return this.onAgentForm(m, m.form.key(k));
     if (m.kind === 'launch') return this.onLaunchKey(m, k);
     // normal
     const rows = this.layout();

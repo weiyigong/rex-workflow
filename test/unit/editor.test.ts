@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { MANUAL, savedFile as savedFileOf } from './helpers/editorHarness.ts';
 import { structuredLayout } from '../../src/canvas/autoLayout.ts';
 import { edgeId, parseEdgeFrom } from '../../src/schema/workflow.ts';
 import { WorkflowDoc, renameTemplateRefs } from '../../src/canvas/editor.ts';
@@ -17,6 +18,7 @@ import type { ProviderProbe } from '../../src/engine/providers/detect.ts';
 import type { ProgramRecord } from '../../src/engine/rexClient.ts';
 import { PROVIDERS, type Provider } from '../../src/schema/agents.ts';
 
+const savedManual = () => savedFileOf(MANUAL);
 const tmpFile = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-ed-')), '.rex-wf', 'workflows', 'mine.json');
 const opts = { forkProviders: ['claude'] as const };
 
@@ -57,7 +59,7 @@ describe('WorkflowDoc (M3a editing model)', () => {
   });
 
   it('L hands a manual layout to the structured one: one undo step, undo restores every position', () => {
-    const doc = WorkflowDoc.create(tmpFile(), 'mine', opts);
+    const doc = WorkflowDoc.load(savedManual(), opts); // hand-placed, as saved before 3b
     author(doc);
     const before = JSON.stringify(doc.json.nodes.map((n) => n.ui));
     expect(doc.manualLayout).toBe(true);
@@ -570,7 +572,7 @@ describe('EditorApp prompts and inspector (review fixes)', () => {
     a.doc.addNode('agent', { x: 100, y: 40 }, 'rev');
     const verdicts = { approved: { exclusive: true }, changes: {} };
     a.doc.setNodeField('rev', 'verdicts', verdicts);
-    const field = inspectorFields(a.doc.node('rev')).findIndex((f) => f.key === 'verdicts');
+    const field = inspectorFields(a.doc.node('rev'), a.doc.agentOf('rev')).findIndex((f) => f.key === 'verdicts');
     a.mode = { kind: 'inspect', node: 'rev', field };
     await a.onKey(named('enter'));
     expect(a.mode.buf).toBe(JSON.stringify(verdicts));
@@ -635,10 +637,10 @@ describe('EditorApp prompts and inspector (review fixes)', () => {
     a.render();
     a.mode = { kind: 'inspect', node: 'start', field: 0 };
     a.render();
-    // [cols, left, top]: the graph rect right of the open toolbox (13) and below the toolbar (row 0).
+    // [cols, left, top]: the graph rect right of the open toolbox (19) and below the toolbar (row 0).
     expect(areas.map((x) => [x.cols, x.left, x.top])).toEqual([
-      [100 - 13, 13, 1],
-      [100 - 13 - 46, 13, 1],
+      [100 - 19, 19, 1],
+      [100 - 19 - 46, 19, 1],
     ]);
     a.closed = true;
   });

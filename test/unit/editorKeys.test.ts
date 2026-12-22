@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PX_PER_COL, PX_PER_ROW } from '../../src/canvas/autoLayout.ts';
 import { inspectorFields } from '../../src/canvas/inspector.ts';
-import { TOOLBOX_TYPES } from '../../src/canvas/interaction.ts';
+import { PRESETS } from '../../src/canvas/presets.ts';
 import { clampView, neighbour } from '../../src/canvas/renderer.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { type Harness, ch, editorHarness, launchSetup, named, savedFile } from './helpers/editorHarness.ts';
@@ -133,15 +133,16 @@ for (const pref of ['open', 'collapsed'] as const) {
       expect(h.a.message).toMatchObject({ text: 'the start node cannot be deleted', error: true });
     });
 
-    it('a + 1..6 adds each type at the same scene position as before M6', async () => {
+    it('a + 1..9, 0 adds each preset; in a hand-placed layout, right of the selection as before M6', async () => {
       const h = open();
-      for (const [i, t] of TOOLBOX_TYPES.entries()) {
+      for (const [i, t] of PRESETS.entries()) {
         h.a.view.selected = 'a';
         h.a.render();
         const b = h.a.scene.boxes.get('a');
-        await keys(h, ch('a'), ch(String(i + 1)));
+        await keys(h, ch('a'), ch(String((i + 1) % 10)));
         const n = h.a.doc.json.nodes.at(-1);
-        expect(n.type).toBe(t);
+        expect(n).toMatchObject({ type: t.type, ...t.fields });
+        if (t.ask) while (h.a.mode.kind !== 'normal') await h.key(named('esc')); // the agent / slot question
         // Before M6: right of the selection, (sel.x + sel.w + 6, sel.y) in cells.
         expect(n.ui).toEqual({ x: (b.x + b.w + 6) * PX_PER_COL, y: b.y * PX_PER_ROW });
         expect(h.a.view.selected).toBe(n.id);
@@ -150,7 +151,7 @@ for (const pref of ['open', 'collapsed'] as const) {
       h.a.view.selected = null;
       h.a.render();
       const { ox, oy } = h.a.view;
-      await keys(h, ch('a'), ch('2'));
+      await keys(h, ch('a'), ch('4'));
       expect(h.a.doc.json.nodes.at(-1).ui).toEqual({ x: (ox + 4) * PX_PER_COL, y: (oy + 2) * PX_PER_ROW });
     });
 
@@ -191,7 +192,7 @@ for (const pref of ['open', 'collapsed'] as const) {
       expect(edges(h)).toEqual(['start.out->a', 'a.ok->done']);
       const pre = h.a.doc.text();
       await h.key(ch('L'));
-      expect(h.a.message.text).toBe('auto-layout (u undoes)');
+      expect(h.a.message.text).toBe('automatic layout (u undoes)');
       const post = h.a.doc.text();
       expect(post).not.toBe(pre);
       await h.key(ch('u'));
@@ -244,7 +245,7 @@ for (const pref of ['open', 'collapsed'] as const) {
       const h = open();
       await h.key(ch('a'));
       expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Add node' });
-      await h.key(ch('9'));
+      await h.key(ch('z'));
       expect(h.a.mode.kind).toBe('menu');
       await h.key(named('esc'));
       expect(h.a.mode.kind).toBe('normal');
@@ -287,12 +288,12 @@ for (const pref of ['open', 'collapsed'] as const) {
       expect(h.a.message.text).toBe('reloaded the file from disk (u brings your edits back)');
     });
 
-    it('0 is harmless in non-normal modes (menu ignores it, input appends it)', async () => {
+    it('0 is harmless in non-normal modes (a menu without a tenth item ignores it, input appends it)', async () => {
       const h = open();
-      await h.key(ch('a'));
+      await h.key(ch('x'));
       const view = { ...h.a.view };
       await h.key(ch('0'));
-      expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Add node' });
+      expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Edges of start' });
       expect(h.a.panned).toBe(false);
       await h.key(named('esc'));
       await keys(h, ch('x'), ch('1'));

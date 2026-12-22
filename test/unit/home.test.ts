@@ -778,9 +778,12 @@ describe('Home navigation and actions', () => {
     expect(a.mode).toMatchObject({ kind: 'menu', title: 'Settings for solo' });
     expect(a.mode.items.map((i: any) => i.label)).toEqual(['worker', 'test command']);
     await a.onKey(named('enter')); // worker
-    expect(a.mode).toMatchObject({ kind: 'menu', title: 'Agent for worker' });
-    expect(dump(a).join('\n')).toMatch(/agy\s+not installed/);
-    await a.onKey(ch('3')); // codex
+    expect(a.mode).toMatchObject({ kind: 'agents', picker: { title: 'Agent for worker' } });
+    await type(a, 'agy');
+    expect(dump(a).join('\n')).toMatch(/agy\s+default · not installed/);
+    await a.onKey(named('esc')); // clears the search
+    await type(a, 'codex');
+    await a.onKey(named('enter'));
     expect(a.mode.kind).toBe('launch');
     expect(a.mode.l.preview.summary).toBe('Codex · new worktree · tests skipped · approval before merge to main');
     await a.onKey(ch('e'));
@@ -807,6 +810,42 @@ describe('Home navigation and actions', () => {
     expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(wf);
   });
 
+  it('a role takes any library agent: a project one, a native one (saved first), or a new one', async () => {
+    gitRepo();
+    fs.mkdirSync(path.join(repo, '.claude', 'agents'), { recursive: true });
+    for (let i = 1; i <= 20; i++) fs.writeFileSync(path.join(repo, '.claude', 'agents', `native-${i}.md`), `---\nname: native-${i}\ndescription: d\n---\nhi\n`);
+    fs.mkdirSync(path.join(repo, '.rex-wf', 'agents'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.rex-wf', 'agents', 'strict.json'), JSON.stringify({ provider: 'codex' }));
+    const { a } = home({ opts: { detect: only('claude', 'codex') } });
+    await select(a, 'From template…');
+    await a.onKey(named('enter'));
+    await a.onKey(ch('1')); // solo
+    const pick = async (name: string) => {
+      await a.onKey(ch('e'));
+      await a.onKey(ch('1')); // worker
+      await type(a, name);
+      await a.onKey(named('enter'));
+    };
+    await pick('strict');
+    expect(a.mode.l.source.opts.roles).toEqual({ worker: 'strict' });
+    expect(a.mode.l.preview.summary).toMatch(/^Codex · /);
+    await pick('native-17');
+    expect(a.mode.l.source.opts.roles).toEqual({ worker: 'claude_native-17' });
+    expect(JSON.parse(fs.readFileSync(path.join(repo, '.rex-wf', 'agents', 'claude_native-17.json'), 'utf8'))).toEqual({ provider: 'claude', native: 'native-17' });
+    expect(a.mode.l.preview.roles.find((r: any) => r.node === 'worker').agent).toBe('claude_native-17');
+    await pick('poet'); // no match: + Create custom agent…
+    expect(a.mode).toMatchObject({ kind: 'agentForm', form: { name: 'poet' } });
+    await a.onKey(named('up'));
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    expect(a.mode.l.source.opts.roles).toEqual({ worker: 'poet' });
+    // The settings menu comes back on Esc.
+    await a.onKey(ch('e'));
+    await a.onKey(ch('1'));
+    await a.onKey(named('esc'));
+    expect(a.mode).toMatchObject({ kind: 'menu', title: 'Settings for solo' });
+  });
+
   it('Edit settings → Start passes --role and --param to rex-wf run', async () => {
     gitRepo();
     const { a } = home({ opts: { detect: only('claude', 'codex') } });
@@ -815,7 +854,8 @@ describe('Home navigation and actions', () => {
     await a.onKey(ch('1'));
     await a.onKey(ch('e'));
     await a.onKey(ch('1'));
-    await a.onKey(ch('3'));
+    await type(a, 'codex');
+    await a.onKey(named('enter'));
     await a.onKey(ch('e'));
     await a.onKey(ch('2'));
     await type(a, 'npm test');

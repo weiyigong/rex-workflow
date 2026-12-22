@@ -5,12 +5,11 @@
 import fs from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { editorLayout, hotspotAt } from '../../src/canvas/chrome.ts';
-import { TOOLBOX_TYPES } from '../../src/canvas/interaction.ts';
 import { routeCells } from '../../src/canvas/layout.ts';
 import { toScreen } from '../../src/canvas/viewport.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { type NodeType } from '../../src/schema/workflow.ts';
-import { type Cell, type Harness, ch, editorHarness, launchSetup, named, savedFile, until } from './helpers/editorHarness.ts';
+import { type Cell, type Harness, ch, editorHarness, launchSetup, named, savedFile, toolCell, until } from './helpers/editorHarness.ts';
 
 let apps: Harness[] = [];
 const prevBlock = process.env.REX_BLOCK;
@@ -32,11 +31,6 @@ const launch = (wf: Record<string, unknown>) => {
   return s;
 };
 const tick = () => new Promise((r) => setImmediate(r));
-const toolCell = (h: Harness, type: NodeType): Cell => {
-  const L = h.a.layout();
-  const head = L.toolbox.h >= 7 ? 1 : 0;
-  return { x: L.toolbox.x + 1, y: L.toolbox.y + head + TOOLBOX_TYPES.indexOf(type) };
-};
 const edges = (h: Harness): string[] => h.a.doc.json.edges.map((e: { from: string; to: string }) => `${e.from}->${e.to}`);
 const isKey = (k: any, name: string) => (k.kind === 'key' ? k.name === name : k.ch === name);
 const hotspot = (h: Harness, pred: (k: any, hs: any) => boolean): Cell => {
@@ -116,6 +110,7 @@ describe('Codex M6 review: dialogs and hotspots', () => {
 
   it('[P2] a 70-col Loop prompt: the visible [Enter] ok is clickable though "cancel" is clipped', async () => {
     const h = open(undefined, { cols: 70, rows: 30 });
+    h.a.toolboxPref = 'collapsed'; // both boxes in view
     h.a.doc.addNode('agent', { x: 120, y: 300 });
     h.a.doc.addNode('shell', { x: 300, y: 300 });
     h.a.doc.connect('agent_1', 'done', 'shell_1');
@@ -255,32 +250,18 @@ describe('Codex M6 review: drops and drags', () => {
     expect(edges(h)).toEqual(['start.out->x']);
   });
 
-  it('[P2] a double-click add on an unpositioned workflow lands where clicked; one u restores the exact text', async () => {
+  it('[P2] adding to a workflow with no positions keeps it that way: the layout places the node; one u restores the exact text', async () => {
     const wf = { version: 1, name: 'mine', nodes: [{ id: 'start', type: 'start' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'done' }] };
     const h = open(wf, { cols: 90, rows: 30 });
     const before = h.a.doc.text();
     h.dblclick({ x: 72, y: 15 });
     expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Add node' });
     await h.key(ch('1'));
-    expect(h.cellOf('agent_1')).toEqual({ x: 72, y: 15 });
+    expect(h.a.doc.node('agent_1').ui).toBeUndefined();
+    expect(overlapping(h)).toEqual([]);
     await h.key(ch('u'));
     expect(h.a.doc.text()).toBe(before);
     expect(h.a.doc.canUndo).toBe(false);
-
-    // A toolbox click places it right of the selection (the nearest free place: done is in the way).
-    const k = open(wf, { cols: 90, rows: 30 });
-    const t0 = k.a.doc.text();
-    k.a.render();
-    const s = k.a.scene.boxes.get('start');
-    k.click(toolCell(k, 'shell'));
-    k.a.render();
-    const b = k.a.scene.boxes.get('shell_1');
-    expect(b.y).toBe(s.y);
-    expect(b.x).toBeGreaterThan(s.x + s.w);
-    expect(overlapping(k)).toEqual([]);
-    expect(k.a.scene.boxes.get('start')).toMatchObject({ x: s.x, y: s.y });
-    await k.key(ch('u'));
-    expect(k.a.doc.text()).toBe(t0);
   });
 
   it('[P2] after Fit, a drop in the margin left of / above scene cell 1 lands exactly at the drop point', async () => {
@@ -309,7 +290,7 @@ describe('Codex M6 review: drops and drags', () => {
     for (const at of [{ x: 60, y: 18 }, { x: 25, y: 3 }]) {
       h.dblclick(at);
       expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Add node' });
-      await h.key(ch(String(TOOLBOX_TYPES.indexOf('shell') + 1)));
+      await h.key(ch('4'));
       const id = h.a.view.selected;
       expect(h.cellOf(id)).toEqual(at);
       expect(h.cellOf('start')).toEqual(start0);
@@ -323,7 +304,7 @@ describe('Codex M6 review: drops and drags', () => {
     await k.key(ch('0'));
     k.a.render();
     const s0 = k.cellOf('start');
-    k.click(toolCell(k, 'shell'));
+    k.click(toolCell(k, 'command'));
     expect(k.cellOf('start')).toEqual(s0);
   });
 
@@ -331,8 +312,8 @@ describe('Codex M6 review: drops and drags', () => {
     const h = open(undefined, { cols: 100, rows: 30 });
     h.click(h.cellOf('start'));
     expect(h.a.view.selected).toBe('start');
-    h.click(toolCell(h, 'shell'));
-    expect(h.a.doc.node('shell_1')).toBeTruthy();
+    h.click(toolCell(h, 'command'));
+    expect(h.a.doc.node('command_1')).toBeTruthy();
     expect(overlapping(h)).toEqual([]);
     h.dblclick(h.cellOf('done'));
     expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'done' });
@@ -347,11 +328,11 @@ describe('Codex M6 review: drops and drags', () => {
 
   it('[P2] a drop on an existing node does not stack: both stay visible and hit-test as themselves', async () => {
     const h = open();
-    h.drag(toolCell(h, 'shell'), h.cellOf('done'));
-    expect(h.a.doc.node('shell_1')).toBeTruthy();
+    h.drag(toolCell(h, 'command'), h.cellOf('done'));
+    expect(h.a.doc.node('command_1')).toBeTruthy();
     expect(overlapping(h)).toEqual([]);
-    h.dblclick(h.cellOf('shell_1'));
-    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'shell_1' });
+    h.dblclick(h.cellOf('command_1'));
+    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'command_1' });
     await h.esc();
     h.dblclick(h.cellOf('done'));
     expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'done' });

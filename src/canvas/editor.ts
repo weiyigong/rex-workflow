@@ -11,10 +11,12 @@ import { CLI_NODE_ARG_RE, type Diagnostic, cliNodeArgIsLocal, SHELL_ENV_RE, type
 
 /** Dangling shell references are part of workflow validation (`rex-wf validate` / `run` see them too). */
 export { shellRefDiagnostics } from '../schema/validate.ts';
+import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, type AgentDefinitionInput, type AgentOverride, type AgentRef, type Provider, agentRefName, resolveAgent } from '../schema/agents.ts';
 import { NODE_ID_RE, type NodeType, WorkflowNodeSchema, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
 import { isManualLayout } from './autoLayout.ts';
 import { History } from './history.ts';
 import type { ConnectCheck, InsertSubject } from './interaction.ts';
+import type { Preset } from './presets.ts';
 
 export type RawNode = { id: string; type: NodeType; label?: string; ui?: Record<string, unknown> } & Record<string, unknown>;
 export type RawEdge = { from: string; to: string; loop?: boolean; max_traversals?: number; on_exhausted?: string; label?: string; ui?: Record<string, unknown> } & Record<string, unknown>;
@@ -152,8 +154,8 @@ export class WorkflowDoc {
       version: 1,
       name,
       nodes: [
-        { id: 'start', type: 'start', ui: { x: 16, y: 40 } },
-        { id: 'done', type: 'end', ui: { x: 240, y: 40 } },
+        { id: 'start', type: 'start' },
+        { id: 'done', type: 'end' },
       ],
       edges: [{ from: 'start.out', to: 'done' }],
     };
@@ -209,6 +211,27 @@ export class WorkflowDoc {
     if (this.text() !== before) this.history.record(before, tag);
   }
 
+  /**
+   * A structural edit: in a structured document no node keeps a stray position, so an edit can never
+   * turn it into a legacy manual one (where every node has `ui.x`/`ui.y`), nor the other way round.
+   */
+  private restructure(fn: () => void): void {
+    const manual = this.manualLayout;
+    this.change(null, () => {
+      fn();
+      if (!manual) this.dropUi('x', 'y');
+    });
+  }
+
+  private dropUi(...keys: string[]): void {
+    for (const n of this.wf.nodes) {
+      if (!n.ui || !keys.some((k) => Object.hasOwn(n.ui!, k))) continue;
+      const ui = Object.fromEntries(Object.entries(n.ui).filter(([k]) => !keys.includes(k)));
+      if (Object.keys(ui).length) n.ui = ui;
+      else delete n.ui;
+    }
+  }
+
   /** Close a coalescing run (end of a drag). */
   seal(): void {
     this.history.seal();
@@ -222,17 +245,112 @@ export class WorkflowDoc {
     });
   }
 
-  addNode(type: NodeType, at: { x: number; y: number }, id?: string): string {
-    const nid = id ?? this.freshId(type === 'end' ? 'end' : type);
+  /** `at` (ui pixels) counts only in a legacy manual layout; a structured one places the node itself. */
+  addNode(type: NodeType, at: { x: number; y: number }, id?: string, fields: Readonly<Record<string, unknown>> = {}): string {
+    const nid = id ?? this.freshId(type);
     if (!NODE_ID_RE.test(nid) || nid === 'integration') throw new Error(`invalid node id "${nid}"`);
     if (this.node(nid)) throw new Error(`node "${nid}" already exists`);
     if (type === 'start' && this.wf.nodes.some((n) => n.type === 'start')) throw new Error('a workflow has exactly one start node');
-    this.change(null, () => {
-      const n: RawNode = { ...newNodeTemplate(type, nid), ui: { x: Math.round(at.x), y: Math.round(at.y) } };
+    this.restructure(() => {
+      const n: RawNode = { ...newNodeTemplate(type, nid), ...fields };
+      if (this.manualLayout) n.ui = { x: Math.round(at.x), y: Math.round(at.y) };
       if (type === 'agent') n.agent = this.defaultAgent();
       this.wf.nodes.push(n);
     });
     return nid;
+  }
+
+  /** A toolbox preset as a new node. */
+  addPreset(preset: Preset, at: { x: number; y: number } = { x: 0, y: 0 }): string {
+    return this.addNode(preset.type, at, this.freshId(preset.base), preset.fields);
+  }
+
+  /** `preset` as a new node on edge `eid`, one undo step. */
+  insertPreset(eid: string, preset: Preset): string {
+    return this.transact(null, () => {
+      const id = this.addPreset(preset);
+      this.insertOnEdge(eid, id);
+      return id;
+    });
+  }
+
+  /**
+   * Where a branch parallel to `sibling` would run: from the output that feeds it to the one node every
+   * branch of that output leads to. A lone branch gets a join first (`joinOn`: its line to that node),
+   * so what follows still runs once. Null when the branches do not meet right after themselves.
+   */
+  branchPlan(sibling: string): { from: string; siblings: string[]; to: string; joinOn: string | null } | null {
+    const fwd = this.wf.edges.filter((e) => !e.loop);
+    const into = fwd.filter((e) => e.to === sibling);
+    if (into.length !== 1) return null;
+    const from = into[0]!.from;
+    const siblings = fwd.filter((e) => e.from === from).map((e) => e.to);
+    // Not beside a gate either: a second way round it would let the run go on without the decision.
+    if (siblings.some((s) => ['end', 'join', 'start', 'gate', undefined].includes(this.node(s)?.type))) return null;
+    const out = siblings.map((s) => fwd.filter((e) => parseEdgeFrom(e.from).node === s));
+    const to = out[0]![0]?.to;
+    if (to === undefined || siblings.includes(to) || !out.every((es) => es.length && es.every((e) => e.to === to))) return null;
+    if (siblings.length > 1 || this.node(to)?.type === 'join') return { from, siblings, to, joinOn: null };
+    // A new join after a step that loops would wait, on the second round, for a branch that did not run.
+    if (this.wf.edges.some((e) => e.loop && (e.to === sibling || parseEdgeFrom(e.from).node === sibling))) return null;
+    return out[0]!.length === 1 ? { from, siblings, to, joinOn: edgeId(out[0]![0]!) } : null;
+  }
+
+  /** Reason `s` cannot become a branch beside `sibling`, or null. */
+  branchCheck(sibling: string, s: InsertSubject): string | null {
+    if (!this.branchPlan(sibling)) return `no parallel branch fits beside ${sibling}`;
+    const type = 'node' in s ? this.node(s.node)?.type : s.type;
+    if (type === undefined) return 'no such node';
+    if (type === 'end') return 'an end node has no outputs';
+    if (type === 'start') return "start can't be inserted";
+    if ('node' in s && this.wf.edges.some((e) => parseEdgeFrom(e.from).node === s.node || e.to === s.node || e.on_exhausted === s.node)) return 'only an unconnected node can become a branch';
+    return null;
+  }
+
+  /** Run unconnected node `id` in parallel with `sibling`, below its last sibling. One undo step. */
+  branchNode(sibling: string, id: string): void {
+    const bad = this.branchCheck(sibling, { node: id });
+    if (bad) throw new Error(bad);
+    const plan = this.branchPlan(sibling)!;
+    this.transact(null, () => {
+      let to = plan.to;
+      if (plan.joinOn) {
+        to = this.addNode('join', { x: 0, y: 0 });
+        this.insertOnEdge(plan.joinOn, to);
+      }
+      const port = this.ports(id)[0];
+      if (port === undefined) throw new Error(`${id} has no outputs`);
+      this.restructure(() => {
+        const nodes = this.wf.nodes.filter((n) => n.id !== id);
+        nodes.splice(Math.max(...plan.siblings.map((s) => nodes.findIndex((n) => n.id === s))) + 1, 0, this.need(id));
+        this.wf.nodes = nodes;
+        const orders = plan.siblings.map((s) => this.need(s).ui?.order).filter((o) => typeof o === 'number');
+        if (orders.length) this.need(id).ui = { ...this.need(id).ui, order: Math.max(...orders) + 1 };
+        const last = this.wf.edges.findLastIndex((e) => e.from === plan.from && !e.loop);
+        this.wf.edges.splice(last + 1, 0, { from: plan.from, to: id });
+        const lastOut = this.wf.edges.findLastIndex((e) => e.to === to && !e.loop);
+        this.wf.edges.splice(lastOut + 1, 0, { from: `${id}.${port}`, to });
+      });
+    });
+  }
+
+  /** `preset` as a new branch beside `sibling`, one undo step. */
+  branchPreset(sibling: string, preset: Preset): string {
+    return this.transact(null, () => {
+      const id = this.addPreset(preset);
+      this.branchNode(sibling, id);
+      return id;
+    });
+  }
+
+  /** Give the nodes of one rank this top-to-bottom order (one undo step). */
+  reorder(ids: readonly string[]): void {
+    this.restructure(() => {
+      ids.forEach((id, order) => {
+        const n = this.need(id);
+        n.ui = { ...n.ui, order };
+      });
+    });
   }
 
   /** Agent name for a new agent node: the workflow's first definition, a repo one, or a `claude` definition. */
@@ -249,20 +367,86 @@ export class WorkflowDoc {
    * Point an agent node at a provider/native agent (the inspector's picker): defines a workflow
    * agent named `name` when it does not exist yet.
    */
-  useAgent(id: string, name: string, def?: { provider: 'claude' | 'agy' | 'codex'; native?: string; model?: string; effort?: string }): void {
+  useAgent(id: string, name: string, def?: AgentDefinitionInput): void {
     const n = this.need(id);
     if (n.type !== 'agent') throw new Error(`${id} is not an agent node`);
     this.change(null, () => {
-      const agents = ((this.wf.agents as Record<string, unknown> | undefined) ??= {});
-      if (def && !Object.hasOwn(agents, name) && !Object.hasOwn(this.vopts.repoAgents ?? {}, name)) agents[name] = { ...def };
+      if (def && !Object.hasOwn(this.agents(), name)) (this.wf.agents = { ...(this.wf.agents as object | undefined) } as Record<string, unknown>)[name] = { ...def };
       n.agent = name;
     });
+  }
+
+  /** Agent definitions a node can name: the project library, shadowed by the workflow's own. */
+  agents(): Record<string, AgentDefinition> {
+    return { ...this.vopts.repoAgents, ...(this.wf.agents as Record<string, AgentDefinition> | undefined) };
+  }
+
+  /** The settings an agent node runs with (its definition plus the node's own overrides). */
+  agentOf(id: string): AgentDefinition | undefined {
+    const n = this.node(id);
+    return n?.type === 'agent' && n.agent ? resolveAgent(n.agent as AgentRef, this.agents()) : undefined;
+  }
+
+  /**
+   * Set one setting of this node's agent, leaving the shared definition alone (a node override). Unset, or
+   * set to what the definition says, it goes; with none left the node names the definition again.
+   */
+  setAgentSetting(id: string, key: (typeof AGENT_SCALAR_OVERRIDE_KEYS)[number], value: string | undefined): void {
+    const n = this.need(id);
+    const name = agentRefName((n.agent as AgentRef | undefined) ?? '');
+    if (n.type !== 'agent' || !name) throw new Error(`${id} names no agent yet`);
+    this.change(`agent:${id}:${key}`, () => {
+      const ref: Record<string, unknown> = typeof n.agent === 'object' ? { ...n.agent } : { use: name };
+      delete ref[key];
+      if (value !== undefined && value !== this.agents()[name]?.[key]) ref[key] = value;
+      if (value !== undefined && key === 'instructions') delete ref.instructions_file;
+      if (value !== undefined && key === 'instructions_file') delete ref.instructions;
+      n.agent = Object.keys(ref).length > 1 ? ref : name;
+    });
+  }
+
+  /**
+   * Run this node on another provider: on the definition named after it (added when missing), keeping the
+   * node's role instructions; native agent, model and effort belong to the old provider and go.
+   */
+  setAgentProvider(id: string, provider: Provider): void {
+    const n = this.need(id);
+    if (this.agentOf(id)?.provider === provider) return;
+    const role = typeof n.agent === 'object' ? (n.agent as { instructions?: string }).instructions : undefined;
+    let name: string = provider;
+    for (let i = 2; this.agents()[name] && this.agents()[name]!.provider !== provider; i++) name = `${provider}_${i}`;
+    this.transact(null, () => {
+      this.useAgent(id, name, provider === 'codex' ? { provider } : { provider, effort: 'high' });
+      if (role !== undefined) this.setAgentSetting(id, 'instructions', role);
+    });
+  }
+
+  /**
+   * The node's agent was saved to the project library as `name`: use it from there. A workflow definition
+   * of the same name would shadow it, so it goes. Throws when other nodes still rely on that one.
+   */
+  useSavedAgent(id: string, name: string): void {
+    const others = this.savedAgentConflict(id, name);
+    if (others) throw new Error(others);
+    this.change(null, () => {
+      const agents = { ...(this.wf.agents as Record<string, unknown> | undefined) };
+      delete agents[name];
+      if (this.wf.agents) this.wf.agents = agents;
+      this.need(id).agent = name;
+    });
+  }
+
+  /** Why the library name `name` cannot be used from node `id`, or null. */
+  savedAgentConflict(id: string, name: string): string | null {
+    if (!Object.hasOwn((this.wf.agents as object | undefined) ?? {}, name)) return null;
+    const used = this.wf.nodes.filter((n) => n.id !== id && n.type === 'agent' && n.agent && agentRefName(n.agent as AgentRef) === name).map((n) => n.id);
+    return used.length ? `this workflow has its own "${name}", used by ${used.join(', ')}; choose another name` : null;
   }
 
   /** Delete a node with its edges and every reference to it (on_exhausted, session, at, dispatcher). */
   deleteNode(id: string): void {
     this.need(id);
-    this.change(null, () => {
+    this.restructure(() => {
       this.wf.nodes = this.wf.nodes.filter((n) => n.id !== id);
       this.wf.edges = this.wf.edges.filter((e) => parseEdgeFrom(e.from).node !== id && e.to !== id);
       for (const e of this.wf.edges) if (e.on_exhausted === id) delete e.on_exhausted;
@@ -322,6 +506,16 @@ export class WorkflowDoc {
       if (value === undefined) delete n[key];
       else n[key] = value;
       // A test/land shell only validates with its required cwd (test_cwd / land_cwd): set it along (one undo step).
+      // An attach node runs in a pane that is already open: what only a launch can set goes along.
+      if (n.type === 'agent' && key === 'target' && value === 'attach') {
+        delete n.workspace;
+        delete n.session;
+        if (typeof n.agent === 'object') {
+          const { use, instructions, instructions_file } = n.agent as AgentOverride;
+          const own = { ...(instructions !== undefined ? { instructions } : {}), ...(instructions_file !== undefined ? { instructions_file } : {}) };
+          n.agent = Object.keys(own).length ? { use, ...own } : use;
+        }
+      } else if (n.type === 'agent' && key === 'target') delete n.slot;
       if (n.type === 'shell' && key === 'role' && (value === 'test' || value === 'land')) n.cwd = value === 'test' ? 'integration' : 'repo';
     });
   }
@@ -336,7 +530,7 @@ export class WorkflowDoc {
     const e: RawEdge = { from: `${from}.${port}`, to };
     const id = edgeId(e);
     const loop = c.loop;
-    this.change(null, () => {
+    this.restructure(() => {
       this.wf.edges.push(loop ? { ...e, loop: true, max_traversals: DEFAULT_MAX_TRAVERSALS } : e);
     });
     return { edge: id, loop };
@@ -353,7 +547,7 @@ export class WorkflowDoc {
 
   deleteEdge(id: string): void {
     if (!this.edge(id)) throw new Error(`no edge ${id}`);
-    this.change(null, () => {
+    this.restructure(() => {
       this.wf.edges = this.wf.edges.filter((e) => edgeId(e) !== id);
     });
   }
@@ -368,14 +562,7 @@ export class WorkflowDoc {
    * orders go, and every canvas lays the graph out from its structure.
    */
   autoLayout(): void {
-    this.change(null, () => {
-      for (const n of this.wf.nodes) {
-        if (!n.ui) continue;
-        const { x: _x, y: _y, order: _order, ...ui } = n.ui;
-        if (Object.keys(ui).length) n.ui = ui;
-        else delete n.ui;
-      }
-    });
+    this.change(null, () => this.dropUi('x', 'y', 'order'));
   }
 
   undo(): boolean {
@@ -419,23 +606,6 @@ export class WorkflowDoc {
     } finally {
       this.depth--;
     }
-  }
-
-  /**
-   * Pin the shown layout before a mouse edit: when some node lacks ui.x/y, the renderer lays every
-   * node out by rank, so every node in `pos` (scene px) gets that position written to ui.x/y (other ui
-   * keys kept); nodes already positioned are re-pinned too, or they would jump back to their stale
-   * ui. No-op if all positioned. One undo step on its own; none inside `transact`.
-   */
-  pinLayout(pos: ReadonlyMap<string, { x: number; y: number }>): void {
-    const positioned = (n: RawNode) => typeof n.ui?.x === 'number' && typeof n.ui?.y === 'number';
-    if (this.wf.nodes.every(positioned)) return;
-    this.change(null, () => {
-      for (const n of this.wf.nodes) {
-        const p = pos.get(n.id);
-        if (p) n.ui = { ...(n.ui ?? {}), x: Math.max(0, Math.round(p.x)), y: Math.max(0, Math.round(p.y)) };
-      }
-    });
   }
 
   /**
@@ -499,8 +669,20 @@ export class WorkflowDoc {
     const port = this.ports(node)[0]!;
     const into: RawEdge = { ...orig, to: node };
     const out: RawEdge = { from: `${node}.${port}`, to: orig.to };
-    this.change(null, () => {
+    const manual = this.manualLayout;
+    this.restructure(() => {
       this.wf.edges.splice(i, 1, into, out);
+      if (manual) return;
+      // It takes the target's place among its siblings, so the others stay where they are.
+      const n = this.need(node);
+      const target = this.need(orig.to);
+      this.wf.nodes = this.wf.nodes.filter((x) => x !== n);
+      this.wf.nodes.splice(this.wf.nodes.indexOf(target), 0, n);
+      if (typeof target.ui?.order === 'number') {
+        const { order, ...ui } = target.ui;
+        n.ui = { ...n.ui, order };
+        target.ui = ui;
+      }
     });
     return { into: edgeId(into), out: edgeId(out), port };
   }

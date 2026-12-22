@@ -22,6 +22,8 @@ const capture = (b: string) => rex(['capture', '-s', b, '-b', b]);
 const typeKeys = (b: string, text: string) => rex(['send', '-s', b, '-b', b, text]);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+const TOOLBOX = 19; // columns of the open toolbox
+
 interface Cell {
   x: number;
   y: number;
@@ -48,7 +50,7 @@ function titleCell(b: string, id: string): Cell {
   for (let y = 0; y < rs.length; y++) {
     const r = rs[y]!;
     for (let x = 0; x + id.length + 2 <= r.length; x++)
-      if (/[◉$◇≡⊕▶■]/.test(r[x]!) && r[x + 1] === ' ' && r.slice(x + 2, x + 2 + id.length).join('') === id && !/[\w]/.test(r[x + 2 + id.length] ?? ' ') && x >= 13) return { x, y };
+      if (/[^\s\w]/.test(r[x]!) && r[x + 1] === ' ' && r.slice(x + 2, x + 2 + id.length).join('') === id && !/[\w]/.test(r[x + 2 + id.length] ?? ' ') && x >= TOOLBOX) return { x, y };
   }
   throw new Error(`${id} not on screen:\n${capture(b)}`);
 }
@@ -61,16 +63,16 @@ const visible = (b: string, id: string) => {
   }
 };
 
-/** A toolbox row (left of the graph): `◉ Agent`, `$ Shell`, … */
+/** A toolbox row (left of the graph): `Agent`, `Command`, … */
 function toolCell(b: string, label: string): Cell {
-  const c = findText(b, label, 13);
+  const c = findText(b, label, TOOLBOX);
   if (!c) throw new Error(`toolbox ${label} not on screen:\n${capture(b)}`);
   return c;
 }
 
 /**
- * A `─` cell on the line leaving `id`'s right side (cells tier): on the box's rows, past its right
- * border (`│ ║ ├ ╟`), the middle of the first run of ≥ 3 `─`.
+ * A cell on the line leaving `id`'s right side (cells tier): on the box's rows, past its right border
+ * (`│ ║ ├ ╟`), the `+` of the first line of ≥ 3 cells, or its middle.
  */
 function lineAfter(b: string, id: string): Cell {
   const t = titleCell(b, id);
@@ -82,8 +84,8 @@ function lineAfter(b: string, id: string): Cell {
     while (x < r.length && !/[│║├╟]/.test(r[x]!)) x++;
     x++;
     let n = 0;
-    while (r[x + n] === '─') n++;
-    if (n >= 3) return { x: x + Math.floor(n / 2), y: t.y + dy };
+    while (/[─●+]/.test(r[x + n] ?? '')) n++;
+    if (n >= 3) return { x: x + Math.max(r.slice(x, x + n).indexOf('+'), Math.floor(n / 2)), y: t.y + dy };
   }
   throw new Error(`no line after ${id}:\n${capture(b)}`);
 }
@@ -149,11 +151,9 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
       const got = saved().edges.map((x) => `${x.from}->${x.to}`);
       return want.every((w) => got.includes(w));
     };
-    /** Toolbar Layout, waiting for the new positions to be saved (lays the next drop target out cleanly). */
+    /** Every edit lays the graph out by itself; Fit brings the next drop target into view. */
     const layout = async () => {
-      const pre = JSON.stringify(saved().nodes.map((n) => n.ui));
-      await click(button('[ Layout ]'));
-      await waitFor('layout saved', () => JSON.stringify(saved().nodes.map((n) => n.ui)) !== pre || null, 5000).catch(() => undefined);
+      await click(button('[ Fit ]'));
       await sleep(1600); // never a double click with the next click
     };
 
@@ -162,27 +162,27 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
     expect(fs.existsSync(file)).toBe(true);
     expect(capture(ed)).toContain('Add nodes «');
 
-    // 2. ◉ Agent onto the start → done line.
-    await drag(toolCell(ed, '◉ Agent'), lineAfter(ed, 'start'));
+    // 2. Agent onto the start → done line.
+    await drag(toolCell(ed, '◉  Agent'), lineAfter(ed, 'start'));
     await waitFor('agent inserted', hasEdges('start.out->agent_1', 'agent_1.done->done'), 5000);
     expect(saved().edges).toHaveLength(2);
     await layout();
 
-    // 3. $ Shell onto empty canvas, then the (unconnected) shell_1 onto the agent_1 → done line.
-    await drag(toolCell(ed, '$ Shell'), emptyCell(ed, { minX: 40 }));
-    await waitFor('shell added', () => saved().nodes.some((n) => n.id === 'shell_1' && n.ui), 5000);
+    // 3. Command onto empty canvas, then the (unconnected) command_1 onto the agent_1 → done line.
+    await drag(toolCell(ed, '>_ Command'), emptyCell(ed, { minX: 40 }));
+    await waitFor('command added', () => saved().nodes.some((n) => n.id === 'command_1'), 5000);
     expect(saved().edges).toHaveLength(2);
-    await drag(titleCell(ed, 'shell_1'), lineAfter(ed, 'agent_1'), { steps: 8 });
-    await waitFor('shell inserted', hasEdges('agent_1.done->shell_1', 'shell_1.ok->done'), 5000);
+    await drag(titleCell(ed, 'command_1'), lineAfter(ed, 'agent_1'), { steps: 8 });
+    await waitFor('command inserted', hasEdges('agent_1.done->command_1', 'command_1.ok->done'), 5000);
     await layout();
 
-    // 4. ◇ Gate onto the shell_1 → done line.
-    await drag(toolCell(ed, '◇ Gate'), lineAfter(ed, 'shell_1'));
-    await waitFor('gate inserted', hasEdges('shell_1.ok->gate_1', 'gate_1.approved->done'), 5000);
+    // 4. Human Gate onto the command_1 → done line.
+    await drag(toolCell(ed, '◇  Human Gate'), lineAfter(ed, 'command_1'));
+    await waitFor('gate inserted', hasEdges('command_1.ok->gate_1', 'gate_1.approved->done'), 5000);
     await layout();
 
-    // 5. ≡ Report onto empty canvas; gate_1's free ● (rejected) onto it; report_1's ● onto done.
-    await drag(toolCell(ed, '≡ Report'), emptyCell(ed, { minX: 60 }));
+    // 5. Report onto empty canvas; gate_1's free ● (rejected) onto it; report_1's ● onto done.
+    await drag(toolCell(ed, '≡  Report'), emptyCell(ed, { minX: 60 }));
     await waitFor('report added', () => saved().nodes.some((n) => n.id === 'report_1'), 5000);
     const gt = titleCell(ed, 'gate_1');
     const dot = (() => {
@@ -214,7 +214,9 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
     })();
     await drag(rdot, titleCell(ed, 'done'));
     await waitFor('report → done', hasEdges('report_1.out->done'), 5000);
-    expect(saved().nodes.map((n) => n.id).sort()).toEqual(['agent_1', 'done', 'gate_1', 'report_1', 'shell_1', 'start']);
+    expect(saved().nodes.map((n) => n.id).sort()).toEqual(['agent_1', 'command_1', 'done', 'gate_1', 'report_1', 'start']);
+    // Structured layout: the file holds no positions, whatever the pane.
+    expect(saved().nodes.every((n) => !n.ui)).toBe(true);
     await sleep(500);
 
     // 6. Pan: empty canvas 10 columns left moves every title 10 columns left; the file is untouched.
@@ -226,7 +228,7 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
     expect(titleCell(ed, 'done').y).toBe(before.y);
     expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
     await click(button('[ Fit ]'));
-    await waitFor('all six visible', () => ['start', 'agent_1', 'shell_1', 'gate_1', 'report_1', 'done'].every((id) => visible(ed, id)), 5000);
+    await waitFor('all six visible', () => ['start', 'agent_1', 'command_1', 'gate_1', 'report_1', 'done'].every((id) => visible(ed, id)), 5000);
     await sleep(1600);
 
     // 7. Double-click gate_1 inspects it; a click on empty canvas closes the inspector.
@@ -241,21 +243,15 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
     await waitFor('inspector closed', () => !capture(ed).includes('Inspect gate_1'), 5000);
     await sleep(1600);
 
-    // 8. Layout changes the positions; Undo restores the exact file; Redo re-applies it.
-    const pre = fs.readFileSync(file, 'utf8');
-    const preUi = JSON.stringify(saved().nodes.map((n) => [n.id, n.ui]));
-    await click(button('[ Layout ]'));
-    await waitFor('layout saved', () => JSON.stringify(saved().nodes.map((n) => [n.id, n.ui])) !== preUi, 5000);
-    const post = await waitFor('layout settled', async () => {
-      const a = fs.readFileSync(file, 'utf8');
-      await sleep(400);
-      return a === fs.readFileSync(file, 'utf8') ? a : null;
-    });
+    // 8. Undo takes the last edit back whole; Redo restores the exact file; Layout has nothing to move.
+    const post = fs.readFileSync(file, 'utf8');
     await click(button('[ Undo ]'));
-    await waitFor('undo saved', () => fs.readFileSync(file, 'utf8') === pre, 5000);
+    await waitFor('undo saved', () => !hasEdges('report_1.out->done')(), 5000);
     await click(button('[ Redo ]'));
     await waitFor('redo saved', () => fs.readFileSync(file, 'utf8') === post, 5000);
+    await click(button('[ Layout ]'));
     await sleep(1600);
+    expect(fs.readFileSync(file, 'utf8')).toBe(post);
 
     // 9. Validate: valid, or a diagnostics menu whose first row (clicked) closes it and selects.
     await click(button('[ Validate ]'));
@@ -306,7 +302,7 @@ async function pixelCheck(
   const s = titleCell(ed, 'start');
   const d = titleCell(ed, 'done');
   const target = { x: Math.round((s.x + 8 + d.x) / 2), y: s.y }; // the start → done line runs on the title row
-  const tool = toolCell(ed, '◉ Agent');
+  const tool = toolCell(ed, '◉  Agent');
   ev(session, ed, 'press', tool);
   for (let i = 1; i <= 5; i++) ev(session, ed, 'motion', { x: Math.round(tool.x + ((target.x - tool.x) * i) / 5), y: Math.round(tool.y + ((target.y - tool.y) * i) / 5) });
   ev(session, ed, 'release', target);

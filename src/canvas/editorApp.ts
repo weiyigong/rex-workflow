@@ -5,10 +5,11 @@
  *
  * Screen (M6): a toolbar on row 0 (buttons are key events), a toolbox on the left (drag a node type
  * onto the canvas), the graph, the inspector (inspect mode), then the rule, info line and key bar.
- * Mouse: drag a node to move it (an unconnected one onto a line inserts it); drag a `├─●` handle onto
- * a node to connect; drag empty space to pan; double-click a node to inspect it; `[k]` tokens in
+ * Mouse: click a `+` to insert there; drag a node up or down to reorder its branch (an unconnected one
+ * onto a line inserts it; in a hand-placed layout a drag moves the box); drag a `├─●` handle onto a
+ * node to connect; drag empty space to pan; double-click a node to inspect it; `[k]` tokens in
  * boxes and on the bar are clickable.
- * Keys: a add · d delete · e/Enter inspect · c connect · x edges · L auto-layout · 0 fit · t toolbox ·
+ * Keys: a add · i insert after · b branch · J/K reorder · d delete · e/Enter inspect · c connect · x edges · L auto-layout · 0 fit · t toolbox ·
  * u undo · U redo · V validate · R run · s save · q quit · ? help.
  */
 import fs from 'node:fs';
@@ -16,7 +17,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import type { Diagnostic, ValidateOptions } from '../schema/validate.ts';
-import { type NodeType, edgeId, parseEdgeFrom } from '../schema/workflow.ts';
+import { edgeId, parseEdgeFrom } from '../schema/workflow.ts';
+import { type AgentDefinition, type AgentDefinitionInput, type AgentRef, PROVIDERS, type Provider, agentRefName, resolveAgent } from '../schema/agents.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { recheckPane } from '../engine/panes.ts';
 import type { ProviderProbe } from '../engine/providers/detect.ts';
@@ -26,7 +28,11 @@ import { Screen, fit, fitTail, textWidth, wrap } from './buffer.ts';
 import { blockingErrors, diagnosticLine, firstError, previewLines, slotsToPick } from './launchBox.ts';
 import { type BoxScroll, boxScrollKey, boxScrollWheel, drawBox, newBoxScroll } from './widgets.ts';
 import { DEFAULT_MAX_TRAVERSALS, type RawNode, WorkflowDoc } from './editor.ts';
-import { type Field, agentChoices, formatValue, inspectorFields, parseFieldInput } from './inspector.ts';
+import { type Field, agentSetting, fieldValue, formatValue, inspectorFields, overrides, parseFieldInput } from './inspector.ts';
+import { type AgentEntry, agentEntries, installedAgents, projectAgents, readProjectAgent, saveProjectAgent } from './agentLibrary.ts';
+import { AgentPicker, type AgentPick } from './agentPicker.ts';
+import { AgentForm, type AgentFormResult } from './agentForm.ts';
+import { PRESETS, type Preset, presetOf } from './presets.ts';
 import { PX_PER_COL, PX_PER_ROW } from './autoLayout.ts';
 import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, fitScene, hitTest, neighbour, palette } from './renderer.ts';
 import { PixelTier } from './pixels.ts';
@@ -34,9 +40,9 @@ import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
 import { type SaveStatus, drawChrome, editorLayout, hitChrome, hotspotAt, scanHotspots, shortHead } from './chrome.ts';
 import { GestureTracker } from './gesture.ts';
-import { type ConnectCheck, type EditorLayout, type GestureEvent, type Handle, type Hotspot, type Rect, TOOLBOX_TYPES, TOOL_KEYS, type Target, type ToolAction, WHEEL_ROWS, targetKey } from './interaction.ts';
+import { type ConnectCheck, type EditorLayout, type GestureEvent, type Handle, type Hotspot, type Rect, type Slot, TOOL_KEYS, type Target, type ToolAction, WHEEL_ROWS, targetKey } from './interaction.ts';
 import { boxSize } from './layout.ts';
-import { NO_INSERT, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand } from './overlay.ts';
+import { NO_INSERT, drawDropBar, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawSlots, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand, slotAt, slotsOf } from './overlay.ts';
 import { cellToPx, clampPan, doubleClickMs, dropOrigin, fitView, freeCell, inRect, makeRoom, screenView, toScene, toScreen } from './viewport.ts';
 
 type MenuItem = { label: string; run: () => Promise<void> | void };
@@ -51,6 +57,9 @@ type Mode =
   | { kind: 'target'; from: string; port: string; cursor: string | null }
   | { kind: 'conflict' }
   | { kind: 'panes'; picker: PanePicker; done: (r: PickResult) => Promise<void> | void }
+  | { kind: 'agents'; picker: AgentPicker; done: (r: Exclude<AgentPick, null>) => void }
+  /** `save` throws to keep the form open (its message shows there). */
+  | { kind: 'agentForm'; form: AgentForm; save: (name: string, def: AgentDefinitionInput) => void; back: () => void }
   /** `scroll`: the confirmation's position when it does not fit (↑↓ PgUp PgDn, the wheel). */
   | { kind: 'launch'; l: Launch; scroll: BoxScroll }
   /** `R` waiting on a preview or pane check: keys do not reach the document; Esc cancels unless `locked`. */
@@ -69,19 +78,22 @@ interface Launch {
 
 /**
  * A mouse drag in progress (DESIGN-M6 §4.2). Screen cells unless noted.
- * - move: `off` = press cell minus the box's top-left; `iso` = an unconnected node (may be dropped onto
+ * - order: a node in a structured layout: up or down among its rank (`col`, top to bottom) to place
+ *   `to`, or, unconnected (`iso`), onto the line `over` or beside the node `beside`.
+ * - move: a node in a legacy manual layout: `off` = press cell minus the box's top-left; `iso` = an unconnected node (may be dropped onto
  *   a line); `base` = the pre-drag edge index (live routes move away from the dragged box); `over` =
  *   the line it would be inserted into.
  * - link: from a handle (`port`) or the legacy right border (`port` null: the port is asked on drop);
  *   `ax/ay` = where the band starts; `to`/`check` = the node under the pointer and whether it connects.
- * - create: a toolbox item; `over` = the line it would be inserted into, `reason` = why the line under
- *   the pointer refuses it (it is then added unconnected).
+ * - create: a toolbox item; `over` = the line it would be inserted into, `beside` = the node it would
+ *   run in parallel with, `reason` = why what is under the pointer refuses it (it is then added unconnected).
  * - pan: the view at the press, restored by Esc.
  */
 type Drag =
+  | { kind: 'order'; node: string; iso: boolean; col: string[]; to: number | null; over: string | null; beside: string | null; x: number; y: number }
   | { kind: 'move'; node: string; offX: number; offY: number; moved: boolean; iso: boolean; base: Map<string, string>; over: string | null; x: number; y: number; before: string }
   | { kind: 'link'; from: string; port: string | null; ax: number; ay: number; x: number; y: number; to: string | null; check: ConnectCheck | null }
-  | { kind: 'create'; type: NodeType; x: number; y: number; inGraph: boolean; over: string | null; reason: string | null }
+  | { kind: 'create'; preset: Preset; x: number; y: number; inGraph: boolean; over: string | null; beside: string | null; reason: string | null }
   | { kind: 'pan'; x0: number; y0: number; ox0: number; oy0: number; panned0: boolean; followed0: string | null };
 
 const ESC_KEY: Key = { kind: 'key', name: 'esc', shift: false };
@@ -145,6 +157,10 @@ export class EditorApp {
   private overlayRect: Rect | null = null;
   /** The header when it is drawn on the rule row (no room in the toolbar); clickable while it shows a CONFLICT. */
   private ruleHead: Rect | null = null;
+  /** The scene's `+` slots, found once per scene. */
+  private slotCache: { scene: Scene; slots: Slot[] } | null = null;
+  /** First inspector field shown (a long form scrolls in a short pane). */
+  private inspTop = 0;
   /** Where the key bar's own `[k]` hints are (never the text around them, which may be the user's). */
   private barKeys: Rect | null = null;
   /** The press being held (toolbar button drawn pressed, toolbox item highlighted). */
@@ -353,7 +369,7 @@ export class EditorApp {
   private badge(n: RawNode): string {
     switch (n.type) {
       case 'agent':
-        return `${typeof n.agent === 'string' ? n.agent : 'agent'}${n.target === 'attach' ? ' (attach)' : ''}`;
+        return `${n.agent ? agentRefName(n.agent as AgentRef) : 'no agent'}${n.target === 'attach' ? ' (attach)' : ''}`;
       case 'shell':
         return `$ ${String(n.cmd ?? '').split('\n')[0]}`;
       case 'gate':
@@ -366,9 +382,7 @@ export class EditorApp {
   }
 
   private providerOf(n: RawNode): string | null {
-    const name = typeof n.agent === 'string' ? n.agent : (n.agent as { use?: string } | undefined)?.use;
-    const def = name ? ((this.doc.json.agents as Record<string, { provider?: string }> | undefined)?.[name] ?? this.o.vopts.repoAgents?.[name]) : undefined;
-    return def?.provider ?? null;
+    return this.doc.agentOf(n.id)?.provider ?? null;
   }
 
   // -------------------------------------------------------------------------
@@ -427,6 +441,7 @@ export class EditorApp {
       // painted afterwards covers any spill.
       const sv = screenView(this.view, g);
       drawGraph(scr, this.snap, scene, sv, p, g.y + g.h, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(scene) });
+      if (live && (!d || d.kind === 'create' || (d.kind === 'order' && d.iso))) drawSlots(scr, p, this.slotsNow(), sv, g, (s) => this.slotTouches(s, this.view.selected));
       if (live) drawHandles(scr, p, this.handlesNow(), sv, g, { pixels: this.pixels.on, selected: this.view.selected, scene });
       if (d?.kind === 'link') {
         const ok = !d.check || d.check.ok;
@@ -434,9 +449,15 @@ export class EditorApp {
         if (d.to) drawTargetMark(scr, p, scene, sv, g, d.to, ok);
       } else if (d?.kind === 'create' && d.inGraph) {
         if (d.over) drawEdgeHighlight(scr, p, scene, sv, g, d.over, { x: d.x, y: d.y });
+        if (d.beside) drawDropBar(scr, p, scene, sv, g, { after: d.beside });
         const at = this.dropAt(d);
-        drawGhost(scr, p, d.type, d.type, toScreen(this.view, g, at.x, at.y), g, !d.reason);
-      } else if (d?.kind === 'move' && d.over) drawEdgeHighlight(scr, p, scene, sv, g, d.over, { x: d.x, y: d.y });
+        drawGhost(scr, p, d.preset.type, d.preset.base, toScreen(this.view, g, at.x, at.y), g, !d.reason);
+      } else if ((d?.kind === 'move' || d?.kind === 'order') && d.over) drawEdgeHighlight(scr, p, scene, sv, g, d.over, { x: d.x, y: d.y });
+      else if (d?.kind === 'order' && d.beside) drawDropBar(scr, p, scene, sv, g, { after: d.beside });
+      else if (d?.kind === 'order' && d.to !== null) {
+        const others = d.col.filter((id) => id !== d.node);
+        drawDropBar(scr, p, scene, sv, g, d.to < others.length ? { before: others[d.to]! } : { after: others.at(-1)! });
+      }
       if (this.mode.kind === 'target' && this.mode.cursor) drawTargetMark(scr, p, scene, sv, g, this.mode.cursor, true);
     }
     const pt = this.pressTarget;
@@ -446,7 +467,7 @@ export class EditorApp {
       canRedo: this.doc.canRedo,
       valid: this.valid,
       pressed: pt?.kind === 'button' ? pt.action : null,
-      activeTool: d?.kind === 'create' ? d.type : pt?.kind === 'tool' ? pt.type : null,
+      activeTool: d?.kind === 'create' ? d.preset.id : pt?.kind === 'tool' ? pt.preset : null,
       headColor: this.conflict ? p.needs : p.accent,
     });
     if (this.snap && this.scene) this.drawInfo(L.ruleRow);
@@ -457,8 +478,9 @@ export class EditorApp {
     /** The part of the open box whose `[k]` tokens are keys (the whole box unless set). */
     let keysIn: Rect | null = null;
     if (this.mode.kind === 'help') over = this.box(HELP);
-    if (this.mode.kind === 'menu') over = this.box([this.mode.title, '', ...this.mode.items.map((it, i) => `[${i + 1}] ${it.label}`), '', 'Esc to cancel']);
-    if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
+    if (this.mode.kind === 'menu') over = this.box([this.mode.title, '', ...this.mode.items.map((it, i) => `[${(i + 1) % 10}] ${it.label}`), '', 'Esc to cancel']);
+    if (this.mode.kind === 'panes' || this.mode.kind === 'agents') this.mode.picker.draw(scr, p);
+    if (this.mode.kind === 'agentForm') this.mode.form.draw(scr, p);
     if (this.mode.kind === 'busy') over = drawBox(scr, p, [this.mode.text, '', this.mode.locked ? '' : 'Esc cancel'], { wrap: true })?.box ?? null;
     if (this.mode.kind === 'launch') {
       const l = this.mode.l;
@@ -492,12 +514,45 @@ export class EditorApp {
 
   private overlayOpen(): boolean {
     const k = this.mode.kind;
-    return k === 'help' || k === 'menu' || k === 'conflict' || k === 'panes' || k === 'launch' || k === 'busy';
+    return k === 'help' || k === 'menu' || k === 'conflict' || k === 'panes' || k === 'agents' || k === 'agentForm' || k === 'launch' || k === 'busy';
   }
 
   /** Output handles of the current scene (scene cells). */
   private handlesNow(): Handle[] {
     return this.scene ? handlesOf(this.scene, (id) => this.doc.ports(id)) : [];
+  }
+
+  /** The `+` slots of the current scene: every forward line, and (structured) under each set of branches. */
+  private slotsNow(): Slot[] {
+    const scene = this.scene;
+    if (!scene) return [];
+    if (this.slotCache?.scene !== scene) {
+      const last = new Map<string, string>();
+      if (!this.doc.manualLayout)
+        for (const b of scene.boxes.values()) {
+          const plan = this.doc.branchPlan(b.id);
+          const cur = plan && last.get(plan.from);
+          if (plan && (!cur || scene.boxes.get(cur)!.y < b.y)) last.set(plan.from, b.id);
+        }
+      this.slotCache = { scene, slots: slotsOf(scene, [...last.values()]) };
+    }
+    return this.slotCache.slots;
+  }
+
+  private slotTouches(s: Slot, id: string | null): boolean {
+    if (!id) return false;
+    if (s.kind === 'branch') return s.beside === id;
+    const e = this.doc.edge(s.edge);
+    return !!e && (parseEdgeFrom(e.from).node === id || e.to === id);
+  }
+
+  /** The node a box dropped on scene cell `c` would run beside: the free rows right under it. */
+  private besideAt(c: { x: number; y: number }): string | null {
+    for (const s of this.slotsNow()) {
+      const b = s.kind === 'branch' ? this.scene!.boxes.get(s.beside) : null;
+      if (b && c.x >= b.x && c.x < b.x + b.w && (c.y === b.y + b.h || c.y === b.y + b.h + 1)) return b.id;
+    }
+    return null;
   }
 
   /**
@@ -540,17 +595,23 @@ export class EditorApp {
     scr.fill(x0, 0, W, h, ' ', { bg: p.barBg });
     for (let y = 0; y < h; y++) scr.put(x0, y, '│', { fg: p.accent, bg: p.barBg });
     scr.text(x0 + 2, 0, fit(`Inspect ${n.id} (${n.type})`, W - 3), { bold: true, fg: p.accent, bg: p.barBg });
-    const fields = inspectorFields(n);
+    const agent = this.doc.agentOf(n.id);
+    const fields = inspectorFields(n, agent);
+    const rows = Math.max(1, h - 2);
+    this.inspTop = Math.max(0, Math.min(fields.length - rows, m.field, Math.max(this.inspTop, m.field - rows + 1)));
     fields.forEach((f, i) => {
-      const y = 2 + i;
-      if (y >= h) return;
+      const y = 2 + i - this.inspTop;
+      if (y < 2 || y >= h) return;
       const sel = i === m.field;
       const st = { bg: sel ? p.selBg : p.barBg, fg: p.fg };
       scr.fill(x0 + 1, y, W - 1, 1, ' ', st);
       scr.text(x0 + 2, y, fit(f.label, 15), { ...st, fg: p.dim });
-      const v = formatValue(n, f);
-      scr.text(x0 + 18, y, fit(v, W - 19), { ...st, fg: n[f.key] === undefined ? p.dim : p.fg, bold: sel });
+      const v = formatValue(n, f, agent);
+      const own = overrides(n, f);
+      scr.text(x0 + 18, y, fit(own ? `${v}  (this node)` : v, W - 19), { ...st, fg: fieldValue(n, f, agent) === undefined ? p.dim : own ? p.accent : p.fg, bold: sel });
     });
+    if (this.inspTop > 0) scr.put(x0 + W - 1, 2, '↑', { bg: p.barBg, fg: p.dim });
+    if (this.inspTop + rows < fields.length) scr.put(x0 + W - 1, h - 1, '↓', { bg: p.barBg, fg: p.dim });
     const tail = 2 + fields.length + 1;
     if (tail < h) scr.text(x0 + 2, tail, fit('↑↓ field · Enter edit · Esc close', W - 3), { fg: p.dim, bg: p.barBg });
   }
@@ -581,7 +642,7 @@ export class EditorApp {
     } else if (m.kind === 'target') {
       text = `Connect ${m.from}.${m.port} → ${m.cursor ?? '?'}   arrows/Tab pick target · Enter connect · Esc cancel`;
       style = { ...bar, fg: p.gate, bold: true };
-    } else if (m.kind === 'panes') {
+    } else if (m.kind === 'panes' || m.kind === 'agents') {
       text = m.picker.title;
       style = { ...bar, fg: p.accent, bold: true };
     } else if (m.kind === 'busy') {
@@ -622,8 +683,19 @@ export class EditorApp {
       return { text: `Connect ${d.port ? `${d.from}.${d.port}` : d.from} → ${d.to ?? '?'} · release on a node · Esc cancels`, fg: p.gate };
     }
     if (d.kind === 'create') {
-      if (d.reason) return { text: `Add ${d.type}: not onto this line (${d.reason}); release adds it unconnected · Esc cancels`, fg: p.needs };
-      return { text: `Add ${d.type}: release on the canvas (onto a line to insert) · Esc cancels`, fg: p.accent };
+      if (d.reason) return { text: `Add ${d.preset.label}: not here (${d.reason}); release adds it unconnected · Esc cancels`, fg: p.needs };
+      const e = d.over ? this.doc.edge(d.over) : null;
+      if (e) return { text: `Add ${d.preset.label}: release to insert it into ${e.from} → ${e.to} · Esc cancels`, fg: p.gate };
+      if (d.beside) return { text: `Add ${d.preset.label}: release to run it in parallel with ${d.beside} · Esc cancels`, fg: p.gate };
+      return { text: `Add ${d.preset.label}: release on the canvas (onto a line to insert) · Esc cancels`, fg: p.accent };
+    }
+    if (d.kind === 'order') {
+      const e = d.over ? this.doc.edge(d.over) : null;
+      if (e) return { text: `release to insert ${d.node} into ${e.from} → ${e.to} · Esc cancels`, fg: p.gate };
+      if (d.beside) return { text: `release to run ${d.node} in parallel with ${d.beside} · Esc cancels`, fg: p.gate };
+      const others = d.col.filter((id) => id !== d.node);
+      if (d.to !== null) return { text: `release to put ${d.node} ${d.to < others.length ? `above ${others[d.to]}` : `below ${others.at(-1)}`} · Esc cancels`, fg: p.gate };
+      return { text: `${d.node}: ${others.length ? 'drag up or down to reorder its branch' : d.iso ? 'drag onto a line to insert it' : 'the layout places it'} · Esc cancels`, fg: p.dim };
     }
     if (d.kind === 'move') {
       const e = d.over ? this.doc.edge(d.over) : null;
@@ -668,6 +740,8 @@ export class EditorApp {
   // -------------------------------------------------------------------------
 
   private onPaste(text: string): void {
+    if (this.mode.kind === 'agents') return this.mode.picker.paste(text), this.render();
+    if (this.mode.kind === 'agentForm') return this.mode.form.paste(text), this.render();
     if (this.mode.kind !== 'input') return this.flash('paste ignored: only a text prompt takes pasted text', true);
     this.mode.buf += cleanPaste(text, false);
     this.render();
@@ -690,6 +764,12 @@ export class EditorApp {
         .then((r) => this.onPicked(mode, r))
         .catch((e: Error) => this.flash(e.message, true));
       return;
+    }
+    if (this.mode.kind === 'agents' || this.mode.kind === 'agentForm') {
+      if (this.tracker.active !== null || this.drag) this.abortGesture(false);
+      if (this.mode.kind === 'agents') this.onAgentPick(this.mode, this.mode.picker.mouse(m));
+      else this.onAgentForm(this.mode, this.mode.form.mouse(m));
+      return this.render();
     }
     if (m.wheel) {
       if (this.mode.kind === 'launch') {
@@ -729,6 +809,8 @@ export class EditorApp {
         return hot() ?? { kind: 'inert' };
       case 'busy':
       case 'panes':
+      case 'agents':
+      case 'agentForm':
         return { kind: 'inert' };
       case 'target': {
         const L = this.layout();
@@ -742,8 +824,8 @@ export class EditorApp {
     // The inspector panel is drawn over everything else: in a narrow pane it covers the toolbox.
     if (m.kind === 'inspect' && L.inspector && inRect(L.inspector, x, y)) {
       const n = this.doc.node(m.node);
-      const i = y - L.inspector.y - 2;
-      return n && i >= 0 && i < inspectorFields(n).length && y < L.inspector.y + L.inspector.h ? { kind: 'inspectorRow', field: i } : { kind: 'inert' };
+      const i = y - L.inspector.y - 2 + this.inspTop;
+      return n && y >= L.inspector.y + 2 && i < this.fieldsOf(n).length && y < L.inspector.y + L.inspector.h ? { kind: 'inspectorRow', field: i } : { kind: 'inert' };
     }
     const c = hitChrome(L, x, y);
     if (c) return c;
@@ -751,10 +833,15 @@ export class EditorApp {
     const g = L.graph;
     if (!this.scene || !inRect(g, x, y)) return { kind: 'inert' };
     const s = toScene(this.view, g, x, y);
+    const slot = slotAt(this.slotsNow(), s.x, s.y);
+    if (slot) return { kind: 'slot', slot };
     const h = handleAt(this.handlesNow(), s.x, s.y);
     if (h) return { kind: 'handle', node: h.node, port: h.port };
     const id = hitTest(this.scene, screenView(this.view, g), x, y);
-    if (!id) return { kind: 'canvas' };
+    if (!id) {
+      const near = slotAt(this.slotsNow(), s.x, s.y, true);
+      return near ? { kind: 'slot', slot: near } : { kind: 'canvas' };
+    }
     const b = this.scene.boxes.get(id)!;
     // Legacy rule: a press on the right border (off a handle row) links, the port asked on drop.
     if (s.x === b.x + b.w - 1 && this.doc.ports(id).length) return { kind: 'handle', node: id, port: null };
@@ -764,7 +851,7 @@ export class EditorApp {
   private onGesture(e: GestureEvent<Target>): void {
     if (e.kind === 'dragAbort') return this.endAbort();
     if (e.kind === 'dragCancel') return;
-    const graph = (t: Target) => t.kind === 'handle' || t.kind === 'node' || t.kind === 'canvas';
+    const graph = (t: Target) => t.kind === 'handle' || t.kind === 'node' || t.kind === 'canvas' || t.kind === 'slot';
     if (e.button === 2) return; // right button: ignored
     if (e.button === 1) {
       // Middle button: a drag on the graph pans, whatever is under it.
@@ -819,7 +906,7 @@ export class EditorApp {
     const scene = this.scene;
     if (!scene || !this.live()) return;
     const g = this.layout().graph;
-    if (t.kind === 'tool') this.drag = { kind: 'create', type: t.type, x: x0, y: y0, inGraph: false, over: null, reason: null };
+    if (t.kind === 'tool') this.drag = { kind: 'create', preset: presetOf(t.preset), x: x0, y: y0, inGraph: false, over: null, beside: null, reason: null };
     else if (t.kind === 'handle') {
       const h = t.port === null ? null : this.handlesNow().find((q) => q.node === t.node && q.port === t.port);
       const a = h ? toScreen(this.view, g, h.x + (h.connected ? 0 : this.pixels.on ? 1 : 2), h.y) : { x: x0, y: y0 };
@@ -827,9 +914,21 @@ export class EditorApp {
     } else if (t.kind === 'node') {
       const b = scene.boxes.get(t.node);
       if (!b) return;
+      if (!this.doc.manualLayout) {
+        this.drag = { kind: 'order', node: t.node, iso: this.isolated(t.node), col: this.rankOf(t.node), to: null, over: null, beside: null, x: x0, y: y0 };
+        return;
+      }
       const s = toScreen(this.view, g, b.x, b.y);
       this.drag = { kind: 'move', node: t.node, offX: x0 - s.x, offY: y0 - s.y, moved: false, iso: this.isolated(t.node), base: edgeIndex(scene), over: null, x: x0, y: y0, before: this.doc.text() };
-    } else if (t.kind === 'canvas') this.startPan(x0, y0);
+    } else if (t.kind === 'canvas' || t.kind === 'slot') this.startPan(x0, y0);
+  }
+
+  /** The nodes drawn in one column with `id`, top to bottom ([] for a node not wired in yet). */
+  private rankOf(id: string): string[] {
+    const rank = this.scene?.rank;
+    const r = rank?.get(id);
+    if (!rank || r === undefined) return [];
+    return [...rank].filter(([, q]) => q === r).map(([n]) => n).sort((a, b) => this.scene!.boxes.get(a)!.y - this.scene!.boxes.get(b)!.y);
   }
 
   private startPan(x0: number, y0: number): void {
@@ -845,7 +944,7 @@ export class EditorApp {
     this.followed = this.view.selected;
   }
 
-  /** Scene positions (px) of every box, for pinning the shown layout before a mouse edit. */
+  /** Scene positions (px) of every box. */
   private scenePositions(): Map<string, { x: number; y: number }> {
     return new Map([...(this.scene?.boxes.values() ?? [])].map((b) => [b.id, { x: b.x * PX_PER_COL, y: b.y * PX_PER_ROW }]));
   }
@@ -869,17 +968,27 @@ export class EditorApp {
       const raw = d.inGraph ? edgeAt(idx, c.x, c.y) : null;
       // Right on a loop (or its dotted when-exhausted line): refused, never a neighbouring line.
       const onLoop = d.inGraph && idx.get(`${c.x},${c.y}`) === NO_INSERT;
-      d.reason = raw ? this.doc.insertCheck(raw, { type: d.type }) : onLoop ? "can't insert into a loop edge" : null;
-      d.over = raw && !d.reason ? raw : null;
+      const beside = d.inGraph && !idx.has(`${c.x},${c.y}`) ? this.besideAt(c) : null;
+      const s = { type: d.preset.type };
+      d.reason = beside ? this.doc.branchCheck(beside, s) : raw ? this.doc.insertCheck(raw, s) : onLoop ? "can't insert into a loop edge" : null;
+      d.beside = beside && !d.reason ? beside : null;
+      d.over = !beside && raw && !d.reason ? raw : null;
+    } else if (d.kind === 'order') {
+      const inGraph = inRect(g, x, y);
+      const s = { node: d.node };
+      const beside = d.iso && inGraph ? this.besideAt(c) : null;
+      d.beside = beside && !this.doc.branchCheck(beside, s) ? beside : null;
+      d.over = d.iso && inGraph && !d.beside ? edgeAt(edgeIndex(scene), c.x, c.y, (e) => !!this.doc.insertCheck(e, s)) : null;
+      const others = d.col.filter((id) => id !== d.node);
+      const at = others.filter((id) => {
+        const b = scene.boxes.get(id)!;
+        return b.y + b.h / 2 <= c.y;
+      }).length;
+      d.to = inGraph && others.length && at !== d.col.indexOf(d.node) ? at : null;
     } else {
       const id = d.node;
       const px = cellToPx(toScene(this.view, g, x - d.offX, y - d.offY));
-      const pos = this.scenePositions();
-      // The first move pins a partly positioned layout in the same undo step (tag move:<id>).
-      this.doc.transact(`move:${id}`, () => {
-        this.doc.pinLayout(pos);
-        this.doc.moveNode(id, px.x, px.y);
-      });
+      this.doc.moveNode(id, px.x, px.y);
       d.moved = true;
       this.rebuild();
       // Only over the visible graph: a line hidden behind the toolbox or the inspector is no target.
@@ -916,6 +1025,7 @@ export class EditorApp {
     if (d.kind === 'create') this.dropCreate(d);
     else if (d.kind === 'link') this.dropLink(d);
     else if (d.kind === 'move') this.dropMove(d);
+    else if (d.kind === 'order') this.dropOrder(d);
   }
 
   /**
@@ -923,24 +1033,21 @@ export class EditorApp {
    * under the pointer, or onto a line its middle row; off a line, never over another box.
    */
   private dropAt(d: Extract<Drag, { kind: 'create' }>): { x: number; y: number } {
-    const size = boxSize({ id: '', type: d.type, label: d.type });
+    const size = boxSize({ id: '', type: d.preset.type, label: d.preset.base });
     const want = dropOrigin(toScene(this.view, this.layout().graph, d.x, d.y), size, !!d.over);
     return d.over ? want : freeCell(this.scene?.boxes.values() ?? [], want, size);
   }
 
   /**
-   * Inside a transaction, for a box the mouse adds at scene cell `at` (its top-left): pin the shown
-   * layout (a partly positioned one would be re-ranked, and the box land elsewhere) and return `at`
-   * in ui pixels. Left of / above scene cell 1 (the margin Fit leaves), every box moves right / down
+   * Inside a transaction, for a box the mouse adds to a manual layout at scene cell `at` (its
+   * top-left): `at` in ui pixels. Left of / above scene cell 1 (the margin Fit leaves), every box moves right / down
    * by the shortfall instead; `shift` gets it, for the view to follow (followShift) so the box lands
    * where it was dropped and nothing else on screen moves.
    */
   private pinForAdd(at: { x: number; y: number }, shift: { x: number; y: number }): { x: number; y: number } {
-    const pos = this.scenePositions();
     shift.x = Math.max(0, 1 - at.x);
     shift.y = Math.max(0, 1 - at.y);
-    if (!shift.x && !shift.y) this.doc.pinLayout(pos);
-    else for (const [id, q] of pos) this.doc.moveNode(id, q.x + shift.x * PX_PER_COL, q.y + shift.y * PX_PER_ROW);
+    if (shift.x || shift.y) for (const [id, q] of this.scenePositions()) this.doc.moveNode(id, q.x + shift.x * PX_PER_COL, q.y + shift.y * PX_PER_ROW);
     return cellToPx({ x: at.x + shift.x, y: at.y + shift.y });
   }
 
@@ -949,30 +1056,133 @@ export class EditorApp {
     this.view.oy += shift.y;
   }
 
-  /** A toolbox item released on the canvas (DESIGN-M6 §5.1): pin + add (+ insert) as one undo step. */
+  /** A toolbox item released on the canvas (DESIGN-M6 §5.1): add (+ insert or branch) as one undo step. */
   private dropCreate(d: Extract<Drag, { kind: 'create' }>): void {
     if (!d.inGraph) return this.flash('drag onto the canvas to add', true);
-    const at = this.dropAt(d);
-    const over = d.over;
-    const e = over ? this.doc.edge(over) : null;
-    let inserted = false;
+    if (d.over) return this.insertPreset(d.preset, d.over, this.dropAt(d));
+    if (d.beside) return this.branchPreset(d.preset, d.beside);
+    const id = this.addNodeOf(d.preset, this.dropAt(d));
+    if (d.reason) this.flash(`added ${id}, not inserted: ${d.reason}`, true);
+    else this.flash(ADDED_BY_MOUSE(id));
+    this.ask(d.preset, id);
+  }
+
+  /** `preset` on line `eid`, one undo step. `at`: its scene cell in a manual layout. */
+  private insertPreset(preset: Preset, eid: string, at: { x: number; y: number }): void {
+    const e = this.doc.edge(eid);
+    if (!e) return;
     const shift = { x: 0, y: 0 };
+    const manual = this.doc.manualLayout;
     const id = this.doc.transact(null, () => {
-      const id = this.doc.addNode(d.type, this.pinForAdd(at, shift));
-      if (over && this.doc.insertCheck(over, { node: id }) === null) {
-        this.doc.insertOnEdge(over, id);
-        this.makeRoom(id);
-        inserted = true;
-      }
+      if (!manual) return this.doc.insertPreset(eid, preset);
+      const id = this.doc.addPreset(preset, this.pinForAdd(at, shift));
+      this.doc.insertOnEdge(eid, id);
+      this.makeRoom(id);
       return id;
     });
     this.followShift(shift);
+    this.added(id);
+    this.flash(`inserted ${id} into ${e.from} → ${e.to} (u undoes)`);
+    this.ask(preset, id);
+  }
+
+  private branchPreset(preset: Preset, beside: string): void {
+    const id = this.doc.branchPreset(beside, preset);
+    this.added(id);
+    this.flash(`added ${id} in parallel with ${beside} (u undoes)`);
+    this.ask(preset, id);
+  }
+
+  /** Select a node an edit just added; the view stays unless the node is out of it. */
+  private added(id: string): void {
     this.view.selected = this.followed = id;
     this.inspectNew(id);
     this.changed();
-    if (inserted && e) this.flash(`inserted ${id} into ${e.from} → ${e.to} (u undoes)`);
-    else if (d.reason) this.flash(`added ${id}, not inserted: ${d.reason}`, true);
-    else this.flash(ADDED_BY_MOUSE(id));
+    this.reveal(id);
+  }
+
+  /** A structured edit moves boxes: let the view follow the selection when it went out of sight. */
+  private reveal(id: string): void {
+    const b = this.scene?.boxes.get(id);
+    if (!b || this.doc.manualLayout) return;
+    const g = this.layout().graph;
+    const a = toScreen(this.view, g, b.x, b.y);
+    if (!inRect(g, a.x, a.y) || !inRect(g, a.x + b.w - 1, a.y + b.h - 1)) this.followed = null;
+  }
+
+  /** What a preset still needs to know: which agent, or which open pane. */
+  private ask(preset: Preset, id: string): void {
+    const n = this.doc.node(id);
+    if (!n || !preset.ask) return;
+    const was = this.mode;
+    const back = () => void (this.mode = was);
+    if (preset.ask === 'agent') return this.agentPicker(n, back);
+    void this.slotPicker(n, (v) => {
+      this.doc.setNodeField(id, 'slot', v);
+      this.doc.seal();
+      this.changed();
+      back();
+    }).catch((e: Error) => this.flash(e.message, true));
+  }
+
+  /** A `+` was clicked (or `i` / `b` pressed): pick what goes there. */
+  private slotMenu(slot: Slot): void {
+    const e = slot.kind === 'edge' ? this.doc.edge(slot.edge) : null;
+    if (slot.kind === 'edge' && !e) return;
+    const check = (p: Preset) => (slot.kind === 'edge' ? this.doc.insertCheck(slot.edge, { type: p.type }) : this.doc.branchCheck(slot.beside, { type: p.type }));
+    this.mode = {
+      kind: 'menu',
+      title: slot.kind === 'edge' ? `Insert into ${e!.from} → ${e!.to}` : `Add in parallel with ${slot.beside}`,
+      items: PRESETS.filter((p) => check(p) === null).map((p) => ({
+        label: p.label,
+        run: () => (slot.kind === 'edge' ? this.insertPreset(p, slot.edge, dropOrigin(slot, boxSize({ id: '', type: p.type, label: p.base }), true)) : this.branchPreset(p, slot.beside)),
+      })),
+    };
+  }
+
+  /** `i`: insert after the selected node (asking which line when it has several). */
+  private insertAfter(id: string): void {
+    const slot = (edge: string): Slot => {
+      const b = this.scene?.boxes.get(id);
+      return this.slotsNow().find((s) => s.kind === 'edge' && s.edge === edge) ?? { kind: 'edge', edge, x: (b?.x ?? 0) + (b?.w ?? 0) + 2, y: (b?.y ?? 0) + 1 };
+    };
+    const out = this.doc.json.edges.filter((e) => !e.loop && parseEdgeFrom(e.from).node === id);
+    if (!out.length) return this.flash(`no line leaves ${id}: a adds a node, c connects it`, true);
+    if (out.length === 1) return this.slotMenu(slot(edgeId(out[0]!)));
+    this.mode = { kind: 'menu', title: `Insert after ${id}: on which line?`, items: out.map((e) => ({ label: `${e.from} → ${e.to}`, run: () => this.slotMenu(slot(edgeId(e))) })) };
+  }
+
+  /** `J` / `K`: the selected node one place down / up among its column. */
+  private moveSibling(id: string, d: 1 | -1): void {
+    if (this.doc.manualLayout) return this.flash('a hand-placed layout: drag the node, or L for the automatic layout', true);
+    const col = this.rankOf(id);
+    const i = col.indexOf(id);
+    if (i < 0 || !col[i + d]) return this.flash(`nothing ${d > 0 ? 'below' : 'above'} ${id} to swap with`, true);
+    [col[i], col[i + d]] = [col[i + d]!, col[i]!];
+    this.doc.reorder(col);
+    this.changed();
+    this.flash(`moved ${id} ${d > 0 ? 'down' : 'up'} (u undoes)`);
+  }
+
+  /** End of a node drag in a structured layout. */
+  private dropOrder(d: Extract<Drag, { kind: 'order' }>): void {
+    const e = d.over ? this.doc.edge(d.over) : null;
+    let text: string;
+    if (e) {
+      this.doc.insertOnEdge(d.over!, d.node);
+      text = `inserted ${d.node} into ${e.from} → ${e.to} (u undoes)`;
+    } else if (d.beside) {
+      this.doc.branchNode(d.beside, d.node);
+      text = `${d.node} now runs in parallel with ${d.beside} (u undoes)`;
+    } else if (d.to !== null) {
+      const col = d.col.filter((id) => id !== d.node);
+      col.splice(d.to, 0, d.node);
+      this.doc.reorder(col);
+      text = `reordered ${col.join(', ')} (u undoes)`;
+    } else return;
+    this.changed();
+    this.reveal(d.node);
+    this.flash(text);
   }
 
   private dropLink(d: Extract<Drag, { kind: 'link' }>): void {
@@ -1057,11 +1267,15 @@ export class EditorApp {
         // A click adds next to the selection as `a` + its digit, but never over another box (a double
         // click adds once).
         if (count === 1) {
-          const id = this.addNodeOf(t.type, this.defaultAddPos(), this.defaultAddCell());
-          this.inspectNew(id);
+          const id = this.addNodeOf(presetOf(t.preset), this.defaultAddCell());
           this.flash(ADDED_BY_MOUSE(id));
+          this.ask(presetOf(t.preset), id);
         }
         return;
+      case 'slot':
+        if (m.kind === 'inspect') this.mode = { kind: 'normal' };
+        this.hotClick = { x, y, at: this.now(), mode: this.mode };
+        return this.slotMenu(t.slot);
       case 'handle':
         if (count === 2 && this.live()) this.openInspector(t.node);
         return;
@@ -1076,7 +1290,7 @@ export class EditorApp {
         if (count === 2) {
           const cell = dropOrigin(toScene(this.view, this.layout().graph, x, y), { w: 14, h: 4 }, false);
           if (m.kind === 'inspect') this.mode = { kind: 'normal' };
-          return this.addMenu(cellToPx(cell), cell);
+          return this.addMenu(cell);
         }
         if (m.kind === 'inspect') this.mode = { kind: 'normal' };
         return;
@@ -1204,8 +1418,8 @@ export class EditorApp {
     }
     if (m.kind === 'menu') {
       if (k.kind === 'key' && k.name === 'esc') this.mode = { kind: 'normal' };
-      else if (k.kind === 'char' && /^[1-9]$/.test(k.ch)) {
-        const item = m.items[Number(k.ch) - 1];
+      else if (k.kind === 'char' && /^[0-9]$/.test(k.ch)) {
+        const item = m.items[(Number(k.ch) + 9) % 10];
         if (item) {
           this.mode = { kind: 'normal' };
           await item.run();
@@ -1235,6 +1449,8 @@ export class EditorApp {
       return;
     }
     if (m.kind === 'panes') return this.onPicked(m, await m.picker.key(k));
+    if (m.kind === 'agents') return this.onAgentPick(m, m.picker.key(k)), this.render();
+    if (m.kind === 'agentForm') return this.onAgentForm(m, m.form.key(k)), this.render();
     if (m.kind === 'launch') return this.onLaunchKey(m, k);
     if (m.kind === 'inspect') return this.onInspectKey(m, k);
     if (m.kind === 'target') return this.onTargetKey(m, k);
@@ -1259,6 +1475,11 @@ export class EditorApp {
     else if (k.ch === 'q') return this.quit();
     else if (k.ch === '?') this.mode = { kind: 'help' };
     else if (k.ch === 'a') this.addMenu();
+    else if (k.ch === 'i' && sel) this.insertAfter(sel);
+    else if (k.ch === 'b' && sel) {
+      if (this.doc.manualLayout || !this.doc.branchPlan(sel)) this.flash(this.doc.manualLayout ? 'a hand-placed layout: L switches to the automatic one, which can add branches' : `no parallel branch fits beside ${sel}`, true);
+      else this.slotMenu({ kind: 'branch', beside: sel, x: 0, y: 0 });
+    } else if ((k.ch === 'J' || k.ch === 'K') && sel) this.moveSibling(sel, k.ch === 'J' ? 1 : -1);
     else if (k.ch === 'd' && sel) this.askDelete(sel);
     else if (k.ch === 'e' && sel) this.openInspector(sel);
     else if (k.ch === 'c' && sel) this.connectFrom(sel);
@@ -1269,7 +1490,7 @@ export class EditorApp {
     else if (k.ch === 'L') {
       this.doc.autoLayout();
       this.changed();
-      this.flash('auto-layout (u undoes)');
+      this.flash('automatic layout (u undoes)');
     } else if (k.ch === 'u') this.undo();
     else if (k.ch === 'U') this.redo();
     else if (k.ch === 's') {
@@ -1318,36 +1539,42 @@ export class EditorApp {
     return sel ? { x: sel.x + sel.w + 6, y: sel.y } : { x: this.view.ox + 4, y: this.view.oy + 2 };
   }
 
-  private defaultAddPos(): { x: number; y: number } {
-    return cellToPx(this.defaultAddCell());
-  }
-
-  /** `cell`: a mouse add (see addNodeOf). */
-  private addMenu(at: { x: number; y: number } = this.defaultAddPos(), cell?: { x: number; y: number }): void {
+  /** `cell`: where the mouse asked for it (see addNodeOf). */
+  private addMenu(cell?: { x: number; y: number }): void {
     this.mode = {
       kind: 'menu',
       title: 'Add node',
-      items: TOOLBOX_TYPES.map((t) => ({ label: t, run: () => void this.addNodeOf(t, at, cell) })),
+      items: PRESETS.map((p) => ({
+        label: p.label,
+        run: () => {
+          const id = this.addNodeOf(p, cell);
+          this.ask(p, id);
+        },
+      })),
     };
   }
 
   /**
-   * Add a node at ui pixels `at`. A mouse add passes the scene cell it showed instead (`cell`): the
-   * shown layout is pinned in the same undo step (pinForAdd), so the node appears where it was put
-   * (or at the nearest free place, never over another box, as a drop: dropAt). The keyboard `a`
-   * keeps its pre-M6 placement (editorKeys).
+   * Add an unconnected node: a structured layout places it (below the graph until it is wired in). In a
+   * manual one it goes to scene cell `cell`, or the nearest free place, never over another box, and the
+   * view stays; the keyboard `a` (no cell) puts it right of the selection and follows it.
    */
-  private addNodeOf(type: NodeType, at: { x: number; y: number }, cell?: { x: number; y: number }): string {
+  private addNodeOf(preset: Preset, cell?: { x: number; y: number }): string {
     let id: string;
-    if (cell) {
+    if (!this.doc.manualLayout) id = this.doc.addPreset(preset);
+    else if (cell) {
       const shift = { x: 0, y: 0 };
-      const to = freeCell(this.scene?.boxes.values() ?? [], cell, boxSize({ id: '', type, label: type }));
-      id = this.doc.transact(null, () => this.doc.addNode(type, this.pinForAdd(to, shift)));
+      const to = freeCell(this.scene?.boxes.values() ?? [], cell, boxSize({ id: '', type: preset.type, label: preset.base }));
+      id = this.doc.transact(null, () => this.doc.addPreset(preset, this.pinForAdd(to, shift)));
       this.followShift(shift);
-      this.followed = id; // the view stays where it is (as after a drop), not re-clamped to the new selection
-    } else id = this.doc.addNode(type, at);
-    this.view.selected = id;
-    this.changed();
+    } else {
+      id = this.doc.addPreset(preset, cellToPx(this.defaultAddCell()));
+      this.view.selected = id;
+      this.changed();
+      this.flash(`added ${id} (e to edit, c to connect)`);
+      return id;
+    }
+    this.added(id);
     this.flash(`added ${id} (e to edit, c to connect)`);
     return id;
   }
@@ -1717,7 +1944,7 @@ export class EditorApp {
       this.mode = { kind: 'normal' };
       return this.render();
     }
-    const fields = inspectorFields(n);
+    const fields = this.fieldsOf(n);
     if (k.kind === 'key') {
       if (k.name === 'esc') this.mode = { kind: 'normal' };
       else if (k.name === 'up') m.field = (m.field - 1 + fields.length) % fields.length;
@@ -1732,27 +1959,35 @@ export class EditorApp {
   private async editField(n: RawNode, f: Field): Promise<void> {
     const back = () => {
       const id = f.key === 'id' ? (this.view.selected ?? n.id) : n.id;
-      this.mode = { kind: 'inspect', node: id, field: inspectorFields(this.doc.node(id) ?? n).findIndex((x) => x.key === f.key) };
+      this.mode = { kind: 'inspect', node: id, field: Math.max(0, this.fieldsOf(this.doc.node(id) ?? n).findIndex((x) => x.key === f.key)) };
     };
     const set = (v: unknown) => {
       if (f.key === 'id') {
         if (typeof v !== 'string' || !v.trim()) throw new Error('id is required');
         this.doc.renameNode(n.id, v.trim());
         this.view.selected = v.trim();
-      } else this.doc.setNodeField(n.id, f.key, v);
+      } else if (f.key === 'agent.provider') this.doc.setAgentProvider(n.id, v as Provider);
+      else this.writeField(n.id, f, v);
       this.doc.seal();
       this.changed();
       back();
     };
     if (f.kind === 'enum') {
-      this.mode = { kind: 'menu', title: `${n.id}.${f.key}`, items: [...f.options!.map((o) => ({ label: o, run: () => set(o) })), { label: '(default)', run: () => set(undefined) }] };
+      const items: MenuItem[] = f.options!.map((o) => ({ label: o, run: () => set(o) }));
+      if (f.key !== 'agent.provider') items.push({ label: agentSetting(f) ? '(as the agent defines it)' : '(default)', run: () => set(undefined) });
+      this.mode = { kind: 'menu', title: `${n.id}.${f.key}`, items };
       return;
     }
     if (f.kind === 'bool') return set(n[f.key] === true ? undefined : true);
     if (f.kind === 'agent') return this.agentPicker(n, back);
+    if (f.kind === 'save') return this.saveReusable(n, back);
+    if (f.kind === 'native') {
+      const provider = this.doc.agentOf(n.id)?.provider;
+      return provider ? this.nativePicker(n, provider, set, back) : this.flash(`${n.id} names no known agent: pick one first`, true);
+    }
     if (f.key === 'slot' && n.target === 'attach') return this.slotPicker(n, set);
     if (f.kind === 'multiline') return this.editInEditor(n, f, back);
-    const cur = n[f.key];
+    const cur = fieldValue(n, f, this.doc.agentOf(n.id));
     this.mode = {
       kind: 'input',
       title: `${n.id}.${f.key}`,
@@ -1761,20 +1996,112 @@ export class EditorApp {
     };
   }
 
-  /** Live picker: workflow agents, repo agents, installed native agents/profiles per provider. */
+  /** An agent node's fields depend on its provider (a codex profile, claude's efforts, …). */
+  private fieldsOf(n: RawNode): Field[] {
+    return inspectorFields(n, this.doc.agentOf(n.id));
+  }
+
+  /** Write a field: the node's own, or a setting of its agent (kept on the node, never on the shared definition). */
+  private writeField(id: string, f: Field, v: unknown): void {
+    const k = agentSetting(f);
+    if (k) this.doc.setAgentSetting(id, k, v === undefined || v === '' ? undefined : String(v));
+    else this.doc.setNodeField(id, f.key, v);
+  }
+
+  /** Re-read `.rex-wf/agents/`: another canvas, Home or an editor may have added one meanwhile. */
+  private refreshLibrary(): void {
+    this.o.vopts.repoAgents = projectAgents(this.o.repo);
+  }
+
+  /** The library both Home and the editor offer: this workflow's agents, the project's, each provider's. */
   private agentPicker(n: RawNode, back: () => void): void {
-    const choices = agentChoices(this.o.repo, (this.doc.json.agents as Record<string, { provider?: string }>) ?? {}, (this.o.vopts.repoAgents as Record<string, { provider?: string }>) ?? {});
-    this.mode = {
-      kind: 'menu',
+    this.refreshLibrary();
+    const picker = new AgentPicker({
       title: `Agent for ${n.id}`,
-      items: choices.slice(0, 9).map((c) => ({
-        label: c.label,
-        run: () => {
-          this.doc.useAgent(n.id, c.name, c.def);
-          this.changed();
-          back();
-        },
-      })),
+      entries: agentEntries({ workflow: this.doc.json.agents as Record<string, AgentDefinition> | undefined, project: this.o.vopts.repoAgents, natives: installedAgents(this.o.repo) }),
+      current: n.agent ? agentRefName(n.agent as AgentRef) : null,
+    });
+    const done = (r: Exclude<AgentPick, null>) => {
+      if (r.kind === 'cancel') return back();
+      if (r.kind === 'create') return this.agentForm(n, { title: 'New custom agent', name: r.name }, back);
+      this.doc.useAgent(n.id, r.entry.name, r.entry.def);
+      this.changed();
+      back();
+    };
+    this.mode = { kind: 'agents', picker, done };
+  }
+
+  private onAgentPick(m: Extract<Mode, { kind: 'agents' }>, r: AgentPick): void {
+    if (!r || this.mode !== m) return;
+    this.mode = { kind: 'normal' };
+    m.done(r);
+  }
+
+  /** Fill in an agent, save it to the project library and use it on `n`. `source`: the library agent being edited. */
+  private agentForm(n: RawNode, o: { title: string; name?: string; def?: AgentDefinitionInput; source?: string }, back: () => void): void {
+    const form = new AgentForm({ title: o.title, name: o.name, ...(o.def ? { def: o.def } : {}), natives: installedAgents(this.o.repo), canWrite: !!process.env.REX_BLOCK });
+    const save = (name: string, def: AgentDefinitionInput) => {
+      const taken = this.doc.savedAgentConflict(n.id, name);
+      if (taken) throw new Error(taken);
+      saveProjectAgent(this.o.repo, name, def, { overwrite: name === o.source });
+      this.refreshLibrary();
+      this.doc.useSavedAgent(n.id, name);
+      this.changed();
+      back();
+      this.flash(`saved .rex-wf/agents/${name}.json; ${n.id} uses it`);
+    };
+    this.mode = { kind: 'agentForm', form, save, back };
+  }
+
+  private onAgentForm(m: Extract<Mode, { kind: 'agentForm' }>, r: AgentFormResult): void {
+    if (!r || this.mode !== m) return;
+    if (r.kind === 'save') {
+      try {
+        m.save(r.name, r.def);
+      } catch (e) {
+        m.form.error = (e as Error).message;
+      }
+    } else if (r.kind === 'cancel') {
+      this.mode = { kind: 'normal' };
+      m.back();
+    } else {
+      void this.openEditor('role instructions', 'instructions.md', r.text, (text) => {
+        if (this.mode !== m) throw new Error('the agent form was closed');
+        m.form.setInstructions(text.replace(/\r\n?/g, '\n').replace(/\n$/, ''));
+        return null;
+      }).then((ok) => {
+        if (!ok) this.flash('no pane for $EDITOR here: type the instructions in the form', true);
+      }, (e: Error) => this.flash(e.message, true));
+    }
+  }
+
+  /** `save as reusable`: this node's agent, its own settings included, as a library agent. */
+  private saveReusable(n: RawNode, back: () => void): void {
+    const ref = n.agent as AgentRef | undefined;
+    const name = ref ? agentRefName(ref) : '';
+    const own = (this.doc.json.agents as Record<string, AgentDefinitionInput> | undefined)?.[name];
+    const saved = own ? null : readProjectAgent(this.o.repo, name || '-');
+    const raw = own ?? saved;
+    if (!ref || !raw) return this.flash(`${n.id} has no agent definition to save: pick an agent first`, true);
+    const def = resolveAgent(ref, { [name]: raw as AgentDefinition })! as AgentDefinitionInput;
+    const fresh = (PROVIDERS as readonly string[]).includes(name);
+    this.agentForm(n, { title: `Save ${n.id}'s agent for reuse`, name: fresh ? `${n.id}_agent` : name, def, ...(saved ? { source: name } : {}) }, back);
+  }
+
+  /** Native agents of the node's provider; any name can be typed too. */
+  private nativePicker(n: RawNode, provider: Provider, set: (v: unknown) => void, back: () => void): void {
+    const word = provider === 'codex' ? 'profile' : 'agent';
+    const typed = (buf: string) => {
+      this.mode = { kind: 'input', title: `${n.id}: ${provider} ${word} (empty: none)`, buf, submit: (t) => set(t.trim() || undefined) };
+    };
+    const names = installedAgents(this.o.repo)(provider);
+    const cur = this.doc.agentOf(n.id)?.native;
+    if (!names.length) return typed(cur ?? '');
+    const entries: AgentEntry[] = names.map((native) => ({ group: provider, name: native, provider, native, detail: `installed ${word}` }));
+    this.mode = {
+      kind: 'agents',
+      picker: new AgentPicker({ title: `${provider} ${word} for ${n.id}`, entries, create: 'Type a name, or none…', current: cur ?? null }),
+      done: (r) => (r.kind === 'pick' ? set(r.entry.native) : r.kind === 'create' ? typed(r.name || (cur ?? '')) : back()),
     };
   }
 
@@ -1818,47 +2145,55 @@ export class EditorApp {
 
   /** Multiline fields open `$EDITOR` in a Rex split next to the canvas; the value is read back when it closes. */
   private async editInEditor(n: RawNode, f: Field, back: () => void): Promise<void> {
+    const orig = String(fieldValue(n, f, this.doc.agentOf(n.id)) ?? '');
+    const opened = await this.openEditor(`${n.id}.${f.key}`, `${n.id}.${f.key}.md`, orig, (written) => (this.applyEditorText(n.id, f, orig, written, back) === 'updated' ? `${n.id}.${f.key} updated` : null));
+    if (opened) return;
+    // Not inside Rex: edit on the bar (newlines as \n).
+    this.mode = {
+      kind: 'input',
+      title: `${n.id}.${f.key} (\\n = newline)`,
+      buf: orig.replace(/\n/g, '\\n'),
+      submit: (t) => {
+        this.writeField(n.id, f, parseFieldInput(f, t.replace(/\\n/g, '\n')));
+        this.doc.seal();
+        this.changed();
+        back();
+      },
+    };
+  }
+
+  /**
+   * `text` in `$EDITOR`, in a split right of the canvas; `apply` gets what was saved once it closes (its
+   * result is flashed). False when there is no Rex pane to split.
+   */
+  private async openEditor(what: string, fileName: string, text: string, apply: (written: string) => string | null): Promise<boolean> {
     const block = process.env.REX_BLOCK;
     const session = block ? await this.rex.sessionOf(block).catch(() => null) : null;
-    if (!block || !session) {
-      // Not inside Rex: edit on the bar (newlines as \n).
-      this.mode = {
-        kind: 'input',
-        title: `${n.id}.${f.key} (\\n = newline)`,
-        buf: String(n[f.key] ?? '').replace(/\n/g, '\\n'),
-        submit: (t) => {
-          this.doc.setNodeField(n.id, f.key, parseFieldInput(f, t.replace(/\\n/g, '\n')));
-          this.doc.seal();
-          this.changed();
-          back();
-        },
-      };
-      return;
-    }
-    const orig = String(n[f.key] ?? '');
+    if (!block || !session) return false;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-edit-'));
-    const file = path.join(dir, `${n.id}.${f.key}.md`);
-    fs.writeFileSync(file, orig);
-    const r = await this.rex.newSplit(session, block, { label: `edit ${n.id}.${f.key}`, argv: ['/bin/sh', '-c', '${VISUAL:-${EDITOR:-vi}} "$0"', file], cwd: this.o.repo, env: Object.fromEntries(['VISUAL', 'EDITOR'].flatMap((k) => (process.env[k] ? [[k, process.env[k]!]] : []))) }, 'right');
+    const file = path.join(dir, fileName);
+    fs.writeFileSync(file, text);
+    const r = await this.rex.newSplit(session, block, { label: `edit ${what}`, argv: ['/bin/sh', '-c', '${VISUAL:-${EDITOR:-vi}} "$0"', file], cwd: this.o.repo, env: Object.fromEntries(['VISUAL', 'EDITOR'].flatMap((k) => (process.env[k] ? [[k, process.env[k]!]] : []))) }, 'right');
     const ed = r.block_ids[0];
     if (ed) await this.rex.focus(ed).catch(() => undefined);
-    this.flash(`editing ${n.id}.${f.key} in the pane on the right; save and quit the editor to apply`);
+    this.flash(`editing ${what} in the pane on the right; save and quit the editor to apply`);
     const poll = setInterval(async () => {
       if (this.closed) return clearInterval(poll);
       if (ed && (await this.rex.blockExists(ed).catch(() => false))) return;
       clearInterval(poll);
       try {
-        const outcome = this.applyEditorText(n.id, f, orig, fs.readFileSync(file, 'utf8'), back);
+        const done = apply(fs.readFileSync(file, 'utf8'));
         fs.rmSync(dir, { recursive: true, force: true });
-        if (outcome === 'updated') this.flash(`${n.id}.${f.key} updated`);
+        if (done) this.flash(done);
       } catch (e) {
         // Keep what the user wrote: the node may have been renamed, deleted or reloaded meanwhile.
-        this.flash(`${n.id}.${f.key} not applied: ${(e as Error).message}; your text is kept in ${file}`, true);
+        this.flash(`${what} not applied: ${(e as Error).message}; your text is kept in ${file}`, true);
       } finally {
         if (block) await this.rex.focus(block).catch(() => undefined);
         this.guard(() => this.render());
       }
     }, 500);
+    return true;
   }
 
   /**
@@ -1870,7 +2205,7 @@ export class EditorApp {
     const norm = (s: string) => s.replace(/\r\n?/g, '\n').replace(/\n$/, '');
     if (norm(written) === norm(orig)) return 'unchanged';
     const value = norm(written) + (orig.endsWith('\n') ? '\n' : '');
-    this.doc.setNodeField(id, f.key, parseFieldInput(f, value));
+    this.writeField(id, f, parseFieldInput(f, value));
     this.doc.seal();
     this.changed();
     if (this.mode.kind === 'inspect' && this.mode.node === id) back();
@@ -1879,7 +2214,7 @@ export class EditorApp {
 }
 
 const BAR_TAIL = '  q quit  ? help';
-const BAR_HINT = `a add  d delete  e inspect  c connect  x edges  L layout  0 fit  u undo  U redo  V validate  R run${BAR_TAIL}`;
+const BAR_HINT = `a add  i insert  b branch  d delete  e inspect  c connect  x edges  L layout  0 fit  u undo  U redo  V validate  R run${BAR_TAIL}`;
 
 const ADDED_BY_MOUSE = (id: string) => `added ${id} (double-click to edit, drag ● to connect)`;
 
@@ -1889,13 +2224,13 @@ const LAUNCH_KEYS = '[Enter/S] Start (in a pane below; it closes once the run is
 const HELP = [
   'rex-wf canvas — editing',
   '',
-  'mouse    drag a toolbox item onto the canvas or a line; click it to add',
+  'mouse    click a +, or drag a toolbox item onto a line or under a box',
   '         drag ├─● onto a node to connect · double-click a node: inspect',
-  '         drag a node to move it (unconnected, onto a line: inserts it)',
+  '         drag a node up/down to reorder it (unconnected: onto a line)',
   '         drag empty space or wheel: pan · double-click empty space: add',
   '         buttons are their keys · Esc cancels a drag',
   'arrows   select (hjkl too) · Tab cycles',
-  'a        add a node · d / Del / Backspace delete it and its edges',
+  'a        add · i insert after · b parallel branch · J/K reorder · d del',
   'e/Enter  inspector: ↑↓ field, Enter edits (prompts open $EDITOR)',
   'c        connect: pick a port, then the target (a cycle becomes a loop)',
   'x        its edges: delete, loop bound, when exhausted, label',

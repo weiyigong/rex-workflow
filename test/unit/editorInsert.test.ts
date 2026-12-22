@@ -103,55 +103,6 @@ describe('WorkflowDoc M6 model (transact, pin, connect/insert checks, abandonMov
     expect(d.canRedo).toBe(false);
   });
 
-  it('pinLayout writes ui only for nodes lacking it; no-op when all positioned', () => {
-    // all positioned: nothing changes, nothing recorded
-    const d = fresh();
-    const t0 = d.text();
-    d.pinLayout(new Map([['start', { x: 999, y: 999 }], ['done', { x: 1, y: 1 }]]));
-    expect(d.text()).toBe(t0);
-    expect(d.canUndo).toBe(false);
-
-    // none positioned: every node gets the shown (scene) position, other ui keys kept
-    const p = load({
-      nodes: [
-        { id: 'start', type: 'start' },
-        { id: 'a', type: 'shell', cmd: 'true', ui: { color: 'red' } },
-        { id: 'done', type: 'end' },
-      ],
-      edges: [
-        { from: 'start.out', to: 'a' },
-        { from: 'a.ok', to: 'done' },
-      ],
-    });
-    const pos = new Map([
-      ['start', { x: 16, y: 40 }],
-      ['a', { x: 224.4, y: 40 }],
-      ['done', { x: 432, y: 40 }],
-    ]);
-    p.pinLayout(pos);
-    expect(p.node('start')!.ui).toEqual({ x: 16, y: 40 });
-    expect(p.node('a')!.ui).toEqual({ color: 'red', x: 224, y: 40 });
-    expect(p.node('done')!.ui).toEqual({ x: 432, y: 40 });
-    p.undo();
-    expect(p.node('start')!.ui).toBeUndefined();
-
-    // partly positioned: the renderer shows the rank layout for every node, so the positioned node is
-    // re-pinned to where it is shown too (otherwise it would jump back to its stale ui)
-    const q = load({
-      nodes: [
-        { id: 'start', type: 'start', ui: { x: 500, y: 500 } },
-        { id: 'done', type: 'end' },
-      ],
-      edges: [{ from: 'start.out', to: 'done' }],
-    });
-    q.pinLayout(new Map([['start', { x: 16, y: 40 }], ['done', { x: 224, y: 40 }]]));
-    expect(q.json.nodes.map((n) => n.ui)).toEqual([{ x: 16, y: 40 }, { x: 224, y: 40 }]);
-    // a second pin is a no-op (all positioned now)
-    const tq = q.text();
-    q.pinLayout(new Map([['start', { x: 0, y: 0 }]]));
-    expect(q.text()).toBe(tq);
-  });
-
   it('connectCheck matches connect() messages; self-drop reason; loop flag for a cycle', () => {
     const d = fresh();
     const sh = d.addNode('shell', { x: 100, y: 40 });
@@ -285,7 +236,6 @@ describe('WorkflowDoc M6 model (transact, pin, connect/insert checks, abandonMov
     d.save();
     const before = d.text();
     const id = d.transact(null, () => {
-      d.pinLayout(new Map());
       const n = d.addNode('shell', { x: 120, y: 40 });
       if (d.insertCheck('start.out->done', { node: n }) === null) d.insertOnEdge('start.out->done', n);
       return n;
@@ -316,7 +266,6 @@ describe('WorkflowDoc M6 model (transact, pin, connect/insert checks, abandonMov
     expect(d.canUndo).toBe(false);
     const t0 = d.text();
     d.transact('move:start', () => {
-      d.pinLayout(new Map());
       d.moveNode('start', 40, 80);
     });
     d.moveNode('start', 48, 80);
