@@ -6,6 +6,7 @@ import {
   edgeId,
   gateChoices,
   parseEdgeFrom,
+  parseSession,
 } from './workflow.ts';
 
 export interface GraphEdge {
@@ -92,6 +93,18 @@ export class Graph {
 
   inEdges(id: string): GraphEdge[] {
     return this.inc.get(id) ?? [];
+  }
+
+  /** The node whose pane and checkout `id` works in: the end of its `session: reuse:` chain, itself without one. */
+  sessionRoot(id: string): string {
+    let cur = id;
+    for (let i = 0; i <= 64; i++) {
+      const n = this.nodes.get(cur);
+      const s = n?.type === 'agent' ? parseSession(n.session) : null;
+      if (s?.kind !== 'reuse') return cur;
+      cur = s.target;
+    }
+    return cur;
   }
 
   /** Nodes reachable from `from` (inclusive) following `adj`, never expanding through `stop` nodes. */

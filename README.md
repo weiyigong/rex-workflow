@@ -288,6 +288,12 @@ drawn, to suit the width of the pane, and are not saved: opening or resizing nev
 - **Inspect**: double-click a node. In the inspector, click a field to select it and click it again
   to edit it. An agent has a field each for provider, native agent or profile, model, effort,
   instructions, prompt, workspace and session. Click empty canvas to close the inspector.
+- **Variables**: on a prompt, re-entry prompt, shell command, report template or gate confirm label,
+  `v` lists what you can insert there: results of the steps that run before it
+  (`{{nodes.coder.diff}}`), the run, its parameters, and in a command also `$WF_…`. Type to search,
+  `Enter` to pick, then move the cursor to the place (arrows or a click) and press `Enter`. One
+  insertion is one undo step, and the next one goes in right after it. The list only has what
+  `rex-wf validate` accepts at that step. Put quotes around shell variables that may hold spaces.
 - **Pan**: drag empty space, use the wheel, or drag with the middle button. `0` or `[ Fit ]` fits the
   graph in the pane (there is no zoom). Panning is never saved.
 - **Prompts and menus**: `[1]`, `[Enter] ok`, `[y] yes` and the other bracketed keys are

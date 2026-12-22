@@ -11,7 +11,7 @@ import {
   resolveAgent,
 } from './agents.ts';
 import { Graph } from './graph.ts';
-import { parseTemplate } from './template.ts';
+import { type NodeField, type TemplateRef, parseTemplate } from './template.ts';
 import {
   type AgentNode,
   type Workflow,
@@ -182,7 +182,7 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): Va
 
   // ---- templates --------------------------------------------------------------------
   for (const n of wf.nodes) {
-    for (const [field, tpl] of templateFields(n)) validateTemplate(tpl, n, field, wf, g, agents, err, warn);
+    for (const [field, tpl] of templateFields(n)) validateTemplate(tpl, n, field, g, err, warn);
   }
 
   // ---- fan-out without join (warning) ----------------------------------------------
@@ -529,16 +529,10 @@ function concurrentSplit(g: Graph, dom: Map<string, Set<string>>, x: string, y: 
  */
 function validateSessionChains(wf: Workflow, g: Graph, dom: Map<string, Set<string>>, err: Report) {
   // Group nodes by their session root (reuse targets) and by shared attach slot.
-  const rootOf = (id: string, depth = 0): string => {
-    const n = g.nodes.get(id);
-    if (!n || n.type !== 'agent' || depth > 64) return id;
-    const s = parseSession(n.session);
-    return s.kind === 'reuse' ? rootOf(s.target, depth + 1) : id;
-  };
   const groups = new Map<string, string[]>();
   for (const n of wf.nodes) {
     if (n.type !== 'agent') continue;
-    const key = n.target === 'attach' ? `slot:${n.slot ?? n.id}` : `session:${rootOf(n.id)}`;
+    const key = n.target === 'attach' ? `slot:${n.slot ?? n.id}` : `session:${g.sessionRoot(n.id)}`;
     groups.set(key, [...(groups.get(key) ?? []), n.id]);
   }
   for (const [key, members] of groups) {
@@ -560,63 +554,87 @@ function validateSessionChains(wf: Workflow, g: Graph, dom: Map<string, Set<stri
   }
 }
 
+/** The fields of each node type in which `{{…}}` is a variable. */
+export const TEMPLATED_FIELDS: Readonly<Partial<Record<WorkflowNode['type'], readonly string[]>>> = {
+  agent: ['prompt', 'reentry_prompt'],
+  shell: ['cmd'],
+  report: ['template'],
+  gate: ['confirm_label'],
+};
+
 function templateFields(n: WorkflowNode): [string, string][] {
+  return (TEMPLATED_FIELDS[n.type] ?? []).flatMap((f): [string, string][] => {
+    const v = (n as Record<string, unknown>)[f];
+    return typeof v === 'string' && v ? [[f, v]] : [];
+  });
+}
+
+/** What `{{nodes.<id>.<field>}}` can name for this node: the files and Git state its type leaves behind (engine nodeInfo). */
+export function nodeResultFields(n: WorkflowNode, g: Graph): readonly NodeField[] {
   switch (n.type) {
-    case 'agent':
-      return [['prompt', n.prompt], ...(n.reentry_prompt ? ([['reentry_prompt', n.reentry_prompt]] as [string, string][]) : [])];
+    case 'agent': {
+      const root = g.nodes.get(g.sessionRoot(n.id));
+      const worktree = agentWorkspace(n) === 'worktree' && root?.type === 'agent' && agentWorkspace(root) === 'worktree';
+      return worktree ? ['path', 'dir', 'diff', 'ref', 'branch'] : ['path', 'dir'];
+    }
     case 'shell':
-      return [['cmd', n.cmd]];
-    case 'report':
-      return [['template', n.template]];
+      return ['log', 'dir'];
     case 'gate':
-      return n.confirm_label ? [['confirm_label', n.confirm_label]] : [];
+    case 'report':
+      return ['path', 'dir'];
     default:
       return [];
   }
 }
 
-function validateTemplate(
-  tpl: string,
-  n: WorkflowNode,
-  field: string,
-  wf: Workflow,
-  g: Graph,
-  agents: Record<string, AgentDefinition>,
-  err: Report,
-  warn: Report,
-) {
-  const at = `${n.id}.${field}`;
-  for (const r of parseTemplate(tpl)) {
-    if (!r.ok) {
-      err('template_unknown', r.error, at);
-      continue;
+export interface RefProblem {
+  level: Diagnostic['level'];
+  code: string;
+  message: string;
+}
+
+/**
+ * What is wrong with using `ref` in a templated field of node `n` (nothing: it can have a value there).
+ * The one rule for the validator and for what the editor offers to insert (references.ts).
+ * `raw`: the reference as written, for the messages.
+ */
+export function refProblems(ref: TemplateRef, raw: string, n: WorkflowNode, g: Graph): RefProblem[] {
+  const out: RefProblem[] = [];
+  const err = (code: string, message: string) => void out.push({ level: 'error', code, message });
+  const warn = (code: string, message: string) => void out.push({ level: 'warning', code, message });
+  if (ref.kind === 'param' && !Object.hasOwn(g.wf.params, ref.key)) err('template_param', `{{params.${ref.key}}} is not declared in params`);
+  if (ref.kind === 'discussion' && !g.discussion()) {
+    err('template_discussion', `{{${raw}}} needs a discussion loop (an agent whose loop edge and \`agree\` verdict end at the same node)`);
+  }
+  if (ref.kind === 'nodes' || ref.kind === 'nodes_data') {
+    const src = g.nodes.get(ref.node);
+    if (!src) {
+      err('template_node', `{{${raw}}} names unknown node "${ref.node}"`);
+      return out;
     }
-    const ref = r.ref;
-    if (ref.kind === 'param' && !Object.hasOwn(wf.params, ref.key)) err('template_param', `{{params.${ref.key}}} is not declared in params`, at);
-    if (ref.kind === 'discussion' && !g.discussion()) {
-      err('template_discussion', `{{${r.raw}}} needs a discussion loop (an agent whose loop edge and \`agree\` verdict end at the same node)`, at);
+    if (!g.fullReach(ref.node).has(n.id)) err('template_unreachable', `{{${raw}}}: "${n.id}" is not reachable from "${ref.node}"`);
+    if (ref.kind === 'nodes' && !nodeResultFields(src, g).includes(ref.field)) {
+      if (ref.field === 'log') warn('template_log', `{{${raw}}}: only shell nodes have a log`);
+      else if (ref.field === 'ref' || ref.field === 'branch' || ref.field === 'diff') warn('template_no_snapshot', `{{${raw}}}: "${ref.node}" is not a worktree agent, so it has no ${ref.field}`);
+      else warn('template_no_field', `{{${raw}}}: a ${src.type} node leaves no ${ref.field}${src.type === 'shell' ? ' (use log)' : ''}`);
     }
-    if (ref.kind === 'nodes' || ref.kind === 'nodes_data') {
-      const src = g.nodes.get(ref.node);
-      if (!src) {
-        err('template_node', `{{${r.raw}}} names unknown node "${ref.node}"`, at);
-        continue;
-      }
-      if (!g.fullReach(ref.node).has(n.id)) err('template_unreachable', `{{${r.raw}}}: "${n.id}" is not reachable from "${ref.node}"`, at);
-      if (ref.kind === 'nodes' && (ref.field === 'ref' || ref.field === 'branch')) {
-        const ws = src.type === 'agent' ? agentWorkspace(src) : null;
-        if (ws !== 'worktree') warn('template_no_snapshot', `{{${r.raw}}}: "${ref.node}" is not a worktree agent, so it has no ${ref.field}`, at);
-      }
-      if (ref.kind === 'nodes' && ref.field === 'log' && src.type !== 'shell') warn('template_log', `{{${r.raw}}}: only shell nodes have a log`, at);
-      if (ref.kind === 'nodes_data' && src.type === 'agent' && src.data_schema && !(ref.key in src.data_schema)) {
-        warn('template_data_key', `{{${r.raw}}}: "${ref.key}" is not in ${ref.node}.data_schema`, at);
-      }
-    }
-    if ((ref.kind === 'arrivals' || ref.kind === 'feedback' || ref.kind === 'iter' || ref.kind === 'node_id') && n.type !== 'agent' && n.type !== 'report' && n.type !== 'shell') {
-      warn('template_context', `{{${r.raw}}} has no meaning on a ${n.type} node`, at);
+    if (ref.kind === 'nodes_data') {
+      if (src.type !== 'agent') warn('template_data_key', `{{${raw}}}: only agents report data`);
+      else if (src.data_schema && !Object.hasOwn(src.data_schema, ref.key)) warn('template_data_key', `{{${raw}}}: "${ref.key}" is not in ${ref.node}.data_schema`);
     }
   }
-  void agents;
+  if ((ref.kind === 'arrivals' || ref.kind === 'feedback' || ref.kind === 'iter' || ref.kind === 'node_id') && n.type !== 'agent' && n.type !== 'report' && n.type !== 'shell') {
+    warn('template_context', `{{${raw}}} has no meaning on a ${n.type} node`);
+  }
+  return out;
+}
+
+function validateTemplate(tpl: string, n: WorkflowNode, field: string, g: Graph, err: Report, warn: Report) {
+  const at = `${n.id}.${field}`;
+  for (const r of parseTemplate(tpl)) {
+    if (!r.ok) err('template_unknown', r.error, at);
+    else for (const p of refProblems(r.ref, r.raw, n, g)) (p.level === 'error' ? err : warn)(p.code, p.message, at);
+  }
 }
 
 /** Convenience for CLI/tests: throws with a readable message when invalid. */

@@ -14,7 +14,7 @@ import type { Arrival, HoldReason, NewEvent, RunEvent, TestStatus, Usage, Worksp
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, formatTicket } from '../schema/io.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../schema/ipc.ts';
-import { isNoopTestCmd, parseTemplate, renderParamsOnly } from '../schema/template.ts';
+import { type ShellRunVar, isNoopTestCmd, parseTemplate, renderParamsOnly } from '../schema/template.ts';
 import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, parseSession } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
@@ -1506,7 +1506,7 @@ export class RunHost {
     for (const [k, v] of Object.entries(daemonEnv(process.env))) if (v !== undefined) env[k] = v;
     const runPath = this.runPath();
     if (runPath) env.PATH = runPath; // the test command finds the tools the launch did
-    Object.assign(env, {
+    const wfVars: Partial<Record<ShellRunVar, string>> = {
       WF_RUN_ID: this.runId,
       // Outside Git there is no base and no integration checkout: unset beats a value that names nothing.
       ...(meta.workspace_kind === 'non-git'
@@ -1514,12 +1514,14 @@ export class RunHost {
         : { WF_BASE: meta.base_branch, WF_BASE_SHA: this.baseSha(), WF_INTEGRATION_BRANCH: this.paths.integrationBranch, WF_INTEGRATION_DIR: this.paths.integrationDir }),
       WF_NODES_DIR: this.paths.nodesDir,
       WF_NODE_ITER_DIR: this.paths.iterDir(node.id, iter),
+      ...(this.core.state.approvedSha ? { WF_APPROVED_SHA: this.core.state.approvedSha } : {}),
+    };
+    Object.assign(env, wfVars, {
       REX_WF_BIN: meta.bin,
       REX_WF_NODE_BIN: process.execPath, // see paneEnv
       REX_WF_RUN: this.runId,
       REX_WF_RUN_REPO: this.paths.repo,
     });
-    if (this.core.state.approvedSha) env.WF_APPROVED_SHA = this.core.state.approvedSha;
     for (const id of this.core.state.nodes.keys()) {
       const info = nodeInfo(this.core, this.paths, id);
       if (!info) continue;

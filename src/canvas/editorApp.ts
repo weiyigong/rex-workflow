@@ -28,6 +28,8 @@ import { Screen, fit, fitTail, textWidth, wrap } from './buffer.ts';
 import { blockingErrors, diagnosticLine, firstError, previewLines, slotsToPick } from './launchBox.ts';
 import { type BoxScroll, boxScrollKey, boxScrollWheel, drawBox, newBoxScroll } from './widgets.ts';
 import { DEFAULT_MAX_TRAVERSALS, type RawNode, WorkflowDoc } from './editor.ts';
+import { isTemplated } from '../schema/references.ts';
+import { RefPicker, type RefPick, RefPlacer, insertRef } from './refPicker.ts';
 import { type Field, agentSetting, fieldValue, formatValue, inspectorFields, overrides, parseFieldInput } from './inspector.ts';
 import { type AgentEntry, agentEntries, installedAgents, projectAgents, readProjectAgent, saveProjectAgent } from './agentLibrary.ts';
 import { AgentPicker, type AgentPick } from './agentPicker.ts';
@@ -59,6 +61,8 @@ type Mode =
   | { kind: 'conflict' }
   | { kind: 'panes'; picker: PanePicker; done: (r: PickResult) => Promise<void> | void }
   | { kind: 'agents'; picker: AgentPicker; done: (r: Exclude<AgentPick, null>) => void }
+  /** A variable for the field `f` of `node`: pick it, then place it (`placer`) in `text`, the field as it was. */
+  | { kind: 'refs'; picker: RefPicker; node: string; f: Field; text: string; placer: RefPlacer | null }
   /** `save` throws to keep the form open (its message shows there). */
   | { kind: 'agentForm'; form: AgentForm; save: (name: string, def: AgentDefinitionInput) => void; back: () => void }
   /** `scroll`: the confirmation's position when it does not fit (↑↓ PgUp PgDn, the wheel). */
@@ -173,6 +177,10 @@ export class EditorApp {
   private readonly dblMs: number;
   /** The last press: where and when (for telling a double-click's second half). */
   private press: { x: number; y: number; at: number } | null = null;
+  /** Fields open in `$EDITOR` (`node.field`): what is saved there replaces the field, so nothing else edits it. */
+  private readonly inEditor = new Set<string>();
+  /** The last variable inserted: the next one into the same text starts after it. */
+  private lastRef: { at: string; text: string; pos: number } | null = null;
   /**
    * A click on the selected inspector row just edited it: the second click of a double-click there
    * must not edit again (it would toggle a bool back, or land on the menu the first click opened).
@@ -493,6 +501,7 @@ export class EditorApp {
     if (this.mode.kind === 'help') over = this.box(HELP);
     if (this.mode.kind === 'menu') over = this.box([this.mode.title, '', ...this.menuRows(this.mode).map((r) => `[${r.digit}] ${r.item.label}`), '', 'Esc to cancel']);
     if (this.mode.kind === 'panes' || this.mode.kind === 'agents') this.mode.picker.draw(scr, p);
+    if (this.mode.kind === 'refs') (this.mode.placer ?? this.mode.picker).draw(scr, p);
     if (this.mode.kind === 'agentForm') this.mode.form.draw(scr, p);
     if (this.mode.kind === 'busy') over = drawBox(scr, p, [this.mode.text, '', this.mode.locked ? '' : 'Esc cancel'], { wrap: true })?.box ?? null;
     if (this.mode.kind === 'launch') {
@@ -527,7 +536,7 @@ export class EditorApp {
 
   private overlayOpen(): boolean {
     const k = this.mode.kind;
-    return k === 'help' || k === 'menu' || k === 'conflict' || k === 'panes' || k === 'agents' || k === 'agentForm' || k === 'launch' || k === 'busy';
+    return k === 'help' || k === 'menu' || k === 'conflict' || k === 'panes' || k === 'agents' || k === 'refs' || k === 'agentForm' || k === 'launch' || k === 'busy';
   }
 
   /** Output handles of the current scene (scene cells). */
@@ -626,7 +635,7 @@ export class EditorApp {
     if (this.inspTop > 0) scr.put(x0 + W - 1, 2, '↑', { bg: p.barBg, fg: p.dim });
     if (this.inspTop + rows < fields.length) scr.put(x0 + W - 1, h - 1, '↓', { bg: p.barBg, fg: p.dim });
     const tail = 2 + fields.length + 1;
-    if (tail < h) scr.text(x0 + 2, tail, fit('↑↓ field · Enter edit · Esc close', W - 3), { fg: p.dim, bg: p.barBg });
+    if (tail < h) scr.text(x0 + 2, tail, fit('↑↓ field · Enter edit · v variable · Esc close', W - 3), { fg: p.dim, bg: p.barBg });
   }
 
   private drawBar(y: number): void {
@@ -655,7 +664,7 @@ export class EditorApp {
     } else if (m.kind === 'target') {
       text = `Connect ${m.from}.${m.port} → ${m.cursor ?? '?'}   arrows/Tab pick target · Enter connect · Esc cancel`;
       style = { ...bar, fg: p.gate, bold: true };
-    } else if (m.kind === 'panes' || m.kind === 'agents') {
+    } else if (m.kind === 'panes' || m.kind === 'agents' || m.kind === 'refs') {
       text = m.picker.title;
       style = { ...bar, fg: p.accent, bold: true };
     } else if (m.kind === 'busy') {
@@ -668,6 +677,10 @@ export class EditorApp {
     } else if (this.message) {
       text = this.message.text;
       style = { ...bar, fg: this.message.error ? p.needs : p.ok, bold: true };
+    } else if (m.kind === 'inspect') {
+      const n = this.doc.node(m.node);
+      const f = n && this.fieldsOf(n)[m.field];
+      text = keys = `[Enter] edit${n && f && isTemplated(n.type, f.key) ? '  [v] insert a variable' : ''}  [Esc] close`;
     } else if (hint) {
       text = hint.text;
       style = { ...bar, fg: hint.fg, bold: true };
@@ -765,6 +778,7 @@ export class EditorApp {
   private onPaste(text: string): void {
     if (this.mode.kind === 'agents') return this.mode.picker.paste(text), this.render();
     if (this.mode.kind === 'agentForm') return this.mode.form.paste(text), this.render();
+    if (this.mode.kind === 'refs' && !this.mode.placer) return this.mode.picker.paste(text), this.render();
     if (this.mode.kind !== 'input') return this.flash('paste ignored: only a text prompt takes pasted text', true);
     this.mode.buf += cleanPaste(text, false);
     this.render();
@@ -788,10 +802,13 @@ export class EditorApp {
         .catch((e: Error) => this.flash(e.message, true));
       return;
     }
-    if (this.mode.kind === 'agents' || this.mode.kind === 'agentForm') {
+    if (this.mode.kind === 'agents' || this.mode.kind === 'refs' || this.mode.kind === 'agentForm') {
       if (this.tracker.active !== null || this.drag) this.abortGesture(false);
       if (this.mode.kind === 'agents') this.onAgentPick(this.mode, this.mode.picker.mouse(m));
-      else this.onAgentForm(this.mode, this.mode.form.mouse(m));
+      else if (this.mode.kind === 'refs') {
+        if (this.mode.placer) this.mode.placer.mouse(m);
+        else this.onRefPick(this.mode, this.mode.picker.mouse(m));
+      } else this.onAgentForm(this.mode, this.mode.form.mouse(m));
       return this.render();
     }
     if (m.wheel) {
@@ -833,8 +850,14 @@ export class EditorApp {
       case 'busy':
       case 'panes':
       case 'agents':
+      case 'refs':
       case 'agentForm':
         return { kind: 'inert' };
+      case 'inspect': {
+        const h = hot();
+        if (h) return h;
+        break;
+      }
       case 'target': {
         const L = this.layout();
         const id = this.scene && inRect(L.graph, x, y) ? hitTest(this.scene, screenView(this.view, L.graph), x, y) : null;
@@ -1475,6 +1498,7 @@ export class EditorApp {
     }
     if (m.kind === 'panes') return this.onPicked(m, await m.picker.key(k));
     if (m.kind === 'agents') return this.onAgentPick(m, m.picker.key(k)), this.render();
+    if (m.kind === 'refs') return this.onRefsKey(m, k), this.render();
     if (m.kind === 'agentForm') return this.onAgentForm(m, m.form.key(k)), this.render();
     if (m.kind === 'launch') return this.onLaunchKey(m, k);
     if (m.kind === 'inspect') return this.onInspectKey(m, k);
@@ -1978,6 +2002,7 @@ export class EditorApp {
       else if (k.name === 'enter') await this.editField(n, fields[m.field]!);
     } else if (k.ch === 'j') m.field = (m.field + 1) % fields.length;
     else if (k.ch === 'k') m.field = (m.field - 1 + fields.length) % fields.length;
+    else if (k.ch === 'v') this.pickRef(n, fields[m.field]!);
     else if (k.ch === 'q' || k.ch === 'e') this.mode = { kind: 'normal' };
     this.render();
   }
@@ -2040,6 +2065,51 @@ export class EditorApp {
       buf: cur === undefined ? '' : typeof cur === 'string' ? cur : Array.isArray(cur) && f.kind === 'list' ? cur.join(', ') : JSON.stringify(cur),
       submit: (t) => set(parseFieldInput(f, t)),
     };
+  }
+
+  /** `v`: a variable into a templated field, from the list of what the validator accepts at this node. */
+  private pickRef(n: RawNode, f: Field): void {
+    if (!isTemplated(n.type, f.key)) return this.flash(`${f.label} takes no variables`, true);
+    const at = `${n.id}.${f.key}`;
+    if (this.inEditor.has(at)) return this.flash(`${at} is open in your editor: save and close it there first`, true);
+    const text = String(n[f.key] ?? '');
+    this.mode = { kind: 'refs', picker: new RefPicker(`Insert a variable into ${at}`, this.doc.references(n.id)), node: n.id, f, text, placer: null };
+    this.message = null;
+  }
+
+  private onRefPick(m: Extract<Mode, { kind: 'refs' }>, r: RefPick): void {
+    if (!r || this.mode !== m) return;
+    if (r.kind === 'cancel') return this.inspectField(m.node, m.f);
+    // After the last one put into this text, so several go in one after another; else at its end.
+    const last = this.lastRef?.text === m.text && this.lastRef.at === `${m.node}.${m.f.key}` ? this.lastRef.pos : m.text.length;
+    m.placer = new RefPlacer({ field: `${m.node}.${m.f.key}`, text: m.text, ref: r.ref.text, pos: last });
+    if (!m.text) this.placeRef(m, m.placer);
+  }
+
+  private onRefsKey(m: Extract<Mode, { kind: 'refs' }>, k: Key): void {
+    if (!m.placer) return this.onRefPick(m, m.picker.key(k));
+    const r = m.placer.key(k);
+    if (r === 'insert') this.placeRef(m, m.placer);
+    else if (r === 'cancel') this.inspectField(m.node, m.f);
+  }
+
+  /** One undo step. */
+  private placeRef(m: Extract<Mode, { kind: 'refs' }>, placer: RefPlacer): void {
+    this.inspectField(m.node, m.f);
+    const n = this.doc.node(m.node);
+    if (!n || String(n[m.f.key] ?? '') !== m.text) return this.flash(`${m.node}.${m.f.key} changed meanwhile: nothing was inserted`, true);
+    const { text, end } = insertRef(m.text, placer.pos, placer.ref);
+    this.doc.seal();
+    this.writeField(m.node, m.f, text);
+    this.doc.seal();
+    this.changed();
+    this.lastRef = { at: `${m.node}.${m.f.key}`, text, pos: end };
+    this.flash(`inserted ${placer.ref} into ${m.node}.${m.f.key} (u undoes, once the inspector is closed)`);
+  }
+
+  private inspectField(id: string, f: Field): void {
+    const n = this.doc.node(id);
+    this.mode = n ? { kind: 'inspect', node: id, field: Math.max(0, this.fieldsOf(n).findIndex((x) => x.key === f.key)) } : { kind: 'normal' };
   }
 
   /** An agent node's fields depend on its provider (a codex profile, claude's efforts, …). */
@@ -2206,8 +2276,12 @@ export class EditorApp {
   /** Multiline fields open `$EDITOR` in a Rex split next to the canvas; the value is read back when it closes. */
   private async editInEditor(n: RawNode, f: Field, back: () => void): Promise<void> {
     const orig = String(fieldValue(n, f, this.doc.agentOf(n.id)) ?? '');
-    const opened = await this.openEditor(`${n.id}.${f.key}`, `${n.id}.${f.key}.md`, orig, (written) => (this.applyEditorText(n.id, f, orig, written, back) === 'updated' ? `${n.id}.${f.key} updated` : null));
-    if (opened) return;
+    const at = `${n.id}.${f.key}`;
+    const opened = await this.openEditor(at, `${at}.md`, orig, (written) => {
+      this.inEditor.delete(at);
+      return this.applyEditorText(n.id, f, orig, written, back) === 'updated' ? `${at} updated` : null;
+    });
+    if (opened) return void this.inEditor.add(at);
     // Not inside Rex: edit on the bar (newlines as \n).
     this.mode = {
       kind: 'input',
@@ -2293,7 +2367,7 @@ const HELP = [
   '         buttons are their keys · Esc cancels a drag',
   'arrows   select (hjkl too) · Tab cycles',
   'a        add · i insert after · b parallel branch · J/K reorder · d del',
-  'e/Enter  inspector: ↑↓ field, Enter edits (prompts open $EDITOR)',
+  'e/Enter  inspector: ↑↓ field · Enter edits ($EDITOR) · v: add a variable',
   'c        connect: pick a port, then the target (a cycle becomes a loop)',
   'x        its edges: delete, loop bound, when exhausted, label',
   'L        auto-layout · 0 fits the graph in view · t toggles the toolbox',

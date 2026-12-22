@@ -87,4 +87,51 @@ describe.skipIf(!ok)('Phase 3c acceptance (isolated Rex)', () => {
     expect(two.screen()).toMatch(/✓ exit 0/);
     expect(events(e, run).filter((ev) => ev.t === 'shell_started')).toHaveLength(2);
   }, 90_000);
+
+  it('3c.2 · a variable picked in the inspector is in the saved workflow, and has its value when it runs', async () => {
+    const e = makeEnv('vars', {
+      version: 1, name: 'vars',
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: 'say', type: 'shell', cwd: 'repo', cmd: 'echo "id=<>"' },
+        { id: 'done', type: 'end', outcome: 'completed' },
+      ],
+      edges: [{ from: 'start.out', to: 'say' }, { from: 'say.ok', to: 'done' }],
+    });
+    const run = 'vars';
+    cleanups.push(() => teardown(e, run));
+    const ed = openPane(e, ['canvas', '--edit', 'wf']);
+    await ed.shows('Validate');
+    await ed.shows('say');
+    for (let i = 0; i < 6 && !ed.screen().includes('Inspect say'); i++) {
+      ed.key('tab');
+      ed.key('enter');
+      await new Promise((r) => setTimeout(r, 400));
+      if (!ed.screen().includes('Inspect say')) ed.key('escape');
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    await ed.shows('Inspect say');
+    for (let i = 0; i < 2; i++) ed.key('down');
+    await ed.shows('[v] insert a variable');
+    ed.type('v');
+    await ed.shows('Insert a variable into say.cmd');
+    ed.type('WF_RUN_ID');
+    await ed.shows(/1 of \d+/);
+    ed.key('enter');
+    await ed.shows('Where in say.cmd?');
+    ed.key('left');
+    ed.key('left');
+    ed.key('enter');
+    await ed.shows('inserted $WF_RUN_ID into say.cmd');
+    const file = path.join(e.repo, '.rex-wf', 'workflows', 'wf.json');
+    const cmd = () => (JSON.parse(fs.readFileSync(file, 'utf8')) as { nodes: { id: string; cmd?: string }[] }).nodes.find((n) => n.id === 'say')!.cmd;
+    await waitFor('the edit saved', () => cmd() === 'echo "id=<$WF_RUN_ID>"').catch(() => expect(cmd()).toBe('echo "id=<$WF_RUN_ID>"'));
+
+    const started = await cli(e, ['run', 'wf', '--input', 'x', '--run-id', run]);
+    expect(started.code, started.stderr).toBe(0);
+    await waitFor('the run ended', () => events(e, run).some((ev) => ev.t === 'run_ended'));
+    expect((await cli(e, ['status', '--run', run, '--json'])).stdout).toContain('completed');
+    const log = path.join(e.repo, '.rex-wf', 'runs', run, 'nodes', 'say', 'iter-1', 'shell.log');
+    expect(fs.readFileSync(log, 'utf8')).toContain(`id=<${run}>`);
+  }, 90_000);
 });

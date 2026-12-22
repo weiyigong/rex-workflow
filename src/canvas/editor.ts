@@ -7,12 +7,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeFileAtomic } from '../engine/fsutil.ts';
-import { CLI_NODE_ARG_RE, type Diagnostic, cliNodeArgIsLocal, SHELL_ENV_RE, type ValidateOptions, validateWorkflow } from '../schema/validate.ts';
+import { CLI_NODE_ARG_RE, type Diagnostic, cliNodeArgIsLocal, SHELL_ENV_RE, TEMPLATED_FIELDS, type ValidateOptions, validateWorkflow } from '../schema/validate.ts';
 
 /** Dangling shell references are part of workflow validation (`rex-wf validate` / `run` see them too). */
 export { shellRefDiagnostics } from '../schema/validate.ts';
 import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, type AgentDefinitionInput, type AgentOverride, type AgentRef, type Provider, agentRefName, resolveAgent } from '../schema/agents.ts';
-import { NODE_ID_RE, type NodeType, WorkflowNodeSchema, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
+import { type Reference, referencesFor } from '../schema/references.ts';
+import { NODE_ID_RE, type NodeType, WorkflowNodeSchema, WorkflowSchema, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
 import { toolProblem } from './agentLibrary.ts';
 import { isManualLayout } from './autoLayout.ts';
 import { History } from './history.ts';
@@ -26,7 +27,7 @@ export type RawWorkflow = { version: 1; name: string; nodes: RawNode[]; edges: R
 export const DEFAULT_MAX_TRAVERSALS = 3;
 
 /** Node fields that hold `{{…}}` templates (a rename rewrites their `{{nodes.<id>.…}}` refs). */
-const TEMPLATE_FIELDS = ['prompt', 'reentry_prompt', 'cmd', 'template', 'confirm_label'] as const;
+const TEMPLATE_FIELDS = Object.values(TEMPLATED_FIELDS).flat();
 
 /**
  * The minimum shape the editor relies on: an object with `nodes` and `edges` arrays, each node an
@@ -761,6 +762,17 @@ export class WorkflowDoc {
   validate(): { ok: boolean; diagnostics: Diagnostic[] } {
     const r = validateWorkflow(this.wf, this.vopts);
     return { ok: r.ok, diagnostics: r.diagnostics };
+  }
+
+  /**
+   * What can be inserted into a templated field of node `id`. An empty prompt or command is no reason to
+   * offer nothing (that is when it is wanted most); any other schema error is, and is thrown.
+   */
+  references(id: string): Reference[] {
+    const nodes = this.wf.nodes.map((n) => ({ ...n, ...Object.fromEntries((TEMPLATED_FIELDS[n.type as NodeType] ?? []).filter((f) => n[f] === '').map((f) => [f, ' '])) }));
+    const r = WorkflowSchema.safeParse({ ...this.wf, nodes });
+    if (!r.success) throw new Error(`fix this first: ${r.error.issues[0]!.path.join('.')}: ${r.error.issues[0]!.message}`);
+    return referencesFor(r.data, id);
   }
 
   /** Diagnostics grouped by the node or edge they point at (`at`), for inline markers. */

@@ -25,6 +25,26 @@ export type NodeField = (typeof NODE_FIELDS)[number];
 export const DISCUSSION_FIELDS = ['exchanges', 'reason', 'consensus'] as const;
 export type DiscussionField = (typeof DISCUSSION_FIELDS)[number];
 
+/** The run-wide `$WF_*` names a shell command gets (Reconciler.shellEnv); per-node ones are `nodeShellVar`. */
+export const SHELL_RUN_VARS = [
+  'WF_RUN_ID',
+  'WF_BASE',
+  'WF_BASE_SHA',
+  'WF_INTEGRATION_BRANCH',
+  'WF_INTEGRATION_DIR',
+  'WF_NODES_DIR',
+  'WF_NODE_ITER_DIR',
+  'WF_APPROVED_SHA',
+] as const;
+export type ShellRunVar = (typeof SHELL_RUN_VARS)[number];
+
+/** The shell variable that carries the same value as `{{nodes.<id>.ref|branch|data.<key>}}`; null for the others. */
+export function nodeShellVar(ref: TemplateRef): string | null {
+  if (ref.kind === 'nodes_data') return `WF_DATA_${ref.node.toUpperCase()}_${ref.key.toUpperCase()}`;
+  if (ref.kind === 'nodes' && (ref.field === 'ref' || ref.field === 'branch')) return `WF_${ref.field.toUpperCase()}_${ref.node.toUpperCase()}`;
+  return null;
+}
+
 export type TemplateRef =
   | { kind: 'run'; field: RunField }
   | { kind: 'discussion'; field: DiscussionField }
