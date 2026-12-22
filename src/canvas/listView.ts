@@ -4,7 +4,10 @@ import { fit, type Screen } from './buffer.ts';
 import { type Palette, statusStyle } from './renderer.ts';
 import { type ListRow, type ListState, type Rect, drawList } from './widgets.ts';
 
-export function elapsed(n: NodeView, now: number): string {
+export const elapsed = (n: NodeView, now: number): string => duration(n, now);
+
+/** Time from start to finish (or now), as "12s", "3m05s", "1h02m". */
+export function duration(n: Pick<NodeView, 'started_at' | 'finished_at'>, now: number): string {
   if (!n.started_at) return '–';
   const ms = (n.finished_at ? Date.parse(n.finished_at) : now) - Date.parse(n.started_at);
   if (!Number.isFinite(ms)) return '–';

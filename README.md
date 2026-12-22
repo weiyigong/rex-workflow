@@ -219,7 +219,7 @@ for the cheat sheet:
 |---|---|
 | arrows, `hjkl`, `Tab` / `Shift-Tab` | select a node |
 | `L` or click **Graph** / **List** | switch monitor view |
-| `Enter` or click | agent: go to its pane (`↗` marks an open one) · shell: open its log · report: open it · gate: open the decide bar (a click never decides) |
+| `Enter` or click | agent: go to its pane (`↗` marks an open one) · shell: open its log, [live](#live-logs) while it runs · report: open it · gate: open the decide bar (a click never decides) |
 | `1`–`9`, `y` / `n` | decide a pending gate (landing choices ask you to confirm) |
 | `v` | view the output, log, report or diff in a floating pager |
 | `r` | [recovery menu](#recovery) |
@@ -240,6 +240,23 @@ Open a **Needs you** row in Home to jump to the exact node iteration, or use
 `rex-wf canvas --run <id> --node <id> --iter <n>`. A stale target shows a notice. After an exact
 jump or an automatic selection change, the canvas swallows the first decision key. Pending gates
 and holds also appear in Rex’s Activity sidebar through OSC 7501.
+
+### Live logs
+
+Click a running Command, Script or Test (or press `Enter` on it) to follow its log in a floating pane,
+with its status and elapsed time. When the step ends, the pane shows the exit code and stays open until
+you close it.
+
+- `↑` `↓`, `PgUp` / `PgDn` or the wheel scroll back; `G` follows the end again; `q` or `Esc` closes.
+- Closing the pane, or the canvas, never stops the command. Stopping the run does not either: the pane
+  then says so and goes on.
+- The pane stays on the iteration you opened. After a retry it says which one replaced it; click the
+  step again for the new log.
+- Only the end of a very large log is shown (the last 5,000 lines or 1 MB), with the path of the whole file.
+- Colours and other control sequences in the output are removed.
+
+Outside Rex the log opens inside the canvas. `rex-wf log <node> [--run <id>] [--iter <n>]` opens it from
+any terminal. A step that has ended opens in your pager, as before.
 
 ### Editing with the mouse
 

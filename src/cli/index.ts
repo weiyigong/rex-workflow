@@ -52,6 +52,7 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf status [--run <id>] [--json]
   rex-wf canvas [--run <id> [--node <id> --iter <n>]] | canvas --edit <workflow>
                              (no --run and not exactly one active run here: Home)
+  rex-wf log <node> [--run <id>] [--iter <n>]   (follow a Command/Script/Test log; closing it stops nothing)
   rex-wf focus [--run <id>] [--canvas <id>] --node <id> --iter <n>  (navigation result as JSON)
   rex-wf pause|resume|stop [--run <id>]
   rex-wf recover --run <id> <node> <resume|restart|retry|complete|clear|reintegrate|rebind> [--port P] [--block B]
@@ -359,6 +360,23 @@ async function main(argv: string[]): Promise<number> {
       c.onEvent((e) => e.event === 'run_update' && e.run_id === runId && draw(e.snapshot));
       await c.call('subscribe', { run_id: runId });
       await new Promise(() => {});
+      return 0;
+    }
+
+    case 'log': {
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { run: { type: 'string' }, iter: { type: 'string' } } });
+      const node = positionals[0];
+      if (!node) throw new CliError('usage: rex-wf log <node> [--run <id>] [--iter <n>]', 2);
+      if (!isTty()) throw new CliError('rex-wf log needs a terminal', 2);
+      const { runId, repo } = await pickRun(values.run);
+      const core = loadCore(repo, runId);
+      if (!core.state.nodes.has(node)) throw new CliError(`unknown node "${node}"`);
+      const def = core.def(node);
+      if (def.type !== 'shell') throw new CliError(`${node} is not a Command, Script or Test: it has no log`);
+      const iter = values.iter === undefined ? core.node(node).iter : exactTarget(node, values.iter).iter;
+      if (!iter) throw new CliError(`${node} has not run yet`);
+      const { LogView, runLogView } = await import('../canvas/logView.ts');
+      await runLogView(new LogView(runPathsOf(repo, runId), node, iter, def.label ?? node));
       return 0;
     }
 

@@ -8,13 +8,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { type ConfirmInfo, type FocusTarget, type IpcMethods, type NodeView, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
 import { attentionNode } from '../schema/attention.ts';
-import { DaemonVersionError, type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
+import { DaemonVersionError, type IpcClient, binPath, connectDaemon } from '../engine/ipcClient.ts';
+import { runEnv } from '../cli/launch.ts';
 import { forgetReturns, rememberReturn } from '../engine/canvasReturn.ts';
 import { RexClient } from '../engine/rexClient.ts';
+import { runPathsOf } from '../engine/runsIndex.ts';
 import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
 import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, fitScene, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
 import { GestureTracker } from './gesture.ts';
 import { drawRunList } from './listView.ts';
+import { LogView } from './logView.ts';
 import { type Rect, clampList, listHit, listKey, listWheel, newList } from './widgets.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
@@ -36,6 +39,8 @@ type Mode =
   | { kind: 'note'; node: string; iter: number; choice: string; required: boolean; buf: string }
   | { kind: 'confirm'; node: string; iter: number; choice: string; note: string | null; info: ConfirmInfo; warn?: string }
   | { kind: 'menu'; title: string; items: MenuItem[] }
+  /** A running command's log, shown here because no Rex pane could be opened for it. */
+  | { kind: 'log'; view: LogView }
   | { kind: 'stop' }
   | { kind: 'input'; title: string; buf: string; submit: (text: string) => Promise<void> }
   | { kind: 'panes'; node: string; slot: string; picker: PanePicker };
@@ -197,6 +202,7 @@ export class CanvasApp {
               this.message = null;
               changed = true;
             }
+            if (this.mode.kind === 'log' && this.mode.view.poll()) changed = true;
             if (changed || this.listView) this.render();
           }),
         1000),
@@ -473,6 +479,7 @@ export class CanvasApp {
     if (this.mode.kind === 'menu') this.drawMenu(this.mode);
     if (this.mode.kind === 'confirm') this.drawConfirm(this.mode.info);
     if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
+    if (this.mode.kind === 'log') this.mode.view.draw(scr, p, { x: 0, y: 1, w: scr.cols, h: scr.rows - 2 });
     const spr = this.pixels.frame(this.pixelSnap(), this.scene, this.view, p, { cols: scr.cols, rows: Math.max(1, scr.rows - 3) }, this.overlayOpen(), this.openPanes);
     const out = scr.flush();
     // Sprites and text in one synchronized update (flush() already closes it with ?2026l).
@@ -487,7 +494,7 @@ export class CanvasApp {
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */
   private overlayOpen(): boolean {
     const k = this.mode.kind;
-    return k === 'help' || k === 'menu' || k === 'panes' || (k === 'confirm' && textWidth(`CONFIRM ${this.mode.info.text}   ${confirmKeys(this.mode.info)}`) > this.scr.cols - 2);
+    return k === 'help' || k === 'menu' || k === 'panes' || k === 'log' || (k === 'confirm' && textWidth(`CONFIRM ${this.mode.info.text}   ${confirmKeys(this.mode.info)}`) > this.scr.cols - 2);
   }
 
   private drawInfo(row: number): void {
@@ -521,7 +528,7 @@ export class CanvasApp {
     const width = scr.cols - 2;
     let text: string;
     let style = { ...bar, fg: p.fg } as { bg: string; fg: string | null; bold?: boolean };
-    if (this.message && (m.kind === 'normal' || m.kind === 'help' || m.kind === 'menu')) {
+    if (this.message && (m.kind === 'normal' || m.kind === 'help' || m.kind === 'menu' || m.kind === 'log')) {
       text = this.message.text;
       style = { ...bar, fg: this.message.error ? p.needs : p.ok, bold: true };
     } else if (m.kind === 'gate') {
@@ -548,6 +555,9 @@ export class CanvasApp {
     } else if (m.kind === 'panes') {
       text = `Rebind slot "${m.slot}" to the pane you pick`;
       style = { ...bar, fg: p.accent, bold: true };
+    } else if (m.kind === 'log') {
+      text = 'Live log · closing it does not stop the command   [Esc] back';
+      style = { ...bar, fg: p.dim };
     } else if (m.kind === 'stop') {
       text = 'Stop this run? Running agents keep running; the run is marked ended (stopped).   [y] stop   [n] cancel';
       style = { ...bar, fg: p.needs, bold: true };
@@ -571,7 +581,8 @@ export class CanvasApp {
       '←↑↓→ / hjkl          select node (Tab / Shift-Tab cycle)',
       'L / Graph | List     switch monitor view',
       'g                    toggle graph graphics tier',
-      'Enter / click        agent: go to its pane (↗ = open) · shell: log · report: open',
+      'Enter / click        agent: go to its pane (↗ = open) · report: open',
+      '                     shell: its log, live while it runs',
       '                     gate: open the decide bar (a click never decides)',
       '1-9, y/n             decide a pending gate (landing choices ask to confirm)',
       '                     in the decide bar (Enter) every choice key works; on a',
@@ -644,6 +655,10 @@ export class CanvasApp {
         .then((r) => this.onPicked(mode, r))
         .catch((e: Error) => this.flash(e.message, true));
       return;
+    }
+    if (this.mode.kind === 'log' && m.wheel) {
+      this.mode.view.wheel(m.wheel);
+      return this.render();
     }
     if (!this.scene || this.mode.kind !== 'normal') return void this.gesture.abort();
     if (m.wheel) {
@@ -721,6 +736,11 @@ export class CanvasApp {
       return this.render();
     }
     if (m.kind === 'panes') return this.onPicked(m, await m.picker.key(k));
+    if (m.kind === 'log') {
+      this.touch();
+      if (m.view.key(k) === 'close') this.mode = { kind: 'normal' };
+      return this.render();
+    }
     if (m.kind === 'stop') {
       this.touch();
       this.mode = { kind: 'normal' };
@@ -870,7 +890,32 @@ export class CanvasApp {
       return this.render();
     }
     if (n.type === 'agent' && n.block_id) return this.enterPane(n, n.block_id);
+    if (n.type === 'shell' && n.status === 'working' && !this.simulated) return this.openLog(n);
     return this.view_(n);
+  }
+
+  /**
+   * Follow a running command's log in a floating pane of its own (`rex-wf log`), which reads the run's
+   * files and so outlives this canvas. Outside Rex, or when no pane can be opened, it shows here.
+   */
+  private async openLog(n: NodeView): Promise<void> {
+    const self = process.env.REX_BLOCK;
+    let why = '';
+    if (self) {
+      try {
+        const session = await this.rex.sessionOf(self);
+        const win = session && (await this.rex.listBlocks(session)).find((b) => b.block_id === self)?.window_id;
+        if (!win) throw new Error('canvas window not found');
+        await this.rex.newFloating(session, win, { label: `log ${n.label}`, argv: [binPath(), 'log', n.id, '--run', this.runId, '--iter', String(n.iter)], cwd: this.snap!.repo, env: runEnv() });
+        return;
+      } catch (e) {
+        why = (e as Error).message.split('\n')[0]!;
+      }
+    }
+    if (this.closed || this.mode.kind !== 'normal') return;
+    this.mode = { kind: 'log', view: new LogView(runPathsOf(this.snap!.repo, this.runId), n.id, n.iter, n.label) };
+    if (why) this.flash(`no pane for the log: ${why}`, true);
+    else this.render();
   }
 
   /** Go to an agent's pane, wherever it is now (its session comes from the pane id, never from the node). */
