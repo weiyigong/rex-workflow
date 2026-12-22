@@ -384,8 +384,8 @@ See [examples/attached-panel.json](examples/attached-panel.json) for a three-pan
 reuses open tabs (replayed with scripted agents by `sh test/e2e/run-project-cases.sh`).
 
 `--coders` takes `claude`, `agy` or `codex`, or the name of an agent defined in
-`.rex-wf/agents/<name>.json`. It accepts 1–N coders for panel, team, race and lead. See
-[docs/TEMPLATES.md](docs/TEMPLATES.md) for each graph.
+`.rex-wf/agents/<name>.json`. It accepts 1–N coders for panel, team, race and lead. To see a
+template's full graph, print it with `rex-wf new <template>`.
 
 ## How agents share context
 

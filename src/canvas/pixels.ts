@@ -9,7 +9,7 @@ import { SpriteLayer, oversizedEdges, sceneToSprites } from './sprites.ts';
 import type { Rgb, Term } from './term.ts';
 
 /**
- * Has a person checked the pixel tier in the real Rex app (docs/IMPLEMENTATION_PLAN.md, 3b.4 checklist)?
+ * Has a person checked the pixel tier in the real Rex app?
  * The isolated server can only prove the protocol, not the picture, so until then `auto` stays in cells.
  */
 export const PIXELS_SIGNED_OFF = false;

@@ -15,7 +15,7 @@
 --   workflow_focus_blocked  focus the next pane that needs you (blocked agent, quiet agent, gate)
 --   workflow_return_canvas  go back to the canvas that opened this agent pane
 --
--- Rex facts this module relies on (docs/M0_SPIKE_RESULTS.md and the Rex Lua reference):
+-- Rex facts this module relies on (checked by experiment and in the Rex Lua reference):
 --   * Rex runs Lua 5.1. Action names hold only lowercase letters, digits and underscores.
 --   * io.popen / os.execute do not exist; rex.exec(argv, opts) runs a command and captures stdout.
 --   * rex.sleep / rex.after / rex.wait do not exist in the config file.

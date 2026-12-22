@@ -9,7 +9,7 @@ import { availableProviders, noProviderReason, providerOverride, providerOverrid
 import { CliError, kv } from './workflowFiles.ts';
 
 /**
- * `rex-wf new <template>`: builds the built-in topologies of docs/TEMPLATES.md in code, so
+ * `rex-wf new <template>`: builds the built-in topologies in code, so
  * `--coders` can scale the parallel stages. generateWorkflow with no options reproduces
  * test/fixtures/templates/<name>.json exactly; `rex-wf new` also passes the installed agent CLIs
  * (detectProviders), so its output depends on what this machine has.
