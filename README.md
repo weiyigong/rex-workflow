@@ -211,14 +211,21 @@ for the cheat sheet:
 
 | Key | Action |
 |---|---|
-| arrows, `hjkl`, click, `Tab` / `Shift-Tab` | select a node |
+| arrows, `hjkl`, `Tab` / `Shift-Tab` | select a node |
 | `L` or click **Graph** / **List** | switch monitor view |
-| `Enter` | agent: focus its pane · shell: open its log · gate: decide |
+| `Enter` or click | agent: go to its pane (`↗` marks an open one) · shell: open its log · report: open it · gate: open the decide bar (a click never decides) |
 | `1`–`9`, `y` / `n` | decide a pending gate (landing choices ask you to confirm) |
 | `v` | view the output, log, report or diff in a floating pager |
 | `r` | [recovery menu](#recovery) |
 | `p` / `S` | pause or resume scheduling / stop the run |
 | `q` | quit the canvas (the run keeps going) |
+
+A click acts when you release the button on the same node. Dragging, scrolling, resizing or leaving
+the pane cancels it. If the agent's pane is closed, the canvas offers its output (`v`) and recovery
+(`r`). If the pane is in another Rex session, the canvas asks your Rex app to switch, which needs
+Remote Control. When that is off, or it is unclear which app you are using, nothing moves and the
+canvas names the session, tab and pane to go to. Run **Workflow: Return to canvas** from the palette
+to come back with the same node selected.
 
 **Graph** shows the workflow topology. **List** shows a compact row per node with its provider,
 status, elapsed time and live blocking reason. Use the wheel, arrow keys or `j` / `k` to navigate.
@@ -405,6 +412,7 @@ background process, and it changes no Rex settings. It adds six palette actions 
 | `workflow_gates` | Selects the exact pending gate and iteration in its canvas. Decisions stay in the canvas. |
 | `workflow_needs_you` (**Workflow: Needs You…**) | Shows blocked, quiet and held nodes and pending gates across runs with repo, workflow, reason and destination. |
 | `workflow_focus_blocked` | Focuses the next pane that needs you: first blocked or held agents, then quiet agents, then the canvas for pending gates. Press it again to cycle. Attached panes in other sessions work too. |
+| `workflow_return_canvas` (**Workflow: Return to canvas**) | Goes back to the canvas that opened this agent pane, in any session on this machine, with the same node selected. From any other pane it goes to the canvas you left last. Bind a key with `keys = { workflow_return_canvas = "…" }`. |
 
 Install it with consent. The installer shows the two lines before it writes anything, and backs up
 your `init.lua` first:

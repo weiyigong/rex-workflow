@@ -40,6 +40,25 @@ export interface RexEvent {
   payload: Record<string, unknown>;
 }
 
+/** Where a pane is, in words a person can follow in the Rex app. */
+export interface PanePlace {
+  session: string;
+  tab: string;
+  pane: string;
+}
+
+export type JumpResult =
+  | { status: 'focused'; origin: { session_id: string; window_id: string | null } }
+  | { status: 'closed' }
+  /** Nothing was focused: the user has to go there themselves. */
+  | { status: 'manual'; reason: string; place: PanePlace };
+
+interface RexClientInfo {
+  client_id: string;
+  connection_state?: string;
+  info?: { kind?: string; label?: string };
+}
+
 export class RexError extends Error {
   readonly args: string[];
   readonly stderr: string;
@@ -202,6 +221,67 @@ export class RexClient {
     await this.run(['focus', '-s', blockId, blockId]);
   }
 
+  /** Which of these panes still exist (one call for all of them). */
+  async openBlocks(blockIds: readonly string[]): Promise<Set<string>> {
+    if (!blockIds.length) return new Set();
+    const r = await this.api<{ results?: { query: string; status: string }[] | null }>('target.resolve', { kinds: ['session'], queries: blockIds });
+    return new Set((r.results ?? []).filter((x) => x.status === 'resolved').map((x) => x.query));
+  }
+
+  /**
+   * The app the user is working in `blockId` from: the pane's owner (the app that last typed into it),
+   * or the only app attached to its session when it has no owner. null when that is not certain.
+   */
+  async originatingApp(blockId: string, session: string): Promise<string | null> {
+    const { owner } = await this.blockCall<{ owner?: string | null }>(blockId, 'size');
+    const apps = (await this.clientsOf(session)).filter((c) => c.info?.kind === 'app' && c.connection_state !== 'lost');
+    if (owner) return apps.some((c) => c.client_id === owner) ? owner : null;
+    return apps.length === 1 ? apps[0]!.client_id : null;
+  }
+
+  /**
+   * Take the user from their pane `from` to the pane `to`, whose session is looked up from its id.
+   * In the same session this is a server-side focus. For another session the user's own app has to
+   * switch first, which needs Remote Control: if it is off, or the app is not certain, no focus
+   * changes anywhere and the result says where the pane is.
+   */
+  async jump(from: string | null, to: string): Promise<JumpResult> {
+    if (!(await this.blockExists(to))) return { status: 'closed' };
+    const [here, there] = await Promise.all([from ? this.sessionOf(from) : null, this.sessionOf(to)]);
+    if (!there) throw new Error(`could not find the session of pane ${to}`);
+    const blocks = await this.listBlocks(there);
+    const target = blocks.find((b) => b.block_id === to);
+    if (from && here === there) {
+      await this.focus(to);
+      return { status: 'focused', origin: { session_id: here, window_id: blocks.find((b) => b.block_id === from)?.window_id ?? null } };
+    }
+    const manual = async (reason: string): Promise<JumpResult> => {
+      const [sessions, view] = await Promise.all([this.listSessions().catch(() => []), this.view(there).catch(() => null)]);
+      const windows = view?.windows ?? [];
+      const at = windows.findIndex((w) => w.window_id === target?.window_id);
+      return {
+        status: 'manual',
+        reason,
+        place: {
+          session: sessions.find((s) => s.session_id === there)?.label || there,
+          tab: at < 0 ? '(not in a tab)' : [at + 1, windows[at]!.label].filter(Boolean).join(': '),
+          pane: target?.label || to,
+        },
+      };
+    };
+    const app = from && here ? await this.originatingApp(from, here) : null;
+    if (!app) return manual('rex-wf cannot tell which Rex app you are using');
+    try {
+      await this.selectSession(app, there, target?.window_id);
+    } catch (e) {
+      const why = (e instanceof RexError ? e.stderr : (e as Error).message).trim().split('\n')[0]!.replace(/^Error: /, '');
+      return manual(`the Rex app did not switch sessions (is Remote Control on?): ${why}`);
+    }
+    await this.focus(to);
+    const origin = (await this.listBlocks(here!)).find((b) => b.block_id === from);
+    return { status: 'focused', origin: { session_id: here!, window_id: origin?.window_id ?? null } };
+  }
+
   async closeBlock(blockId: string): Promise<void> {
     const session = await this.sessionOf(blockId);
     await this.api('block.close', { session_id: session ?? undefined, block_id: blockId }, session ?? undefined);
@@ -229,13 +309,9 @@ export class RexClient {
     }
   }
 
-  async clientsOf(session: string): Promise<{ client_id: string; label?: string }[]> {
-    try {
-      const r = await this.json<{ clients?: { client_id: string; label?: string }[] } | { client_id: string; label?: string }[]>(['client', 'ls', '-s', session, '--json']);
-      return Array.isArray(r) ? r : (r?.clients ?? []);
-    } catch {
-      return [];
-    }
+  async clientsOf(session: string): Promise<RexClientInfo[]> {
+    const r = await this.json<{ clients?: RexClientInfo[] | null }>(['client', 'ls', '-s', session, '--json']);
+    return r?.clients ?? [];
   }
 
   async selectSession(client: string, session: string, windowId?: string): Promise<void> {

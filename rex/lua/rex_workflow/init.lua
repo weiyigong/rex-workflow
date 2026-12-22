@@ -13,6 +13,7 @@
 --   workflow_needs_you      pick a task needing attention across runs
 --   workflow_gates          jump to the canvas of a pending gate (never decides it)
 --   workflow_focus_blocked  focus the next pane that needs you (blocked agent, quiet agent, gate)
+--   workflow_return_canvas  go back to the canvas that opened this agent pane
 --
 -- Rex facts this module relies on (docs/M0_SPIKE_RESULTS.md and the Rex Lua reference):
 --   * Rex runs Lua 5.1. Action names hold only lowercase letters, digits and underscores.
@@ -333,43 +334,38 @@ local function load_runs()
   return runs
 end
 
--- Which session holds block_id? Tries `hint` first, then every session on the server.
-local function locate_block(block_id, hint)
-  local tried = {}
-  local function look(session_id)
-    if session_id == nil or tried[session_id] then return nil end
-    tried[session_id] = true
-    local res = rex.session.list_blocks({ session_id = session_id })
-    if res == nil then return nil end
-    for _, b in ipairs(res.blocks or {}) do
-      if b.block_id == block_id then return b end
-    end
-    return nil
-  end
-  local b = look(hint)
-  if b ~= nil then return hint, b end
-  local res = rex.call("session.list", {})
-  for _, s in ipairs((res and res.sessions) or {}) do
-    b = look(s.session_id)
-    if b ~= nil then return s.session_id, b end
-  end
-  return nil
+-- Where block_id is now: { session_id, window_id (nil when it is in no window) }, or nil when it is gone.
+-- target.resolve looks in every session; session.* methods only work on sessions this action's
+-- connection is attached to (the invoking one).
+local function locate_block(block_id)
+  local res = rex.call("target.resolve", { kinds = { "block" }, queries = { block_id }, scope = { session = block_id } })
+  local r = res and res.results and res.results[1]
+  if r == nil or r.status ~= "resolved" or r.target == nil then return nil end
+  return r.target
+end
+
+-- Focus a block of any session. For one the connection is not attached to, attach just for this call.
+local function focus_block(session_id, block_id)
+  local args = { session_id = session_id, block_id = block_id }
+  local r, err = rex.session.focus_block(args)
+  if r ~= nil or not tostring(err):find("not attached", 1, true) then return err end
+  local attached, aerr = rex.call("session.attach", { session_id = session_id })
+  if attached == nil then return aerr or "could not attach to its session" end
+  r, err = rex.session.focus_block(args)
+  rex.call("session.detach", { session_id = session_id })
+  return err
 end
 
 -- Focus a block in any session; switch the invoking app to that session when it is another one.
 -- Never sends input to the block.
-local function focus_anywhere(ctx, block_id, hint_session)
-  local session_id, b = locate_block(block_id, hint_session)
-  if session_id == nil then return false, "pane " .. tostring(block_id) .. " no longer exists" end
-  if b.placement ~= nil and b.placement ~= "placed" then
-    return false, "pane " .. tostring(block_id) .. " is not in a window (" .. tostring(b.placement) .. ")"
-  end
-  local _, err = rex.session.focus_block({ session_id = session_id, block_id = block_id })
+local function focus_anywhere(ctx, block_id)
+  local at = locate_block(block_id)
+  if at == nil then return false, "pane " .. tostring(block_id) .. " no longer exists" end
+  if at.window_id == nil then return false, "pane " .. tostring(block_id) .. " is not in a window" end
+  local err = focus_block(at.session_id, block_id)
   if err ~= nil then return false, "focusing the pane failed: " .. tostring(err) end
-  if session_id ~= ctx.session_id then
-    local args = { session_id = session_id }
-    if b.window_id ~= nil then args.window_id = b.window_id end
-    local ok, qerr = pcall(rex.client and rex.client.queue, "session.select", args)
+  if at.session_id ~= ctx.session_id then
+    local ok, qerr = pcall(rex.client and rex.client.queue, "session.select", { session_id = at.session_id, window_id = at.window_id })
     if not ok then return false, "the pane is in another session and switching to it failed: " .. tostring(qerr) end
   end
   return true
@@ -431,7 +427,7 @@ local function show_run_canvas(ctx, snap, node)
   if result.status ~= "current" then fail("rex-wf focus returned an unknown status") end
   local handled = result.handled or {}
   local function show(block)
-    if focus_anywhere(ctx, block, snap.rex_session) then
+    if focus_anywhere(ctx, block) then
       return { run_id = snap.run_id, block_id = block, opened = false }
     end
   end
@@ -561,7 +557,7 @@ local function focus_blocked(ctx, args)
     local res = nil
     if t.block_id ~= nil then
       -- Attached panes live in the user's own sessions; spawned ones in the run's session.
-      if focus_anywhere(ctx, t.block_id, t.snap.rex_session) then
+      if focus_anywhere(ctx, t.block_id) then
         res = { run_id = t.snap.run_id, node = t.node.id, block_id = t.block_id, status = t.node.status }
       end
     else
@@ -577,6 +573,37 @@ local function focus_blocked(ctx, args)
     end
   end
   return inform("rex-wf: the panes that need you could not be focused")
+end
+
+-- The canvas jumps rex-wf recorded (src/engine/canvasReturn.ts), newest first.
+local function canvas_returns()
+  local text = read_file(state_dir() .. "/canvas-returns.json")
+  if text == nil then return {} end
+  local doc = decode_json(text)
+  if type(doc) ~= "table" or type(doc.returns) ~= "table" then return {} end
+  return doc.returns
+end
+
+-- workflow_return_canvas: go back to the canvas that opened this pane, or, from any other pane, to
+-- the canvas left last. The canvas keeps its selection while the user is away, so only focus moves.
+local function return_canvas(ctx)
+  cfg_or_fail()
+  local remote = remote_refusal(ctx)
+  if remote ~= nil then return remote end
+  local returns = canvas_returns()
+  local rec = returns[1]
+  for _, r in ipairs(returns) do
+    if type(r) == "table" and r.target == ctx.block_id then
+      rec = r
+      break
+    end
+  end
+  if type(rec) ~= "table" or type(rec.block_id) ~= "string" then
+    return refuse("rex-wf: no canvas to return to; open an agent from a canvas first")
+  end
+  local ok, why = focus_anywhere(ctx, rec.block_id)
+  if not ok then return refuse("rex-wf: could not return to the canvas of " .. tostring(rec.run_id) .. ": " .. tostring(why)) end
+  return { run_id = rec.run_id, node = rec.selected_node, block_id = rec.block_id }
 end
 
 -- Folder of the invoking pane: args.cwd, else the directory its program last reported (OSC 7).
@@ -1628,6 +1655,13 @@ local ACTIONS = {
     description = "Focus the next blocked or quiet agent pane, or the canvas of a pending gate. Repeat to cycle.",
     keywords = "rex-wf workflow blocked quiet needs attention focus agent",
     run = focus_blocked,
+  },
+  {
+    name = "workflow_return_canvas",
+    title = "Workflow: Return to canvas",
+    description = "Go back to the rex-wf canvas that opened this agent pane, with the same node selected.",
+    keywords = "rex-wf workflow back return canvas graph",
+    run = return_canvas,
   },
 }
 

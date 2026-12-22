@@ -9,15 +9,19 @@ import path from 'node:path';
 import { type ConfirmInfo, type FocusTarget, type IpcMethods, type NodeView, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
 import { attentionNode } from '../schema/attention.ts';
 import { DaemonVersionError, type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
+import { forgetReturns, rememberReturn } from '../engine/canvasReturn.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
 import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
+import { GestureTracker } from './gesture.ts';
 import { drawRunList } from './listView.ts';
 import { type Rect, clampList, listHit, listKey, listWheel, newList } from './widgets.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
 
+/** What a mouse press landed on: a release only activates it if this is still what is there. */
+type Pressed = { id: string; iter: number; block: string | null } | null;
 type MenuItem = { label: string; run: () => Promise<void> | void };
 export type CanvasMethod = 'hello' | 'pause' | 'resume' | 'stop' | 'recover' | 'gate_decide';
 export interface CanvasIpc extends Pick<IpcClient, 'subscribeCanvas' | 'close'> {
@@ -45,6 +49,8 @@ const AUTO_SELECT_IDLE_MS = 4000;
 /** Holds that mean the agent process is gone or never started: the only cases Resume is for. */
 const RESUMABLE_HOLDS = new Set(['dead_agent', 'spawn_failed', 'startup_timeout']);
 const VIEW_TOGGLE = '[ Graph | List ]';
+/** A second click this soon after the first is the same click (never two actions). */
+const DOUBLE_CLICK_MS = 400;
 const CLOSED = Symbol('canvas closed');
 
 function gateChoice(n: NodeView | null | undefined, key: string): Choice | undefined {
@@ -58,6 +64,8 @@ export class CanvasApp {
   private scr: Screen;
   private ipc!: CanvasIpc;
   private simulated = false;
+  /** Attached to a daemon: Rex may be asked about panes. */
+  private live = false;
   private rex = new RexClient();
   private readonly pixels = new PixelTier();
   private snap: RunSnapshot | null = null;
@@ -86,6 +94,11 @@ export class CanvasApp {
   private autoMoved = false;
   /** Pause state when the snapshot cannot tell (it has no paused flag while nodes are active). */
   private pauseRequested = false;
+  private readonly gesture = new GestureTracker<Pressed>({ now: Date.now, doubleMs: DOUBLE_CLICK_MS, key: (t) => t?.id ?? '' });
+  /** Agent panes that still exist (drawn with ↗). */
+  private openPanes: ReadonlySet<string> = new Set();
+  /** The user went from here to an agent pane: keep the selection for their return. */
+  private away = false;
   /** Gate whose decision is in flight (its update must not cancel the prompt that sent it). */
   private deciding: string | null = null;
 
@@ -103,6 +116,7 @@ export class CanvasApp {
    */
   async run(local?: CanvasIpc): Promise<void> {
     this.simulated = !!local;
+    this.live = !local;
     if (local) this.rex = new RexClient({ autostart: false });
     this.ipc = local ?? await connectDaemon();
     const onExit = () => this.quit();
@@ -133,6 +147,7 @@ export class CanvasApp {
       this.term.on('hangup', () => this.quit());
       this.term.on('resize', ({ cols, rows }) =>
         this.guard(() => {
+          this.gesture.cancel();
           this.scr.resize(cols, rows);
           this.pixels.invalidate();
           this.dirty = true;
@@ -157,6 +172,7 @@ export class CanvasApp {
           // Our pane (or its session) was closed while the process lingered: never outlive it.
           const self = process.env.REX_BLOCK;
           if (self && !(await this.rex.blockExists(self).catch(() => true))) return this.quit();
+          await this.refreshPanes();
           try {
             await this.ipc.call('hello', { protocol: PROTOCOL_VERSION, client: 'canvas' }, 3000);
           } catch {
@@ -225,6 +241,11 @@ export class CanvasApp {
     if (this.closed) return;
     this.closed = true; // first: no update / emitRecords may write after this
     try {
+      if (!this.simulated) forgetReturns(this.canvasId);
+    } catch {
+      // the state dir is not writable: the entry is ignored once this pane is gone
+    }
+    try {
       for (const id of this.records.keys()) this.term.write(`\x1b]7501;state=clear:id=${id}\x07`);
       this.records.clear();
     } finally {
@@ -235,7 +256,9 @@ export class CanvasApp {
   }
 
   private async onFocus(inFocus: boolean): Promise<void> {
+    if (!inFocus) this.gesture.abort();
     if (!inFocus || this.closed) return;
+    if (this.away) this.touch(); // back from an agent pane: same selection, and a fresh idle timer
     const t = await this.term.probeTheme(250);
     if (t.bg) {
       this.p = palette(isDark(t.bg));
@@ -252,6 +275,7 @@ export class CanvasApp {
     const previousSelection = this.selected();
     const prev = new Map((this.snap?.nodes ?? []).map((n) => [n.id, n.status]));
     this.snap = s;
+    if (this.live && s.nodes.some((n) => n.block_id && !this.openPanes.has(n.block_id) && prev.get(n.id) !== n.status)) void this.refreshPanes();
     this.listRows = s.nodes.map((n) => ({ ...n, selectable: true }));
     this.scene = buildScene(s);
     // A node that newly needs a human is queued for the selection; maybeAutoSelect decides when.
@@ -306,10 +330,21 @@ export class CanvasApp {
     if (previousSelection?.id !== n.id) this.message = null;
     if (dismissed || previousSelection?.id !== n.id || previousSelection.iter !== n.iter) this.autoMoved = true;
     this.view.selected = n.id;
+    this.away = false;
     this.pendingUrgent = null;
     this.lastInputAt = Date.now();
     this.render();
     return true;
+  }
+
+  /** Ask Rex which agent panes still exist. Keeps the last answer when Rex cannot be asked. */
+  private async refreshPanes(): Promise<void> {
+    if (!this.snap) return;
+    const ids = [...new Set(this.snap.nodes.flatMap((n) => (n.type === 'agent' && n.block_id ? [n.block_id] : [])))];
+    const open = await this.rex.openBlocks(ids).catch(() => null);
+    if (!open || this.closed || (open.size === this.openPanes.size && [...open].every((b) => this.openPanes.has(b)))) return;
+    this.openPanes = open;
+    this.guard(() => this.render());
   }
 
   private listRect(): Rect {
@@ -329,7 +364,7 @@ export class CanvasApp {
    */
   private maybeAutoSelect(): boolean {
     const id = this.pendingUrgent;
-    if (!id || !this.snap) return false;
+    if (!id || !this.snap || this.away) return false;
     const n = this.snap.nodes.find((x) => x.id === id);
     if (!n || !URGENT.has(n.status) || this.view.selected === id) {
       this.pendingUrgent = null;
@@ -408,10 +443,10 @@ export class CanvasApp {
         this.list.cursor = this.listRows.findIndex((n) => n.id === this.view.selected);
         clampList(this.list, this.listRows, r.h);
         if (!this.view.selected) this.list.cursor = -1;
-        if (r.h) drawRunList(scr, p, r, this.list, this.listRows, Date.now());
+        if (r.h) drawRunList(scr, p, r, this.list, this.listRows, Date.now(), this.openPanes);
       } else {
         clampView(this.view, this.scene, scr.cols, graphRows);
-        drawGraph(scr, s, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene) });
+        drawGraph(scr, s, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene), openPanes: this.openPanes });
       }
       // Header (top-right): run state
       const schedPaused = s.state === 'running' && this.isPaused();
@@ -527,10 +562,11 @@ export class CanvasApp {
     const lines = [
       'rex-wf canvas',
       '',
-      '←↑↓→ / hjkl / click   select node (Tab / Shift-Tab cycle)',
+      '←↑↓→ / hjkl          select node (Tab / Shift-Tab cycle)',
       'L / Graph | List     switch monitor view',
       'g                    toggle graph graphics tier',
-      'Enter                agent: focus its pane · shell: open log · gate: decide',
+      'Enter / click        agent: go to its pane (↗ = open) · shell: log · report: open',
+      '                     gate: open the decide bar (a click never decides)',
       '1-9, y/n             decide a pending gate (landing choices ask to confirm)',
       '                     in the decide bar (Enter) every choice key works; on a',
       '                     selected gate, q ? hjkl v r p S stay canvas keys',
@@ -588,6 +624,7 @@ export class CanvasApp {
   private touch(): boolean {
     const moved = this.autoMoved;
     this.autoMoved = false;
+    this.away = false;
     this.lastInputAt = Date.now();
     return moved;
   }
@@ -602,33 +639,40 @@ export class CanvasApp {
         .catch((e: Error) => this.flash(e.message, true));
       return;
     }
-    if (!this.scene || m.release || m.drag || this.mode.kind !== 'normal') return;
-    if (!m.wheel && m.button !== 0) return;
-    if (!m.wheel && m.y === 0 && m.x < VIEW_TOGGLE.length) return this.setListView(m.x >= 9);
-    if (this.listView) {
-      const r = this.listRect();
-      if (m.wheel) listWheel(this.list, this.listRows, r.h, m.wheel);
-      else {
-        const hit = listHit(this.list, this.listRows, r, m);
-        if (hit === null) return;
-        this.list.cursor = hit;
-      }
+    if (!this.scene || this.mode.kind !== 'normal') return void this.gesture.abort();
+    if (m.wheel) {
+      this.gesture.cancel();
       this.touch();
-      this.view.selected = this.listRows[this.list.cursor]?.id ?? null;
+      if (this.listView) {
+        listWheel(this.list, this.listRows, this.listRect().h, m.wheel);
+        this.view.selected = this.listRows[this.list.cursor]?.id ?? null;
+      } else this.view.oy = Math.max(0, this.view.oy + m.wheel * 2);
       return this.render();
     }
-    if (m.wheel) {
+    if (!m.release && !m.drag && m.button === 0 && m.y === 0 && m.x < VIEW_TOGGLE.length) return this.setListView(m.x >= 9);
+    // Nothing changes on the press: selecting could scroll the graph and move the box off the pointer.
+    for (const e of this.gesture.feed(m, (x, y) => this.nodeAt(x, y))) {
+      if (e.kind !== 'click' || e.button !== 0 || e.count !== 1 || !e.t) continue;
+      const now = this.nodeAt(e.x, e.y);
+      if (now?.id !== e.t.id) continue;
       this.touch();
-      this.view.oy = Math.max(0, this.view.oy + m.wheel * 2);
+      this.view.selected = now.id;
+      if (now.iter !== e.t.iter || now.block !== e.t.block) {
+        this.flash(`${this.node(now.id)?.label ?? now.id} changed while you clicked; click again`, true);
+        continue;
+      }
       this.render();
-      return;
+      void this.open().catch((err: Error) => this.flash(err.message, true));
     }
-    const id = hitTest(this.scene, this.view, m.x, m.y);
-    if (id) {
-      this.touch();
-      this.view.selected = id;
-      this.render();
-    }
+  }
+
+  /** The node drawn at a cell, never one hidden behind the header or the footer. */
+  private nodeAt(x: number, y: number): Pressed {
+    const r = this.listRect();
+    if (!this.scene || y < r.y || y >= r.y + r.h) return null;
+    const hit = this.listView ? listHit(this.list, this.listRows, r, { x, y }) : null;
+    const n = this.node((this.listView ? this.listRows[hit ?? -1]?.id : hitTest(this.scene, this.view, x, y)) ?? '');
+    return n ? { id: n.id, iter: n.iter, block: n.block_id ?? null } : null;
   }
 
   /** Bracketed paste: text for the note / input prompts (newlines kept in notes); ignored elsewhere. */
@@ -650,6 +694,7 @@ export class CanvasApp {
 
   private async onKey(k: Key): Promise<void> {
     this.lastInputAt = Date.now();
+    this.gesture.cancel();
     const m = this.mode;
     if (k.kind === 'char' && k.ctrl && k.ch === 'c') return this.quit();
     if (m.kind === 'help') {
@@ -818,16 +863,34 @@ export class CanvasApp {
       this.mode = { kind: 'gate', node: n.id, iter: n.iter };
       return this.render();
     }
-    if (n.type === 'agent' && n.block_id) {
-      try {
-        await this.rex.focus(n.block_id);
-        this.flash(`focused ${n.label}`);
-      } catch (e) {
-        this.flash(`could not focus the pane: ${(e as Error).message.split('\n')[0]}`, true);
-      }
-      return;
-    }
+    if (n.type === 'agent' && n.block_id) return this.enterPane(n, n.block_id);
     return this.view_(n);
+  }
+
+  /** Go to an agent's pane, wherever it is now (its session comes from the pane id, never from the node). */
+  private async enterPane(n: NodeView, block: string): Promise<void> {
+    const self = process.env.REX_BLOCK || null;
+    let r;
+    try {
+      r = await this.rex.jump(self, block);
+    } catch (e) {
+      return this.flash(`could not focus the pane: ${(e as Error).message.split('\n')[0]}`, true);
+    }
+    if (this.closed) return;
+    if (r.status === 'closed') return this.flash(`${n.label}: its pane is closed · v view output · r recover`, true);
+    if (r.status === 'manual') {
+      if (this.mode.kind !== 'normal') return;
+      const inner = Math.max(10, this.scr.cols - 8);
+      this.mode = { kind: 'help', lines: [`${n.label} is in another Rex session. Go to:`, '', `session  ${r.place.session}`, `tab      ${r.place.tab}`, `pane     ${r.place.pane}`, '', ...wrap(r.reason, inner), 'Esc to close'] };
+      return this.render();
+    }
+    this.away = true;
+    this.flash(`focused ${n.label}`);
+    try {
+      rememberReturn({ target: block, block_id: self!, ...r.origin, run_id: this.runId, selected_node: n.id, at: new Date().toISOString() });
+    } catch (e) {
+      this.flash(`focused ${n.label}, but Return to canvas is not available: ${(e as Error).message}`, true);
+    }
   }
 
   private choose(node: string, iter: number, c: Choice): void {

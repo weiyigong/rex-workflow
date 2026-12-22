@@ -151,8 +151,9 @@ export interface ViewState {
 /**
  * Draw the graph into rows [0, maxRow) of the screen. `pixels`: sprites draw borders, edge lines and
  * arrow heads; `glyphEdges` are edges the sprites cannot draw (too large), kept as cell glyphs.
+ * `openPanes`: agents whose pane is one of these get a ↗ (a click goes there).
  */
-export function drawGraph(scr: Screen, snap: RunSnapshot, scene: Scene, view: ViewState, p: Palette, maxRow: number, opts: { pixels?: boolean; glyphEdges?: ReadonlySet<string> } = {}): void {
+export function drawGraph(scr: Screen, snap: RunSnapshot, scene: Scene, view: ViewState, p: Palette, maxRow: number, opts: { pixels?: boolean; glyphEdges?: ReadonlySet<string>; openPanes?: ReadonlySet<string> } = {}): void {
   // Pixel tier (M3b): sprites draw borders, edge lines and arrow heads; cells keep every text.
   const px = !!opts.pixels;
   const glyph = (id: string) => !px || !!opts.glyphEdges?.has(id);
@@ -222,8 +223,9 @@ export function drawGraph(scr: Screen, snap: RunSnapshot, scene: Scene, view: Vi
     } else if (kind === 'pill' && n.status !== 'not reached' && n.type !== 'start') {
       // pills show state via border colour only
     }
-    if (n.type === 'agent' && n.provider && b.h >= 4) {
-      const tag = ` ${n.provider} `;
+    const open = n.block_id && opts.openPanes?.has(n.block_id) ? '↗' : '';
+    if (n.type === 'agent' && (n.provider || open) && b.h >= 4) {
+      const tag = ` ${[n.provider, open].filter(Boolean).join(' ')} `;
       text(b.x + b.w - 1 - tag.length, b.y, tag, {
         fg: p.dim,
         bg: sel && !px ? p.selBg : null,

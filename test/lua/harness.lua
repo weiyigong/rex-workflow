@@ -2,7 +2,7 @@
 --
 -- Run it as a Rex config file, which loads it with Rex's own Lua 5.1 and never contacts a server
 -- (Rex's Lua cannot make folders: the tmp dir needs state-gates, state-run, state-idle, state-last,
--- state-node, node-ck/bin and node-ck/src/cli first, as test/unit/luaPlugin.test.ts makes them):
+-- state-node, state-return, node-ck/bin and node-ck/src/cli first, as test/unit/luaPlugin.test.ts makes them):
 --   HARNESS_MODULE=<repo>/rex/lua/rex_workflow/init.lua HARNESS_DIR=<tmp dir> \
 --     rex -S <tmp>/none.sock --autostart=false config check test/lua/harness.lua
 -- The module is loaded with setfenv into an environment whose `rex` is a recording fake, so no
@@ -39,6 +39,11 @@ local function new_fake()
   fake.input_reason = "cancelled"
   fake.exec_handler = function() return { ok = true, code = 0, stdout = "", stderr = "" } end
   fake.sessions = {}          -- session_id -> list of blocks
+  -- Like Rex, session.* fails for a session this connection is not attached to.
+  fake.attached = { ["session:mine"] = true }
+  local function refused(sid)
+    if sid ~= nil and not fake.attached[sid] then return "stream is not attached to session " .. sid end
+  end
   fake.pwd = nil
 
   local r = {}
@@ -83,11 +88,13 @@ local function new_fake()
   r.session = {
     list_blocks = function(args)
       local sid = args.session_id or fake.current_session
+      if refused(args.session_id) then return nil, refused(args.session_id) end
       local blocks = fake.sessions[sid]
       if blocks == nil then return nil, "session_not_found" end
       return { blocks = blocks }
     end,
     focus_block = function(args)
+      if refused(args.session_id) then return nil, refused(args.session_id) end
       fake.focused[#fake.focused + 1] = args
       return { revision = 1 }
     end,
@@ -98,11 +105,20 @@ local function new_fake()
   }
   r.call = function(method, args)
     fake.calls[#fake.calls + 1] = { method = method, args = args }
-    if method == "session.list" then
-      local out = {}
-      for sid in pairs(fake.sessions) do out[#out + 1] = { session_id = sid } end
-      table.sort(out, function(a, b) return a.session_id < b.session_id end)
-      return { sessions = out }
+    if method == "target.resolve" then
+      for sid, blocks in pairs(fake.sessions) do
+        for _, b in ipairs(blocks) do
+          if b.block_id == args.queries[1] then
+            local window = b.placement ~= "detached" and b.window_id or nil
+            return { results = { { status = "resolved", target = { block_id = b.block_id, session_id = sid, window_id = window } } } }
+          end
+        end
+      end
+      return { results = { { status = "not_found" } } }
+    end
+    if method == "session.attach" or method == "session.detach" then
+      fake.attached[args.session_id] = method == "session.attach" or nil
+      return {}
     end
     if method == "com.superlogical.terminal.pwd" then return { pwd = fake.pwd } end
     return nil, "not_found"
@@ -181,8 +197,8 @@ do
   check("version is 0.6.0", m.VERSION == "0.6.0", m.VERSION)
   local n = 0
   for _ in pairs(fake.actions) do n = n + 1 end
-  check("setup registers 6 actions", n == 6, n)
-  for _, name in ipairs({ "workflow_open", "workflow_canvas", "workflow_run", "workflow_gates", "workflow_needs_you", "workflow_focus_blocked" }) do
+  check("setup registers 7 actions", n == 7, n)
+  for _, name in ipairs({ "workflow_open", "workflow_canvas", "workflow_run", "workflow_gates", "workflow_needs_you", "workflow_focus_blocked", "workflow_return_canvas" }) do
     check("setup registers " .. name, fake.actions[name] ~= nil)
     check(name .. " is a valid action name", name:match("^[a-z0-9_]+$") ~= nil)
   end
@@ -526,6 +542,54 @@ do -- a cross-run choice became stale, so refresh and let the user choose again
   check("needs you: remote refused before local status", remote.failed == true and reads == 2)
 end
 
+-- workflow_return_canvas
+
+do
+  local state = DIR .. "/state-return"
+  local file = state .. "/canvas-returns.json"
+  local function record(target, block, session, node)
+    return { target = target, block_id = block, session_id = session, window_id = "window:c1", run_id = "r1", selected_node = node, at = "2026-12-21T12:00:00Z" }
+  end
+  local function go(returns, ctx)
+    local fake = new_fake()
+    fixture_sessions(fake)
+    fake.sessions["session:other"][2] = { block_id = "block:canvas2", label = "rex-wf canvas", placement = "placed", window_id = "window:c2" }
+    write_file(file, returns)
+    load_module(fake).setup({ bin = BIN, state_dir = state })
+    return fake.actions.workflow_return_canvas.run(ctx or CTX, {}), fake
+  end
+  local both = real_json.encode({ version = 1, returns = {
+    record("block:rev", "block:canvas2", "session:other", "reviewer"),
+    record("block:me", "block:canvas1", "session:run1", "coder"),
+  } })
+
+  local res, fake = go(both)
+  check("return: the canvas that opened this pane, not the newest", res.block_id == "block:canvas1" and res.node == "coder" and res.run_id == "r1", res.block_id)
+  check("return: focuses exactly that canvas", #fake.focused == 1 and fake.focused[1].block_id == "block:canvas1" and fake.focused[1].session_id == "session:run1")
+  check("return: attached to the other session only for the focus", fake.attached["session:run1"] == nil and fake.attached["session:mine"] == true)
+  check("return: switches the invoking app", #fake.queued == 1 and fake.queued[1].args.session_id == "session:run1" and fake.queued[1].args.window_id == "window:c1")
+  check("return: runs nothing and opens nothing", #fake.execs == 0 and #fake.windows == 0)
+
+  res, fake = go(both, { session_id = "session:run1", block_id = "block:rev" })
+  check("return: another pane goes to its own canvas", res.block_id == "block:canvas2" and res.node == "reviewer", res.block_id)
+
+  res, fake = go(both, { session_id = "session:run1", block_id = "block:unknown" })
+  check("return: from any other pane, the canvas left last", res.block_id == "block:canvas2", res.block_id)
+
+  res, fake = go(real_json.encode({ version = 1, returns = { record("block:me", "block:canvas1", "session:mine", "coder") } }))
+  check("return: a canvas moved to another session is still found", res.block_id == "block:canvas1" and fake.focused[1].session_id == "session:run1")
+
+  res, fake = go(real_json.encode({ version = 1, returns = { record("block:me", "block:gone", "session:run1", "coder") } }))
+  check("return: a closed canvas is refused", res.failed == true and res.message:find("no longer exists", 1, true) ~= nil and #fake.focused == 0, res.message)
+
+  res, fake = go("{}")
+  check("return: nothing recorded", res.failed == true and res.message:find("no canvas to return to", 1, true) ~= nil and #fake.focused == 0, res.message)
+
+  res, fake = go(both, { server = "ssh://other", session_id = "session:mine", block_id = "block:me" })
+  check("return: a session on another host is refused", res.failed == true and #fake.focused == 0)
+end
+
+---------------------------------------------------------------------------------------------------
 -- workflow_focus_blocked
 
 do

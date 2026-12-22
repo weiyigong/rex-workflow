@@ -26,7 +26,7 @@ export const INIT_LUA_USAGE = `usage: rex-wf init-lua [--print] [--yes] [--confi
 
 Adds 2 lines to Rex's init.lua so the Workflow palette actions load (workflow_open, the
 "Workflow: Open" home screen; workflow_canvas, workflow_run, workflow_gates, workflow_needs_you,
-workflow_focus_blocked). Shows the lines and asks first.
+workflow_focus_blocked, workflow_return_canvas). Shows the lines and asks first.
 
   --print      show the block or preview the requested change, writing nothing
   --yes, -y    write without asking (otherwise: y/N prompt on a TTY, refusal elsewhere)

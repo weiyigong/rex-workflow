@@ -14,7 +14,7 @@ export function elapsed(n: NodeView, now: number): string {
   return `${Math.floor(seconds / 3600)}h${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}m`;
 }
 
-export function drawRunList(scr: Screen, p: Palette, r: Rect, st: ListState, nodes: readonly (NodeView & ListRow)[], now: number): void {
+export function drawRunList(scr: Screen, p: Palette, r: Rect, st: ListState, nodes: readonly (NodeView & ListRow)[], now: number, openPanes?: ReadonlySet<string>): void {
   drawList(scr, p, r, st, nodes, (n, y, selected) => {
     const { color, badge } = statusStyle(n, p);
     const bg = selected ? p.selBg : undefined;
@@ -26,6 +26,7 @@ export function drawRunList(scr: Screen, p: Palette, r: Rect, st: ListState, nod
     x = scr.text(x, y, (r.w < 72 ? [...badge][0] : fit(badge, 18)) + ' ', { fg: color, bg });
     x = scr.text(x, y, elapsed(n, now) + ' ', { fg: p.dim, bg });
     if (n.provider) x = scr.text(x, y, fit(n.provider, r.w < 44 ? 6 : 14) + ' ', { fg: p.dim, bg });
+    if (n.block_id && openPanes?.has(n.block_id)) x = scr.text(x, y, '↗ ', { fg: p.accent, bg });
     x = scr.text(x, y, fit(label, labelWidth), { bold: selected, bg });
     if (text) scr.text(x + 1, y, fit(text, r.x + r.w - x - 1), { fg: needsAttention(n) ? color : p.dim, bg });
   });

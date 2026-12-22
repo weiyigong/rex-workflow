@@ -32,7 +32,7 @@ function configCheck(file: string, env: Record<string, string> = {}) {
 
 describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check)', () => {
   it('passes the offline harness (fake rex API, real Lua 5.1)', () => {
-    for (const d of ['state-gates', 'state-run', 'state-idle', 'state-last', 'state-node', 'node-ck/bin', 'node-ck/src/cli']) fs.mkdirSync(path.join(tmp, d), { recursive: true });
+    for (const d of ['state-gates', 'state-run', 'state-idle', 'state-last', 'state-node', 'state-return', 'node-ck/bin', 'node-ck/src/cli']) fs.mkdirSync(path.join(tmp, d), { recursive: true });
     const r = spawnSync('rex', ['-S', path.join(tmp, 'no-server.sock'), '--autostart=false', 'config', 'check', HARNESS], {
       encoding: 'utf8',
       env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: tmp, HARNESS_MODULE: MODULE, HARNESS_DIR: tmp },
@@ -70,7 +70,7 @@ describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check
       expect(r.status).toBe(0);
       const report = JSON.parse(r.stdout) as { actions: { name: string; category: string }[]; bindings: number; diagnostics: unknown[] };
       expect(report.diagnostics).toEqual([]);
-      expect(report.actions.map((a) => a.name).sort()).toEqual(['workflow_canvas', 'workflow_focus_blocked', 'workflow_gates', 'workflow_needs_you', 'workflow_open', 'workflow_run']);
+      expect(report.actions.map((a) => a.name).sort()).toEqual(['workflow_canvas', 'workflow_focus_blocked', 'workflow_gates', 'workflow_needs_you', 'workflow_open', 'workflow_return_canvas', 'workflow_run']);
       expect(report.actions.every((a) => a.category === 'Workflow')).toBe(true);
       expect(report.bindings).toBe(keys === 'none' ? 0 : 5);
     });
@@ -85,6 +85,6 @@ describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check
     expect(r.status).toBe(0);
     const report = JSON.parse(r.stdout) as { actions: { name: string }[]; diagnostics: unknown[] };
     expect(report.diagnostics).toEqual([]);
-    expect(report.actions).toHaveLength(6);
+    expect(report.actions).toHaveLength(7);
   });
 });

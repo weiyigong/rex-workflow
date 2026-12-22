@@ -1,11 +1,13 @@
 #!/bin/sh
 # Local, disposable server only. Leave the run evidence for inspecting a failed case.
+# Usage: run-project-cases.sh [e2e test file ...]   (default: the project cases)
 set -eu
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d /tmp/rex-wf-cases.XXXXXX)
 work=$(cd "$work" && pwd -P)
 printf 'Project case evidence in %s\n' "$work"
-export REXWF_E2E_SERVER="unix://$work/rex.sock" REXWF_E2E_DIR="$work/runs"
+export REXWF_E2E_SERVER="unix://$work/rex.sock" REXWF_E2E_DIR="$work/runs" REXWF_E2E_CONFIG="$work/init.lua"
+[ "$#" -gt 0 ] || set -- test/e2e/projectCases.test.ts
 touch "$work/init.lua"
 rex server run --config "$work/init.lua" --restore=false --no-fs \
   --listen "$REXWF_E2E_SERVER" --state-dir "$work/server" > "$work/server.log" 2>&1 &
@@ -27,4 +29,4 @@ do
   fi
   sleep 0.2
 done
-pnpm exec vitest run --reporter=verbose test/e2e/projectCases.test.ts
+pnpm exec vitest run --reporter=verbose "$@"

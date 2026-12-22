@@ -441,10 +441,12 @@ describe('CanvasApp', () => {
     expect(layer.stats.deleted).toContain('node:worker');
     await a.onKey(ch('j'));
     expect(a.view.selected).toBe('gate');
-    const click = (x: number, y: number): Mouse => ({ x, y, button: 0, release: false, drag: false, wheel: 0 });
-    a.onMouse(click(6, 1));
+    const click = (x: number, y: number) => {
+      for (const release of [false, true]) a.onMouse({ x, y, button: 0, release, drag: false, wheel: 0 } satisfies Mouse);
+    };
+    click(6, 1);
     expect(a.view.selected).toBe('worker');
-    a.onMouse(click(3, 0));
+    click(3, 0);
     expect(layer.stats.placed.length).toBeGreaterThan(0);
     expect(a.view.selected).toBe('worker');
   });
