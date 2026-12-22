@@ -22,6 +22,11 @@ import { CliError, kv } from './workflowFiles.ts';
 
 export const TEMPLATE_NAMES = ['solo', 'pair', 'discuss', 'panel', 'team', 'race', 'lead', 'gated'] as const;
 export type TemplateName = (typeof TEMPLATE_NAMES)[number];
+/**
+ * What `run` and `preview` can generate: the templates, plus `synthesize`, which only means something
+ * together with the replies of one launch, so `new` does not write it and no list of templates offers it.
+ */
+export type LaunchTemplate = TemplateName | 'synthesize';
 export const GATE_NAMES = ['plan', 'escalate', 'land'] as const;
 export type GateName = (typeof GATE_NAMES)[number];
 
@@ -45,7 +50,7 @@ export interface NewOptions {
 }
 
 /** Roles `--role <id>=<agent>` can set, per template (team/gated: resolve_conflicts follows reviewer). */
-export const TEMPLATE_ROLES: Record<TemplateName, readonly string[]> = {
+export const TEMPLATE_ROLES: Record<LaunchTemplate, readonly string[]> = {
   solo: ['worker'],
   pair: ['coder', 'reviewer'],
   discuss: ['agent_a', 'agent_b'],
@@ -54,6 +59,7 @@ export const TEMPLATE_ROLES: Record<TemplateName, readonly string[]> = {
   gated: ['planner', 'reviewer'],
   race: ['judge'],
   lead: ['lead', 'researcher'],
+  synthesize: ['synthesize'],
 };
 
 /** An attached panel's slots and node ids: `panel_1`, `panel_2`, … */
@@ -63,7 +69,7 @@ export const PANEL_SLOT = /^panel_([1-9]\d*)$/;
  * The roles `--role` can set for this launch: the template's own, plus one per numbered slot of an
  * attached panel (each open pane is its own agent; the pane's provider becomes the slot's role).
  */
-export function isTemplateRole(template: TemplateName, id: string, opts: Pick<NewOptions, 'attach'>): boolean {
+export function isTemplateRole(template: LaunchTemplate, id: string, opts: Pick<NewOptions, 'attach'>): boolean {
   return TEMPLATE_ROLES[template].includes(id) || (template === 'panel' && !!opts.attach && Number(PANEL_SLOT.exec(id)?.[1] ?? 0) <= MAX_CODERS && PANEL_SLOT.test(id));
 }
 
@@ -77,6 +83,7 @@ type Json = Record<string, unknown>;
 
 const isProvider = (name: string): name is Provider => (PROVIDERS as readonly string[]).includes(name);
 const isTemplate = (name: string): name is TemplateName => (TEMPLATE_NAMES as readonly string[]).includes(name);
+export const isLaunchTemplate = (name: string): name is LaunchTemplate => name === 'synthesize' || isTemplate(name);
 
 /** codex takes effort through its profile only, so its definition carries none. */
 function agentDef(provider: Provider): Json {
@@ -442,6 +449,34 @@ function attachedPanel(o: NewOptions, pk: Picker): Json {
   const agents = slots.map((id, i) => r.shared(pk.override(id) ?? list[i]!));
   const synth: Json = by === 'new' ? { agent: r.shared(pk.role('synthesize', 'claude')), workspace: 'scratch' } : { agent: agents[slots.indexOf(by)]!, target: 'attach', slot: by };
   return panelGraph(r, agents, (slot) => ({ target: 'attach', slot }), synth, by === 'new' ? null : by);
+}
+
+/**
+ * One agent combines replies that open agents already gave. `{{run.input}}` holds the task and the quoted
+ * replies (engine/runInputs.ts). `--attach`: an open agent does it, never one of those that replied.
+ */
+function synthesize(coders: string[] | undefined, attach: boolean, pk: Picker): Json {
+  const [by] = fixedRoles('synthesize', ['synthesize'], pk.defaults(['claude']), coders);
+  const r = new Roster(pk);
+  return {
+    version: 1,
+    name: 'synthesize',
+    agents: r.defs,
+    nodes: [
+      { id: 'start', type: 'start' },
+      {
+        id: 'synthesize',
+        type: 'agent',
+        agent: r.shared(pk.override('synthesize') ?? by!),
+        ...(attach ? { target: 'attach', slot: 'synthesize' } : { workspace: 'scratch' }),
+        prompt:
+          'Task: {{run.input}}\n\nThe quoted replies end here. Do the task at the top with them and write the result to output.md: what they agree on, where they disagree and which side has the better evidence, and ranked recommendations. Say which reply each point comes from. Where a reply may be cut off, say what you could not see instead of guessing it.',
+      },
+      { id: 'report', type: 'report', template: '# Synthesis Report ({{run.id}})\n\n- **Synthesis:** {{nodes.synthesize.path}}\n' },
+      done(),
+    ],
+    edges: [edge('start.out', 'synthesize'), edge('synthesize.done', 'report'), edge('report.out', 'done')],
+  };
 }
 
 /** `own`: the panelist that also synthesizes. */
@@ -913,7 +948,7 @@ function checkCoders(coders: string[] | undefined): void {
   }
 }
 
-function checkRoles(template: TemplateName, opts: NewOptions): void {
+function checkRoles(template: LaunchTemplate, opts: NewOptions): void {
   const allowed = [...TEMPLATE_ROLES[template], ...(template === 'panel' && opts.attach ? ['panel_1, panel_2, …'] : [])];
   for (const [k, v] of Object.entries(opts.roles ?? {})) {
     if (!isTemplateRole(template, k, opts)) throw new NewError(`--role: ${template} has no role "${k}" (roles: ${allowed.join(', ')})`);
@@ -932,8 +967,8 @@ function checkGates(gates: string[]): Set<GateName> {
 
 /** Build the workflow JSON for a built-in template. Throws NewError on a bad template, flag or coder list. */
 export function generateWorkflow(template: string, opts: NewOptions = {}): Record<string, unknown> {
-  if (!isTemplate(template)) throw new NewError(`unknown template "${template}" (choose from ${TEMPLATE_NAMES.join(', ')})`);
-  if (opts.attach && template !== 'discuss' && template !== 'panel') throw new NewError(`--attach only applies to discuss and panel (not ${template})`);
+  if (!isLaunchTemplate(template)) throw new NewError(`unknown template "${template}" (choose from ${TEMPLATE_NAMES.join(', ')})`);
+  if (opts.attach && template !== 'discuss' && template !== 'panel' && template !== 'synthesize') throw new NewError(`--attach only applies to discuss and panel (not ${template})`);
   if (opts.synthesizer !== undefined && !(template === 'panel' && opts.attach)) throw new NewError('--synthesizer only applies to panel --attach');
   if (opts.plan && template !== 'race') {
     throw new NewError(`--plan only applies to race (not ${template})${template === 'team' || template === 'gated' ? `; ${template} always has a planner` : ''}`);
@@ -966,6 +1001,8 @@ export function generateWorkflow(template: string, opts: NewOptions = {}): Recor
       return race(opts.coders, opts.plan === true, pk);
     case 'lead':
       return lead(opts.coders, pk);
+    case 'synthesize':
+      return synthesize(opts.coders, opts.attach === true, pk);
   }
 }
 
@@ -1072,6 +1109,7 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
   }
   if (positionals.length !== 1) return fail(`expected exactly one template\n${NEW_USAGE}`, 2);
   const template = positionals[0]!;
+  if (template === 'synthesize') return fail('synthesize works on replies copied for one launch, so there is no workflow to save: rex-wf replies --out <folder> <block>…, then rex-wf run synthesize --replies <folder>', 2);
   if (values.gates !== undefined && !splitList(values.gates).some(Boolean)) {
     return fail(`--gates needs at least one of ${GATE_NAMES.join(', ')}`, 2);
   }

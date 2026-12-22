@@ -8,7 +8,7 @@ import { previewLines, testParamOf } from '../../src/canvas/launchBox.ts';
 import { type HomeExit, HomeApp, type HomeIpc, type HomeOptions, type HomeSteps, defaultHomeSteps, runHome } from '../../src/canvas/homeApp.ts';
 import type { Key, Mouse, Term } from '../../src/canvas/term.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
-import type { PaneRex } from '../../src/engine/panes.ts';
+import type { ReplyRex } from '../../src/engine/replies.ts';
 import type { ProviderProbe } from '../../src/engine/providers/detect.ts';
 import type { ProgramRecord } from '../../src/engine/rexClient.ts';
 import { PROVIDERS, type Provider } from '../../src/schema/agents.ts';
@@ -128,7 +128,7 @@ function fakePanes() {
     { block: 'b-sh', session: 's1', label: 'zsh', fg: 'zsh', state: '' },
   ];
   const live = new Map(panes.map((p, i) => [p.block, { ...p, pid: 100 + i }]));
-  const rex: PaneRex = {
+  const rex: ReplyRex = {
     listSessions: async () => [{ session_id: 's1', label: 'work' }],
     listBlocks: async (s: string) => [...live.values()].filter((p) => p.session === s).map((p) => ({ block_id: p.block, label: p.label, placement: 'placed' })),
     process: async (b: string) => {
@@ -142,6 +142,8 @@ function fakePanes() {
     },
     blockExists: async (b: string) => live.has(b),
     sessionOf: async (b: string) => live.get(b)?.session ?? null,
+    capture: async (b: string) => `${live.get(b)!.label}: use a lexer\n\nold question\n`,
+    screen: async (b: string) => (b === 'b-cl' ? 'alternate' : 'primary'),
   };
   return { rex, live };
 }
@@ -225,11 +227,11 @@ describe('Home rendering', () => {
       ' Create',
       '   + New workflow  name it, then draw it on the canvas editor',
       '   From template…  solo, pair, discuss, panel, team, race, lead, gated',
+      '   Combine replies…  one agent combines what open agents already answered',
       '   Try demo  a sample run with fake agents',
       '',
       ' Recent (0)',
       '   No finished runs yet.',
-      '',
       '',
       '',
       '',
@@ -274,11 +276,11 @@ describe('Home rendering', () => {
       ' Create',
       '   + New workflow  name it, then draw it on the canvas editor',
       '   From template…  solo, pair, discuss, panel, team, race, lead, gated',
+      '   Combine replies…  one agent combines what open agents already answered',
       '   Try demo  a sample run with fake agents',
       '',
       ' Recent (1)',
       '   ■ ended         pair  pair-1219-0900-cd34 · 1d ago',
-      '',
       '',
     ]);
     expect(selectedText(a)).toBe('check');
@@ -390,9 +392,7 @@ describe('Home navigation and actions', () => {
     expect(selectedText(a)).toBe('solo');
     await a.onKey(named('down'));
     expect(selectedText(a)).toBe('+ New workflow');
-    await a.onKey(ch('j'));
-    await a.onKey(ch('j'));
-    await a.onKey(ch('j'));
+    for (let i = 0; i < 4; i++) await a.onKey(ch('j'));
     expect(selectedText(a)).toBe('pair');
     await a.onKey(ch('j'));
     expect(selectedText(a)).toBe('pair');
@@ -946,7 +946,7 @@ describe('Home navigation and actions', () => {
     await a.onKey(ch('2'));
     expect(a.mode.kind).toBe('launch');
     expect(a.mode.l.preview.ok).toBe(true);
-    const box = dump(a).join('\n').replace(/\s*│\n\s*│?\s*/g, ' ');
+    const box = dump(a).map((l) => l.match(/│(.*)│/)?.[1]!.trim() ?? l).join(' ');
     expect(box).toContain('2 open agents + synthesis (Codex, reuses panel_2) · report only');
     expect(box).toMatch(/Runs in: .*my-app · main@[0-9a-f]{10}/);
     expect(box).toContain("written by panel_2's open agent, which also judges its own answer");
@@ -970,7 +970,7 @@ describe('Home navigation and actions', () => {
     const { rex } = fakePanes();
     const { a } = home({ repo: null, opts: { detect: only('claude'), panes: rex, workdir: repo } });
     a.render();
-    expect(a.rows.filter((r: any) => r.section === 'create' && r.selectable).map((r: any) => r.text)).toEqual(['Ask open agents…', 'Discuss between open agents…', 'Try demo']);
+    expect(a.rows.filter((r: any) => r.section === 'create' && r.selectable).map((r: any) => r.text)).toEqual(['Ask open agents…', 'Discuss between open agents…', 'Combine replies…', 'Try demo']);
     await select(a, 'Ask open agents…');
     await a.onKey(named('enter'));
     await pickPanes(a, 2);
@@ -989,6 +989,94 @@ describe('Home navigation and actions', () => {
     await a.onKey(named('enter'));
     expect(a.result).toMatchObject({ kind: 'exec', cwd: repo, then: 'canvas' });
     expect(fs.readdirSync(repo)).toEqual([]);
+  });
+
+  describe('Combine replies', () => {
+    const saved = process.env.REX_WF_STATE_DIR;
+    beforeEach(() => void (process.env.REX_WF_STATE_DIR = path.join(tmp, 'state')));
+    afterEach(() => void (saved === undefined ? delete process.env.REX_WF_STATE_DIR : (process.env.REX_WF_STATE_DIR = saved)));
+    const drafts = () => (fs.existsSync(path.join(tmp, 'state', 'drafts')) ? fs.readdirSync(path.join(tmp, 'state', 'drafts')) : []);
+    const pickFirst = async (a: any) => {
+      expect(a.mode.kind).toBe('panes');
+      await a.mode.picker.refresh();
+      await a.onKey(named('enter'));
+    };
+
+    it('copies tab by tab, shows what may be cut, trims, leaves out, and starts exactly the previewed text', async () => {
+      gitRepo();
+      const { rex, live } = fakePanes();
+      const before = repoState();
+      const { a } = home({ opts: { detect: only('claude'), panes: rex } });
+      await select(a, 'Combine replies…');
+      await a.onKey(named('enter'));
+      await a.mode.picker.refresh();
+      await a.onKey(ch('d')); // nothing copied yet
+      expect(a.mode.picker.title).toBe('Combine replies: copy from which tab? (it is only read)');
+      await a.onKey(named('enter'));
+      expect(a.mode.kind).toBe('review');
+      const shown = dump(a).join('\n');
+      expect(shown).toContain('Reply from "Claude" (claude) · keeping all 3 lines');
+      expect(shown).toMatch(/! May be cut off: this agent is full-screen/);
+      expect(shown).toContain('Claude: use a lexer');
+      // The cursor starts on the last line: end the reply on the first one instead.
+      await a.onKey(named('home'));
+      await a.onKey(ch('e'));
+      expect(dump(a).join('\n')).toContain('keeping 1 of 3 lines');
+      await a.onKey(named('enter'));
+      // The next tab is busy at first, then its reply is left out, then taken.
+      live.get('b-cx')!.state = 'working';
+      await pickFirst(a);
+      await a.mode.picker.refresh();
+      expect(dump(a).join('\n')).toContain('"Codex" is still working');
+      live.get('b-cx')!.state = 'done';
+      await pickFirst(a);
+      expect(dump(a).join('\n')).not.toContain('cut off');
+      await a.onKey(ch('x'));
+      expect(a.mode.picker.title).toBe('Combine replies: copy from which tab? (1 copied, d when done)');
+      await pickFirst(a);
+      await a.onKey(named('enter'));
+      expect(drafts()).toEqual([]);
+      await a.onKey(ch('d'));
+      expect(a.mode.items.map((i: any) => i.label)).toEqual(['A new agent', 'An open agent']);
+      await a.onKey(ch('1'));
+      expect(a.mode.kind).toBe('launch');
+      const dir = path.join(tmp, 'state', 'drafts', drafts()[0]!);
+      const p = a.mode.l.preview;
+      expect(p.inputs.map((x: any) => [x.name, x.trimmed, !!x.cut])).toEqual([['Claude', true, true], ['Codex', false, false]]);
+      const box = dump(a).map((l) => l.match(/│(.*)│/)?.[1]!.trim() ?? l).join(' ');
+      expect(box).toContain('2 copied replies + synthesis (Claude, a new agent) · report only');
+      expect(box).toContain('reply from "Claude" (claude) · 19 B · trimmed');
+      expect(box).toContain('the reply from "Claude" may be cut off');
+      expect(box).not.toContain('Save as workflow');
+      await a.onKey(named('enter'));
+      await a.onKey(named('enter')); // no task: just combine them
+      expect(a.result.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:synthesize', `--replies=${dir}`, `--expect-plan=${p.plan_sha}`, '--input=', `--run-id=${a.result.runId}`]);
+      expect(fs.readFileSync(path.join(dir, '1-claude.txt'), 'utf8')).toBe('Claude: use a lexer\n');
+      expect(repoState()).toBe(before);
+    });
+
+    it('outside Git an open agent combines them, never one that gave a reply; leaving removes the copies', async () => {
+      const { rex, live } = fakePanes();
+      const { a } = home({ repo: null, opts: { detect: only('claude'), panes: rex, workdir: repo } });
+      await select(a, 'Combine replies…');
+      await a.onKey(named('enter'));
+      await pickFirst(a);
+      await a.onKey(named('enter'));
+      await a.mode.picker.refresh();
+      await a.onKey(ch('d'));
+      expect(a.mode.picker.title).toContain('slot "synthesize"');
+      await a.mode.picker.refresh();
+      expect(a.mode.picker.rows().map((r: any) => r.pane.block_id)).toEqual(['b-cx']); // not b-cl
+      await a.onKey(named('enter'));
+      expect(a.mode.l.preview).toMatchObject({ ok: true, workspace_kind: 'non-git' });
+      expect(drafts()).toHaveLength(1);
+      await a.onKey(named('esc'));
+      await a.onKey(ch('q'));
+      expect(a.closed).toBe(true);
+      expect(drafts()).toEqual([]);
+      expect(fs.readdirSync(repo)).toEqual([]);
+      expect(live.size).toBe(3);
+    });
   });
 
   const discussBox = async (a: any) => {

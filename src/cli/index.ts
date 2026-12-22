@@ -14,6 +14,7 @@ import { binPath, connectDaemon } from '../engine/ipcClient.ts';
 import { defaultWorktreesRoot } from '../engine/paths.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { PlanDriftError, createRun, ensureRunsExcluded } from '../engine/reconciler.ts';
+import { dropDraft } from '../engine/replies.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { findRunRepo, readRunsIndex, runPathsOf } from '../engine/runsIndex.ts';
 import { DoneError, runDone } from './done.ts';
@@ -23,7 +24,7 @@ import { WorkflowSchema } from '../schema/workflow.ts';
 import { cleanTargets, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
 import { abandonRun } from './runStart.ts';
 import { choiceFor, expandLastArgs, rememberChoice } from './choices.ts';
-import { checkExpectedPlan, parseLaunchArgs, previewWithWorkflow, refusalCode, resolveSource, runPreviewCli } from './preview.ts';
+import { checkExpectedPlan, parseLaunchArgs, previewWithWorkflow, refusalCode, resolveSource, runPreviewCli, sourceSpec } from './preview.ts';
 import { CliError, WORKFLOW_NAME_RE, activeRuns, decideCanvasTarget, decideNoArgs, loadRepoAgents, newRunId, resolveWorkflowFile, validateFile } from './workflowFiles.ts';
 
 function exactTarget(node: string | undefined, iter: string | undefined, pendingGate?: boolean): FocusTarget {
@@ -45,7 +46,9 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
                              (a bare name is a saved workflow first; template:<name> / workflow:<name> force it;
                               template flags: --coders, --role, --gates, --plan, --attach, --synthesizer, as for new;
                               --expect-plan: preview's plan_sha; exit 3 and start nothing if the plan changed;
-                              outside Git only report workflows between open agents run: discuss --attach, panel --attach)
+                              outside Git only report workflows between open agents run: discuss --attach, panel --attach, synthesize --attach)
+  rex-wf replies --out <folder> <block>...   (copy what open agents already answered, sending them nothing; then
+                             trim or delete the files and rex-wf run synthesize --replies <folder> [--attach --bind synthesize=block])
   rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--attach [--synthesizer panel_n|new]] [--plan] [--param k=v]... [--out file] [--force]
   rex-wf validate <workflow.json>
   rex-wf panes [--json] [--session S]   (open agent panes an attach slot can bind to)
@@ -179,7 +182,7 @@ async function main(argv: string[]): Promise<number> {
       if (!a.spec) throw new CliError('usage: rex-wf run <workflow|template> --input "..."', 2);
       // Through the launch preview, so the CLI, Home, the editor and Lua start the same workflow.
       const source = resolveSource(repo, a.spec, a.opts);
-      const { preview, workflow: wf, agents } = await previewWithWorkflow({ repo, source, params: a.params, bindings: a.bindings, ...(a.layout ? { layout: a.layout } : {}) });
+      const { preview, workflow: wf, agents, inputs } = await previewWithWorkflow({ repo, source, params: a.params, bindings: a.bindings, files: a.files, ...(a.layout ? { layout: a.layout } : {}) });
       // A launcher's confirmation showed a plan; start that one only (the workflow file, repo agents,
       // base commit or installed CLIs may have changed while the dialog was open).
       checkExpectedPlan(preview, a.expectPlan);
@@ -201,7 +204,7 @@ async function main(argv: string[]): Promise<number> {
       const confirmed = { ...(preview.base.sha ? { base: { branch: preview.base.branch, sha: preview.base.sha } } : {}), instructions: preview.instructions_digests };
       try {
         if (workspaceKind === 'git') await ensureRunsExcluded(repo);
-        await createRun({ repo, workspaceKind, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo), expect: confirmed });
+        await createRun({ repo, workspaceKind, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, inputs, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo), expect: confirmed });
       } catch (e) {
         c.close();
         if (e instanceof PlanDriftError) throw new CliError(e.message, 3);
@@ -218,6 +221,7 @@ async function main(argv: string[]): Promise<number> {
         const why = (e as Error).message.endsWith(suffix) ? (e as Error).message.slice(0, -suffix.length) : (e as Error).message;
         throw new CliError(`could not start run ${runId}: ${why}\n${how}`);
       }
+      if (a.files.replies) dropDraft(a.files.replies); // the run holds its own copy now
       const st = await c.call('status', { run_id: runId });
       c.close();
       const snap = st.runs[0];
@@ -229,7 +233,8 @@ async function main(argv: string[]): Promise<number> {
         if (source.kind === 'template' && source.name === 'panel' && source.opts.attach) {
           source.opts = { ...source.opts, coders: preview.roles.filter((r) => PANEL_SLOT.test(r.node)).map((r) => r.provider ?? r.agent) };
         }
-        rememberChoice(repo, choiceFor(repo, source, a.params, a.layout));
+        // Replies belong to one launch, so there is nothing to run again.
+        if (sourceSpec(source) !== 'template:synthesize') rememberChoice(repo, choiceFor(repo, source, a.params, a.layout));
       } catch {
         /* a lost "last choice" must not fail a started run */
       }
@@ -444,6 +449,11 @@ async function main(argv: string[]): Promise<number> {
       else if (!panes.length) process.stdout.write('no agent panes are open\n');
       else for (const p of panes) process.stdout.write(`${p.block_id}  ${p.session_label ?? p.session_id} · ${p.label} · ${paneAgent(p)} · ${p.state}\n`);
       return 0;
+    }
+
+    case 'replies': {
+      const { runReplies } = await import('./replies.ts');
+      return runReplies(rest);
     }
 
     case 'clean': {

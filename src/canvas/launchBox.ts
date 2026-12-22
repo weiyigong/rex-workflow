@@ -4,12 +4,13 @@
  * attach slots still need a pane. The run flags come from previewArgs (src/cli/preview.ts).
  */
 import { type LaunchPreview, testCmdParam } from '../cli/preview.ts';
+import { inputLine } from '../engine/runInputs.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 
 const NAMES: Record<string, string> = { claude: 'Claude', agy: 'Agy', codex: 'Codex' };
 
 /** Attach errors that picking (another) pane for the slot fixes. */
-const PICK_CODES = new Set(['attach_unbound', 'attach_missing', 'attach_not_agent', 'attach_wrong_agent', 'attach_duplicate']);
+const PICK_CODES = new Set(['attach_unbound', 'attach_missing', 'attach_not_agent', 'attach_wrong_agent', 'attach_duplicate', 'attach_reply_source']);
 
 /** Errors a pane pick cannot fix. */
 export function blockingErrors(p: LaunchPreview): Diagnostic[] {
@@ -91,6 +92,7 @@ export function previewLines(p: LaunchPreview, labels: Readonly<Record<string, s
       lines.push(`  ${r.node.padEnd(w)}  ${where}`);
     }
   }
+  if (p.inputs?.length) lines.push('Given to the run:', ...p.inputs.map((x) => `  ${inputLine(x)}`));
   if (p.tests.status === 'none') lines.push('Tests: none (no test step)');
   else if (p.tests.status === 'skipped') lines.push(`Tests: SKIPPED, ${p.tests.reason}; landing asks you to acknowledge untested code`);
   else lines.push(`Tests: ${p.tests.nodes.length > 1 ? p.tests.reason : p.tests.cmd}`);

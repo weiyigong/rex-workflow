@@ -13,14 +13,16 @@ import { attentionReason, needsAttention } from '../schema/attention.ts';
 import type { FocusTarget, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import type { RunPaths } from '../engine/paths.ts';
-import { type PaneRex, recheckPane } from '../engine/panes.ts';
+import { recheckPane } from '../engine/panes.ts';
 import type { ProviderProbe } from '../engine/providers/detect.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
+import { type Capture, type ReplyRex, captureReply, dropDraft, newDraftDir, saveReplies } from '../engine/replies.ts';
 import { RexClient } from '../engine/rexClient.ts';
+import { MAX_REPLIES } from '../engine/runInputs.ts';
 import { type RunIndexEntry, entryPaths, readRunsIndex } from '../engine/runsIndex.ts';
 import { type AgentDefinitionInput, PROVIDERS } from '../schema/agents.ts';
-import { MAX_CODERS, TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName } from '../cli/new.ts';
-import { type LaunchPreview, type PreviewSource, buildPreview, previewArgs } from '../cli/preview.ts';
+import { type LaunchTemplate, MAX_CODERS, TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName } from '../cli/new.ts';
+import { type LaunchFiles, type LaunchPreview, type PreviewSource, buildPreview, previewArgs } from '../cli/preview.ts';
 import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId, validateFile } from '../cli/workflowFiles.ts';
 import { Screen, fit, fitTail, textWidth } from './buffer.ts';
 import { blockingErrors, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
@@ -29,6 +31,7 @@ import { AgentForm, type AgentFormResult } from './agentForm.ts';
 import { AgentPicker, type AgentPick } from './agentPicker.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Palette, palette, statusStyle } from './renderer.ts';
+import { ReplyReview } from './replyReview.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark } from './term.ts';
 import { type BoxScroll, type ListRow, type ListState, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, inputKey, listClick, listKey, listWheel, newBoxScroll, newList } from './widgets.ts';
 
@@ -64,7 +67,7 @@ export interface HomeOptions {
   /** Provider detection for launch previews (default: PATH scan). */
   detect?: () => ProviderProbe[];
   /** Rex for the pane picker and pane checks (default: a RexClient, made when first needed). */
-  panes?: PaneRex;
+  panes?: ReplyRex;
 }
 
 export interface WorkflowCheck {
@@ -110,6 +113,7 @@ type Mode =
   | { kind: 'agents'; picker: AgentPicker; done: (r: Exclude<AgentPick, null>) => ActResult | Promise<ActResult> }
   /** `save` throws to keep the form open (its message shows there). */
   | { kind: 'agentForm'; form: AgentForm; save: (name: string, def: AgentDefinitionInput) => ActResult | Promise<ActResult>; back: () => void }
+  | { kind: 'review'; review: ReplyReview; done: (keep: boolean) => ActResult | Promise<ActResult> }
   /** `scroll`: the confirmation's position when it does not fit (↑↓ PgUp PgDn, the wheel). */
   | { kind: 'launch'; l: Launch; scroll: BoxScroll };
 
@@ -125,6 +129,8 @@ interface Launch {
   /** Attach slot → picked block (only ever passed as --bind; never saved). */
   bindings: Record<string, string>;
   labels: Record<string, string>;
+  /** Only for `synthesize`: the folder of copied replies, and the tabs they came from (never to be written to). */
+  replies?: { dir: string; sources: string[] };
   preview: LaunchPreview;
   /** Asked at Start, kept if a pane must be picked again. */
   task: string | null;
@@ -164,9 +170,10 @@ function fitDestination(sub: string, width: number): string {
   return fitTail(sub, width);
 }
 /** Templates whose parallel roles `--coders` sizes (the others take their coders through --role). */
-const SCALED = new Set<TemplateName>(['panel', 'team', 'gated', 'race', 'lead']);
+const SCALED = new Set<LaunchTemplate>(['panel', 'team', 'gated', 'race', 'lead']);
 const CODER_NODE = /^(panel|coder|helper)_\d+$/;
 const CANCELLED = 'cancelled: nothing was started or written';
+const COMBINE = { text: 'Combine replies…', sub: 'one agent combines what open agents already answered' };
 
 export class HomeApp {
   private readonly o: HomeOptions;
@@ -197,7 +204,9 @@ export class HomeApp {
   private result: HomeExit = { kind: 'quit' };
   private resolveClosed: () => void = () => {};
   private closedP: Promise<void> = Promise.resolve();
-  private paneClient: PaneRex | null = null;
+  private paneClient: ReplyRex | null = null;
+  /** Copied replies on their way to a launch (engine/replies.ts). */
+  private draft: string | null = null;
   /** Bumped by Esc while a preview is being built: its result is then dropped. */
   private launchSeq = 0;
 
@@ -304,6 +313,7 @@ export class HomeApp {
   private quit(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.result.kind !== 'exec') this.dropDraft(); // else the started command still reads it
     this.term.leave();
     this.resolveClosed();
   }
@@ -540,11 +550,13 @@ export class HomeApp {
     if (repo) {
       item({ key: 'create:new', section: 'create', text: '+ New workflow', sub: 'name it, then draw it on the canvas editor', enter: () => this.newWorkflow() });
       item({ key: 'create:template', section: 'create', text: 'From template…', sub: TEMPLATE_NAMES.join(', '), enter: () => this.templateMenu() });
+      item({ key: 'create:replies', section: 'create', ...COMBINE, enter: () => this.combineReplies() });
     } else {
       info('create', 'Creating workflows needs a git repo: cd into one first.');
       if (this.o.workdir) {
         item({ key: 'create:ask', section: 'create', text: 'Ask open agents…', sub: 'agents open in Rex answer; one of them writes the report', enter: () => this.askOpenAgents() });
         item({ key: 'create:discuss', section: 'create', text: 'Discuss between open agents…', sub: 'two agents open in Rex trade rounds → report', enter: () => this.openLaunch({ kind: 'template', name: 'discuss', opts: { attach: true } }, 'discuss') });
+        item({ key: 'create:replies', section: 'create', ...COMBINE, enter: () => this.combineReplies() });
       }
     }
     item({ key: 'create:demo', section: 'create', text: 'Try demo', sub: 'a sample run with fake agents', enter: () => ({ kind: 'exec', argv: [this.o.bin, 'demo'], cwd: repo ?? process.cwd() }) });
@@ -723,6 +735,69 @@ export class HomeApp {
     this.render();
   }
 
+  /**
+   * `synthesize`: copy replies that open agents already gave (one tab at a time: pick, read and trim), then
+   * who combines them, then the usual confirmation. The tabs are only ever read.
+   */
+  private combineReplies(): void {
+    if (this.nested()) return;
+    this.pickReply([]);
+  }
+
+  private pickReply(kept: { capture: Capture; text: string }[], error?: string): ActResult | Promise<ActResult> {
+    const n = kept.length;
+    if (n === MAX_REPLIES) return this.combineMenu(kept);
+    const picker = new PanePicker({
+      rex: this.paneRex(),
+      title: `Combine replies: copy from which tab?${n ? ` (${n} copied, d when done)` : ' (it is only read)'}`,
+      exclude: kept.map((r) => r.capture.pane.block_id),
+      actions: n ? [{ key: 'd', hint: `done: combine ${n === 1 ? 'this one' : `these ${n}`}` }] : [],
+      onChange: () => this.render(),
+    });
+    this.mode = {
+      kind: 'panes',
+      picker,
+      done: async (r) => {
+        if (r.kind === 'action') return this.combineMenu(kept);
+        if (r.kind !== 'pick') return this.flash(CANCELLED);
+        const seq = ++this.launchSeq;
+        this.mode = { kind: 'busy', text: `Copying from "${r.pane.label}"…` };
+        this.render();
+        const got = await captureReply(this.paneRex(), r.pane.block_id, r.pane.label).catch((e: Error) => firstLine(e.message));
+        if (seq !== this.launchSeq || this.mode.kind !== 'busy' || this.closed) return;
+        if (typeof got === 'string') return this.pickReply(kept, `${got} — pick another`);
+        const review = new ReplyReview(got);
+        this.mode = { kind: 'review', review, done: (keep) => this.pickReply(keep ? [...kept, { capture: got, text: review.text() }] : kept) };
+        this.render();
+      },
+    };
+    void (error ? picker.fail(error) : picker.refresh());
+    this.render();
+  }
+
+  /** Freeze the kept texts, then a new agent or (always outside Git) an open one that gave none of them. */
+  private combineMenu(kept: { capture: Capture; text: string }[]): ActResult | Promise<ActResult> {
+    this.dropDraft();
+    const dir = (this.draft = newDraftDir());
+    saveReplies(dir, kept);
+    const go = (attach: boolean) => {
+      const l: Launch = { source: { kind: 'template', name: 'synthesize', opts: attach ? { attach } : {} }, title: 'synthesize', params: {}, bindings: {}, labels: {}, replies: { dir, sources: kept.map((r) => r.capture.pane.block_id) }, preview: null as unknown as LaunchPreview, task: null };
+      return this.showLaunch(l);
+    };
+    if (!this.o.repo) return go(true);
+    const items: MenuItem[] = [
+      { selectable: true, label: 'A new agent', hint: 'rex-wf starts one in a scratch checkout', run: () => go(false) },
+      { selectable: true, label: 'An open agent', hint: 'pick one that gave none of these replies', run: () => go(true) },
+    ];
+    this.mode = { kind: 'menu', title: 'Who combines the replies?', items, list: newList() };
+    this.render();
+  }
+
+  private dropDraft(): void {
+    if (this.draft) dropDraft(this.draft);
+    this.draft = null;
+  }
+
   // ---------------------------------------------------------------------------
   // Launch: preview → panes for attach slots → confirm (Start / Edit settings / Save as workflow)
   // ---------------------------------------------------------------------------
@@ -732,7 +807,7 @@ export class HomeApp {
     return this.o.repo ?? this.o.workdir ?? process.cwd();
   }
 
-  private paneRex(): PaneRex {
+  private paneRex(): ReplyRex {
     return (this.paneClient ??= this.o.panes ?? new RexClient({ autostart: false }));
   }
 
@@ -748,7 +823,7 @@ export class HomeApp {
     this.render();
     let p: LaunchPreview;
     try {
-      p = await buildPreview({ repo: this.dir(), source: l.source, params: l.params, bindings: l.bindings, rex: this.paneRex(), ...(this.o.detect ? { detect: this.o.detect } : {}) });
+      p = await buildPreview({ repo: this.dir(), source: l.source, params: l.params, bindings: l.bindings, files: launchFiles(l), rex: this.paneRex(), ...(this.o.detect ? { detect: this.o.detect } : {}) });
     } catch (e) {
       if (seq === this.launchSeq && this.mode.kind === 'busy' && !this.closed) {
         this.mode = { kind: 'normal' };
@@ -797,7 +872,7 @@ export class HomeApp {
 
   /** The shared pane picker for one slot; panes picked for the other slots are not offered. */
   private pickSlot(l: Launch, slot: string, o: { step?: string; error?: string }, next: () => ActResult | Promise<ActResult>): void {
-    const exclude = Object.entries(l.bindings).flatMap(([s, b]) => (s === slot ? [] : [b]));
+    const exclude = [...Object.entries(l.bindings).flatMap(([s, b]) => (s === slot ? [] : [b])), ...(l.replies?.sources ?? [])];
     const picker = new PanePicker({ rex: this.paneRex(), title: `${l.title}: the agent pane for slot "${slot}"${o.step ?? ''}`, exclude, onChange: () => this.render() });
     this.mode = {
       kind: 'panes',
@@ -847,7 +922,8 @@ export class HomeApp {
     if (!l.preview.ok) return this.flash(`cannot start: ${firstError(l.preview)}`, true);
     if (this.nested()) return;
     if (l.task === null) {
-      this.mode = { kind: 'input', title: `Task for ${l.title}`, buf: '', required: 'type the task for the agents (Esc cancels)', back: () => this.backToLaunch(l), submit: (t) => ((l.task = t), this.start(l)) };
+      const ask = l.replies ? { title: 'What to do with the replies (empty: just combine them)' } : { title: `Task for ${l.title}`, required: 'type the task for the agents (Esc cancels)' };
+      this.mode = { kind: 'input', ...ask, buf: '', back: () => this.backToLaunch(l), submit: (t) => ((l.task = t), this.start(l)) };
       return this.render();
     }
     if (Object.keys(l.bindings).length) {
@@ -870,7 +946,7 @@ export class HomeApp {
     if (!l.preview.ok) return this.confirmBox(l);
     const opts = l.source.kind === 'template' ? l.source.opts : {};
     const runId = newRunId(l.preview.workflow.name);
-    const argv = [this.o.bin, 'run', ...previewArgs(l.source, opts, l.params, l.bindings), `--expect-plan=${l.preview.plan_sha}`, `--input=${l.task}`, `--run-id=${runId}`];
+    const argv = [this.o.bin, 'run', ...previewArgs(l.source, opts, l.params, l.bindings, undefined, launchFiles(l)), `--expect-plan=${l.preview.plan_sha}`, `--input=${l.task}`, `--run-id=${runId}`];
     return { kind: 'exec', argv, cwd: this.dir(), then: 'canvas', runId };
   }
 
@@ -981,6 +1057,7 @@ export class HomeApp {
 
   /** Save as workflow: writes exactly the previewed workflow_json (never over an existing file), then edits it. */
   private saveAs(l: Launch): void {
+    if (l.replies) return this.flash('nothing to save: the replies belong to this launch', true);
     if (l.source.kind !== 'template') return this.flash(`${l.title} is already a saved workflow (e edits it)`, true);
     if (!this.o.repo) return this.flash('saving a workflow needs a git repo: nothing is written to this folder', true);
     const wf = l.preview.workflow_json;
@@ -1078,6 +1155,7 @@ export class HomeApp {
     if (this.mode.kind === 'busy') drawBox(scr, p, [this.mode.text, '', 'Esc cancel'], { wrap: true });
     if (this.mode.kind === 'panes' || this.mode.kind === 'agents') this.mode.picker.draw(scr, p);
     if (this.mode.kind === 'agentForm') this.mode.form.draw(scr, p);
+    if (this.mode.kind === 'review') this.mode.review.draw(scr, p);
     if (this.mode.kind === 'launch') this.drawLaunch(this.mode.l, this.mode.scroll);
     const out = scr.flush();
     if (out) this.term.write(out);
@@ -1222,6 +1300,7 @@ export class HomeApp {
       const done = mode.kind === 'agents' ? this.onAgentPick(mode, mode.picker.mouse(m)) : this.onAgentForm(mode, mode.form.mouse(m));
       return void done.catch((e: Error) => this.flash(e.message, true));
     }
+    if (mode.kind === 'review') return mode.review.mouse(m), this.render();
     if (mode.kind === 'launch') {
       if (!m.wheel) return;
       boxScrollWheel(mode.scroll, m.wheel);
@@ -1291,6 +1370,11 @@ export class HomeApp {
     if (m.kind === 'agents') return this.onAgentPick(m, m.picker.key(k));
     if (m.kind === 'agentForm') return this.onAgentForm(m, m.form.key(k));
     if (m.kind === 'launch') return this.onLaunchKey(m, k);
+    if (m.kind === 'review') {
+      const r = m.review.key(k);
+      if (r) return this.act(() => m.done(r === 'keep'));
+      return this.render();
+    }
     // normal
     const rows = this.layout();
     const r = listKey(this.list, rows, k, this.listRect().h);
@@ -1318,16 +1402,19 @@ const HELP = [
   '   Needs you, Running              the run\'s canvas',
   '   Workflows                       preview, then Start (asks for the task); e edits it',
   '   Create                          new workflow · from a template (preview, then',
-  '                                   Start, Edit settings or Save as workflow) · demo',
+  '                                   Start, Edit settings or Save as workflow) ·',
+  '                                   combine replies agents already gave · demo',
   '   Recent                          the run\'s summary in $PAGER',
   'q / Esc                            quit (runs keep going)',
   '',
   'press any key',
 ];
 
+const launchFiles = (l: Launch): LaunchFiles => (l.replies ? { replies: l.replies.dir } : {});
+
 function launchKeys(l: Launch): string {
   const keys = ['[S/Enter] Start', '[E] Edit settings'];
-  if (l.source.kind === 'template' && l.preview.workspace_kind === 'git') keys.push('[W] Save as workflow');
+  if (l.source.kind === 'template' && !l.replies && l.preview.workspace_kind === 'git') keys.push('[W] Save as workflow');
   keys.push('[Esc] cancel');
   return keys.join(' · ');
 }

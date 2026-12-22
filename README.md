@@ -141,8 +141,8 @@ Other run options:
 - `--layout stage-splits|tabs`.
 - `--run-id <id>`.
 
-Outside a Git repository, Home offers **Ask open agents…** and **Discuss between open agents…**. See
-[runs outside Git](#runs-outside-git).
+Outside a Git repository, Home offers **Ask open agents…**, **Discuss between open agents…** and
+[**Combine replies…**](#combining-replies-you-already-have). See [runs outside Git](#runs-outside-git).
 
 `rex-wf run` refuses to start inside a workflow node, where `REX_WF_NODE` is set, so agents
 cannot start nested runs.
@@ -167,6 +167,7 @@ rex-wf pause|resume|stop [--run <id>]    # stop never kills running agents
 rex-wf clean [--run <id>] [--yes]        # close the run's spawned panes; keeps branches, worktrees, attached panes
 rex-wf ref <node> | refs <join> | branch <node>   # snapshot SHAs and branches (inside a run)
 rex-wf panes [--json] [--session S]      # open agent panes an attach slot can bind to
+rex-wf replies --out <folder> <block>... # copy what open agents already answered (they are sent nothing)
 ```
 
 ### Preview, and running a template without saving it
@@ -447,10 +448,37 @@ pane from the list. Or run `rex-wf recover --run <id> <node> rebind --block <blo
 
 `rex-wf clean` never closes attached panes.
 
+### Combining replies you already have
+
+When several open agents have already answered, **Combine replies…** in Home copies those answers and has
+one other agent combine them. The tabs are only read: nothing is typed into them, then or later in the run.
+
+1. Pick a tab that has answered. One that is working or waiting for you is refused.
+2. Read the copy. `s` and `e` set the first and last line to keep, `Enter` keeps it, `x` leaves it out.
+3. Pick more tabs (up to 8), then `d`.
+4. Choose who combines them: a new agent (in a Git repository), or an open agent that gave none of them.
+5. Check the preview and start.
+
+A full-screen agent such as Claude Code keeps only its visible screen in Rex, so only that can be copied.
+The copy, the preview and the prompt then say that the reply **may be cut off**.
+
+From the command line:
+
+```sh
+rex-wf replies --out /tmp/answers <block id> <block id>   # one text file per tab; trim or delete the files
+rex-wf preview synthesize --replies /tmp/answers
+rex-wf run synthesize --replies /tmp/answers --input "Which design is safer?"
+rex-wf run synthesize --replies /tmp/answers --attach --bind synthesize=<block id>   # an open agent does it
+```
+
+The texts are part of the plan you confirm (`plan_sha`), are stored with the run under `inputs/`, and never
+go into a workflow file. The agent gets them as quoted material that it must not take instructions
+from, and `{{…}}` in them is left as it is. Together they may be at most 128 KB.
+
 ### Runs outside Git
 
 A report workflow between open agents also runs in a plain folder, for example `~/Projects`:
-`discuss --attach`, `panel --attach` with a panelist as synthesizer, or your own workflow whose
+`discuss --attach`, `panel --attach` with a panelist as synthesizer, `synthesize --attach`, or your own workflow whose
 agents are all attached. rex-wf writes nothing into that folder and does not scan it: run files go to
 `~/.local/state/rex-wf/runs/<run>/`, and prompts carry no repo map and no bridged instruction files.
 Anything that needs a repository (new agents, worktrees, integration, landing) is refused with the

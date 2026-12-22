@@ -121,7 +121,7 @@ function badge(s: ShellProgress, p: Palette): { text: string; color: string } {
 }
 
 /** A line cut into rows of `width` cells (not at words: a log is read as it was printed). */
-function cutRows(s: string, width: number): string[] {
+export function cutRows(s: string, width: number): string[] {
   if (textWidth(s) <= width) return [s];
   const out: string[] = [];
   let row = '';

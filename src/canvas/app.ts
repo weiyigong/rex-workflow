@@ -12,6 +12,7 @@ import { DaemonVersionError, type IpcClient, binPath, connectDaemon } from '../e
 import { runEnv } from '../cli/launch.ts';
 import { forgetReturns, rememberReturn } from '../engine/canvasReturn.ts';
 import { RexClient } from '../engine/rexClient.ts';
+import { runInputInfos } from '../engine/runInputs.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
 import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
 import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, fitScene, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
@@ -1056,7 +1057,9 @@ export class CanvasApp {
           const taken = bound
             ? Object.entries(bound).flatMap(([s, b]) => (s === slot ? [] : [b]))
             : (this.snap?.nodes ?? []).filter((x) => x.slot && x.slot !== slot && x.block_id).map((x) => x.block_id!);
-          const picker = new PanePicker({ rex: this.rex, title: `Rebind slot "${slot}" (${n.label}) to a pane`, exclude: taken, onChange: () => this.render() });
+          // Nor the tabs whose replies this run combines: nothing is ever typed into those.
+          const sources = runInputInfos(runPathsOf(this.snap!.repo, this.runId)).map((x) => x.source);
+          const picker = new PanePicker({ rex: this.rex, title: `Rebind slot "${slot}" (${n.label}) to a pane`, exclude: [...taken, ...sources], onChange: () => this.render() });
           this.mode = { kind: 'panes', node: n.id, slot, picker };
           void picker.refresh();
         },

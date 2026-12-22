@@ -213,6 +213,17 @@ export class RexClient {
     return this.blockCall<ProcessInfo>(blockId, 'process');
   }
 
+  /** The pane's text, soft-wrapped lines joined: scrollback and screen, or the screen alone of a full-screen program. */
+  capture(blockId: string): Promise<string> {
+    return this.run(['capture', '-s', blockId, '-b', blockId, '--trim', '--unwrap']);
+  }
+
+  /** `alternate`: a full-screen program is drawing, and Rex keeps no scrollback of it. null: not said. */
+  async screen(blockId: string): Promise<'primary' | 'alternate' | null> {
+    const { screen } = await this.blockCall<{ screen?: unknown }>(blockId, 'modes');
+    return screen === 'primary' || screen === 'alternate' ? screen : null;
+  }
+
   async sendSubmit(blockId: string, text: string): Promise<void> {
     await this.run(['send', '-s', blockId, '-b', blockId, '--submit', text]);
   }

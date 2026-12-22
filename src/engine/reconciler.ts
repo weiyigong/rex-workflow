@@ -33,6 +33,7 @@ import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
 import { approvedTestStatus, landingText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
+import { type RunInput, sourcePaneRefusal, withReplies, writeRunInputs } from './runInputs.ts';
 import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { killGroup, readShellExit, startShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
@@ -2121,6 +2122,8 @@ export class RunHost {
           }
         };
         assertFree();
+        const source = sourcePaneRefusal(this.paths, opts.block_id);
+        if (source) throw new Error(source);
         if (!(await this.rex.blockExists(opts.block_id).catch(() => false))) throw new Error(`pane ${opts.block_id} does not exist`);
         const fg = (await this.rex.process(opts.block_id)).foreground;
         if (!fg || isShellName(fg.name)) throw new Error(`pane ${opts.block_id} has no agent running (foreground: ${fg?.name ?? 'none'})`);
@@ -2586,6 +2589,8 @@ export async function createRun(o: {
   agents: Record<string, AgentDefinition>;
   source: string | null;
   input: string;
+  /** What the preview read for the run besides the task: written to `<run>/inputs/` as it is here. */
+  inputs?: readonly RunInput[];
   params: Record<string, string>;
   bindings: Record<string, string>;
   worktreesRoot: string;
@@ -2638,6 +2643,7 @@ export async function createRun(o: {
     const frozen: FrozenWorkflow = { workflow: o.workflow, agents: o.agents, source: o.source, source_sha256: o.source ? sha256(fs.readFileSync(o.source)) : null, instructions };
     writeJsonAtomic(paths.frozenWorkflow, frozen);
     writeJsonAtomic(paths.bindingsFile, o.bindings);
+    writeRunInputs(paths, o.inputs ?? []);
     const log = EventLog.open(paths.eventsFile);
     try {
       log.append({
@@ -2648,7 +2654,7 @@ export async function createRun(o: {
         ...(nonGit ? { workspace_kind: 'non-git' as const } : {}),
         base_branch: baseBranch,
         base_sha: baseSha,
-        input: o.input,
+        input: withReplies(o.input, o.inputs ?? []),
         params: { ...o.workflow.params, ...o.params },
         bindings: o.bindings,
         rex_session: null,

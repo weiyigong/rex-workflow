@@ -31,5 +31,5 @@ export function nonGitRefusal(wf: Pick<Workflow, 'nodes' | 'name'>, dir: string)
   if (!needs.length) return null;
   const shown = needs.slice(0, 3).map((x) => `${x.node} ${x.why}`);
   if (needs.length > shown.length) shown.push(`${needs.length - shown.length} more`);
-  return `${dir} is not in a Git repository, and ${wf.name} needs one: ${shown.join('; ')}. Run it from a repository; outside Git only report workflows between open agents run (discuss --attach, panel --attach)`;
+  return `${dir} is not in a Git repository, and ${wf.name} needs one: ${shown.join('; ')}. Run it from a repository; outside Git only report workflows between open agents run (discuss --attach, panel --attach, synthesize --attach)`;
 }

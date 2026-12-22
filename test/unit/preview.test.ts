@@ -377,10 +377,10 @@ describe('resolveSource', () => {
 describe('previewArgs / parseLaunchArgs', () => {
   it('round-trips every source flag', () => {
     const opts = { coders: ['codex', 'agy'], roles: { judge: 'claude' }, gates: ['plan'], plan: true, attach: true };
-    const args = previewArgs({ kind: 'template', name: 'race', opts }, undefined, { test_cmd: 'a=b c' }, { agent_a: 'blk-1' }, 'tabs');
+    const args = previewArgs({ kind: 'template', name: 'race', opts }, undefined, { test_cmd: 'a=b c' }, { agent_a: 'blk-1' }, 'tabs', { replies: '/r' });
     expect(args[0]).toBe('template:race');
     const a = parseLaunchArgs([...args, '--input', 'task', '--run-id=r1']);
-    expect(a).toEqual({ spec: 'template:race', opts, params: { test_cmd: 'a=b c' }, bindings: { agent_a: 'blk-1' }, layout: 'tabs', input: 'task', runId: 'r1', json: false, last: false });
+    expect(a).toEqual({ spec: 'template:race', opts, params: { test_cmd: 'a=b c' }, bindings: { agent_a: 'blk-1' }, files: { replies: '/r' }, layout: 'tabs', input: 'task', runId: 'r1', json: false, last: false });
     expect(previewArgs('workflow:mine')).toEqual(['workflow:mine']);
   });
 
