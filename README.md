@@ -270,6 +270,9 @@ generates and validates a ready-to-run workflow. Without `--out` it prints to st
 | `lead` | lands code | A head agent dispatches a fixed helper pool each round → per-round integrate → 8-round cap → land |
 | `gated` | lands code | `team --gates plan,escalate,land`: plan gate, review-exhaustion gate, test-failure gate, multi-choice land gate |
 
+See [examples/attached-panel.json](examples/attached-panel.json) for a three-pane panel that
+reuses open tabs (replayed with scripted agents by `sh test/e2e/run-project-cases.sh`).
+
 `--coders` takes `claude`, `agy` or `codex`, or the name of an agent defined in
 `.rex-wf/agents/<name>.json`. It accepts 1–N coders for panel, team, race and lead. See
 [docs/TEMPLATES.md](docs/TEMPLATES.md) for each graph.

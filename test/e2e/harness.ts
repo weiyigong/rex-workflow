@@ -189,7 +189,7 @@ export function decideLanding(e: Env, runId: string, node: string, choice: strin
 }
 
 /** Panes the user "already has open": fake agents in their own Rex session (for attach slots). */
-export function attachedPanes(e: Env, labels: string[]): { session: string; blocks: Record<string, string>; close: () => void } {
+export function attachedPanes(e: Env, labels: string[], layout: 'splits' | 'tabs' = 'splits'): { session: string; blocks: Record<string, string>; close: () => void } {
   const env: Record<string, string> = {
     REX_WF_BIN: BIN,
     FAKE_PLAN: e.env.FAKE_PLAN ?? '{}',
@@ -199,13 +199,15 @@ export function attachedPanes(e: Env, labels: string[]): { session: string; bloc
     REX_SERVER: SERVER,
   };
   const block = (label: string) => ({ block: { flavor: 'com.superlogical.terminal.shell', label, options: { command: [FAKE], cwd: e.repo, env, exit: { on_completion: false } } } });
-  const layout = equalSplit(labels.map(block) as never);
+  const windows = layout === 'tabs'
+    ? labels.map(label => ({ window_label: label, layout: block(label) }))
+    : [{ window_label: 'mine', layout: equalSplit(labels.map(block) as never) }];
   const out = execFileSync('rex', ['-S', SERVER, '--autostart=false', 'api', 'call', 'session.create', '-'], {
-    input: JSON.stringify({ label: `user panes ${path.basename(e.dir)}`, initial_windows: [{ window_label: 'mine', layout }] }),
+    input: JSON.stringify({ label: `user panes ${path.basename(e.dir)}`, initial_windows: windows }),
     encoding: 'utf8',
   });
   const r = JSON.parse(out) as { session_id: string; initial_windows?: { block_ids: string[] }[]; windows?: { block_ids: string[] }[] };
-  const ids = (r.initial_windows ?? r.windows ?? [])[0]?.block_ids ?? [];
+  const ids = (r.initial_windows ?? r.windows ?? []).flatMap(w => w.block_ids);
   const blocks = Object.fromEntries(labels.map((l, i) => [l, ids[i]!]));
   return {
     session: r.session_id,

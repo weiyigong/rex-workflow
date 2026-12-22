@@ -5,7 +5,7 @@
 //
 // Behaviour per node via env FAKE_PLAN (JSON): { "<node>": { "verdict": "x", "delay": 1.5, "hang": true, "blocked": "reason",
 //   "error": "msg", "exit": true, "data": {"k":"v"}, "files": {"name":"content"}, "edit": "path" | [..],
-//   "session_id": "id-reported-at-done" } }, keyed by node id
+//   "output": "custom output.md including handoff", "session_id": "id-reported-at-done" } }, keyed by node id
 //   (optionally "<node>@<iter>"). A per-ticket log is appended to $FAKE_LOG.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -59,7 +59,7 @@ async function handle(line) {
   const args = ['done', ticket];
   if (p.error) args.push('--error', p.error);
   else {
-    fs.writeFileSync(path.join(dir, 'output.md'), `# ${ticket}\n\nDid the thing.\n\n## Handoff\n\n${ticket} handoff text.\n`);
+    fs.writeFileSync(path.join(dir, 'output.md'), p.output ?? `# ${ticket}\n\nDid the thing.\n\n## Handoff\n\n${ticket} handoff text.\n`);
     for (const v of [].concat(p.verdict ?? [])) args.push('--verdict', v);
     for (const [k, v] of Object.entries(p.data ?? {})) args.push('--data', `${k}=${v}`);
     args.push('--summary', `fake ${ticket}`);
