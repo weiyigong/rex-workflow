@@ -1045,7 +1045,7 @@ describe('Home navigation and actions', () => {
       expect(p.inputs.map((x: any) => [x.name, x.trimmed, !!x.cut])).toEqual([['Claude', true, true], ['Codex', false, false]]);
       const box = dump(a).map((l) => l.match(/│(.*)│/)?.[1]!.trim() ?? l).join(' ');
       expect(box).toContain('2 copied replies + synthesis (Claude, a new agent) · report only');
-      expect(box).toContain('reply from "Claude" (claude) · 19 B · trimmed');
+      expect(box).toContain('reply from "Claude" (claude) · 19 B · 1 of 3 lines');
       expect(box).toContain('the reply from "Claude" may be cut off');
       expect(box).not.toContain('Save as workflow');
       await a.onKey(named('enter'));
@@ -1053,6 +1053,27 @@ describe('Home navigation and actions', () => {
       expect(a.result.argv).toEqual(['/abs/bin/rex-wf', 'run', 'template:synthesize', `--replies=${dir}`, `--expect-plan=${p.plan_sha}`, '--input=', `--run-id=${a.result.runId}`]);
       expect(fs.readFileSync(path.join(dir, '1-claude.txt'), 'utf8')).toBe('Claude: use a lexer\n');
       expect(repoState()).toBe(before);
+    });
+
+    it('opens with the latest answer selected; a takes everything', async () => {
+      gitRepo();
+      const { rex } = fakePanes();
+      const text = ['someone@example.com', '› Old?', '', '• Old.', ...Array.from({ length: 60 }, (_, i) => `  old ${i}`), '› New?', '', '• New answer.', '  More.', '', '›', '', '  model · ~/x'].join('\n');
+      const { a } = home({ opts: { detect: only('claude'), panes: { ...rex, capture: async () => text, screen: async () => 'primary' } } });
+      await select(a, 'Combine replies…');
+      await a.onKey(named('enter'));
+      await a.mode.picker.refresh();
+      await a.onKey(named('down'));
+      await a.onKey(named('enter'));
+      const shown = dump(a).join('\n');
+      expect(shown).toContain('Reply from "Codex" (codex) · keeping 2 of 72 lines');
+      expect(shown).toContain('The last answer is selected');
+      expect(shown).toMatch(/▌ • New answer\.\s*\n▌ {3}More\./);
+      expect(shown).toMatch(/\n {2}› New\?/); // what is left out stays in sight
+      expect(a.mode.review.text()).toBe('• New answer.\n  More.');
+      await a.onKey(ch('a'));
+      expect(dump(a).join('\n')).toContain('keeping all 72 lines');
+      expect(a.mode.review.text()).toBe(text);
     });
 
     it('outside Git an open agent combines them, never one that gave a reply; leaving removes the copies', async () => {

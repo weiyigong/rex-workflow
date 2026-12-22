@@ -10,9 +10,11 @@ import { runReplies } from '../../src/cli/replies.ts';
 import { readEvents } from '../../src/engine/eventLog.ts';
 import { RunHost, createRun } from '../../src/engine/reconciler.ts';
 import { type ReplyRex, captureReply, dropDraft, newDraftDir, readReplies, saveReplies } from '../../src/engine/replies.ts';
+import { lastAnswer } from '../../src/engine/lastAnswer.ts';
+import { listPanes } from '../../src/engine/panes.ts';
 import type { ProgramRecord, RexClient } from '../../src/engine/rexClient.ts';
-import { MAX_REPLY_BYTES, type RunInput, withReplies } from '../../src/engine/runInputs.ts';
-import { PROVIDERS } from '../../src/schema/agents.ts';
+import { MAX_REPLY_BYTES, type RunInput, inputLine, withReplies } from '../../src/engine/runInputs.ts';
+import { PROVIDERS, type Provider } from '../../src/schema/agents.ts';
 import { parseWorkflowOrThrow } from '../../src/schema/validate.ts';
 
 let tmp: string;
@@ -28,13 +30,14 @@ afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-interface Tab { label: string; fg: string; state: string; text: string; screen?: 'primary' | 'alternate' | null }
+interface Tab { /** The Rex tab's own label; the pane's is `label`. */ tab?: string; label: string; fg: string; state: string; text: string; screen?: 'primary' | 'alternate' | null }
 /** Rex with these tabs. Every method called is recorded; one that is not a read throws. */
 function fakeRex(tabs: Record<string, Tab>) {
   const calls: string[] = [];
   const reads = {
     listSessions: async () => [{ session_id: 's', label: 'work' }],
-    listBlocks: async () => Object.entries(tabs).map(([block_id, t]) => ({ block_id, label: t.label, placement: 'placed' })),
+    listBlocks: async () => Object.entries(tabs).map(([block_id, t]) => ({ block_id, label: t.label, placement: 'placed', window_id: `w-${block_id}` })),
+    view: async () => ({ windows: Object.entries(tabs).map(([b, t]) => ({ window_id: `w-${b}`, label: t.tab ?? 'Window 793ab0a6' })) }),
     blockExists: async (b: string) => b in tabs,
     sessionOf: async () => 's',
     process: async (b: string) => ({ foreground: { pid: 7, name: tabs[b]!.fg } }),
@@ -83,7 +86,7 @@ describe('copying a reply', () => {
     const c = await captureReply(rex, 'b');
     expect(c.lines).toEqual(['red', 'progress 2', 'tail']);
     expect(c.cut).toBeNull();
-    expect(new Set(calls)).toEqual(new Set(['blockExists', 'process', 'sessionOf', 'listBlocks', 'listSessions', 'programStatus', 'screen', 'capture']));
+    expect(new Set(calls)).toEqual(new Set(['blockExists', 'process', 'sessionOf', 'listBlocks', 'view', 'listSessions', 'programStatus', 'screen', 'capture']));
   });
 
   it('says when the copy may not be the whole reply', async () => {
@@ -124,13 +127,84 @@ describe('copying a reply', () => {
     let text = '';
     expect(await runReplies(['--out', dir, 'a', 'b', 'a'], { rex, out: (s) => void (text += s) })).toBe(0);
     expect(fs.readdirSync(dir).sort()).toEqual(['1-ada.txt', '2-bob.txt', 'replies.json']);
-    expect(text).toMatch(/1-ada\.txt {2}claude "Ada", 1 line, 12 B\n {2}! may be cut off: .*\n2-bob\.txt {2}codex "Bob", 2 lines, 29 B\n/);
+    expect(text).toMatch(/1-ada\.txt {2}claude "Ada", 1 line, 12 B\n {2}! where the last answer starts was not recognised, .*\n {2}! may be cut off: .*\n2-bob\.txt {2}codex "Bob", 2 lines, 29 B\n/);
+    for (const f of fs.readdirSync(dir)) expect(fs.statSync(path.join(dir, f)).mode & 0o077, f).toBe(0);
     expect(text).toContain(`rex-wf run synthesize --replies ${dir}`);
     await expect(runReplies(['--out', dir, 'a'], { rex })).rejects.toThrow(/is not empty/);
     tabs.b!.state = 'working';
     await expect(runReplies(['--out', path.join(tmp, 'no'), 'a', 'b'], { rex })).rejects.toThrow(/b: "Bob" is still working; nothing was copied/);
     expect(fs.existsSync(path.join(tmp, 'no'))).toBe(false);
     await expect(runReplies(['a'], { rex })).rejects.toMatchObject({ code: 2 });
+  });
+});
+
+/** Made-up screens in each CLI's layout: an old exchange, the latest one, then the input box. */
+const RULE = '─'.repeat(60);
+const SCREENS = {
+  codex: { before: ['╭──────────────────╮', '│ >_ OpenAI Codex  │', '╰──────────────────╯', '', '› Old question?', '', '• Old answer.', '', '› Which parser', '  should we use?', '', '  Second paragraph.', ''], answer: ['• Ran rg parse', '  └ src/a.ts', '', '• Use a grammar.', '', '  > a quote', '  › not a prompt'], after: ['', '', '› Ask for changes', '', '  gpt-x high · 80% left · ~/repo'] },
+  claude: { before: [' ▐▛███▜▌  Claude Code', '', '❯ Old question?', '', '⏺ Old answer.', '', '❯ Which parser', '  should we use?', ''], answer: ['⏺ Use a lexer.', '', '  ❯ npm test', '', '✻ Worked for 12s'], after: ['', RULE, '❯ ', RULE, '  ⏵⏵ accept edits on', '  80% context left'] },
+  agy: { before: ['  Antigravity CLI', '  someone@example.com', RULE, '> Old question?', RULE, '', 'Old answer.', '', RULE, '> Which parser', '  should we use?', RULE, ''], answer: ['▸ Thought for 2s', '', 'Hand-write it.', '', '> a quote', '', 'Done.'], after: ['', RULE + ' ctx 42%', '>', RULE, '? for shortcuts    Model X'] },
+};
+
+describe('the latest answer', () => {
+  it.each(Object.entries(SCREENS))('%s: from after the last prompt to the input box', (name, s) => {
+    const lines = [...s.before, ...s.answer, ...s.after];
+    const at = (l: string[]) => { const r = lastAnswer(l, name as Provider); return { found: r.found, text: l.slice(r.from, r.to + 1) }; };
+    expect(at(lines)).toEqual({ found: true, text: s.answer });
+    expect(at([...s.before, ...s.answer])).toEqual({ found: true, text: s.answer }); // no input box on it
+    // Only the screen's end was copied: all of it is kept but the input box, and it says so.
+    expect(at([s.answer[0]!, ...s.after])).toEqual({ found: false, text: [s.answer[0]] });
+    // Another program's screen, a prompt with nothing after it, an input box alone.
+    expect(lastAnswer(lines, null)).toEqual({ from: 0, to: lines.length - 1, found: false });
+    expect(at([...s.before, ...s.after]).found).toBe(false);
+    expect(at(s.after)).toEqual({ found: false, text: s.after });
+  });
+
+  it('text that only looks like an input box stays', () => {
+    const table = ['❯ question', '', '⏺ A table:', RULE, '  a', RULE, '  end'];
+    expect(lastAnswer(table, 'claude')).toEqual({ from: 2, to: 6, found: true });
+    expect(lastAnswer(['› q', '', '• a', 'b'], 'codex')).toEqual({ from: 2, to: 3, found: true });
+  });
+
+  it('is what rex-wf replies copies, with the counts; --all copies everything; the limit is on what is kept', async () => {
+    const s = SCREENS.codex;
+    const big = Array.from({ length: 4000 }, (_, i) => `  old line ${i} ${'x'.repeat(40)}`);
+    const all = [...s.before.slice(0, 7), ...big, ...s.before.slice(7), ...s.answer, ...s.after];
+    const { rex } = fakeRex({ a: { label: 'shell', tab: 'Parser', fg: 'codex', state: 'idle', text: all.join('\n') } });
+    let text = '';
+    const run = (dir: string, ...more: string[]) => ((text = ''), runReplies(['--out', path.join(tmp, dir), ...more, 'a'], { rex, out: (x) => void (text += x) }));
+    await run('last');
+    expect(text).toMatch(new RegExp(`^1-parser\\.txt {2}codex "Parser", kept 7 of ${all.length} lines, \\d+ B\\n`));
+    expect(text).toContain('--all copies everything');
+    const [r] = readReplies(path.join(tmp, 'last'));
+    expect(r).toMatchObject({ text: s.answer.join('\n'), trimmed: true, lines: { kept: 7, copied: all.length } });
+    expect(inputLine(r!)).toMatch(new RegExp(` · 7 of ${all.length} lines$`));
+    expect(withReplies('t', [r!])).toContain(`; EXCERPT: 7 of ${all.length} lines\n`);
+    await run('whole', '--all');
+    expect(text).toMatch(new RegExp(`"Parser", ${all.length} lines, `));
+    expect(() => readReplies(path.join(tmp, 'whole'))).toThrow(/at most 128\.0 KB fit one prompt/);
+  });
+});
+
+describe('names of tabs', () => {
+  it('an unnamed pane goes by its tab, an unnamed tab by its number, and equal names are told apart', async () => {
+    const t = (label: string, tab?: string): Tab => ({ label, ...(tab ? { tab } : {}), fg: 'codex', state: 'idle', text: 'x' });
+    const { rex } = fakeRex({ a: t('shell', 'api'), b: t('shell'), c: t('Mine', 'api'), d: t('shell', 'api') });
+    expect((await listPanes(rex, { self: null })).map((p) => p.label)).toEqual(['api (tab 1)', 'tab 2', 'Mine', 'api (tab 4)']);
+    const dir = path.join(tmp, 'same');
+    await runReplies(['--out', dir, 'a', 'b', 'd'], { rex, out: () => undefined });
+    expect(readReplies(dir).map((r) => [r.name, r.file])).toEqual([['api', '1-api.txt'], ['tab 2', '2-tab-2.txt'], ['api (2)', '3-api-2.txt']]);
+  });
+
+  it('two panes of one tab get a count; when the tabs cannot be read, names are as before', async () => {
+    const base = fakeRex({ a: { label: 'shell', fg: 'codex', state: 'idle', text: 'x' }, b: { label: 'shell', fg: 'agy', state: 'idle', text: 'x' } }).rex;
+    const names = async (view: () => Promise<object>) => {
+      const own: Record<string, unknown> = { view, listBlocks: async () => ['a', 'b'].map((block_id) => ({ block_id, label: 'shell', window_id: 'w' })) };
+      const rex = new Proxy(base, { get: (r, k) => own[k as string] ?? (r as any)[k] });
+      return (await listPanes(rex, { self: null })).map((p) => p.label);
+    };
+    expect(await names(async () => ({ windows: [{ window_id: 'w', label: 'pair' }] }))).toEqual(['pair (1)', 'pair (2)']);
+    expect(await names(async () => { throw new Error('no'); })).toEqual(['shell (1)', 'shell (2)']);
   });
 });
 

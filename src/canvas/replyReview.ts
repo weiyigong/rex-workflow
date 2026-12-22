@@ -3,7 +3,7 @@
  * Only the copy is shown and trimmed; the tab it came from is not involved any more.
  */
 import { paneAgent } from '../engine/panes.ts';
-import { type Capture, captureSize } from '../engine/replies.ts';
+import { type Capture, NOT_FOUND, captureSize } from '../engine/replies.ts';
 import { plainName } from '../engine/runInputs.ts';
 import { type Screen, fit, wrap } from './buffer.ts';
 import { cutRows } from './logView.ts';
@@ -12,20 +12,21 @@ import type { Key, Mouse } from './term.ts';
 
 export class ReplyReview {
   readonly capture: Capture;
-  /** The lines to keep, both included. */
-  from = 0;
+  /** The lines to keep, both included: the latest answer until the user changes it. */
+  from: number;
   to: number;
   private rows: { line: number; text: string }[] = [];
   private width = 0;
-  /** Row of the cursor: it starts at the end, where the latest answer is. */
+  /** Row of the cursor: it starts where the latest answer does, else at the end. */
   private at = Infinity;
   private top = 0;
+  private started = false;
   private page = 10;
   private bodyY = 0;
 
   constructor(capture: Capture) {
     this.capture = capture;
-    this.to = capture.lines.length - 1;
+    ({ from: this.from, to: this.to } = capture.answer);
   }
 
   text(): string {
@@ -41,7 +42,11 @@ export class ReplyReview {
     const line = this.rows[this.at]?.line;
     this.width = width;
     this.rows = this.capture.lines.flatMap((l, line) => cutRows(l, width).map((text) => ({ line, text })));
-    this.move(line === undefined ? this.at : this.rows.findIndex((r) => r.line === line));
+    const first = !this.started && this.capture.answer.found;
+    this.started = true;
+    const to = first ? this.from : line;
+    this.move(to === undefined ? this.at : this.rows.findIndex((r) => r.line === to));
+    if (first) this.top = Math.max(0, this.at - 2); // enough above it to see that it starts there
   }
 
   private move(to: number): void {
@@ -82,7 +87,9 @@ export class ReplyReview {
     const kept = this.kept();
     const all = kept.length === lines.length;
     scr.text(1, 0, fit(`Reply from "${plainName(pane.label)}" (${paneAgent(pane)}) · keeping ${all ? 'all' : `${kept.length} of`} ${captureSize(all ? lines : kept).replace(/^\d+ lines?/, `${lines.length} line${lines.length === 1 ? '' : 's'}`)}`, w - 2), { ...bar, bold: true });
-    const warn = cut ? wrap(`! May be cut off: ${cut}`, w - 2).slice(0, 2) : [];
+    const { found, from, to } = this.capture.answer;
+    const said = found ? (this.from === from && this.to === to ? 'The last answer is selected; the rest, dimmed, is left out. [a] takes all.' : null) : `! ${NOT_FOUND[0]!.toUpperCase()}${NOT_FOUND.slice(1)}.`;
+    const warn = [...(cut ? wrap(`! May be cut off: ${cut}`, w - 2).slice(0, 2) : []), ...(said ? wrap(said, w - 2).slice(0, 2) : [])];
     warn.forEach((l, i) => scr.text(1, 1 + i, l, { fg: p.needs, bold: true }));
     this.bodyY = 1 + warn.length;
     this.page = Math.max(1, scr.rows - this.bodyY - 1);

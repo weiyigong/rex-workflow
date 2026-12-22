@@ -2277,10 +2277,7 @@ export class EditorApp {
   private async editInEditor(n: RawNode, f: Field, back: () => void): Promise<void> {
     const orig = String(fieldValue(n, f, this.doc.agentOf(n.id)) ?? '');
     const at = `${n.id}.${f.key}`;
-    const opened = await this.openEditor(at, `${at}.md`, orig, (written) => {
-      this.inEditor.delete(at);
-      return this.applyEditorText(n.id, f, orig, written, back) === 'updated' ? `${at} updated` : null;
-    });
+    const opened = await this.openEditor(at, `${at}.md`, orig, (written) => (this.applyEditorText(n.id, f, orig, written, back) === 'updated' ? `${at} updated` : null), () => this.inEditor.delete(at));
     if (opened) return void this.inEditor.add(at);
     // Not inside Rex: edit on the bar (newlines as \n).
     this.mode = {
@@ -2300,7 +2297,7 @@ export class EditorApp {
    * `text` in `$EDITOR`, in a split right of the canvas; `apply` gets what was saved once it closes (its
    * result is flashed). False when there is no Rex pane to split.
    */
-  private async openEditor(what: string, fileName: string, text: string, apply: (written: string) => string | null): Promise<boolean> {
+  private async openEditor(what: string, fileName: string, text: string, apply: (written: string) => string | null, onClosed?: () => void): Promise<boolean> {
     const block = process.env.REX_BLOCK;
     const session = block ? await this.rex.sessionOf(block).catch(() => null) : null;
     if (!block || !session) return false;
@@ -2315,13 +2312,14 @@ export class EditorApp {
       if (this.closed) return clearInterval(poll);
       if (ed && (await this.rex.blockExists(ed).catch(() => false))) return;
       clearInterval(poll);
+      onClosed?.(); // whatever becomes of the text
       try {
         const done = apply(fs.readFileSync(file, 'utf8'));
         fs.rmSync(dir, { recursive: true, force: true });
         if (done) this.flash(done);
       } catch (e) {
         // Keep what the user wrote: the node may have been renamed, deleted or reloaded meanwhile.
-        this.flash(`${what} not applied: ${(e as Error).message}; your text is kept in ${file}`, true);
+        this.flash(`${what} not applied: ${(e as Error).message}; ${fs.existsSync(file) ? `your text is kept in ${file}` : 'the field is as it was'}`, true);
       } finally {
         if (block) await this.rex.focus(block).catch(() => undefined);
         this.guard(() => this.render());

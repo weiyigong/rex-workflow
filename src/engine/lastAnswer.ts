@@ -1,0 +1,65 @@
+/**
+ * Where an agent's latest answer stands in a copy of its terminal: after the last prompt the user sent, up
+ * to the input box at the bottom. Read off the marks each CLI draws, so it is a proposal for a person to
+ * check, never a reason to drop text unseen: what is not recognised is kept.
+ */
+import type { Provider } from '../schema/agents.ts';
+
+export interface Excerpt {
+  /** The lines proposed, both included. */
+  from: number;
+  to: number;
+  /** `from` is where the latest answer starts; false: that was not recognised, and `from` is 0. */
+  found: boolean;
+}
+
+/** What starts a line the user typed, and the empty input box. */
+const PROMPT: Record<Provider, RegExp> = { claude: /^[❯>](\s|$)/, codex: /^›(\s|$)/, agy: /^>(\s|$)/ };
+const RULE = /^\s{0,2}[─━▔▁]{10,}/;
+/** Input box and status lines together are never longer: more is text. */
+const FOOTER_LINES = 14;
+
+export function lastAnswer(lines: readonly string[], provider: Provider | null): Excerpt {
+  const last = lines.length - 1;
+  if (!provider) return { from: 0, to: last, found: false };
+  const prompt = PROMPT[provider];
+  const box = inputBox(lines, prompt, provider);
+  let to = (box ?? lines.length) - 1;
+  while (to > 0 && blank(lines[to]!)) to--;
+  if (to < 0 || blank(lines[to]!)) return { from: 0, to: last, found: false };
+
+  let sent = -1;
+  for (let i = to; i >= 0 && sent < 0; i--) if (typed(lines[i]!, prompt)) sent = i;
+  // Agy's mark is also a Markdown quote's: a prompt next to a divider is one for certain, so it wins.
+  if (provider === 'agy') for (let i = to; i > 0; i--) if (typed(lines[i]!, prompt) && RULE.test(lines[i - 1]!)) { sent = i; break; }
+  if (sent < 0) return { from: 0, to, found: false };
+  // The prompt's further lines are indented under it; the answer starts at the margin (agy: after a gap).
+  let from = sent + 1;
+  if (provider === 'agy') {
+    while (from <= to && !blank(lines[from]!) && !RULE.test(lines[from]!)) from++;
+    while (from <= to && (blank(lines[from]!) || RULE.test(lines[from]!))) from++;
+  } else while (from <= to && /^(\s|$)/.test(lines[from]!)) from++;
+  return from <= to ? { from, to, found: true } : { from: 0, to, found: false };
+}
+
+const blank = (l: string) => !l.trim();
+const typed = (l: string, prompt: RegExp) => prompt.test(l) && l.trim().length > 1;
+
+/** First line of the input box when the copy ends with one (and its status lines); null when it does not. */
+function inputBox(lines: readonly string[], prompt: RegExp, provider: Provider): number | null {
+  const first = Math.max(0, lines.length - FOOTER_LINES);
+  if (provider === 'codex') {
+    // No frame: the last mark, with only blank and indented lines (the status) under it.
+    for (let i = lines.length - 1; i >= first; i--) {
+      if (prompt.test(lines[i]!)) return i;
+      if (!/^(\s|$)/.test(lines[i]!)) return null;
+    }
+    return null;
+  }
+  // Between two dividers, the status lines right under the second (a prompt sent earlier has a gap there).
+  let bottom = lines.length - 1;
+  while (bottom >= first && !RULE.test(lines[bottom]!)) bottom--;
+  if (bottom < lines.length - 1 && blank(lines[bottom + 1]!)) return null;
+  for (let i = bottom - 1; i >= first; i--) if (RULE.test(lines[i]!)) return prompt.test(lines[i + 1]!) ? i : null;
+  return null;
+}

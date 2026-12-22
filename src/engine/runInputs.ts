@@ -37,6 +37,8 @@ export interface ReplyInfo extends Common {
   cut: string | null;
   /** It is not all of what was copied: someone trimmed or edited it. */
   trimmed: boolean;
+  /** Lines given to the run, of the lines the tab had. */
+  lines?: { kept: number; copied: number };
 }
 
 export type RunInputInfo = ReplyInfo | FileInfo;
@@ -127,14 +129,17 @@ export function withReplies(task: string, inputs: readonly RunInput[]): string {
   ];
   replies.forEach((r, i) => {
     const id = `REPLY ${i + 1} [${r.sha256.slice(0, 12)}]`;
-    out.push('', `BEGIN ${id}: ${r.agent}, tab ${JSON.stringify(r.name)}, copied ${r.captured_at}${r.cut ? `; MAY BE CUT OFF: ${r.cut}` : ''}`, ...r.text.split('\n').map((l) => (l ? `> ${l}` : '>')), `END ${id}`);
+    out.push('', `BEGIN ${id}: ${r.agent}, tab ${JSON.stringify(r.name)}, copied ${r.captured_at}${r.cut ? `; MAY BE CUT OFF: ${r.cut}` : ''}${excerpt(r) ? `; EXCERPT: ${excerpt(r)}` : ''}`, ...r.text.split('\n').map((l) => (l ? `> ${l}` : '>')), `END ${id}`);
   });
   return out.join('\n') + '\n';
 }
 
+/** `84 of 1241 lines`; '' when nothing was left out, or it is not known. */
+const excerpt = ({ lines: n }: ReplyInfo): string => (n && n.kept < n.copied ? `${n.kept} of ${n.copied} lines` : '');
+
 /** One input for a launch confirmation. */
 export const inputLine = (x: RunInputInfo): string =>
-  x.kind === 'file' ? `file ${x.name} · ${size(x.bytes)}` : `reply from "${x.name}" (${x.agent}) · ${size(x.bytes)}${x.trimmed ? ' · trimmed' : ''}`;
+  x.kind === 'file' ? `file ${x.name} · ${size(x.bytes)}` : `reply from "${x.name}" (${x.agent}) · ${size(x.bytes)}${excerpt(x) ? ` · ${excerpt(x)}` : x.trimmed ? ' · edited' : ''}`;
 
 const manifest = (runDir: string) => path.join(runDir, 'inputs', 'manifest.json');
 const info = ({ text: _, ...x }: RunInput): RunInputInfo => x;

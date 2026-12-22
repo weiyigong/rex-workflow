@@ -26,7 +26,7 @@ export interface PaneInfo {
 }
 
 /** The Rex calls pane listing needs (tests pass a fake). */
-export type PaneRex = Pick<RexClient, 'listSessions' | 'listBlocks' | 'process' | 'programStatus' | 'blockExists' | 'sessionOf'>;
+export type PaneRex = Pick<RexClient, 'listSessions' | 'listBlocks' | 'process' | 'programStatus' | 'blockExists' | 'sessionOf'> & Partial<Pick<RexClient, 'view'>>;
 
 // The REAL adapters' names: `adapterFor` adds node/sh/bash under REX_WF_FAKE_AGENT, which would make
 // every node pane (a canvas, Home, the fake agent) look like all three providers at once.
@@ -65,6 +65,34 @@ async function inspect(rex: PaneRex, b: { block_id: string; label?: string }, se
   return { block_id: b.block_id, session_id: session, session_label: sessionLabel, label: b.label || b.block_id, foreground: fg.name, provider: providerOfProcess(fg.name) ?? fromApp, app, state };
 }
 
+/** What Rex calls a pane and a tab that nobody named. */
+const DEFAULT_PANE = 'shell';
+const DEFAULT_TAB = /^Window [0-9a-f]{8}$/;
+
+type NamedBlock = Awaited<ReturnType<RexClient['listBlocks']>>[number] & { tab: number };
+
+/** A session's blocks, an unnamed one under its tab's name (or `tab <n>`); `tab`: its place among the tabs, from 1 (0: unknown). */
+async function namedBlocks(rex: PaneRex, session: string): Promise<NamedBlock[]> {
+  const [blocks, view] = await Promise.all([rex.listBlocks(session), (async () => rex.view?.(session))().catch(() => null)]);
+  const windows = view?.windows ?? [];
+  return blocks.map((b) => {
+    const tab = windows.findIndex((w) => w.window_id === b.window_id) + 1;
+    if ((b.label && b.label !== DEFAULT_PANE) || !tab) return { ...b, tab };
+    const name = windows[tab - 1]!.label;
+    return { ...b, tab, label: name && !DEFAULT_TAB.test(name) ? name : `tab ${tab}` };
+  });
+}
+
+/** Panes of one session that still share a name get their tab's number, or a count when that does not tell them apart. */
+function tellApart(panes: readonly { p: PaneInfo; tab: number }[]): PaneInfo[] {
+  return panes.map(({ p, tab }) => {
+    const same = panes.filter((x) => x.p.session_id === p.session_id && x.p.label === p.label);
+    if (same.length < 2) return p;
+    const byTab = same.every((x) => x.tab) && new Set(same.map((x) => x.tab)).size === same.length;
+    return { ...p, label: `${p.label} (${byTab ? `tab ${tab}` : same.findIndex((x) => x.p === p) + 1})` };
+  });
+}
+
 /** Run `fn` over `xs` with at most `n` in flight (each Rex call is a `rex` process). */
 async function mapLimit<T, R>(xs: readonly T[], n: number, fn: (x: T) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(xs.length);
@@ -93,11 +121,12 @@ export async function listPanes(rex: PaneRex, opts: { session?: string; self?: s
   } else sessions = await rex.listSessions();
   const blocks = (
     await mapLimit(sessions, 4, async (s) => {
-      const bs = await rex.listBlocks(s.session_id).catch(() => []);
+      const bs = await namedBlocks(rex, s.session_id).catch(() => []);
       return bs.filter((b) => b.block_id !== self && (b.placement === undefined || b.placement === 'placed')).map((b) => ({ b, s }));
     })
   ).flat();
-  const panes = (await mapLimit(blocks, 8, ({ b, s }) => inspect(rex, b, s.session_id, s.label || null))).filter((p): p is PaneInfo => p !== null);
+  const live = await mapLimit(blocks, 8, async ({ b, s }) => ({ p: await inspect(rex, b, s.session_id, s.label || null), tab: b.tab }));
+  const panes = tellApart(live.filter((x): x is { p: PaneInfo; tab: number } => x.p !== null));
   const rank = (p: PaneInfo) => (p.provider ? 0 : p.app ? 1 : 2);
   const order = new Map(sessions.map((s, i) => [s.session_id, i]));
   return panes
@@ -130,7 +159,7 @@ export async function recheckPane(rex: PaneRex, blockId: string, hint: { label?:
   let label = hint.label;
   let sessionLabel: string | null = null;
   if (session) {
-    label ??= (await rex.listBlocks(session).catch(() => [])).find((b) => b.block_id === blockId)?.label;
+    label ??= (await namedBlocks(rex, session).catch(() => [])).find((b) => b.block_id === blockId)?.label;
     sessionLabel = (await rex.listSessions().catch(() => [])).find((s) => s.session_id === session)?.label || null;
   }
   const pane = await inspect(rex, { block_id: blockId, ...(label ? { label } : {}) }, session ?? '', sessionLabel, fg);

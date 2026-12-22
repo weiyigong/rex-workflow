@@ -1,5 +1,6 @@
 /** 3c.2: inserting variables into templated fields: what is offered, and where it goes. */
-import { afterEach, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Screen } from '../../src/canvas/buffer.ts';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
 import { RefPicker, RefPlacer, insertRef } from '../../src/canvas/refPicker.ts';
@@ -336,6 +337,30 @@ describe('in the inspector', () => {
     await type(h, 'v');
     expect(h.a.mode.kind).toBe('inspect');
     expect(h.dump()).toContain('session takes no variables');
+  });
+
+  it('lets go of the field when the editor pane closes, even if its file cannot be read back', async () => {
+    const h = open();
+    const before = process.env.REX_BLOCK;
+    process.env.REX_BLOCK = 'b-editor';
+    let file = '';
+    let there = true;
+    h.a.rex = { sessionOf: async () => 's1', newSplit: async (_s: string, _b: string, o: { argv: string[] }) => ((file = o.argv[3]!), { block_ids: ['ed'] }), focus: async () => undefined, blockExists: async () => there };
+    try {
+      at(h, 'code', 'prompt');
+      await h.key(named('enter'));
+      await vi.waitFor(() => expect(h.a.inEditor.has('code.prompt')).toBe(true));
+      fs.chmodSync(file, 0);
+      there = false;
+      await vi.waitFor(() => expect(h.dump()).toContain('code.prompt not applied'), 5000);
+      expect(h.a.inEditor.size).toBe(0);
+      at(h, 'code', 'prompt');
+      await type(h, 'v');
+      expect(h.a.mode.kind).toBe('refs');
+    } finally {
+      if (before === undefined) delete process.env.REX_BLOCK;
+      else process.env.REX_BLOCK = before;
+    }
   });
 
   it('keeps out of a field that is open in $EDITOR or changed meanwhile', async () => {

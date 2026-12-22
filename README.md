@@ -476,7 +476,9 @@ When several open agents have already answered, **Combine replies…** in Home c
 one other agent combine them. The tabs are only read: nothing is typed into them, then or later in the run.
 
 1. Pick a tab that has answered. One that is working or waiting for you is refused.
-2. Read the copy. `s` and `e` set the first and last line to keep, `Enter` keeps it, `x` leaves it out.
+2. Read the copy. It opens with the tab's **last answer** selected (what the agent wrote since your last
+   message, its steps included); the rest is dimmed and left out. `s` and `e` set the first and last
+   line to keep, `a` takes everything, `Enter` keeps the selection, `x` leaves the tab out.
 3. Pick more tabs (up to 8), then `d`.
 4. Choose who combines them: a new agent (in a Git repository), or an open agent that gave none of them.
 5. Check the preview and start.
@@ -484,10 +486,16 @@ one other agent combine them. The tabs are only read: nothing is typed into them
 A full-screen agent such as Claude Code keeps only its visible screen in Rex, so only that can be copied.
 The copy, the preview and the prompt then say that the reply **may be cut off**.
 
+The last answer is found by the marks Claude Code, Codex and Agy draw around prompts and the input box.
+If its start is not recognised, everything before it is kept and the copy says so: read it before you
+start, since a whole session can hold your account's email and earlier prompts. The number of lines kept
+and copied is shown in the copy, the preview and the prompt.
+
 From the command line:
 
 ```sh
-rex-wf replies --out /tmp/answers <block id> <block id>   # one text file per tab; trim or delete the files
+rex-wf replies --out /tmp/answers <block id> <block id>   # the last answer of each tab, one text file per tab; trim or delete the files
+rex-wf replies --all --out /tmp/sessions <block id>       # everything the tab holds
 rex-wf preview synthesize --replies /tmp/answers
 rex-wf run synthesize --replies /tmp/answers --input "Which design is safer?"
 rex-wf run synthesize --replies /tmp/answers --attach --bind synthesize=<block id>   # an open agent does it

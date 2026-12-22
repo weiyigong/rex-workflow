@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { nowIso, readJson, sha256, writeJsonAtomic } from './fsutil.ts';
 import { stateDir } from './paths.ts';
+import { type Excerpt, lastAnswer } from './lastAnswer.ts';
 import { type PaneInfo, type PaneRex, paneAgent, recheckPane } from './panes.ts';
 import type { RexClient } from './rexClient.ts';
 import { MAX_REPLIES, MAX_REPLY_BYTES, type ReplyInput, inputFile, plainName, size } from './runInputs.ts';
@@ -22,6 +23,8 @@ export interface Capture {
   lines: string[];
   captured_at: string;
   cut: string | null;
+  /** The part proposed to be kept: the latest answer when it was found. */
+  answer: Excerpt;
 }
 
 /** Why a tab's reply cannot be copied now; null when it has answered (or does not say). */
@@ -55,7 +58,7 @@ export async function captureReply(rex: ReplyRex, block: string, label?: string)
   while (lines.length && !lines.at(-1)) lines.pop();
   while (lines.length && !lines[0]) lines.shift();
   if (!lines.length) throw new Error(`"${pane.label}" shows nothing to copy`);
-  return { pane, lines, captured_at: nowIso(), cut };
+  return { pane, lines, captured_at: nowIso(), cut, answer: lastAnswer(lines, pane.provider) };
 }
 
 interface Saved {
@@ -65,6 +68,8 @@ interface Saved {
   source: string;
   captured_at: string;
   cut: string | null;
+  /** Lines of the whole copy (absent in a folder made before this was kept). */
+  lines?: number;
   /** Of the whole copy: another text in the file means it was trimmed. */
   sha256: string;
 }
@@ -73,14 +78,18 @@ interface Saved {
 export function saveReplies(dir: string, replies: readonly { capture: Capture; text?: string }[]): string[] {
   if (fs.existsSync(dir) && fs.readdirSync(dir).length) throw new Error(`${dir} is not empty`);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const names = new Set<string>();
   const saved = replies.map(({ capture: c, text }, i): Saved => {
     const whole = c.lines.join('\n');
-    const name = plainName(c.pane.label) || `tab ${i + 1}`;
+    const own = plainName(c.pane.label) || `tab ${i + 1}`;
+    let name = own;
+    for (let n = 2; names.has(name); n++) name = `${own} (${n})`;
+    names.add(name);
     const file = inputFile(i, name, '.txt');
     fs.writeFileSync(path.join(dir, file), (text ?? whole) + '\n', { mode: 0o600 });
-    return { file, name, agent: plainName(paneAgent(c.pane)), source: c.pane.block_id, captured_at: c.captured_at, cut: c.cut, sha256: sha256(whole) };
+    return { file, name, agent: plainName(paneAgent(c.pane)), source: c.pane.block_id, captured_at: c.captured_at, cut: c.cut, lines: c.lines.length, sha256: sha256(whole) };
   });
-  writeJsonAtomic(path.join(dir, 'replies.json'), { version: 1, replies: saved });
+  writeJsonAtomic(path.join(dir, 'replies.json'), { version: 1, replies: saved }, 0o600);
   return saved.map((s) => s.file);
 }
 
@@ -94,7 +103,7 @@ export function readReplies(dir: string): ReplyInput[] {
     const text = fs.readFileSync(f, 'utf8').split(/\r?\n/).map((l) => plainLine(l).trimEnd()).join('\n').replace(/^\n+|\n+$/g, '');
     if (!text) throw new Error(`${s.file} is empty: delete the file to leave that reply out`);
     const digest = sha256(text);
-    out.push({ kind: 'reply', name: s.name, file: inputFile(out.length, s.name, '.txt'), bytes: Buffer.byteLength(text), sha256: digest, agent: s.agent, source: s.source, captured_at: s.captured_at, cut: s.cut, trimmed: digest !== s.sha256, text });
+    out.push({ kind: 'reply', name: s.name, file: inputFile(out.length, s.name, '.txt'), bytes: Buffer.byteLength(text), sha256: digest, agent: s.agent, source: s.source, captured_at: s.captured_at, cut: s.cut, trimmed: digest !== s.sha256, ...(typeof s.lines === 'number' ? { lines: { kept: text.split('\n').length, copied: s.lines } } : {}), text });
   }
   if (!out.length) throw new Error(`no replies are left in ${dir}`);
   if (out.length > MAX_REPLIES) throw new Error(`${out.length} replies: at most ${MAX_REPLIES} fit one synthesis`);
@@ -139,3 +148,7 @@ export function dropDraft(dir: string): void {
 
 /** `84 lines, 3.1 KB` */
 export const captureSize = (lines: readonly string[]): string => `${lines.length} line${lines.length === 1 ? '' : 's'}, ${size(Buffer.byteLength(lines.join('\n')))}`;
+/** The proposed part of a copy. */
+export const answerLines = (c: Pick<Capture, 'lines' | 'answer'>): string[] => c.lines.slice(c.answer.from, c.answer.to + 1);
+/** Said wherever a proposal is shown that could not be cut down to the latest answer. */
+export const NOT_FOUND = 'where the last answer starts was not recognised, so everything before it is kept too';
