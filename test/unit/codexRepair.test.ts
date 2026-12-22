@@ -356,3 +356,35 @@ describe('repair: Retry / Restart refuse a completed node whose output already w
     expect(host.core.node('review').arrivals).toHaveLength(0);
   });
 });
+
+describe('Resume while the agents are being polled', () => {
+  it('never judges the closed pane again while its replacement is starting', async () => {
+    const { host, rex } = await setup({
+      version: 1, name: 'resume-poll', agents: {},
+      nodes: [{ id: 'start', type: 'start' }, { id: 'worker', type: 'agent', agent: 'claude', workspace: 'scratch', prompt: 'work' }, { id: 'done', type: 'end', outcome: 'completed' }],
+      edges: [{ from: 'start.out', to: 'worker' }, { from: 'worker.done', to: 'done' }],
+    });
+    const poll = async () => {
+      (host as unknown as { lastPoll: number }).lastPoll = 0;
+      await host.kick();
+    };
+    await until(host, 'spawned', () => host.core.node('worker').spawn === 'done');
+    rex.panes.clear();
+    await poll();
+    expect([...host.core.state.holds.values()].map((h) => h.reason)).toEqual(['dead_agent']);
+
+    let open!: () => void;
+    const starting = new Promise<void>((r) => (open = r));
+    const newWindow = rex.newWindow.bind(rex);
+    rex.newWindow = async (s, o) => (await starting, newWindow(s, o));
+    const resumed = host.recover('worker', 'resume', {});
+    for (let i = 0; i < 100 && host.core.node('worker').spawn !== 'intent'; i++) await sleep(5);
+    await poll();
+    open();
+    await resumed;
+    await poll();
+    expect([...host.core.state.holds.values()]).toEqual([]);
+    expect(host.snapshot().nodes.find((n) => n.id === 'worker')!.status).not.toBe('needs you');
+    host.dispose();
+  });
+});

@@ -362,12 +362,13 @@ local function focus_anywhere(ctx, block_id)
   local at = locate_block(block_id)
   if at == nil then return false, "pane " .. tostring(block_id) .. " no longer exists" end
   if at.window_id == nil then return false, "pane " .. tostring(block_id) .. " is not in a window" end
-  local err = focus_block(at.session_id, block_id)
-  if err ~= nil then return false, "focusing the pane failed: " .. tostring(err) end
+  -- The switch first: without it, the other session's focus must stay as it is.
   if at.session_id ~= ctx.session_id then
     local ok, qerr = pcall(rex.client and rex.client.queue, "session.select", { session_id = at.session_id, window_id = at.window_id })
     if not ok then return false, "the pane is in another session and switching to it failed: " .. tostring(qerr) end
   end
+  local err = focus_block(at.session_id, block_id)
+  if err ~= nil then return false, "focusing the pane failed: " .. tostring(err) end
   return true
 end
 
@@ -1583,6 +1584,8 @@ local function start_run(ctx, args)
 
   if L.kind == "template" and (L.name == "discuss" or L.name == "panel") and not L.from_last then
     local mode = args.attach or (not in_git and "open") or nil
+    -- A scripted panel that names no panes starts new agents, as it did before panels could attach.
+    if mode == nil and L.name == "panel" and args.bind == nil and (args.coders ~= nil or args.confirm ~= nil) then mode = "new" end
     if mode == nil then
       local two = L.name == "discuss"
       local id, reason = pick({
@@ -1751,7 +1754,7 @@ local ACTIONS = {
   {
     name = "workflow_return_canvas",
     title = "Workflow: Return to canvas",
-    description = "Go back to the rex-wf canvas that opened this agent pane, with the same node selected.",
+    description = "Go back to the rex-wf canvas that opened this agent pane, as you left it.",
     keywords = "rex-wf workflow back return canvas graph",
     run = return_canvas,
   },

@@ -550,9 +550,10 @@ do
   local function record(target, block, session, node)
     return { target = target, block_id = block, session_id = session, window_id = "window:c1", run_id = "r1", selected_node = node, at = "2026-12-21T12:00:00Z" }
   end
-  local function go(returns, ctx)
+  local function go(returns, ctx, no_switch)
     local fake = new_fake()
     fixture_sessions(fake)
+    if no_switch then fake.rex.client.queue = function() error("no client") end end
     fake.sessions["session:other"][2] = { block_id = "block:canvas2", label = "rex-wf canvas", placement = "placed", window_id = "window:c2" }
     write_file(file, returns)
     load_module(fake).setup({ bin = BIN, state_dir = state })
@@ -581,6 +582,9 @@ do
 
   res, fake = go(real_json.encode({ version = 1, returns = { record("block:me", "block:gone", "session:run1", "coder") } }))
   check("return: a closed canvas is refused", res.failed == true and res.message:find("no longer exists", 1, true) ~= nil and #fake.focused == 0, res.message)
+
+  res, fake = go(both, nil, true)
+  check("return: no session switch → the other session's focus is untouched", res.failed == true and res.message:find("switching to it failed", 1, true) ~= nil and #fake.focused == 0, res.message)
 
   res, fake = go("{}")
   check("return: nothing recorded", res.failed == true and res.message:find("no canvas to return to", 1, true) ~= nil and #fake.focused == 0, res.message)
@@ -1213,6 +1217,11 @@ do -- More templates…, and a pool keeps its size when one provider runs everyt
   check("panel: template default keeps the mix", argv_str(res.args or {}) == "template:panel", argv_str(res.args or {}))
   check("panel: mix needs no re-preview", #cli_execs(fake, "preview") == 1)
   check("panel: no test command to edit", ids(fake.picks[4].items) == "start,role:panel_1,role:panel_2,role:panel_3,role:synthesize,edit,save,cancel" and (fake.picks[4].items[6] or {}).subtitle == "change the agents", ids(fake.picks[4].items))
+end
+
+do -- a scripted panel launch without `attach` asks nothing
+  local res, fake = run_with({}, nil, CTX, { cwd = REPO, preset = "panel", coders = "claude,codex", input = "x", confirm = "start" })
+  check("panel scripted: new agents, no prompts", #fake.picks == 0 and argv_str(res.args or {}) == "template:panel --coders=claude,codex", argv_str(res.args or {}))
 end
 
 do -- Ask open agents: any number of panes, no agent names or block ids typed, then who synthesizes

@@ -103,9 +103,15 @@ export function fakeLog(e: Env): { ev: string; ticket?: string; line?: string }[
 }
 
 export async function status(e: Env, runId: string): Promise<RunSnapshot> {
-  const r = await cli(e, ['status', '--run', runId, '--json']);
-  if (r.code !== 0) throw new Error(`status failed: ${r.stderr}`);
-  return (JSON.parse(r.stdout) as RunSnapshot[])[0]!;
+  for (let tries = 0; ; tries++) {
+    const r = await cli(e, ['status', '--run', runId, '--json']);
+    if (r.code !== 0) throw new Error(`status failed: ${r.stderr}`);
+    const snap = (JSON.parse(r.stdout) as RunSnapshot[])[0]!;
+    // A gate waits on you a moment before its review is on disk; a person never decides that fast, a test does.
+    const opening = snap.nodes.some((n) => n.type === 'gate' && n.status === 'waiting on you' && !(n.artifact && fs.existsSync(path.join(path.dirname(n.artifact), '.gate-sha'))));
+    if (!opening || tries >= 20) return snap;
+    await new Promise((done) => setTimeout(done, 100));
+  }
 }
 
 export async function waitFor<T>(what: string, fn: () => T | Promise<T>, timeoutMs = 30_000, everyMs = 300): Promise<NonNullable<T>> {

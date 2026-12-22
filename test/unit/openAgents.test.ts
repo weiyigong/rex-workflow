@@ -184,7 +184,7 @@ describe('launch outside Git', () => {
 });
 
 /** In-memory Rex: the user's three open panes (p1..p3), and what was typed into them. */
-function fakeRex() {
+function fakeRex(state = 'idle') {
   const sent: { block: string; text: string }[] = [];
   const pid = (b: string) => 1000 + Number(b.slice(1));
   const fg = (b: string) => ({ pid: pid(b), name: (PANES as Record<string, string>)[b]! });
@@ -194,7 +194,7 @@ function fakeRex() {
     sessionExists: async () => true,
     blockExists: async (b: string) => b === 'canvas' || b in PANES,
     process: async (b: string) => ({ foreground: b in PANES ? fg(b) : null }),
-    programStatus: async (b: string) => (b in PANES ? [{ state: 'idle', updated_at: '2026-01-01T00:00:00Z', owner: fg(b) }] : []),
+    programStatus: async (b: string) => (b in PANES ? [{ state, updated_at: '2026-01-01T00:00:00Z', owner: fg(b) }] : []),
     sendSubmit: async (block: string, text: string) => void sent.push({ block, text }),
     listBlocks: async () => Object.keys(PANES).map((block_id) => ({ block_id, label: block_id })),
     sessionOf: async () => 'sess-user',
@@ -258,6 +258,18 @@ describe('a run outside Git', () => {
     expect(files(dir)).toEqual(['AGENTS.md', 'other-project']);
     expect(fs.existsSync(path.join(tmp, 'never-created'))).toBe(false);
     expect(files(tmp).filter((f) => f.includes('.rex-wf'))).toEqual([]);
+  });
+
+  it('a pane that is busy before its task arrives can already be entered from the canvas', async () => {
+    const dir = plainDir();
+    await create(dir, 'r-busy');
+    const { rex, sent } = fakeRex('blocked');
+    const host = open(dir, 'r-busy', rex);
+    const view = (id: string) => host.snapshot().nodes.find((n) => n.id === id)!;
+    await until(host, () => view('panel_1').iter === 1);
+    expect(sent).toEqual([]);
+    expect([view('panel_1').block_id, view('synthesize').block_id]).toEqual(['p1', null]); // not reached yet: nothing to enter
+    host.dispose();
   });
 
   it('done says what to do when the agent may not write to the run folder, and records nothing', async () => {

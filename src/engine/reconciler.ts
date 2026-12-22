@@ -1286,7 +1286,7 @@ export class RunHost {
     const ps = (await this.procSnapshot()) ?? new Map<number, ProcRow>();
     for (const n of actives) {
       const node = this.core.def(n.id) as AgentNode;
-      if (this.core.isHeld(n.id)) continue;
+      if (this.core.isHeld(n.id) || this.spawning.has(n.id)) continue;
       if (fs.existsSync(path.join(this.paths.iterDir(n.id, n.iter), ITER_FILES.result))) {
         this.again = true;
         continue;
@@ -1299,6 +1299,9 @@ export class RunHost {
       }
       const now = Date.now();
       const block = n.blockId!;
+      const iter = n.iter;
+      // A recovery may replace the pane while Rex is asked about it: what the old one shows no longer counts.
+      const replaced = () => n.phase !== 'active' || n.iter !== iter || n.blockId !== block || this.spawning.has(n.id);
       let exists = true;
       try {
         exists = await this.rex.blockExists(block);
@@ -1306,6 +1309,7 @@ export class RunHost {
         l.status = 'unknown';
         continue;
       }
+      if (replaced()) continue;
       if (!exists && this.isAttach(node)) {
         l.status = 'dead';
         this.hold(n.id, n.iter, 'missing_attach', `the pane bound to slot "${this.slotOf(node)}" (${block}) is gone and no result was recorded (Rebind the slot)`);
@@ -1326,6 +1330,7 @@ export class RunHost {
         l.status = 'unknown';
         continue;
       }
+      if (replaced()) continue;
       const def = this.agentDef(node);
       const adapter = adapterFor(def.provider);
       const agentRunning = !!fg && !isShellName(fg.name);
@@ -2433,7 +2438,8 @@ export class RunHost {
         finished_at: record ? (record.completedAt ?? s.ended?.at ?? null) : null,
         label: def.label ?? def.id,
         provider: def.type === 'agent' ? (resolveAgent(def.agent, this.agents)?.provider ?? null) : null,
-        block_id: n.blockId,
+        // An attached agent that still waits for its task (busy, or asking for permission) is already in its slot's pane.
+        block_id: (n.phase === 'active' && def.type === 'agent' && this.isAttach(def) ? this.core.state.bindings.get(this.slotOf(def)) : null) ?? n.blockId,
         session_id: n.sessionId,
         detail: detail ?? (n.phase === 'done' ? n.completed?.summary : null) ?? null,
         holds,

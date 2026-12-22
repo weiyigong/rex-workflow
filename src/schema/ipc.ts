@@ -10,7 +10,7 @@ import type { TestStatus } from './events.ts';
  * 2: gate_decide `ack_untested` + ConfirmInfo `ack_required` (skipped tests). A protocol-1 daemon would
  * treat a no-op test as passed and land without the acknowledgment, so clients refuse it (connectDaemon).
  */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 export interface RunRef {
   run_id: string;

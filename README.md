@@ -231,7 +231,7 @@ the pane cancels it. If the agent's pane is closed, the canvas offers its output
 (`r`). If the pane is in another Rex session, the canvas asks your Rex app to switch, which needs
 Remote Control. When that is off, or it is unclear which app you are using, nothing moves and the
 canvas names the session, tab and pane to go to. Run **Workflow: Return to canvas** from the palette
-to come back with the same node selected.
+to come back to it as you left it.
 
 **Graph** shows the workflow topology. **List** shows a compact row per node with its provider,
 status, elapsed time and live blocking reason. Use the wheel, arrow keys or `j` / `k` to navigate.
@@ -445,7 +445,7 @@ background process, and it changes no Rex settings. It adds six palette actions 
 | `workflow_gates` | Selects the exact pending gate and iteration in its canvas. Decisions stay in the canvas. |
 | `workflow_needs_you` (**Workflow: Needs You…**) | Shows blocked, quiet and held nodes and pending gates across runs with repo, workflow, reason and destination. |
 | `workflow_focus_blocked` | Focuses the next pane that needs you: first blocked or held agents, then quiet agents, then the canvas for pending gates. Press it again to cycle. Attached panes in other sessions work too. |
-| `workflow_return_canvas` (**Workflow: Return to canvas**) | Goes back to the canvas that opened this agent pane, in any session on this machine, with the same node selected. From any other pane it goes to the canvas you left last. Bind a key with `keys = { workflow_return_canvas = "…" }`. |
+| `workflow_return_canvas` (**Workflow: Return to canvas**) | Goes back to the canvas that opened this agent pane, in any session on this machine, as you left it. From any other pane it goes to the canvas you left last. Bind a key with `keys = { workflow_return_canvas = "…" }`. |
 
 Install it with consent. The installer shows the two lines before it writes anything, and backs up
 your `init.lua` first:

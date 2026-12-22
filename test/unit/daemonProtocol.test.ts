@@ -148,11 +148,11 @@ describe('daemon protocol negotiation', () => {
     expect(fs.readdirSync(stateDir)).toEqual(['daemon.sock']);
   });
 
-  it('refuses pre-focus daemons (protocol 2)', async ({ skip }) => {
+  it('refuses daemons that cannot find runs outside Git (protocol 3)', async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
-    expect(PROTOCOL_VERSION).toBe(3);
-    await fakeDaemon(2);
-    await expect(connectDaemon()).rejects.toThrow(/older version.*protocol 2.*needs 3/);
+    expect(PROTOCOL_VERSION).toBe(4);
+    await fakeDaemon(3);
+    await expect(connectDaemon()).rejects.toThrow(/older version.*protocol 3.*needs 4/);
     expect(fs.existsSync(daemonLogFile())).toBe(false);
   });
 
