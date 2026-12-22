@@ -207,7 +207,7 @@ export class EditorApp {
       this.term.enter();
       const theme = await this.term.probeTheme();
       this.p = palette(isDark(theme.bg));
-      await this.pixels.init(this.term, { fg: theme.fg, dark: isDark(theme.bg) }, () => this.guard(() => this.render()));
+      await this.pixels.init(this.term, { ...theme, dark: isDark(theme.bg) }, () => this.guard(() => this.render()));
       this.scr.resize(this.term.cols, this.term.rows);
       this.listen();
       this.rebuild();

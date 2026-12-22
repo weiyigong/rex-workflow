@@ -2,17 +2,19 @@ import { EventEmitter } from 'node:events';
 import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { Screen } from '../../src/canvas/buffer.ts';
-import { PixelTier } from '../../src/canvas/pixels.ts';
+import { PIXELS_SIGNED_OFF, PixelTier, pixelMode, startsInPixels } from '../../src/canvas/pixels.ts';
 import type { Term } from '../../src/canvas/term.ts';
 import { CHUNK_SIZE, apc, chunkBase64, deleteImage, deletePlacement, encodePayload, parseKittyReplies, place, probe, probeResult, transmit } from '../../src/canvas/kitty.ts';
 import { type Box, type LEdge, routeEdges } from '../../src/canvas/layout.ts';
 import { buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
-import { Canvas, type Raster, drawRoundRect, pixelScale, rasterEdge, rasterNode, smoothRoute } from '../../src/canvas/sdf.ts';
-import { MAX_SPRITE_PX, type SpriteEdge, type SpriteFrame, type SpriteNode, SpriteLayer, coveredCells, findCellSizeReports, oversizedEdges, parseCellSizeReport, parseCsiT, sceneToSprites, sgrToRgb, xterm256 } from '../../src/canvas/sprites.ts';
+import { Canvas, type Raster, type RectPx, type ShapeStyle, drawShape, pixelScale, rasterEdge, rasterNode, smoothRoute } from '../../src/canvas/sdf.ts';
+import { boxSize, outlinePx, sdOutline, sdRoundRect } from '../../src/canvas/shapes.ts';
+import { MAX_SPRITE_PX, type SpriteEdge, type SpriteFrame, type SpriteNode, SpriteLayer, contrast, coveredCells, findCellSizeReports, oversizedEdges, parseCellSizeReport, parseCsiT, sceneToSprites, sgrToRgb, softFill, xterm256 } from '../../src/canvas/sprites.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
 
 const WHITE = { r: 255, g: 255, b: 255, a: 1 };
 const alphaAt = (r: Raster | { width: number; rgba: Uint8Array }, x: number, y: number): number => r.rgba[(y * r.width + x) * 4 + 3]!;
+const drawRoundRect = (c: Canvas, r: RectPx, radius: number, style: ShapeStyle) => drawShape(c, r, (x, y) => sdRoundRect(x, y, r.x + r.w / 2, r.y + r.h / 2, r.w / 2, r.h / 2, radius), style);
 const canvasRaster = (c: Canvas): Raster => ({ width: c.width, height: c.height, rgba: c.toRGBA() });
 
 /** Every graphics command in an output string: its keys and payload. */
@@ -78,26 +80,58 @@ describe('sdf rasterizer', () => {
     expect([...px]).toEqual([85, 0, 170, 191]);
   });
 
-  it('node shapes: pill corners clear, gate has a double border, agent a single one', () => {
-    const spec = { cols: 14, rows: 4, cellW: 8, cellH: 16, scale: 1, stroke: WHITE, fill: null };
-    const pill = rasterNode({ ...spec, type: 'start', rows: 3 });
-    expect(pill.width).toBe(112);
-    expect(pill.height).toBe(48);
-    expect(alphaAt(pill, 5, 9)).toBe(0); // outside the semicircular cap
-    const runs = (r: Raster) => {
+  it('node shapes: every type draws its own outline, round whatever the cell aspect', () => {
+    for (const cell of [{ w: 8, h: 16 }, { w: 9, h: 21 }, { w: 16, h: 32 }]) {
+      const s = pixelScale(cell.h);
+      const raster = (type: string) => {
+        const size = boxSize({ type, label: type });
+        return { ...size, type, r: rasterNode({ type, cols: size.w, rows: size.h, cellW: cell.w, cellH: cell.h, scale: s, stroke: WHITE, fill: null }) };
+      };
+      for (const type of ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report']) {
+        const { r, ...b } = raster(type);
+        expect([r.width, r.height]).toEqual([b.w * cell.w, b.h * cell.h]);
+        const o = outlinePx(b, cell, s);
+        // Opaque on the outline, clear away from it (the inner ring and the fold are the only other ink).
+        let on = 0;
+        for (let y = 0; y < r.height; y++) for (let x = 0; x < r.width; x++) {
+          const d = sdOutline(o, x + 0.5, y + 0.5);
+          if (Math.abs(d) < 0.3 * s) {
+            on++;
+            expect(alphaAt(r, x, y), `${type} ${x},${y}`).toBeGreaterThan(120);
+          }
+          if (d > 1.7 * s) expect(alphaAt(r, x, y), `${type} ${x},${y}`).toBe(0);
+        }
+        expect(on, type).toBeGreaterThan(5);
+      }
+      const start = raster('start');
+      const ink = { w: 0, h: 0 };
+      const cols = new Set<number>();
+      const rows = new Set<number>();
+      for (let y = 0; y < start.r.height; y++) for (let x = 0; x < start.r.width; x++) if (alphaAt(start.r, x, y) > 0) (cols.add(x), rows.add(y));
+      ink.w = Math.max(...cols) - Math.min(...cols);
+      ink.h = Math.max(...rows) - Math.min(...rows);
+      expect(Math.abs(ink.w - ink.h)).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it('end has a second ring and a report a folded corner', () => {
+    const spec = { cols: 6, rows: 4, cellW: 8, cellH: 16, scale: 1, stroke: WHITE, fill: null };
+    const rings = (type: string) => {
+      const r = rasterNode({ ...spec, type });
       let n = 0;
-      let inRun = false;
-      for (let y = 0; y < r.height / 2; y++) {
-        const on = alphaAt(r, r.width / 2, y) > 100;
-        if (on && !inRun) n++;
-        inRun = on;
+      let was = false;
+      for (let x = 0; x < 5 * 8 / 2 + (type === 'start' ? 8 : 0); x++) {
+        const on = alphaAt(r, x, 24) > 100;
+        if (on && !was) n++;
+        was = on;
       }
       return n;
     };
-    expect(runs(rasterNode({ ...spec, type: 'gate' }))).toBe(2);
-    expect(runs(rasterNode({ ...spec, type: 'report' }))).toBe(2);
-    expect(runs(rasterNode({ ...spec, type: 'agent' }))).toBe(1);
-    expect(runs(rasterNode({ ...spec, type: 'shell' }))).toBe(1);
+    expect(rings('start')).toBe(1);
+    expect(rings('end')).toBe(2);
+    const doc = rasterNode({ ...spec, type: 'report', cols: 14 });
+    expect(alphaAt(doc, 14 * 8 - 5, 9)).toBe(0); // the cut corner
+    expect(alphaAt(doc, 14 * 8 - 14, 14)).toBeGreaterThan(100); // the crease
   });
 
   it('notch leaves the top border open where a tag is drawn', () => {
@@ -122,14 +156,26 @@ describe('sdf rasterizer', () => {
     expect(alphaAt(gapped, 60, 9)).toBe(255);
   });
 
-  it('smoothRoute turns a Z route into a curve with the same endpoints', () => {
-    const pts = [{ x: 0, y: 0 }, { x: 50, y: 0 }, { x: 50, y: 40 }, { x: 100, y: 40 }];
-    const s = smoothRoute(pts, 10);
-    expect(s.length).toBeGreaterThan(8);
-    expect(s[0]).toEqual({ x: 0, y: 0 });
-    expect(s[s.length - 1]).toEqual({ x: 100, y: 40 });
-    const loop = smoothRoute([{ x: 0, y: 0 }, { x: 0, y: 40 }, { x: 80, y: 40 }, { x: 80, y: 0 }], 10);
-    expect(loop.every((p) => p.y <= 40)).toBe(true);
+  it('smoothRoute rounds corners and never strays from the route', () => {
+    const routes = [
+      [{ x: 0, y: 0 }, { x: 50, y: 0 }, { x: 50, y: 40 }, { x: 100, y: 40 }],
+      [{ x: 0, y: 0 }, { x: 900, y: 0 }, { x: 900, y: 400 }, { x: 1800, y: 400 }], // a line past other ranks
+      [{ x: 0, y: 0 }, { x: 0, y: 40 }, { x: 80, y: 40 }, { x: 80, y: 0 }],
+    ];
+    for (const pts of routes) {
+      const s = smoothRoute(pts, 10);
+      expect(s.length).toBeGreaterThan(8);
+      expect(s[0]).toEqual(pts[0]);
+      expect(s.at(-1)).toEqual(pts.at(-1));
+      for (const p of s) {
+        const off = Math.min(...pts.slice(1).map((b, i) => {
+          const a = pts[i]!;
+          return Math.hypot(Math.max(Math.min(a.x, b.x) - p.x, 0, p.x - Math.max(a.x, b.x)), Math.max(Math.min(a.y, b.y) - p.y, 0, p.y - Math.max(a.y, b.y)));
+        }));
+        expect(off).toBeLessThanOrEqual(4);
+      }
+      expect(s.some((p) => pts.slice(1, -1).some((c) => c.x === p.x && c.y === p.y))).toBe(false);
+    }
   });
 
   it('derives the device scale from the cell height', () => {
@@ -453,7 +499,8 @@ describe('scene integration helpers', () => {
     expect(impl.stroke).toMatchObject(sgrToRgb(p.provider.claude, { r: 0, g: 0, b: 0 }));
     expect(impl.bold).toBe(true);
     expect(impl.notch).not.toBe(null);
-    expect(f.nodes.find((n) => n.id === 'review')!.fill).toBe(null);
+    expect(impl.stroke.a).toBe(1);
+    expect(f.nodes.find((n) => n.id === 'review')!.stroke.a).toBeLessThan(1); // not reached yet: fainter
     expect(f.edges.filter((e) => e.bold).map((e) => e.id).sort()).toEqual(['e1', 'e2', 'e3']);
     expect(f.edges.find((e) => e.id === 'e3')!.style).toBe('dashed');
     const plain = { ...snap, edges: snap.edges.map((e) => ({ ...e, on_exhausted: null })) }; // room for the label on its lane
@@ -482,6 +529,83 @@ describe('scene integration helpers', () => {
 // ---------------------------------------------------------------------------
 // Review fixes: fractional cells, oversized edges, cell-size re-render
 // ---------------------------------------------------------------------------
+
+describe('shapes and lines in pixels (3b.4)', () => {
+  it('lines end on the outline: no arrow floats before a shape or runs into it', () => {
+    for (const cell of [{ w: 8, h: 16 }, { w: 16, h: 32 }, { w: 9, h: 21 }]) for (const to of ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report'])
+      for (const loop of to === 'end' || to === 'start' ? [false] : [false, true]) {
+        const s = pixelScale(cell.h);
+        const size = boxSize({ type: to, label: to });
+        const a: SpriteNode = { id: 'a', type: loop ? 'agent' : 'gate', x: 2, y: 2, w: 16, h: 4, stroke: WHITE, fill: null, bold: false, notch: null };
+        const b: SpriteNode = { ...a, id: 'b', type: to, ...size, x: 30, y: 2 };
+        const row = to === 'end' || to === 'start' || to === 'join' ? 1 : 2;
+        const points: [number, number][] = loop ? [[8, 6], [8, 9], [32, 9], [32, 2 + size.h]] : [[18, 4], [24, 4], [24, 2 + row], [29, 2 + row]];
+        const L = new SpriteLayer({ cell });
+        const specs: { x: number; y: number; spec: () => { path: { x: number; y: number }[] } }[] = [];
+        const orig = (L as unknown as { edgeLayout: (...x: unknown[]) => (typeof specs)[0] }).edgeLayout.bind(L);
+        (L as unknown as { edgeLayout: unknown }).edgeLayout = (...x: unknown[]) => { const g = orig(...x); specs.push(g); return g; };
+        const out = L.frame({ nodes: [a, b], edges: [{ id: 'e', from: 'a', to: 'b', points, style: 'solid', color: WHITE, bold: false, gaps: [] }], view: { ox: 0, oy: 0, cols: 80, rows: 30 } });
+        expect(out).not.toBe('');
+        const g = specs[0]!;
+        const path = g.spec().path.map((p) => ({ x: p.x + g.x * cell.w, y: p.y + g.y * cell.h }));
+        const dist = (n: SpriteNode, p: { x: number; y: number }) => sdOutline(outlinePx(n, cell, s), p.x - n.x * cell.w, p.y - n.y * cell.h);
+        const what = `${to}${loop ? ' loop' : ''} ${cell.w}x${cell.h}`;
+        expect(Math.abs(dist(a, path[0]!)), `${what}: starts on its source`).toBeLessThan(0.1);
+        const tip = dist(b, path.at(-1)!);
+        expect(tip, `${what}: floats`).toBeLessThanOrEqual(0.7 * s);
+        expect(tip, `${what}: penetrates`).toBeGreaterThan(0.2 * s);
+      }
+  });
+
+  it('fills are the accent washed into the terminal background, and its text stays readable on them', () => {
+    const themes = [
+      { dark: true, fg: { r: 220, g: 220, b: 220 }, bg: { r: 20, g: 20, b: 24 } },
+      { dark: true, fg: { r: 131, g: 148, b: 150 }, bg: { r: 0, g: 43, b: 54 } }, // Solarized dark: little contrast to spare
+      { dark: false, fg: { r: 40, g: 40, b: 40 }, bg: { r: 255, g: 255, b: 255 } },
+      { dark: false, fg: { r: 101, g: 123, b: 131 }, bg: { r: 253, g: 246, b: 227 } },
+    ];
+    for (const t of themes) {
+      const p = palette(t.dark);
+      for (const c of [...Object.values(p.type), ...Object.values(p.provider)]) {
+        const accent = sgrToRgb(c, WHITE);
+        for (const how of ['idle', 'normal', 'selected'] as const) {
+          const f = softFill(accent, t, how);
+          expect(contrast(t.fg, f), `${c} ${how}`).toBeGreaterThanOrEqual(Math.min(4.5, 0.9 * contrast(t.fg, t.bg)) - 0.01);
+          expect(contrast(f, t.bg)).toBeLessThan(2.5); // a wash, not a block of colour
+        }
+      }
+      const coral = sgrToRgb(p.provider.claude, WHITE);
+      expect(softFill(coral, themes[t.dark ? 0 : 2]!, 'normal')).not.toEqual(softFill(coral, themes[t.dark ? 0 : 2]!, 'selected'));
+    }
+    // No OSC 11 reply: a faint layer over whatever the background is.
+    expect(softFill(WHITE, { dark: true }, 'normal').a).toBeLessThan(0.2);
+  });
+
+  it('REX_WF_PIXELS: 1 and 0 decide; auto stays in cells until a person has signed the picture off', () => {
+    expect(['1', '0', 'auto', '', 'yes', undefined].map((v) => pixelMode({ REX_WF_PIXELS: v }))).toEqual(['1', '0', 'auto', 'auto', 'auto', 'auto']);
+    const rexApp = { kitty: true, cell: { w: 16, h: 32 }, bg: { r: 0, g: 0, b: 0 } };
+    expect(startsInPixels('1', rexApp)).toBe(true);
+    expect(startsInPixels('1', { ...rexApp, kitty: false })).toBe(false);
+    expect(startsInPixels('0', rexApp, true)).toBe(false);
+    expect(PIXELS_SIGNED_OFF).toBe(false);
+    expect(startsInPixels('auto', rexApp)).toBe(false);
+    // Once signed off, only a terminal that answered everything we asked.
+    expect(startsInPixels('auto', rexApp, true)).toBe(true);
+    for (const miss of [{ kitty: false }, { cell: null }, { bg: null }]) expect(startsInPixels('auto', { ...rexApp, ...miss }, true)).toBe(false);
+  });
+
+  it('a new terminal background redraws the fills; an agent whose pane is open keeps room for its ↗', () => {
+    const snap = { nodes: [{ id: 'a', type: 'agent', label: 'a', status: 'working', iter: 1, provider: 'claude', block_id: 'b1' }], edges: [], holds: [] } as unknown as RunSnapshot;
+    const scene = buildScene(snap);
+    const f = (bg: { r: number; g: number; b: number }, open?: Set<string>) => sceneToSprites(snap, scene, { ox: 0, oy: 0, selected: null }, palette(true), { dark: true, bg }, { cols: 80, rows: 20 }, open);
+    const L = new SpriteLayer({ cell: { w: 8, h: 16 } });
+    L.frame(f({ r: 0, g: 0, b: 0 }));
+    L.frame(f({ r: 0, g: 43, b: 54 }));
+    expect(L.stats.rasterNodes).toEqual(['a']);
+    const width = (n: [number, number] | null) => n![1] - n![0];
+    expect(width(f({ r: 0, g: 0, b: 0 }, new Set(['b1'])).nodes[0]!.notch) - width(f({ r: 0, g: 0, b: 0 }).nodes[0]!.notch)).toBe(2);
+  });
+});
 
 describe('pixel tier review fixes', () => {
   it('the SpriteLayer constructor rounds a fractional cell size (Kitty needs whole pixels)', () => {
@@ -547,7 +671,7 @@ describe('pixel tier review fixes', () => {
       const term = Object.assign(new EventEmitter(), { probeGraphics: async () => ({ kitty: true, cell: { w: 16.125, h: 32 } }) }) as unknown as Term;
       const px = new PixelTier();
       let renders = 0;
-      await px.init(term, { fg: null, dark: true }, () => renders++);
+      await px.init(term, { fg: null, bg: null, dark: true }, () => renders++);
       const settle = () => new Promise((r) => setImmediate(r));
       term.emit('cellsize', { w: 16, h: 32 }); // same size (rounded): nothing to do
       await settle();

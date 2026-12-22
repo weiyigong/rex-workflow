@@ -1,19 +1,44 @@
 /**
- * M3b pixel tier for both canvases: Kitty sprites behind the cells text, toggled with `g`.
- * Off by default (cells tier) until a human has checked it in Rex (M0-4); `REX_WF_PIXELS=1` starts on.
+ * Pixel tier for both canvases (M3b, 3b.4): Kitty sprites behind the cells text, toggled with `g`.
+ * `REX_WF_PIXELS` says how a canvas starts: `1` in pixels (when the terminal has Kitty graphics), `0` in
+ * cells, `auto` (the default) in pixels only when that is known to look right.
  */
 import type { RunSnapshot } from '../schema/ipc.ts';
 import type { Palette, Scene, ViewState } from './renderer.ts';
 import { SpriteLayer, oversizedEdges, sceneToSprites } from './sprites.ts';
 import type { Rgb, Term } from './term.ts';
 
+/**
+ * Has a person checked the pixel tier in the real Rex app (docs/IMPLEMENTATION_PLAN.md, 3b.4 checklist)?
+ * The isolated server can only prove the protocol, not the picture, so until then `auto` stays in cells.
+ */
+export const PIXELS_SIGNED_OFF = false;
+
+export type PixelMode = 'auto' | '1' | '0';
+
+export function pixelMode(env: NodeJS.ProcessEnv = process.env): PixelMode {
+  const v = env.REX_WF_PIXELS?.trim();
+  return v === '1' || v === '0' ? v : 'auto';
+}
+
+/** Does a canvas start in pixels? `auto` also wants the real cell size and background: no guesses. */
+export function startsInPixels(mode: PixelMode, t: { kitty: boolean; cell: unknown; bg: unknown }, signedOff = PIXELS_SIGNED_OFF): boolean {
+  if (!t.kitty || mode === '0') return false;
+  return mode === '1' || (signedOff && !!t.cell && !!t.bg);
+}
+
+interface Theme {
+  fg: Rgb | null;
+  bg: Rgb | null;
+  dark: boolean;
+}
+
 const EMPTY = { nodes: [], edges: [], view: { ox: 0, oy: 0, cols: 0, rows: 0 } };
 
 export class PixelTier {
   private layer: SpriteLayer | null = null;
   private supported = false;
-  private dark = true;
-  private fg: Rgb | null = null;
+  private theme: Theme = { fg: null, bg: null, dark: true };
   /** The cell size changed and no frame has been drawn since. */
   private cellChanged = false;
 
@@ -21,12 +46,11 @@ export class PixelTier {
    * Probe Kitty graphics + cell size (after the theme probe). `onCellSize` runs when a later report
    * (a font-size change) changed the cell size while pixels are on: the caller re-renders.
    */
-  async init(term: Term, theme: { fg: Rgb | null; dark: boolean }, onCellSize?: () => void): Promise<void> {
-    this.dark = theme.dark;
-    this.fg = theme.fg;
+  async init(term: Term, theme: Theme, onCellSize?: () => void): Promise<void> {
+    this.theme = theme;
     const g = await term.probeGraphics();
     this.supported = g.kitty;
-    this.layer = new SpriteLayer({ enabled: g.kitty && process.env.REX_WF_PIXELS === '1', ...(g.cell ? { cell: g.cell } : {}) });
+    this.layer = new SpriteLayer({ enabled: startsInPixels(pixelMode(), { ...g, bg: theme.bg }), ...(g.cell ? { cell: g.cell } : {}) });
     term.on('cellsize', (c) => {
       if (!this.layer?.setCellSize(c) || !this.layer.enabled) return;
       // Deferred: a mode-2048 report is followed at once by 'resize', whose render already redraws
@@ -36,10 +60,9 @@ export class PixelTier {
     });
   }
 
-  setTheme(theme: { fg: Rgb | null; dark: boolean }): void {
-    if (theme.dark !== this.dark) this.layer?.invalidateAll();
-    this.dark = theme.dark;
-    this.fg = theme.fg;
+  /** The next frame redraws whatever the new colours change. */
+  setTheme(theme: Theme): void {
+    this.theme = theme;
   }
 
   /** Pixel mode on: the cells renderer leaves borders and edge lines to the sprites. */
@@ -68,10 +91,10 @@ export class PixelTier {
    * `area` is the graph rect in screen cells: `left`/`top` place (and crop) the sprites there, so they
    * never reach the editor's toolbar or toolbox (M6).
    */
-  frame(snap: RunSnapshot | null, scene: Scene | null, view: ViewState, p: Palette, area: { cols: number; rows: number; left?: number; top?: number }, overlay: boolean): string {
+  frame(snap: RunSnapshot | null, scene: Scene | null, view: ViewState, p: Palette, area: { cols: number; rows: number; left?: number; top?: number }, overlay: boolean, openPanes?: ReadonlySet<string>): string {
     if (!this.layer) return '';
     this.cellChanged = false;
-    const f = snap && scene ? sceneToSprites(snap, scene, view, p, { dark: this.dark, fg: this.fg }, { cols: area.cols, rows: overlay ? 0 : area.rows, left: area.left, top: area.top }) : EMPTY;
+    const f = snap && scene ? sceneToSprites(snap, scene, view, p, this.theme, { cols: area.cols, rows: overlay ? 0 : area.rows, left: area.left, top: area.top }, openPanes) : EMPTY;
     return this.layer.frame(f);
   }
 

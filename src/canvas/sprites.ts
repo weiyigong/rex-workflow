@@ -12,8 +12,8 @@ import { textWidth } from './buffer.ts';
 import { deleteImage, deletePlacement, encodePayload, place, transmitPayload } from './kitty.ts';
 import { type LineStyle, routeCells } from './layout.ts';
 import { type Palette, type Scene, type ViewState, accentOf } from './renderer.ts';
-import { outlineGlyphs } from './shapes.ts';
-import { type EdgeSpriteSpec, type Pt, type RectPx, type Rgb, type Rgba, pixelScale, rasterEdge, rasterNode, smoothRoute } from './sdf.ts';
+import { type EdgeSpriteSpec, type Pt, type RectPx, type Rgb, type Rgba, pixelScale, rasterEdge, rasterNode, smoothRoute, strokeWidth } from './sdf.ts';
+import { anchorPx, outlineGlyphs } from './shapes.ts';
 
 // ---------------------------------------------------------------------------
 // Cell pixel size reports
@@ -106,6 +106,38 @@ export function sgrToRgb(sgr: string | null | undefined, fallback: Rgb): Rgb {
   return { ...fallback };
 }
 
+const luminance = (c: Rgb): number => {
+  const lin = (v: number) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+};
+
+/** WCAG contrast ratio of two colours, 1..21. */
+export function contrast(a: Rgb, b: Rgb): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x) as [number, number];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+const mix = (a: Rgb, b: Rgb, k: number): Rgb => ({ r: Math.round(a.r + (b.r - a.r) * k), g: Math.round(a.g + (b.g - a.g) * k), b: Math.round(a.b + (b.b - a.b) * k) });
+
+/**
+ * A node's fill: its accent washed into the terminal's own background (OSC 11), only as strong as the
+ * terminal's text (OSC 10) stays readable on it. When the terminal does not say its background, a faint
+ * layer of the accent over whatever it is.
+ */
+export function softFill(accent: Rgb, theme: SpriteTheme, strength: 'idle' | 'normal' | 'selected'): Rgba {
+  const k = { idle: 0.06, normal: theme.dark ? 0.18 : 0.14, selected: theme.dark ? 0.32 : 0.26 }[strength];
+  if (!theme.bg) return rgba(accent, k * 0.7);
+  const fg = theme.fg ?? defaultFg(theme.dark);
+  const floor = Math.min(4.5, 0.9 * contrast(fg, theme.bg));
+  for (let i = k; i > 0.02; i -= 0.02) {
+    const c = mix(theme.bg, accent, i);
+    if (contrast(fg, c) >= floor) return rgba(c, 0.94);
+  }
+  return rgba(theme.bg, 0.94);
+}
+
+const defaultFg = (dark: boolean): Rgb => (dark ? { r: 220, g: 220, b: 220 } : { r: 40, g: 40, b: 40 });
+
 const rgba = (c: Rgb, a: number): Rgba => ({ r: c.r, g: c.g, b: c.b, a });
 const colourKey = (c: Rgba | null): string => (c ? `${c.r},${c.g},${c.b},${Math.round(c.a * 1000)}` : '-');
 
@@ -161,24 +193,27 @@ export interface SpriteTheme {
   dark: boolean;
   /** Terminal default foreground (OSC 10), used where the palette says "default". */
   fg?: Rgb | null;
+  /** Terminal background (OSC 11), which the fills are tuned to. */
+  bg?: Rgb | null;
 }
 
-/** Build a sprite frame from the same inputs the cells renderer's drawGraph uses. */
-export function sceneToSprites(snap: RunSnapshot, scene: Scene, view: ViewState, p: Palette, theme: SpriteTheme, area: { cols: number; rows: number; top?: number; left?: number }): SpriteFrame {
-  const fg = theme.fg ?? (theme.dark ? { r: 220, g: 220, b: 220 } : { r: 40, g: 40, b: 40 });
+/** Build a sprite frame from the same inputs the cells renderer's drawGraph uses (`openPanes` included). */
+export function sceneToSprites(snap: RunSnapshot, scene: Scene, view: ViewState, p: Palette, theme: SpriteTheme, area: { cols: number; rows: number; top?: number; left?: number }, openPanes?: ReadonlySet<string>): SpriteFrame {
+  const fg = theme.fg ?? defaultFg(theme.dark);
   const nodes: SpriteNode[] = [];
   for (const n of snap.nodes) {
     const b = scene.boxes.get(n.id);
     if (!b) continue;
     const sel = view.selected === n.id;
     const col = sgrToRgb(accentOf(n, p), fg);
-    const fillA = n.status === 'not reached' ? (sel ? 0.12 : 0) : sel ? 0.22 : theme.dark ? 0.1 : 0.08;
+    const idle = n.status === 'not reached' && !sel;
     let notch: [number, number] | null = null;
-    if (n.type === 'agent' && n.provider && b.h >= 4) {
-      const len = textWidth(` ${n.provider} `);
+    const open = n.block_id && openPanes?.has(n.block_id) ? '↗' : '';
+    if (n.type === 'agent' && (n.provider || open) && b.h >= 4) {
+      const len = textWidth(` ${[n.provider, open].filter(Boolean).join(' ')} `);
       notch = [Math.max(1, b.w - 1 - len), b.w - 1];
     }
-    nodes.push({ id: n.id, type: n.type, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(col, 1), fill: fillA > 0 ? rgba(col, fillA) : null, bold: sel, notch });
+    nodes.push({ id: n.id, type: n.type, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(col, idle ? 0.55 : 1), fill: softFill(col, theme, idle ? 'idle' : sel ? 'selected' : 'normal'), bold: sel, notch });
   }
   const accent = sgrToRgb(p.accent, fg);
   const dim = sgrToRgb(p.dim, fg);
@@ -583,37 +618,41 @@ export class SpriteLayer {
     return entry;
   }
 
-  /** Edge image box (cells) and a key of everything the raster depends on, relative to that box. */
+  /**
+   * Edge image box (cells) and a key of everything the raster depends on, relative to that box. The path
+   * runs from the source's outline to the target's (shapes.anchorPx), into their boxes where the figure
+   * is smaller than its box; an end whose node is not in the frame stays on its cell.
+   */
   private edgeLayout(e: SpriteEdge, a: SpriteNode | undefined, b: SpriteNode | undefined): { x: number; y: number; cols: number; rows: number; key: string; spec: () => EdgeSpriteSpec } {
-    const pts = e.points;
-    const { x: ox, y: oy, cols, rows } = edgeBox(pts);
-    const p0 = pts[0];
-    const pn = pts[pts.length - 1];
-    const start = !a || !p0 ? '' : p0[0] === a.x + a.w && p0[1] >= a.y && p0[1] < a.y + a.h ? 'r' : p0[1] === a.y + a.h && p0[0] >= a.x && p0[0] < a.x + a.w ? 'b' : '';
-    const end = !b || !pn ? '' : pn[0] === b.x - 1 && pn[1] >= b.y && pn[1] < b.y + b.h ? 'l' : pn[1] === b.y + b.h && pn[0] >= b.x && pn[0] < b.x + b.w ? 'b' : '';
-    // Snapped endpoints depend on the attached box edge, which sits a fixed distance from p0 / pn for each snap kind.
-    const rel = pts.map(([x, y]) => `${x - ox},${y - oy}`).join(' ');
+    const { w: cw, h: ch } = this.cell;
+    const s = this.scale;
+    const half = strokeWidth(s) / 2;
+    const px: Pt[] = e.points.map(([x, y]) => ({ x: (x + 0.5) * cw, y: (y + 0.5) * ch }));
+    const p0 = e.points[0];
+    const pn = e.points[e.points.length - 1];
+    const first = px[0];
+    const last = px[px.length - 1];
+    if (a && p0 && first) {
+      if (p0[0] === a.x + a.w && p0[1] >= a.y && p0[1] < a.y + a.h) first.x = a.x * cw + anchorPx(a, this.cell, s, 'right', p0[1] - a.y);
+      else if (p0[1] === a.y + a.h && p0[0] >= a.x && p0[0] < a.x + a.w) first.y = a.y * ch + anchorPx(a, this.cell, s, 'bottom', p0[0] - a.x);
+    }
+    if (b && pn && last) {
+      // The tip touches the outside of the outline's stroke.
+      if (pn[0] === b.x - 1 && pn[1] >= b.y && pn[1] < b.y + b.h) last.x = b.x * cw + anchorPx(b, this.cell, s, 'left', pn[1] - b.y) - half;
+      else if (pn[1] === b.y + b.h && pn[0] >= b.x && pn[0] < b.x + b.w) last.y = b.y * ch + anchorPx(b, this.cell, s, 'bottom', pn[0] - b.x) + half;
+    }
+    const { x: ox, y: oy, cols, rows } = edgeBox([...e.points, ...[first, last].flatMap((p): [number, number][] => (p ? [[Math.floor(p.x / cw), Math.floor(p.y / ch)]] : []))]);
+    const path = px.map((p) => ({ x: p.x - ox * cw, y: p.y - oy * ch }));
     const gaps = e.gaps.map((g) => `${g.x - ox},${g.y - oy},${g.w}`).join(' ');
-    const key = `${rel}|${start}${end}|${e.style}|${colourKey(e.color)}|${e.bold ? 1 : 0}|${gaps}|${this.cell.w}x${this.cell.h}@${this.scale}`;
+    const key = `${path.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}|${e.style}|${colourKey(e.color)}|${e.bold ? 1 : 0}|${gaps}|${cw}x${ch}@${s}`;
     const spec = (): EdgeSpriteSpec => {
-      const { w: cw, h: ch } = this.cell;
-      const s = this.scale;
-      const px: Pt[] = pts.map(([x, y]) => ({ x: (x - ox + 0.5) * cw, y: (y - oy + 0.5) * ch }));
-      const nodeHalf = (1.25 * s) / 2;
-      const first = px[0];
-      const last = px[px.length - 1];
-      if (first && start === 'r') first.x -= cw; // centre of the box's right border cell
-      if (first && start === 'b') first.y -= ch;
-      if (last && end === 'l') last.x += cw - nodeHalf; // tip touches the outer edge of the left border stroke
-      if (last && end === 'b') last.y -= ch - nodeHalf;
-      const path = smoothRoute(px, 0.6 * ch, 1.5 * s);
       const dash: [number, number] | null = e.style === 'dashed' ? [5 * s, 3 * s] : e.style === 'dotted' ? [1.5 * s, 2.5 * s] : null;
       const gapRects: RectPx[] = e.gaps.map((g) => ({ x: (g.x - ox - 0.25) * cw, y: (g.y - oy) * ch, w: (g.w + 0.5) * cw, h: ch }));
       return {
         width: cols * cw,
         height: rows * ch,
-        path,
-        strokeWidth: (e.bold ? 2 : 1.25) * s,
+        path: smoothRoute(path, 0.6 * ch, 1.5 * s),
+        strokeWidth: strokeWidth(s, e.bold),
         color: e.color,
         dash,
         arrow: { length: 5 * s, halfWidth: 3 * s },

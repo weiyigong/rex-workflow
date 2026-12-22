@@ -134,7 +134,7 @@ export class CanvasApp {
       const theme = await this.untilClosed(this.term.probeTheme());
       this.p = palette(isDark(theme.bg));
       await this.untilClosed(
-        this.pixels.init(this.term, { fg: theme.fg, dark: isDark(theme.bg) }, () =>
+        this.pixels.init(this.term, { ...theme, dark: isDark(theme.bg) }, () =>
           this.guard(() => {
             this.dirty = true;
             this.render();
@@ -263,7 +263,7 @@ export class CanvasApp {
     const t = await this.term.probeTheme(250);
     if (t.bg) {
       this.p = palette(isDark(t.bg));
-      this.pixels.setTheme({ fg: t.fg, dark: isDark(t.bg) });
+      this.pixels.setTheme({ ...t, dark: isDark(t.bg) });
     }
     this.pixels.invalidate(); // a tab switch may have dropped the images (M0-10)
     this.scr.resize(this.term.cols, this.term.rows);
@@ -473,7 +473,7 @@ export class CanvasApp {
     if (this.mode.kind === 'menu') this.drawMenu(this.mode);
     if (this.mode.kind === 'confirm') this.drawConfirm(this.mode.info);
     if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
-    const spr = this.pixels.frame(this.pixelSnap(), this.scene, this.view, p, { cols: scr.cols, rows: Math.max(1, scr.rows - 3) }, this.overlayOpen());
+    const spr = this.pixels.frame(this.pixelSnap(), this.scene, this.view, p, { cols: scr.cols, rows: Math.max(1, scr.rows - 3) }, this.overlayOpen(), this.openPanes);
     const out = scr.flush();
     // Sprites and text in one synchronized update (flush() already closes it with ?2026l).
     if (spr) this.term.write('\x1b[?2026h' + spr + (out || '\x1b[?2026l'));

@@ -1,9 +1,13 @@
 /**
- * Pure-TS signed-distance rasterizer for the Kitty sprite tier (M3b). Shapes are evaluated per pixel
+ * Pure-TS signed-distance rasterizer for the Kitty sprite tier (M3b, 3b.4). Node outlines come from
+ * shapes.ts, in device pixels, so a circle is round whatever the cell's aspect. Shapes are evaluated per pixel
  * centre as signed distances (negative inside), turned into coverage with a one-pixel linear ramp
  * (box-filter anti-aliasing) and composited source-over in premultiplied alpha. Output is straight
  * (non-premultiplied) RGBA, which is what Kitty's `f=32` expects.
  */
+import { type Outline, type Pt, outlinePx, sdOutline } from './shapes.ts';
+
+export type { Pt } from './shapes.ts';
 
 export interface Rgb {
   r: number;
@@ -14,11 +18,6 @@ export interface Rgb {
 /** Straight-alpha colour: r/g/b in 0..255, a in 0..1. */
 export interface Rgba extends Rgb {
   a: number;
-}
-
-export interface Pt {
-  x: number;
-  y: number;
 }
 
 export interface RectPx {
@@ -43,14 +42,6 @@ export function pixelScale(cellH: number): number {
 /** Pixel coverage of a shape whose signed distance at the pixel centre is `d`. */
 export function coverage(d: number): number {
   return d <= -0.5 ? 1 : d >= 0.5 ? 0 : 0.5 - d;
-}
-
-export function sdRoundRect(px: number, py: number, cx: number, cy: number, hw: number, hh: number, r: number): number {
-  const qx = Math.abs(px - cx) - hw + r;
-  const qy = Math.abs(py - cy) - hh + r;
-  const ox = qx > 0 ? qx : 0;
-  const oy = qy > 0 ? qy : 0;
-  return Math.min(Math.max(qx, qy), 0) + Math.sqrt(ox * ox + oy * oy) - r;
 }
 
 /** Distance from p to segment ab, plus the clamped projection parameter t in 0..1. */
@@ -140,31 +131,23 @@ export interface ShapeStyle {
 
 const inRect = (r: RectPx | null | undefined, x: number, y: number): boolean => !!r && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 
-/** Fill and/or stroke a rounded rectangle in one pass (fill first, stroke over it). */
-export function drawRoundRect(c: Canvas, rect: RectPx, radius: number, style: ShapeStyle): void {
-  const hw = rect.w / 2;
-  const hh = rect.h / 2;
-  const cx = rect.x + hw;
-  const cy = rect.y + hh;
-  const r = Math.max(0, Math.min(radius, hw, hh));
+/** Fill and/or stroke a shape given by its signed distance, within `bounds` (fill first, stroke over it). */
+export function drawShape(c: Canvas, bounds: RectPx, sd: (x: number, y: number) => number, style: ShapeStyle): void {
   const fill = style.fill && style.fill.a > 0 ? style.fill : null;
   const stroke = style.stroke && style.stroke.a > 0 ? style.stroke : null;
   const half = stroke ? (style.width ?? 1) / 2 : 0;
   const pad = half + 1;
-  const x0 = Math.max(0, Math.floor(rect.x - pad));
-  const y0 = Math.max(0, Math.floor(rect.y - pad));
-  const x1 = Math.min(c.width, Math.ceil(rect.x + rect.w + pad));
-  const y1 = Math.min(c.height, Math.ceil(rect.y + rect.h + pad));
+  const x0 = Math.max(0, Math.floor(bounds.x - pad));
+  const y0 = Math.max(0, Math.floor(bounds.y - pad));
+  const x1 = Math.min(c.width, Math.ceil(bounds.x + bounds.w + pad));
+  const y1 = Math.min(c.height, Math.ceil(bounds.y + bounds.h + pad));
   const hole = style.strokeHole;
-  for (let y = y0; y < y1; y++) {
-    const py = y + 0.5;
-    for (let x = x0; x < x1; x++) {
-      const d = sdRoundRect(x + 0.5, py, cx, cy, hw, hh, r);
-      if (fill && d < 0.5) c.blend(x, y, fill, coverage(d));
-      if (stroke) {
-        const ds = Math.abs(d) - half;
-        if (ds < 0.5 && !inRect(hole, x, y)) c.blend(x, y, stroke, coverage(ds));
-      }
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const d = sd(x + 0.5, y + 0.5);
+    if (fill && d < 0.5) c.blend(x, y, fill, coverage(d));
+    if (stroke) {
+      const ds = Math.abs(d) - half;
+      if (ds < 0.5 && !inRect(hole, x, y)) c.blend(x, y, stroke, coverage(ds));
     }
   }
 }
@@ -186,17 +169,6 @@ export function strokeSegment(c: Canvas, a: Pt, b: Pt, width: number, color: Rgb
 // Node shapes
 // ---------------------------------------------------------------------------
 
-export type ShapeKind = 'rounded' | 'square' | 'report' | 'gate' | 'pill';
-
-/** Matches the cells renderer's border sets: agent rounded, shell square, report double-top, gate double, start/end/join pills. */
-export function shapeOf(type: string): ShapeKind {
-  if (type === 'shell') return 'square';
-  if (type === 'report') return 'report';
-  if (type === 'gate') return 'gate';
-  if (type === 'start' || type === 'end' || type === 'join') return 'pill';
-  return 'rounded';
-}
-
 export interface NodeSpriteSpec {
   type: string;
   /** Size in cells. */
@@ -215,66 +187,38 @@ export interface NodeSpriteSpec {
   notch?: [number, number] | null;
 }
 
-export interface NodeGeometry {
-  kind: ShapeKind;
-  /** The outline (stroke centre line): from the centre of the first border cell to the centre of the last. */
-  outline: RectPx;
-  radius: number;
-  strokeWidth: number;
-  /** Gap between the two lines of a double border (gate, report top). */
-  gap: number;
+/** Stroke width of a node outline or a connector, in device pixels. */
+export const strokeWidth = (scale: number, bold = false): number => (bold ? 2 : 1.25) * scale;
+
+function outlineBounds(o: Outline): RectPx {
+  if (o.kind === 'round') return o;
+  if (o.kind === 'circle') return { x: o.cx - o.r, y: o.cy - o.r, w: 2 * o.r, h: 2 * o.r };
+  const xs = o.pts.map((p) => p.x);
+  const ys = o.pts.map((p) => p.y);
+  return { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
 }
 
-export function nodeGeometry(spec: NodeSpriteSpec): NodeGeometry {
-  const kind = shapeOf(spec.type);
-  const W = spec.cols * spec.cellW;
-  const H = spec.rows * spec.cellH;
-  const outline = { x: spec.cellW / 2, y: spec.cellH / 2, w: W - spec.cellW, h: H - spec.cellH };
-  const s = spec.scale;
-  const strokeWidth = (spec.bold ? 2 : 1.25) * s;
-  const gap = strokeWidth + 2 * s;
-  const radius =
-    kind === 'pill' ? Math.min(outline.w, outline.h) / 2
-    : kind === 'rounded' ? Math.min(0.5 * spec.cellH, outline.h / 2)
-    : kind === 'gate' ? 3 * s
-    : 1.5 * s;
-  return { kind, outline, radius, strokeWidth, gap };
-}
-
-/** Rasterize one node box: `cols*cellW` x `rows*cellH` pixels, outline through the border cells' centres. */
+/** Rasterize one node: its box is `cols*cellW` x `rows*cellH` pixels, clear outside the figure. */
 export function rasterNode(spec: NodeSpriteSpec): Raster {
   const W = spec.cols * spec.cellW;
   const H = spec.rows * spec.cellH;
   const c = new Canvas(W, H);
-  const g = nodeGeometry(spec);
-  const { outline: o, radius, strokeWidth: sw, gap } = g;
-  const hole = spec.notch ? { x: spec.notch[0] * spec.cellW, y: 0, w: (spec.notch[1] - spec.notch[0]) * spec.cellW, h: o.y + sw / 2 + 1 } : null;
-  drawRoundRect(c, o, radius, { fill: spec.fill, stroke: spec.stroke, width: sw, strokeHole: hole });
-  if (g.kind === 'gate') {
-    const inner = { x: o.x + gap, y: o.y + gap, w: o.w - 2 * gap, h: o.h - 2 * gap };
-    if (inner.w > 0 && inner.h > 0) drawRoundRect(c, inner, Math.max(0, radius - gap / 2), { stroke: spec.stroke, width: sw });
-  } else if (g.kind === 'report') {
-    const y = o.y + gap;
-    strokeSegment(c, { x: o.x, y }, { x: o.x + o.w, y }, sw, spec.stroke);
+  const o = outlinePx({ type: spec.type, w: spec.cols, h: spec.rows }, { w: spec.cellW, h: spec.cellH }, spec.scale);
+  const sw = strokeWidth(spec.scale, spec.bold);
+  const bounds = outlineBounds(o);
+  const hole = spec.notch ? { x: spec.notch[0] * spec.cellW, y: 0, w: (spec.notch[1] - spec.notch[0]) * spec.cellW, h: bounds.y + sw / 2 + 1 } : null;
+  drawShape(c, bounds, (x, y) => sdOutline(o, x, y), { fill: spec.fill, stroke: spec.stroke, width: sw, strokeHole: hole });
+  if (o.kind === 'circle' && o.inner !== null) {
+    const inner = o.inner;
+    drawShape(c, bounds, (x, y) => Math.hypot(x - o.cx, y - o.cy) - inner, { stroke: spec.stroke, width: spec.scale });
   }
+  if (o.kind === 'poly' && o.fold) for (let i = 1; i < o.fold.length; i++) strokeSegment(c, o.fold[i - 1]!, o.fold[i]!, spec.scale, spec.stroke);
   return { width: W, height: H, rgba: c.toRGBA() };
 }
 
 // ---------------------------------------------------------------------------
 // Edge paths
 // ---------------------------------------------------------------------------
-
-/** Flatten a cubic Bézier into `n` segments (n+1 points, endpoints exact). */
-export function flattenCubic(p0: Pt, p1: Pt, p2: Pt, p3: Pt, n: number): Pt[] {
-  const pts: Pt[] = [];
-  for (let i = 0; i <= n; i++) {
-    const t = i / n;
-    const u = 1 - t;
-    const a = u * u * u, b = 3 * u * u * t, cc = 3 * u * t * t, d = t * t * t;
-    pts.push({ x: a * p0.x + b * p1.x + cc * p2.x + d * p3.x, y: a * p0.y + b * p1.y + cc * p2.y + d * p3.y });
-  }
-  return pts;
-}
 
 function flattenQuad(p0: Pt, p1: Pt, p2: Pt, n: number): Pt[] {
   const pts: Pt[] = [];
@@ -289,17 +233,12 @@ function flattenQuad(p0: Pt, p1: Pt, p2: Pt, n: number): Pt[] {
 const dist = (a: Pt, b: Pt): number => Math.hypot(b.x - a.x, b.y - a.y);
 
 /**
- * Turn an orthogonal route into a smooth path. A horizontal-vertical-horizontal "Z" becomes one
- * cubic S-curve whose control points are the two corners; any other route gets its corners
- * rounded with quadratic fillets of up to `radius` px. `step` is the target flattening length in px.
+ * Round an orthogonal route's corners with quadratic fillets of up to `radius` px. The path keeps to its
+ * route: the router chose those cells to stay clear of boxes, labels and other lines. `step` is the
+ * target flattening length in px.
  */
 export function smoothRoute(pts: Pt[], radius: number, step = 3): Pt[] {
   if (pts.length < 3) return pts.map((p) => ({ ...p }));
-  const [a, b, c, d] = pts as [Pt, Pt, Pt, Pt];
-  if (pts.length === 4 && a.y === b.y && b.x === c.x && c.y === d.y && a.x !== d.x) {
-    const n = Math.max(8, Math.min(96, Math.ceil((dist(a, b) + dist(b, c) + dist(c, d)) / step)));
-    return flattenCubic(a, b, c, d, n);
-  }
   const out: Pt[] = [{ ...pts[0]! }];
   for (let i = 1; i < pts.length - 1; i++) {
     const p = pts[i]!;
