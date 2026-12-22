@@ -50,7 +50,8 @@ type MenuItem = { label: string; run: () => Promise<void> | void };
 type Mode =
   | { kind: 'normal' }
   | { kind: 'help' }
-  | { kind: 'menu'; title: string; items: MenuItem[] }
+  /** `from`: the first item shown, in a menu of more than ten (see `menuRows`). */
+  | { kind: 'menu'; title: string; items: MenuItem[]; from?: number }
   | { kind: 'input'; title: string; buf: string; submit: (text: string) => Promise<void> | void }
   | { kind: 'confirm'; text: string; run: () => void }
   | { kind: 'inspect'; node: string; field: number }
@@ -230,9 +231,21 @@ export class EditorApp {
     this.term.on('hangup', () => this.quit());
     this.term.on('paste', (t) => this.guard(() => this.onPaste(t)));
     this.term.on('resize', ({ cols, rows }) => this.guard(() => (this.scr.resize(cols, rows), this.pixels.invalidate(), this.render())));
-    // A tab switch or reconnect may have dropped the images (M0-10); focus-out ends a mouse gesture
-    // (its release may never come).
-    this.term.on('focus', (inFocus) => this.guard(() => (inFocus ? (this.pixels.invalidate(), this.scr.resize(this.term.cols, this.term.rows), this.render()) : this.abortGesture())));
+    this.term.on('focus', (inFocus) => void this.onFocus(inFocus).catch((e: Error) => this.flash(e.message, true)));
+  }
+
+  /** Focus-out ends a mouse gesture (its release may never come); focus-in redraws in the theme of now. */
+  private async onFocus(inFocus: boolean): Promise<void> {
+    if (!inFocus) return this.abortGesture();
+    const t = await this.term.probeTheme(250);
+    if (this.closed) return;
+    if (t.bg) {
+      this.p = palette(isDark(t.bg));
+      this.pixels.setTheme({ ...t, dark: isDark(t.bg) });
+    }
+    this.pixels.invalidate(); // a tab switch or reconnect may have dropped the images (M0-10)
+    this.scr.resize(this.term.cols, this.term.rows);
+    this.render();
   }
 
   /** A key as if typed: toolbar buttons and `[k]` hotspots go through here too. */
@@ -478,7 +491,7 @@ export class EditorApp {
     /** The part of the open box whose `[k]` tokens are keys (the whole box unless set). */
     let keysIn: Rect | null = null;
     if (this.mode.kind === 'help') over = this.box(HELP);
-    if (this.mode.kind === 'menu') over = this.box([this.mode.title, '', ...this.mode.items.map((it, i) => `[${(i + 1) % 10}] ${it.label}`), '', 'Esc to cancel']);
+    if (this.mode.kind === 'menu') over = this.box([this.mode.title, '', ...this.menuRows(this.mode).map((r) => `[${r.digit}] ${r.item.label}`), '', 'Esc to cancel']);
     if (this.mode.kind === 'panes' || this.mode.kind === 'agents') this.mode.picker.draw(scr, p);
     if (this.mode.kind === 'agentForm') this.mode.form.draw(scr, p);
     if (this.mode.kind === 'busy') over = drawBox(scr, p, [this.mode.text, '', this.mode.locked ? '' : 'Esc cancel'], { wrap: true })?.box ?? null;
@@ -702,6 +715,16 @@ export class EditorApp {
       return e ? { text: `release to insert ${d.node} into ${e.from} → ${e.to} · Esc cancels`, fg: p.gate } : null;
     }
     return { text: 'panning · release to keep the view · Esc restores', fg: p.accent };
+  }
+
+  /** The rows a menu shows, each with its digit. More than ten items come nine at a time, and `[0]` shows the next ones. */
+  private menuRows(m: Extract<Mode, { kind: 'menu' }>): { digit: string; item: MenuItem }[] {
+    const n = m.items.length;
+    if (n <= 10) return m.items.map((item, i) => ({ digit: String((i + 1) % 10), item }));
+    const from = m.from ?? 0;
+    const next = from + 9 < n ? from + 9 : 0;
+    const more: MenuItem = { label: `${next ? 'more' : 'back'}: ${next + 1}–${Math.min(next + 9, n)} of ${n}`, run: () => void (this.mode = { ...m, from: next }) };
+    return [...m.items.slice(from, from + 9).map((item, i) => ({ digit: String(i + 1), item })), { digit: '0', item: more }];
   }
 
   /** A centred box; returns its rect (for hotspots and outside clicks), null when too small to draw. */
@@ -1117,9 +1140,11 @@ export class EditorApp {
     const was = this.mode;
     const back = () => void (this.mode = was);
     if (preset.ask === 'agent') return this.agentPicker(n, back);
-    void this.slotPicker(n, (v) => {
-      this.doc.setNodeField(id, 'slot', v);
-      this.doc.seal();
+    void this.slotPicker(n, (v, provider) => {
+      this.doc.transact(null, () => {
+        this.doc.setNodeField(id, 'slot', v);
+        if (provider) this.doc.useProvider(id, provider); // else the run would refuse the very pane picked
+      });
       this.changed();
       back();
     }).catch((e: Error) => this.flash(e.message, true));
@@ -1419,7 +1444,7 @@ export class EditorApp {
     if (m.kind === 'menu') {
       if (k.kind === 'key' && k.name === 'esc') this.mode = { kind: 'normal' };
       else if (k.kind === 'char' && /^[0-9]$/.test(k.ch)) {
-        const item = m.items[(Number(k.ch) + 9) % 10];
+        const item = this.menuRows(m).find((r) => r.digit === k.ch)?.item;
         if (item) {
           this.mode = { kind: 'normal' };
           await item.run();
@@ -1477,7 +1502,8 @@ export class EditorApp {
     else if (k.ch === 'a') this.addMenu();
     else if (k.ch === 'i' && sel) this.insertAfter(sel);
     else if (k.ch === 'b' && sel) {
-      if (this.doc.manualLayout || !this.doc.branchPlan(sel)) this.flash(this.doc.manualLayout ? 'a hand-placed layout: L switches to the automatic one, which can add branches' : `no parallel branch fits beside ${sel}`, true);
+      if (this.doc.manualLayout) this.flash('a hand-placed layout: L switches to the automatic one, which can add branches', true);
+      else if (this.doc.branchRefusal(sel)) this.flash(this.doc.branchRefusal(sel)!, true);
       else this.slotMenu({ kind: 'branch', beside: sel, x: 0, y: 0 });
     } else if ((k.ch === 'J' || k.ch === 'K') && sel) this.moveSibling(sel, k.ch === 'J' ? 1 : -1);
     else if (k.ch === 'd' && sel) this.askDelete(sel);
@@ -2066,8 +2092,9 @@ export class EditorApp {
       m.back();
     } else {
       void this.openEditor('role instructions', 'instructions.md', r.text, (text) => {
+        if (editorText(text) === editorText(r.text)) return null; // looked, changed nothing: an instructions_file stays
         if (this.mode !== m) throw new Error('the agent form was closed');
-        m.form.setInstructions(text.replace(/\r\n?/g, '\n').replace(/\n$/, ''));
+        m.form.setInstructions(editorText(text));
         return null;
       }).then((ok) => {
         if (!ok) this.flash('no pane for $EDITOR here: type the instructions in the form', true);
@@ -2108,8 +2135,9 @@ export class EditorApp {
   /**
    * Attach slots: name the slot after a live agent pane (any Rex session), or type a name. Only the
    * name is saved; the pane is bound when the run starts (--bind), so no block id reaches the file.
+   * `set` also gets the provider a picked pane runs, when known.
    */
-  private async slotPicker(n: RawNode, set: (v: unknown) => void): Promise<void> {
+  private async slotPicker(n: RawNode, set: (v: unknown, provider?: Provider) => void): Promise<void> {
     const typed = () => {
       this.mode = { kind: 'input', title: `${n.id}.slot (a name; bind a pane at run: --bind <slot>=<block>)`, buf: String(n.slot ?? n.id), submit: (t) => set(t.trim() || undefined) };
     };
@@ -2122,7 +2150,7 @@ export class EditorApp {
       done: (r) => {
         if (!r || r.kind === 'cancel') return;
         if (r.kind === 'action') return typed();
-        set(r.pane.label.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '') || n.id);
+        set(r.pane.label.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '') || n.id, r.pane.provider ?? undefined);
         this.flash(`run with --bind ${String(this.doc.node(n.id)?.slot)}=${r.pane.block_id}`);
       },
     };
@@ -2202,9 +2230,8 @@ export class EditorApp {
    * is gone. Returns to the inspector only if the user is still inspecting that node.
    */
   private applyEditorText(id: string, f: Field, orig: string, written: string, back: () => void): 'updated' | 'unchanged' {
-    const norm = (s: string) => s.replace(/\r\n?/g, '\n').replace(/\n$/, '');
-    if (norm(written) === norm(orig)) return 'unchanged';
-    const value = norm(written) + (orig.endsWith('\n') ? '\n' : '');
+    if (editorText(written) === editorText(orig)) return 'unchanged';
+    const value = editorText(written) + (orig.endsWith('\n') ? '\n' : '');
     this.writeField(id, f, parseFieldInput(f, value));
     this.doc.seal();
     this.changed();
@@ -2212,6 +2239,9 @@ export class EditorApp {
     return 'updated';
   }
 }
+
+/** Text back from `$EDITOR`, without what editors change by themselves (CRLF, a final newline). */
+const editorText = (s: string) => s.replace(/\r\n?/g, '\n').replace(/\n$/, '');
 
 const BAR_TAIL = '  q quit  ? help';
 const BAR_HINT = `a add  i insert  b branch  d delete  e inspect  c connect  x edges  L layout  0 fit  u undo  U redo  V validate  R run${BAR_TAIL}`;

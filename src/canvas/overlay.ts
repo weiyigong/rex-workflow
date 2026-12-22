@@ -7,7 +7,7 @@
 import type { NodeType } from '../schema/workflow.ts';
 import { type Screen, type Style, clusterWidth, fit, graphemes, textWidth } from './buffer.ts';
 import type { Handle, Rect, Slot } from './interaction.ts';
-import { LineGrid, routeCells } from './layout.ts';
+import { LineGrid, type Route, exitRun, routeCells } from './layout.ts';
 import { ICON, type Palette, type Scene, type ViewState } from './renderer.ts';
 import { boxSize, exitLead, midRow, portRows, textSpots } from './shapes.ts';
 import { inRect } from './viewport.ts';
@@ -151,8 +151,13 @@ export function drawHandles(scr: Screen, p: Palette, hs: readonly Handle[], sv: 
 /** edgeIndex value of a cell held only by a line nothing is ever inserted into: a loop or its dotted `~exhausted` route. */
 export const NO_INSERT = '';
 
+/** Every cell a route's line shows on: its cells, and before them its run out of a gate's diamond. */
+function lineCells(scene: Scene, r: Route): [number, number][] {
+  return [...routeCells(exitRun(r, scene.boxes)), ...routeCells(r.points)];
+}
+
 /**
- * "x,y" (scene cells) → doc edge id, over every route cell and arrow head. Forward edges are
+ * "x,y" (scene cells) → doc edge id, over every line cell and arrow head. Forward edges are
  * indexed first, so a shared cell names the forward edge; loops and `~exhausted` routes (never
  * insert targets) then hold their remaining cells as NO_INSERT. The first route on a cell keeps it.
  */
@@ -162,7 +167,7 @@ export function edgeIndex(scene: Scene): Map<string, string> {
   const routes = [...scene.routes.filter((r) => !ineligible(r)), ...scene.routes.filter(ineligible)];
   for (const r of routes) {
     const id = ineligible(r) ? NO_INSERT : r.edge.id;
-    for (const [x, y] of routeCells(r.points)) if (!idx.has(`${x},${y}`)) idx.set(`${x},${y}`, id);
+    for (const [x, y] of lineCells(scene, r)) if (!idx.has(`${x},${y}`)) idx.set(`${x},${y}`, id);
     if (!idx.has(`${r.head.x},${r.head.y}`)) idx.set(`${r.head.x},${r.head.y}`, id);
   }
   return idx;
@@ -337,12 +342,14 @@ export function drawEdgeHighlight(scr: Screen, p: Palette, scene: Scene, sv: Vie
   const st: Style = { fg: p.gate, bold: true };
   const grid = new LineGrid();
   grid.add(r, edgeId);
+  const points = exitRun(r, scene.boxes);
+  if (points.length) grid.add({ ...r, points }, edgeId);
   for (const c of grid.cells()) putIn(scr, g, c.x - sv.ox, c.y - sv.oy, c.ch, st);
   putIn(scr, g, r.head.x - sv.ox, r.head.y - sv.oy, r.head.ch, st);
   if (!cursor) return;
   let best: [number, number] | null = null;
   let bd = Infinity;
-  for (const [x, y] of routeCells(r.points)) {
+  for (const [x, y] of lineCells(scene, r)) {
     const d = Math.abs(x - sv.ox - cursor.x) + Math.abs(y - sv.oy - cursor.y);
     if (d < bd) {
       bd = d;

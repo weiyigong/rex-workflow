@@ -4,7 +4,7 @@
  */
 import { type Box, type Corridor, type LEdge, type LNode, type LayoutMode, PX_PER_COL, PX_PER_ROW, isManualLayout, structuredLayout } from './autoLayout.ts';
 import { textWidth } from './buffer.ts';
-import { CLEARANCE, bottomSpan, boxSize, midRow } from './shapes.ts';
+import { CLEARANCE, bottomSpan, boxSize, exitLead, midRow } from './shapes.ts';
 
 export { type Box, type LEdge, type LNode, boxSize, ranks } from './autoLayout.ts';
 
@@ -515,6 +515,14 @@ export function routeCells(pts: [number, number][]): [number, number][] {
     for (let s = i === 0 ? 0 : 1; s <= n; s++) out.push([x0 + Math.sign(x1 - x0) * s, y0 + Math.sign(y1 - y0) * s]);
   }
   return out;
+}
+
+/** The visible start of a forward route inside its source's box (a gate's line leaves the diamond, not the box); [] when there is none. */
+export function exitRun(r: Route, boxes: ReadonlyMap<string, Box>): [number, number][] {
+  const b = boxes.get(r.edge.from);
+  const [x, y] = r.points[0] ?? [NaN, NaN];
+  const lead = b && !r.edge.loop && x === b.x + b.w ? exitLead(b, y - b.y) : null;
+  return b && lead ? [[b.x + lead[0], y], [x, y]] : [];
 }
 
 /** Binary min-heap of (priority, value) pairs. */

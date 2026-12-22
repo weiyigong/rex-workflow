@@ -665,6 +665,7 @@ describe('EditorApp.run (review fixes)', () => {
     expect(added).toHaveLength(1);
     expect(listeners('SIGHUP').length).toBe(before.SIGHUP.length + 1);
     a.term.emit('focus', true);
+    await new Promise((r) => setTimeout(r, 400)); // the theme probe times out too
     expect(invalidated).toBe(1);
     a.doc.moveNode('start', 300, 300);
     (added[0] as () => void)();

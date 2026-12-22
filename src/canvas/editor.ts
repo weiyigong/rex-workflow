@@ -287,6 +287,7 @@ export class WorkflowDoc {
     const siblings = fwd.filter((e) => e.from === from).map((e) => e.to);
     // Not beside a gate either: a second way round it would let the run go on without the decision.
     if (siblings.some((s) => ['end', 'join', 'start', 'gate', undefined].includes(this.node(s)?.type))) return null;
+    if (this.exhaustedInto(siblings)) return null;
     const out = siblings.map((s) => fwd.filter((e) => parseEdgeFrom(e.from).node === s));
     const to = out[0]![0]?.to;
     if (to === undefined || siblings.includes(to) || !out.every((es) => es.length && es.every((e) => e.to === to))) return null;
@@ -296,9 +297,27 @@ export class WorkflowDoc {
     return out[0]!.length === 1 ? { from, siblings, to, joinOn: edgeId(out[0]![0]!) } : null;
   }
 
+  /**
+   * A loop that goes to one of `ids` when exhausted. That route starts this branch alone, so a join of it
+   * with a parallel one would wait for ever.
+   */
+  private exhaustedInto(ids: readonly string[]): RawEdge | undefined {
+    return this.wf.edges.find((e) => typeof e.on_exhausted === 'string' && ids.includes(e.on_exhausted));
+  }
+
+  /** Why no branch at all fits beside `sibling`, or null. */
+  branchRefusal(sibling: string): string | null {
+    if (this.branchPlan(sibling)) return null;
+    const from = this.wf.edges.filter((e) => !e.loop && e.to === sibling).map((e) => e.from);
+    const ex = this.exhaustedInto([sibling, ...this.wf.edges.filter((e) => !e.loop && from.includes(e.from)).map((e) => e.to)]);
+    if (ex) return `no parallel branch beside ${sibling}: ${edgeId(ex)} goes to ${ex.on_exhausted} when exhausted, and a join would wait for the other branch`;
+    return `no parallel branch fits beside ${sibling}`;
+  }
+
   /** Reason `s` cannot become a branch beside `sibling`, or null. */
   branchCheck(sibling: string, s: InsertSubject): string | null {
-    if (!this.branchPlan(sibling)) return `no parallel branch fits beside ${sibling}`;
+    const no = this.branchRefusal(sibling);
+    if (no) return no;
     const type = 'node' in s ? this.node(s.node)?.type : s.type;
     if (type === undefined) return 'no such node';
     if (type === 'end') return 'an end node has no outputs';
@@ -405,19 +424,28 @@ export class WorkflowDoc {
     });
   }
 
+  /** Point an agent node at the definition named after `provider` (added when missing), unless it runs on it already. */
+  useProvider(id: string, provider: Provider): void {
+    if (this.agentOf(id)?.provider === provider) return;
+    let name: string = provider;
+    for (let i = 2; this.agents()[name] && this.agents()[name]!.provider !== provider; i++) name = `${provider}_${i}`;
+    this.useAgent(id, name, provider === 'codex' ? { provider } : { provider, effort: 'high' });
+  }
+
   /**
-   * Run this node on another provider: on the definition named after it (added when missing), keeping the
-   * node's role instructions; native agent, model and effort belong to the old provider and go.
+   * Run this node on another provider, with the role instructions (text or file) it has now, and still
+   * asking for permission if it does now; native agent, model and effort belong to the old provider and go.
    */
   setAgentProvider(id: string, provider: Provider): void {
     const n = this.need(id);
+    const was = this.agentOf(id) ?? (typeof n.agent === 'object' ? (n.agent as AgentOverride) : undefined);
     if (this.agentOf(id)?.provider === provider) return;
-    const role = typeof n.agent === 'object' ? (n.agent as { instructions?: string }).instructions : undefined;
-    let name: string = provider;
-    for (let i = 2; this.agents()[name] && this.agents()[name]!.provider !== provider; i++) name = `${provider}_${i}`;
     this.transact(null, () => {
-      this.useAgent(id, name, provider === 'codex' ? { provider } : { provider, effort: 'high' });
-      if (role !== undefined) this.setAgentSetting(id, 'instructions', role);
+      this.useProvider(id, provider);
+      if (was?.instructions !== undefined) this.setAgentSetting(id, 'instructions', was.instructions);
+      else if (was?.instructions_file !== undefined) this.setAgentSetting(id, 'instructions_file', was.instructions_file);
+      // An attach node cannot set it: the permissions are those of the agent already running.
+      if (was?.mode === 'manual' && n.target !== 'attach') this.setAgentSetting(id, 'mode', 'manual');
     });
   }
 
@@ -508,8 +536,7 @@ export class WorkflowDoc {
       // A test/land shell only validates with its required cwd (test_cwd / land_cwd): set it along (one undo step).
       // An attach node runs in a pane that is already open: what only a launch can set goes along.
       if (n.type === 'agent' && key === 'target' && value === 'attach') {
-        delete n.workspace;
-        delete n.session;
+        for (const k of ['workspace', 'session', 'at', 'refresh']) delete n[k];
         if (typeof n.agent === 'object') {
           const { use, instructions, instructions_file } = n.agent as AgentOverride;
           const own = { ...(instructions !== undefined ? { instructions } : {}), ...(instructions_file !== undefined ? { instructions_file } : {}) };

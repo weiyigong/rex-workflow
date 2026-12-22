@@ -12,6 +12,11 @@ export const PROVIDER_EFFORTS: Record<Provider, readonly string[]> = {
   codex: [],
 };
 
+/** The efforts of a provider named in a file; none for a name that is no provider (a typo). */
+export function effortsOf(provider: unknown): readonly string[] {
+  return PROVIDERS.includes(provider as Provider) ? PROVIDER_EFFORTS[provider as Provider] : [];
+}
+
 /** Providers whose adapter can enforce `tools` / `disallowed_tools` / `mcp_config` in v1. */
 export const TOOL_ENFORCING_PROVIDERS: readonly Provider[] = ['claude'];
 

@@ -5,8 +5,8 @@
  */
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type Screen, type Style, fit } from './buffer.ts';
-import { type Box, LineGrid, type Placement, type Route, extent, placeNodes, routeEdges } from './layout.ts';
-import { exitLead, figureSpan, hits, outlineGlyphs, textSpots } from './shapes.ts';
+import { type Box, LineGrid, type Placement, type Route, exitRun, extent, placeNodes, routeEdges } from './layout.ts';
+import { figureSpan, hits, outlineGlyphs, textSpots } from './shapes.ts';
 
 export interface Palette {
   fg: string | null;
@@ -185,10 +185,8 @@ export function drawGraph(scr: Screen, snap: RunSnapshot, scene: Scene, view: Vi
   scene.routes.forEach((r) => {
     if (!glyph(r.edge.id)) return;
     grid.add(r, r.edge.from);
-    const b = scene.boxes.get(r.edge.from);
-    const [x, y] = r.points[0] ?? [NaN, NaN];
-    const lead = b && !r.edge.loop && x === b.x + b.w ? exitLead(b, y - b.y) : null;
-    if (b && lead) grid.add({ ...r, points: [[b.x + lead[0], y], [x, y]] }, r.edge.from);
+    const points = exitRun(r, scene.boxes);
+    if (points.length) grid.add({ ...r, points }, r.edge.from);
   });
   const selectedEdges = new Set(scene.routes.filter((r) => r.edge.from === view.selected || r.edge.to === view.selected).map((r) => r.edge.id));
   const put = (x: number, y: number, ch: string, st: Style) => {

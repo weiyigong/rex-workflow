@@ -4,7 +4,7 @@
  * except for the discovery helpers, which read the filesystem / ask Rex.
  */
 import { type PaneRex, listPanes } from '../engine/panes.ts';
-import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, PROVIDERS, PROVIDER_EFFORTS, agentRefName } from '../schema/agents.ts';
+import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, PROVIDERS, agentRefName, effortsOf } from '../schema/agents.ts';
 import type { RawNode } from './editor.ts';
 
 export type FieldKind = 'text' | 'multiline' | 'enum' | 'bool' | 'int' | 'agent' | 'native' | 'save' | 'list' | 'json';
@@ -81,7 +81,7 @@ export function inspectorFields(node: RawNode, agent?: AgentDefinition): Field[]
   let fields = [...COMMON, ...(BY_TYPE[node.type] ?? [])];
   if (node.type === 'agent') {
     const attach = node.target === 'attach';
-    const efforts = agent ? PROVIDER_EFFORTS[agent.provider] : [];
+    const efforts = effortsOf(agent?.provider);
     fields = fields.filter((f) => {
       if (f.key === 'agent.effort' && !efforts.length) return false;
       // A misplaced value stays reachable, or the user could not take it out.

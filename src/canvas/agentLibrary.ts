@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { writeFileAtomic } from '../engine/fsutil.ts';
 import { adapterFor } from '../engine/providers/index.ts';
-import { type AgentDefinition, type AgentDefinitionInput, AgentDefinitionSchema, PROVIDERS, PROVIDER_EFFORTS, type Provider } from '../schema/agents.ts';
+import { type AgentDefinition, type AgentDefinitionInput, AgentDefinitionSchema, PROVIDERS, PROVIDER_EFFORTS, type Provider, TOOL_ENFORCING_PROVIDERS } from '../schema/agents.ts';
 
 export type AgentGroup = 'workflow' | 'project' | Provider;
 
@@ -130,6 +130,13 @@ export function projectAgents(repo: string): Record<string, AgentDefinition> {
   return out;
 }
 
+/** Tool restrictions `def` keeps that its provider cannot enforce (no run would accept them), or null. */
+export function toolProblem(def: AgentDefinitionInput): string | null {
+  const kept = (['tools', 'disallowed_tools'] as const).filter((k) => def[k]?.length);
+  if (!kept.length || TOOL_ENFORCING_PROVIDERS.includes(def.provider)) return null;
+  return `${def.provider} cannot enforce its ${kept.join('/')}: only ${TOOL_ENFORCING_PROVIDERS.join(', ')} can`;
+}
+
 /** Why `name` / `def` cannot be a project agent, or null. */
 export function agentProblem(name: string, def: AgentDefinitionInput): string | null {
   if (!AGENT_NAME_RE.test(name)) return 'name: letters, digits, _ . - (up to 64, starting with a letter or digit)';
@@ -139,7 +146,7 @@ export function agentProblem(name: string, def: AgentDefinitionInput): string | 
   if (def.instructions !== undefined && def.instructions_file !== undefined) return 'set either instructions or instructions_file, not both';
   const efforts = PROVIDER_EFFORTS[def.provider];
   if (def.effort !== undefined && efforts.length && !efforts.includes(def.effort)) return `effort for ${def.provider}: ${efforts.join(', ')}`;
-  return null;
+  return toolProblem(def);
 }
 
 /** Write `.rex-wf/agents/<name>.json`. Refuses to replace another definition unless `overwrite`. */

@@ -3,9 +3,9 @@
  * saved as `.rex-wf/agents/<name>.json`. It starts from a definition and keeps every field it does not
  * show (env, tools, MCP servers, …), so saving an agent again loses nothing. A modal like AgentPicker.
  */
-import { type AgentDefinitionInput, PROVIDERS, PROVIDER_EFFORTS, type Provider } from '../schema/agents.ts';
+import { type AgentDefinitionInput, PROVIDERS, type Provider, effortsOf } from '../schema/agents.ts';
 import { type Screen, fit, fitTail } from './buffer.ts';
-import { type NativeAgents, agentProblem, defaultDef } from './agentLibrary.ts';
+import { type NativeAgents, agentProblem, defaultDef, toolProblem } from './agentLibrary.ts';
 import type { Palette } from './renderer.ts';
 import { type Key, type Mouse, cleanPaste, isPrintable } from './term.ts';
 import { type Rect, drawBox, dropLast } from './widgets.ts';
@@ -34,6 +34,8 @@ export class AgentForm {
   error: string | null = null;
   private readonly o: AgentFormOptions;
   private rows: Rect | null = null;
+  /** Installed native agents per provider. Listing them can run a slow command, so once each, and never while drawing. */
+  private readonly installed = new Map<Provider, readonly string[]>();
 
   constructor(o: AgentFormOptions) {
     this.o = o;
@@ -44,7 +46,7 @@ export class AgentForm {
   fields(): FormKey[] {
     const all: FormKey[] = ['name', 'provider', 'native', 'model', 'effort', 'mode', 'instructions', 'save'];
     // Codex takes its effort from the profile.
-    return PROVIDER_EFFORTS[this.def.provider].length ? all : all.filter((k) => k !== 'effort');
+    return effortsOf(this.def.provider).length ? all : all.filter((k) => k !== 'effort');
   }
 
   get current(): FormKey {
@@ -65,6 +67,7 @@ export class AgentForm {
       if (v === this.def.provider) return;
       const { native: _n, model: _m, effort: _e, ...rest } = this.def;
       this.def = { ...rest, ...defaultDef(v as Provider) };
+      this.error = toolProblem(this.def);
     } else if (k !== 'save') {
       const def: Record<string, unknown> = { ...this.def };
       if (v === '') delete def[k];
@@ -81,9 +84,9 @@ export class AgentForm {
   /** What ←/→ step through: every choice, or the installed native agents ('' first: none). */
   private options(k: FormKey): string[] {
     if (k === 'provider') return [...PROVIDERS];
-    if (k === 'effort') return ['', ...PROVIDER_EFFORTS[this.def.provider]];
+    if (k === 'effort') return ['', ...effortsOf(this.def.provider)];
     if (k === 'mode') return ['auto', 'manual'];
-    if (k === 'native') return ['', ...this.o.natives(this.def.provider)];
+    if (k === 'native') return ['', ...(this.installed.get(this.def.provider) ?? [])];
     return [];
   }
 
@@ -113,7 +116,13 @@ export class AgentForm {
 
   private move(d: 1 | -1): void {
     const n = this.fields().length;
-    this.field = (Math.min(this.field, n - 1) + d + n) % n;
+    this.select((Math.min(this.field, n - 1) + d + n) % n);
+  }
+
+  private select(i: number): void {
+    this.field = i;
+    const { provider } = this.def;
+    if (this.current === 'native' && !this.installed.has(provider)) this.installed.set(provider, this.o.natives(provider));
   }
 
   key(k: Key): AgentFormResult {
@@ -148,7 +157,7 @@ export class AgentForm {
     const i = m.y - r.y;
     if (i >= this.fields().length) return null;
     const again = i === this.field;
-    this.field = i;
+    this.select(i);
     if (this.current === 'save') return this.submit();
     if (!again) return null;
     if (this.typed(this.current)) return this.current === 'instructions' ? this.activate() : null;
