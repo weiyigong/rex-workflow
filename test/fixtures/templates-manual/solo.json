@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "name": "solo",
+  "params": { "test_cmd": "true" },
+  "agents": {
+    "worker": { "provider": "claude", "effort": "high", "mode": "auto" }
+  },
+  "nodes": [
+    { "id": "start", "type": "start", "ui": { "x": 40, "y": 100 } },
+    {
+      "id": "worker",
+      "type": "agent",
+      "agent": "worker",
+      "workspace": "worktree",
+      "on_reentry": "continue",
+      "notes": true,
+      "prompt": "Task: {{run.input}}\n\nImplement the task in this worktree, verify your changes, and summarize in output.md.",
+      "reentry_prompt": "Previous check or review did not pass.\n\nArrivals:\n{{arrivals}}\nFeedback: {{feedback}}\n\nFix the issues in this worktree and update output.md.",
+      "ui": { "x": 200, "y": 100 }
+    },
+    {
+      "id": "integrate",
+      "type": "shell",
+      "cwd": "integration",
+      "cmd": "set -e; git reset --hard \"$WF_BASE_SHA\"; git merge --no-ff --no-edit \"$WF_REF_WORKER\"",
+      "ui": { "x": 380, "y": 100 }
+    },
+    {
+      "id": "test",
+      "type": "shell",
+      "cwd": "integration",
+      "role": "test",
+      "cmd": "{{params.test_cmd}}",
+      "ui": { "x": 540, "y": 100 }
+    },
+    {
+      "id": "land_gate",
+      "type": "gate",
+      "show": ["integration_diff", { "node": "worker" }, { "node": "test", "artifact": "log" }],
+      "confirm_label": "Land changes onto {{run.base_branch}}?",
+      "ui": { "x": 700, "y": 100 }
+    },
+    {
+      "id": "land",
+      "type": "shell",
+      "cwd": "repo",
+      "role": "land",
+      "cmd": "git merge --ff-only \"$WF_APPROVED_SHA\"",
+      "ui": { "x": 860, "y": 100 }
+    },
+    {
+      "id": "report",
+      "type": "report",
+      "template": "# Solo Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Deliverable:** {{nodes.worker.path}}\n- **Diff:** {{run.integration_diff}}\n",
+      "ui": { "x": 1020, "y": 100 }
+    },
+    { "id": "done", "type": "end", "outcome": "completed", "ui": { "x": 1180, "y": 100 } }
+  ],
+  "edges": [
+    { "from": "start.out", "to": "worker" },
+    { "from": "worker.done", "to": "integrate" },
+    { "from": "integrate.ok", "to": "test" },
+    { "from": "test.ok", "to": "land_gate" },
+    { "from": "test.fail", "to": "worker", "loop": true, "max_traversals": 3, "on_exhausted": "blocked" },
+    { "from": "land_gate.approved", "to": "land" },
+    { "from": "land_gate.rejected", "to": "worker", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "land.ok", "to": "report" },
+    { "from": "report.out", "to": "done" }
+  ]
+}

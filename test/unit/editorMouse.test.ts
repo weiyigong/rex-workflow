@@ -128,7 +128,7 @@ describe('M6 toolbox', () => {
     const h = open();
     const at = h.edgeCell('start.out->done');
     h.drag(toolCell(h, 'end'), at, { noRelease: true });
-    expect(h.dump()).toMatch(/┆.■ end/); // the ghost's inside is not filled: the line shows through
+    expect(h.dump()).toMatch(/┆.■ en/); // the ghost's inside is not filled: the line shows through
     expect(barLine(h)).toContain('an end node has no outputs');
     h.release(at.x, at.y);
     expect(h.a.doc.json.nodes.filter((n: { type: string }) => n.type === 'end')).toHaveLength(2);

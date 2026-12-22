@@ -9,7 +9,7 @@
     "helper_2":   { "provider": "agy",    "effort": "high", "mode": "auto" }
   },
   "nodes": [
-    { "id": "start", "type": "start", "ui": { "x": 40, "y": 160 } },
+    { "id": "start", "type": "start" },
     {
       "id": "lead",
       "type": "agent",
@@ -26,8 +26,7 @@
         "finish":      { "exclusive": true }
       },
       "prompt": "Goal: {{run.input}}\n\nYou are the head orchestrator. Write brief.md (shared context) and task files under tasks/ for whichever helper(s) you want to dispatch in parallel (to_research, to_helper_1, to_helper_2), summarize in output.md, and emit those verdicts. Keep persistent plan state in notes.md.",
-      "reentry_prompt": "Round results integrated onto wf/{{run.id}}/integration:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate notes.md, brief.md (if needed), and output.md. Dispatch the next subset of helpers or emit --verdict finish when ready for tests and landing.",
-      "ui": { "x": 220, "y": 160 }
+      "reentry_prompt": "Round results integrated onto wf/{{run.id}}/integration:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate notes.md, brief.md (if needed), and output.md. Dispatch the next subset of helpers or emit --verdict finish when ready for tests and landing."
     },
     {
       "id": "researcher",
@@ -37,8 +36,7 @@
       "at": "integration",
       "on_reentry": "continue",
       "prompt": "Lead task: {{nodes.lead.dir}}/tasks/researcher.md\n\nInvestigate and report findings in output.md.",
-      "reentry_prompt": "New lead task: {{nodes.lead.dir}}/tasks/researcher.md\n\nInvestigate and update output.md.",
-      "ui": { "x": 488, "y": 40 }
+      "reentry_prompt": "New lead task: {{nodes.lead.dir}}/tasks/researcher.md\n\nInvestigate and update output.md."
     },
     {
       "id": "helper_1",
@@ -49,8 +47,7 @@
       "on_reentry": "continue",
       "notes": true,
       "prompt": "Lead task: {{nodes.lead.dir}}/tasks/helper_1.md\n\nImplement cleanly in this worktree and summarize in output.md.",
-      "reentry_prompt": "Worktree refreshed to latest integration. New lead task: {{nodes.lead.dir}}/tasks/helper_1.md\n\nImplement and update output.md.",
-      "ui": { "x": 488, "y": 160 }
+      "reentry_prompt": "Worktree refreshed to latest integration. New lead task: {{nodes.lead.dir}}/tasks/helper_1.md\n\nImplement and update output.md."
     },
     {
       "id": "helper_2",
@@ -61,22 +58,19 @@
       "on_reentry": "continue",
       "notes": true,
       "prompt": "Lead task: {{nodes.lead.dir}}/tasks/helper_2.md\n\nImplement cleanly in this worktree and summarize in output.md.",
-      "reentry_prompt": "Worktree refreshed to latest integration. New lead task: {{nodes.lead.dir}}/tasks/helper_2.md\n\nImplement and update output.md.",
-      "ui": { "x": 488, "y": 280 }
+      "reentry_prompt": "Worktree refreshed to latest integration. New lead task: {{nodes.lead.dir}}/tasks/helper_2.md\n\nImplement and update output.md."
     },
     {
       "id": "join_round",
       "type": "join",
       "mode": "dispatched",
-      "dispatcher": "lead",
-      "ui": { "x": 688, "y": 160 }
+      "dispatcher": "lead"
     },
     {
       "id": "round_integrate",
       "type": "shell",
       "cwd": "integration",
-      "cmd": "set -e; refs=$(\"$REX_WF_BIN\" refs join_round) || exit 1; for sha in $refs; do git merge --no-ff --no-edit \"$sha\"; done",
-      "ui": { "x": 868, "y": 160 }
+      "cmd": "set -e; refs=$(\"$REX_WF_BIN\" refs join_round) || exit 1; for sha in $refs; do git merge --no-ff --no-edit \"$sha\"; done"
     },
     {
       "id": "round_gate",
@@ -86,16 +80,14 @@
         { "id": "continue", "label": "Allow 8 more rounds", "note": "optional" },
         { "id": "finish",   "label": "Proceed to test & land" },
         { "id": "stop",     "label": "Stop run" }
-      ],
-      "ui": { "x": 868, "y": 300 }
+      ]
     },
     {
       "id": "test",
       "type": "shell",
       "cwd": "integration",
       "role": "test",
-      "cmd": "{{params.test_cmd}}",
-      "ui": { "x": 1068, "y": 160 }
+      "cmd": "{{params.test_cmd}}"
     },
     {
       "id": "land_gate",
@@ -106,25 +98,22 @@
         { "id": "revise", "label": "Send back to lead", "note": "required" },
         { "id": "stop",   "label": "Discard and stop" }
       ],
-      "confirm_label": "Land lead integration onto {{run.base_branch}}?",
-      "ui": { "x": 1248, "y": 160 }
+      "confirm_label": "Land lead integration onto {{run.base_branch}}?"
     },
     {
       "id": "land",
       "type": "shell",
       "cwd": "repo",
       "role": "land",
-      "cmd": "git merge --ff-only \"$WF_APPROVED_SHA\"",
-      "ui": { "x": 1428, "y": 120 }
+      "cmd": "git merge --ff-only \"$WF_APPROVED_SHA\""
     },
     {
       "id": "report",
       "type": "report",
-      "template": "# Lead Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Lead summary:** {{nodes.lead.path}}\n- **Diff:** {{run.integration_diff}}\n",
-      "ui": { "x": 1588, "y": 120 }
+      "template": "# Lead Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Lead summary:** {{nodes.lead.path}}\n- **Diff:** {{run.integration_diff}}\n"
     },
-    { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 1748, "y": 120 } },
-    { "id": "aborted", "type": "end", "outcome": "stopped",   "ui": { "x": 1428, "y": 260 } }
+    { "id": "done",    "type": "end", "outcome": "completed" },
+    { "id": "aborted", "type": "end", "outcome": "stopped" }
   ],
   "edges": [
     { "from": "start.out", "to": "lead" },

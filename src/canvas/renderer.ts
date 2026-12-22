@@ -4,7 +4,7 @@
  */
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type Screen, type Style, fit } from './buffer.ts';
-import { type Box, LineGrid, type Route, extent, layoutBoxes, routeEdges } from './layout.ts';
+import { type Box, LineGrid, type Placement, type Route, extent, placeNodes, routeEdges } from './layout.ts';
 
 export interface Palette {
   fg: string | null;
@@ -58,9 +58,13 @@ export interface Scene {
   routes: Route[];
   width: number;
   height: number;
+  mode?: Placement['mode'];
+  /** Structured layouts: each main-graph node's rank. */
+  rank?: Map<string, number>;
 }
 
-export function buildScene(snap: RunSnapshot): Scene {
+/** The nodes and drawn edges of a snapshot, `on_exhausted` routes included. */
+function graphOf(snap: RunSnapshot) {
   const nodes = snap.nodes.map((n) => ({
     id: n.id,
     type: n.type,
@@ -70,7 +74,8 @@ export function buildScene(snap: RunSnapshot): Scene {
   const edges = snap.edges.map((e) => ({
     ...e,
     on_exhausted: null as string | null,
-    text: e.loop ? ` ${e.port} ↺ ${e.traversals}/${e.max ?? '∞'} ` : undefined,
+    // Padded to the widest count, so the layout and lanes never move while a run counts up.
+    text: e.loop ? ` ${e.port} ↺ ${String(e.traversals).padStart(String(e.max ?? '').length)}/${e.max ?? '∞'} ` : undefined,
   }));
   // on_exhausted routes are drawn as dotted edges from the loop source.
   for (const e of snap.edges)
@@ -86,13 +91,27 @@ export function buildScene(snap: RunSnapshot): Scene {
         on_exhausted: e.on_exhausted,
         text: undefined,
       });
-  const boxes = layoutBoxes(nodes, edges);
+  return { nodes, edges };
+}
+
+/** `cols`: the graph's columns on screen, for the density of a structured layout. */
+export function buildScene(snap: RunSnapshot, opts: { cols?: number } = {}): Scene {
+  const { nodes, edges } = graphOf(snap);
+  const placed = placeNodes(nodes, edges, opts.cols);
+  const { boxes, mode, rank } = placed;
   const ports = new Map<string, Set<string>>();
   for (const e of edges) ports.set(e.from, (ports.get(e.from) ?? new Set()).add(e.port));
   const multi = new Set([...ports.entries()].filter(([, p]) => p.size > 1).map(([id]) => id));
-  const routes = routeEdges(edges, boxes, multi);
+  const routes = routeEdges(edges, boxes, multi, placed.mode === 'manual' ? undefined : placed);
   const { w, h } = extent(boxes, routes);
-  return { boxes, routes, width: w, height: h };
+  return { boxes, routes, width: w, height: h, mode, rank };
+}
+
+/** `scene`, or a new one when `cols` columns call for another density (a view change; nothing is written). */
+export function fitScene(snap: RunSnapshot, scene: Scene, cols: number): Scene {
+  if (scene.mode === 'manual') return scene;
+  const { nodes, edges } = graphOf(snap);
+  return placeNodes(nodes, edges, cols).mode === scene.mode ? scene : buildScene(snap, { cols });
 }
 
 export function statusStyle(n: NodeView, p: Palette): { color: string; badge: string } {

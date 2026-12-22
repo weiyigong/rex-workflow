@@ -28,7 +28,7 @@ import { type BoxScroll, boxScrollKey, boxScrollWheel, drawBox, newBoxScroll } f
 import { DEFAULT_MAX_TRAVERSALS, type RawNode, WorkflowDoc } from './editor.ts';
 import { type Field, agentChoices, formatValue, inspectorFields, parseFieldInput } from './inspector.ts';
 import { PX_PER_COL, PX_PER_ROW } from './autoLayout.ts';
-import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, hitTest, neighbour, palette } from './renderer.ts';
+import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, fitScene, hitTest, neighbour, palette } from './renderer.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
@@ -120,6 +120,7 @@ export class EditorApp {
   private readonly doc: WorkflowDoc;
   private readonly o: EditorOptions;
   private scene: Scene | null = null;
+  private sceneCols = 0;
   private snap: RunSnapshot | null = null;
   private view: ViewState = { ox: 0, oy: 0, selected: null };
   private mode: Mode = { kind: 'normal' };
@@ -344,7 +345,8 @@ export class EditorApp {
     const all = [...diags.values()].flat();
     this.valid = all.some((d) => d.level === 'error') ? 'error' : all.length ? 'warn' : 'ok';
     this.snap = { run_id: '', repo: this.o.repo, workflow: wf.name, state: 'editing', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false, nodes, edges, holds: [], overrides: [], generation: 0 };
-    this.scene = buildScene(this.snap);
+    this.sceneCols = this.graphCols(this.layout());
+    this.scene = buildScene(this.snap, { cols: this.sceneCols });
     if (this.view.selected && !this.doc.node(this.view.selected)) this.view.selected = wf.nodes[0]?.id ?? null;
   }
 
@@ -387,6 +389,11 @@ export class EditorApp {
     return editorLayout(this.scr.cols, this.scr.rows, { toolbox: this.toolboxPref, inspector: this.mode.kind === 'inspect', head: this.head(), status: this.saveStatus() });
   }
 
+  /** Columns that pick the layout density: the inspector does not count, so opening it moves nothing. */
+  private graphCols(L: EditorLayout): number {
+    return L.graph.w + (L.inspector?.w ?? 0);
+  }
+
   /** Mouse graph targets (handles, nodes, the canvas, chrome) are live only in these modes. */
   private live(): boolean {
     return this.mode.kind === 'normal' || this.mode.kind === 'inspect';
@@ -402,6 +409,11 @@ export class EditorApp {
     const live = this.live();
     const d = this.drag;
     if (this.snap && this.scene) {
+      const cols = this.graphCols(L);
+      if (this.sceneCols !== cols && !d) {
+        this.scene = fitScene(this.snap, this.scene, cols);
+        this.sceneCols = cols;
+      }
       const scene = this.scene;
       // Follow rule: the view tracks the selection until the mouse pans; a selection change made any
       // other way (keys, undo, an add) makes it follow again.

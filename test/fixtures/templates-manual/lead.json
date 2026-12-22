@@ -1,0 +1,151 @@
+{
+  "version": 1,
+  "name": "lead",
+  "params": { "test_cmd": "true" },
+  "agents": {
+    "lead":       { "provider": "claude", "effort": "high", "mode": "auto" },
+    "researcher": { "provider": "agy",    "effort": "high", "mode": "auto" },
+    "helper_1":   { "provider": "claude", "effort": "high", "mode": "auto" },
+    "helper_2":   { "provider": "agy",    "effort": "high", "mode": "auto" }
+  },
+  "nodes": [
+    { "id": "start", "type": "start", "ui": { "x": 40, "y": 160 } },
+    {
+      "id": "lead",
+      "type": "agent",
+      "agent": "lead",
+      "workspace": "scratch",
+      "at": "integration",
+      "on_reentry": "continue",
+      "writes_brief": true,
+      "notes": true,
+      "verdicts": {
+        "to_research": { "requires_files": ["tasks/researcher.md"] },
+        "to_helper_1": { "requires_files": ["tasks/helper_1.md"] },
+        "to_helper_2": { "requires_files": ["tasks/helper_2.md"] },
+        "finish":      { "exclusive": true }
+      },
+      "prompt": "Goal: {{run.input}}\n\nYou are the head orchestrator. Write brief.md (shared context) and task files under tasks/ for whichever helper(s) you want to dispatch in parallel (to_research, to_helper_1, to_helper_2), summarize in output.md, and emit those verdicts. Keep persistent plan state in notes.md.",
+      "reentry_prompt": "Round results integrated onto wf/{{run.id}}/integration:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate notes.md, brief.md (if needed), and output.md. Dispatch the next subset of helpers or emit --verdict finish when ready for tests and landing.",
+      "ui": { "x": 220, "y": 160 }
+    },
+    {
+      "id": "researcher",
+      "type": "agent",
+      "agent": "researcher",
+      "workspace": "scratch",
+      "at": "integration",
+      "on_reentry": "continue",
+      "prompt": "Lead task: {{nodes.lead.dir}}/tasks/researcher.md\n\nInvestigate and report findings in output.md.",
+      "reentry_prompt": "New lead task: {{nodes.lead.dir}}/tasks/researcher.md\n\nInvestigate and update output.md.",
+      "ui": { "x": 488, "y": 40 }
+    },
+    {
+      "id": "helper_1",
+      "type": "agent",
+      "agent": "helper_1",
+      "workspace": "worktree",
+      "refresh": "integration",
+      "on_reentry": "continue",
+      "notes": true,
+      "prompt": "Lead task: {{nodes.lead.dir}}/tasks/helper_1.md\n\nImplement cleanly in this worktree and summarize in output.md.",
+      "reentry_prompt": "Worktree refreshed to latest integration. New lead task: {{nodes.lead.dir}}/tasks/helper_1.md\n\nImplement and update output.md.",
+      "ui": { "x": 488, "y": 160 }
+    },
+    {
+      "id": "helper_2",
+      "type": "agent",
+      "agent": "helper_2",
+      "workspace": "worktree",
+      "refresh": "integration",
+      "on_reentry": "continue",
+      "notes": true,
+      "prompt": "Lead task: {{nodes.lead.dir}}/tasks/helper_2.md\n\nImplement cleanly in this worktree and summarize in output.md.",
+      "reentry_prompt": "Worktree refreshed to latest integration. New lead task: {{nodes.lead.dir}}/tasks/helper_2.md\n\nImplement and update output.md.",
+      "ui": { "x": 488, "y": 280 }
+    },
+    {
+      "id": "join_round",
+      "type": "join",
+      "mode": "dispatched",
+      "dispatcher": "lead",
+      "ui": { "x": 688, "y": 160 }
+    },
+    {
+      "id": "round_integrate",
+      "type": "shell",
+      "cwd": "integration",
+      "cmd": "set -e; refs=$(\"$REX_WF_BIN\" refs join_round) || exit 1; for sha in $refs; do git merge --no-ff --no-edit \"$sha\"; done",
+      "ui": { "x": 868, "y": 160 }
+    },
+    {
+      "id": "round_gate",
+      "type": "gate",
+      "show": ["integration_diff", { "node": "lead" }],
+      "choices": [
+        { "id": "continue", "label": "Allow 8 more rounds", "note": "optional" },
+        { "id": "finish",   "label": "Proceed to test & land" },
+        { "id": "stop",     "label": "Stop run" }
+      ],
+      "ui": { "x": 868, "y": 300 }
+    },
+    {
+      "id": "test",
+      "type": "shell",
+      "cwd": "integration",
+      "role": "test",
+      "cmd": "{{params.test_cmd}}",
+      "ui": { "x": 1068, "y": 160 }
+    },
+    {
+      "id": "land_gate",
+      "type": "gate",
+      "show": ["integration_diff", { "node": "lead" }, { "node": "test", "artifact": "log" }],
+      "choices": [
+        { "id": "land",   "label": "Land it" },
+        { "id": "revise", "label": "Send back to lead", "note": "required" },
+        { "id": "stop",   "label": "Discard and stop" }
+      ],
+      "confirm_label": "Land lead integration onto {{run.base_branch}}?",
+      "ui": { "x": 1248, "y": 160 }
+    },
+    {
+      "id": "land",
+      "type": "shell",
+      "cwd": "repo",
+      "role": "land",
+      "cmd": "git merge --ff-only \"$WF_APPROVED_SHA\"",
+      "ui": { "x": 1428, "y": 120 }
+    },
+    {
+      "id": "report",
+      "type": "report",
+      "template": "# Lead Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Lead summary:** {{nodes.lead.path}}\n- **Diff:** {{run.integration_diff}}\n",
+      "ui": { "x": 1588, "y": 120 }
+    },
+    { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 1748, "y": 120 } },
+    { "id": "aborted", "type": "end", "outcome": "stopped",   "ui": { "x": 1428, "y": 260 } }
+  ],
+  "edges": [
+    { "from": "start.out", "to": "lead" },
+    { "from": "lead.to_research", "to": "researcher" },
+    { "from": "lead.to_helper_1", "to": "helper_1" },
+    { "from": "lead.to_helper_2", "to": "helper_2" },
+    { "from": "lead.finish", "to": "test" },
+    { "from": "researcher.done", "to": "join_round" },
+    { "from": "helper_1.done", "to": "join_round" },
+    { "from": "helper_2.done", "to": "join_round" },
+    { "from": "join_round.out", "to": "round_integrate" },
+    { "from": "round_integrate.ok", "to": "lead", "loop": true, "max_traversals": 8, "on_exhausted": "round_gate" },
+    { "from": "round_gate.continue", "to": "lead", "loop": true, "max_traversals": 4, "on_exhausted": "blocked" },
+    { "from": "round_gate.finish", "to": "test" },
+    { "from": "round_gate.stop", "to": "aborted" },
+    { "from": "test.ok", "to": "land_gate" },
+    { "from": "test.fail", "to": "lead", "loop": true, "max_traversals": 3, "on_exhausted": "blocked" },
+    { "from": "land_gate.land", "to": "land" },
+    { "from": "land_gate.revise", "to": "lead", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "land_gate.stop", "to": "aborted" },
+    { "from": "land.ok", "to": "report" },
+    { "from": "report.out", "to": "done" }
+  ]
+}

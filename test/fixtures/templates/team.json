@@ -9,7 +9,7 @@
     "reviewer": { "provider": "claude", "effort": "high", "mode": "auto" }
   },
   "nodes": [
-    { "id": "start", "type": "start", "ui": { "x": 40, "y": 140 } },
+    { "id": "start", "type": "start" },
     {
       "id": "planner",
       "type": "agent",
@@ -18,8 +18,7 @@
       "writes_brief": true,
       "requires_files": ["subtasks/coder_1.md", "subtasks/coder_2.md"],
       "prompt": "Task: {{run.input}}\n\nWrite:\n1. output.md (overall plan)\n2. brief.md (Context for implementers: path + symbol, invariants, build/test commands, ruled-out approaches)\n3. subtasks/coder_1.md and subtasks/coder_2.md (independent, non-overlapping subtasks).",
-      "reentry_prompt": "Human requested a revised plan.\nFeedback: {{feedback}}\n\nUpdate output.md, brief.md, and subtasks/coder_1.md + subtasks/coder_2.md.",
-      "ui": { "x": 200, "y": 140 }
+      "reentry_prompt": "Human requested a revised plan.\nFeedback: {{feedback}}\n\nUpdate output.md, brief.md, and subtasks/coder_1.md + subtasks/coder_2.md."
     },
     {
       "id": "coder_1",
@@ -29,8 +28,7 @@
       "on_reentry": "continue",
       "notes": true,
       "prompt": "Plan: {{nodes.planner.path}}\nYour subtask: {{nodes.planner.dir}}/subtasks/coder_1.md\n\nImplement your subtask cleanly in this worktree and summarize in output.md.",
-      "reentry_prompt": "Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate your implementation and output.md.",
-      "ui": { "x": 400, "y": 60 }
+      "reentry_prompt": "Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate your implementation and output.md."
     },
     {
       "id": "coder_2",
@@ -40,10 +38,9 @@
       "on_reentry": "continue",
       "notes": true,
       "prompt": "Plan: {{nodes.planner.path}}\nYour subtask: {{nodes.planner.dir}}/subtasks/coder_2.md\n\nImplement your subtask cleanly in this worktree and summarize in output.md.",
-      "reentry_prompt": "Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate your implementation and output.md.",
-      "ui": { "x": 400, "y": 220 }
+      "reentry_prompt": "Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate your implementation and output.md."
     },
-    { "id": "join_coders", "type": "join", "ui": { "x": 600, "y": 140 } },
+    { "id": "join_coders", "type": "join" },
     {
       "id": "reviewer",
       "type": "agent",
@@ -54,54 +51,47 @@
         "revise_1": {},
         "revise_2": {}
       },
-      "prompt": "Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nReview all diffs for correctness, edge cases, and cross-subtask consistency. Write notes to output.md. Emit --verdict pass, or --verdict revise_1 / --verdict revise_2 (or both).",
-      "ui": { "x": 760, "y": 140 }
+      "prompt": "Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nReview all diffs for correctness, edge cases, and cross-subtask consistency. Write notes to output.md. Emit --verdict pass, or --verdict revise_1 / --verdict revise_2 (or both)."
     },
     {
       "id": "integrate",
       "type": "shell",
       "cwd": "integration",
-      "cmd": "set -e; refs=$(\"$REX_WF_BIN\" refs join_coders) || exit 1; git reset --hard \"$WF_BASE_SHA\"; for sha in $refs; do git merge --no-ff --no-edit \"$sha\"; done",
-      "ui": { "x": 940, "y": 140 }
+      "cmd": "set -e; refs=$(\"$REX_WF_BIN\" refs join_coders) || exit 1; git reset --hard \"$WF_BASE_SHA\"; for sha in $refs; do git merge --no-ff --no-edit \"$sha\"; done"
     },
     {
       "id": "resolve_conflicts",
       "type": "agent",
       "agent": "reviewer",
       "workspace": "integration",
-      "prompt": "Merging coder snapshots hit conflicts (log: {{nodes.integrate.log}}). Resolve all conflicts in this integration worktree, finish merging any remaining refs from `\"$REX_WF_BIN\" refs join_coders`, commit cleanly, and summarize in output.md.",
-      "ui": { "x": 940, "y": 280 }
+      "prompt": "Merging coder snapshots hit conflicts (log: {{nodes.integrate.log}}). Resolve all conflicts in this integration worktree, finish merging any remaining refs from `\"$REX_WF_BIN\" refs join_coders`, commit cleanly, and summarize in output.md."
     },
     {
       "id": "test",
       "type": "shell",
       "cwd": "integration",
       "role": "test",
-      "cmd": "{{params.test_cmd}}",
-      "ui": { "x": 1120, "y": 140 }
+      "cmd": "{{params.test_cmd}}"
     },
     {
       "id": "land_gate",
       "type": "gate",
       "show": ["integration_diff", { "node": "reviewer" }, { "node": "test", "artifact": "log" }],
-      "confirm_label": "Land integrated commits onto {{run.base_branch}}?",
-      "ui": { "x": 1300, "y": 140 }
+      "confirm_label": "Land integrated commits onto {{run.base_branch}}?"
     },
     {
       "id": "land",
       "type": "shell",
       "cwd": "repo",
       "role": "land",
-      "cmd": "git merge --ff-only \"$WF_APPROVED_SHA\"",
-      "ui": { "x": 1480, "y": 140 }
+      "cmd": "git merge --ff-only \"$WF_APPROVED_SHA\""
     },
     {
       "id": "report",
       "type": "report",
-      "template": "# Team Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` onto `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Integrated diff:** {{run.integration_diff}}\n- **Coder branches:** `{{nodes.coder_1.branch}}`, `{{nodes.coder_2.branch}}`\n",
-      "ui": { "x": 1640, "y": 140 }
+      "template": "# Team Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` onto `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Integrated diff:** {{run.integration_diff}}\n- **Coder branches:** `{{nodes.coder_1.branch}}`, `{{nodes.coder_2.branch}}`\n"
     },
-    { "id": "done", "type": "end", "outcome": "completed", "ui": { "x": 1800, "y": 140 } }
+    { "id": "done", "type": "end", "outcome": "completed" }
   ],
   "edges": [
     { "from": "start.out", "to": "planner" },

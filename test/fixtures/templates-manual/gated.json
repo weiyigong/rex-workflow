@@ -1,0 +1,182 @@
+{
+  "version": 1,
+  "name": "gated",
+  "params": { "test_cmd": "true" },
+  "agents": {
+    "planner":  { "provider": "claude", "effort": "high", "mode": "auto" },
+    "coder_1":  { "provider": "claude", "effort": "high", "mode": "auto" },
+    "coder_2":  { "provider": "agy",    "effort": "high", "mode": "auto" },
+    "reviewer": { "provider": "claude", "effort": "high", "mode": "auto" }
+  },
+  "nodes": [
+    { "id": "start", "type": "start", "ui": { "x": 40, "y": 140 } },
+    {
+      "id": "planner",
+      "type": "agent",
+      "agent": "planner",
+      "workspace": "scratch",
+      "writes_brief": true,
+      "requires_files": ["subtasks/coder_1.md", "subtasks/coder_2.md"],
+      "prompt": "Task: {{run.input}}\n\nWrite output.md (plan), brief.md (Context for implementers), and subtasks/coder_1.md + subtasks/coder_2.md.",
+      "reentry_prompt": "Human requested plan revisions.\nFeedback: {{feedback}}\n\nUpdate output.md, brief.md, and subtask files.",
+      "ui": { "x": 180, "y": 140 }
+    },
+    {
+      "id": "plan_gate",
+      "type": "gate",
+      "show": [{ "node": "planner" }],
+      "choices": [
+        { "id": "approve",     "label": "Approve plan & start coders" },
+        { "id": "revise_plan", "label": "Revise plan", "note": "required" },
+        { "id": "stop",        "label": "Stop" }
+      ],
+      "ui": { "x": 340, "y": 140 }
+    },
+    {
+      "id": "coder_1",
+      "type": "agent",
+      "agent": "coder_1",
+      "workspace": "worktree",
+      "on_reentry": "continue",
+      "notes": true,
+      "prompt": "Plan: {{nodes.planner.path}}\nSubtask: {{nodes.planner.dir}}/subtasks/coder_1.md\n\nImplement cleanly in this worktree and summarize in output.md.",
+      "reentry_prompt": "Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate your implementation and output.md.",
+      "ui": { "x": 520, "y": 60 }
+    },
+    {
+      "id": "coder_2",
+      "type": "agent",
+      "agent": "coder_2",
+      "workspace": "worktree",
+      "on_reentry": "continue",
+      "notes": true,
+      "prompt": "Plan: {{nodes.planner.path}}\nSubtask: {{nodes.planner.dir}}/subtasks/coder_2.md\n\nImplement cleanly in this worktree and summarize in output.md.",
+      "reentry_prompt": "Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate your implementation and output.md.",
+      "ui": { "x": 520, "y": 220 }
+    },
+    { "id": "join_coders", "type": "join", "ui": { "x": 700, "y": 140 } },
+    {
+      "id": "reviewer",
+      "type": "agent",
+      "agent": "reviewer",
+      "workspace": "scratch",
+      "verdicts": {
+        "pass":     { "exclusive": true },
+        "revise_1": {},
+        "revise_2": {}
+      },
+      "prompt": "Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nReview all diffs. Write review to output.md and emit --verdict pass or --verdict revise_1 / --verdict revise_2.",
+      "ui": { "x": 860, "y": 140 }
+    },
+    {
+      "id": "integrate",
+      "type": "shell",
+      "cwd": "integration",
+      "cmd": "set -e; refs=$(\"$REX_WF_BIN\" refs join_coders) || exit 1; git reset --hard \"$WF_BASE_SHA\"; for sha in $refs; do git merge --no-ff --no-edit \"$sha\"; done",
+      "ui": { "x": 1184, "y": 140 }
+    },
+    {
+      "id": "resolve_conflicts",
+      "type": "agent",
+      "agent": "reviewer",
+      "workspace": "integration",
+      "prompt": "Merge conflicts occurred (log: {{nodes.integrate.log}}). Resolve conflicts in this integration worktree, finish merging refs from `\"$REX_WF_BIN\" refs join_coders`, commit cleanly, and summarize in output.md.",
+      "ui": { "x": 1328, "y": 300 }
+    },
+    {
+      "id": "review_gate",
+      "type": "gate",
+      "show": [{ "node": "reviewer" }, { "node": "coder_1", "artifact": "diff" }, { "node": "coder_2", "artifact": "diff" }],
+      "choices": [
+        { "id": "retry",  "label": "Send coders back to fix", "note": "required" },
+        { "id": "accept", "label": "Accept diffs & integrate anyway", "note": "optional", "confirm": true },
+        { "id": "stop",   "label": "Stop" }
+      ],
+      "ui": { "x": 1008, "y": 300 }
+    },
+    {
+      "id": "test",
+      "type": "shell",
+      "cwd": "integration",
+      "role": "test",
+      "cmd": "{{params.test_cmd}}",
+      "ui": { "x": 1552, "y": 140 }
+    },
+    {
+      "id": "test_gate",
+      "type": "gate",
+      "show": ["integration_diff", { "node": "reviewer" }, { "node": "test", "artifact": "log" }],
+      "choices": [
+        { "id": "retry",    "label": "Send coders back to fix", "note": "required" },
+        { "id": "retest",   "label": "Re-run tests (after manual fix)" },
+        { "id": "override", "label": "Override & proceed to land gate", "note": "required", "confirm": true },
+        { "id": "stop",     "label": "Stop" }
+      ],
+      "ui": { "x": 1696, "y": 300 }
+    },
+    {
+      "id": "land_gate",
+      "type": "gate",
+      "show": ["integration_diff", { "node": "reviewer" }, { "node": "test", "artifact": "log" }],
+      "choices": [
+        { "id": "land",   "label": "Land it" },
+        { "id": "revise", "label": "Send back to coders", "note": "required" },
+        { "id": "replan", "label": "Back to planner", "note": "required" },
+        { "id": "stop",   "label": "Stop" }
+      ],
+      "confirm_label": "Land integrated commits onto {{run.base_branch}}?",
+      "ui": { "x": 1856, "y": 140 }
+    },
+    {
+      "id": "land",
+      "type": "shell",
+      "cwd": "repo",
+      "role": "land",
+      "cmd": "git merge --ff-only \"$WF_APPROVED_SHA\"",
+      "ui": { "x": 2032, "y": 100 }
+    },
+    {
+      "id": "report",
+      "type": "report",
+      "template": "# Gated Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n- **Coder branches:** `{{nodes.coder_1.branch}}`, `{{nodes.coder_2.branch}}`\n",
+      "ui": { "x": 2192, "y": 100 }
+    },
+    { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 2352, "y": 100 } },
+    { "id": "aborted", "type": "end", "outcome": "stopped",   "ui": { "x": 2032, "y": 280 } }
+  ],
+  "edges": [
+    { "from": "start.out", "to": "planner" },
+    { "from": "planner.done", "to": "plan_gate" },
+    { "from": "plan_gate.approve", "to": "coder_1" },
+    { "from": "plan_gate.approve", "to": "coder_2" },
+    { "from": "plan_gate.revise_plan", "to": "planner", "loop": true, "max_traversals": 3, "on_exhausted": "blocked" },
+    { "from": "plan_gate.stop", "to": "aborted" },
+    { "from": "coder_1.done", "to": "join_coders" },
+    { "from": "coder_2.done", "to": "join_coders" },
+    { "from": "join_coders.out", "to": "reviewer" },
+    { "from": "reviewer.revise_1", "to": "coder_1", "loop": true, "max_traversals": 3, "on_exhausted": "review_gate" },
+    { "from": "reviewer.revise_2", "to": "coder_2", "loop": true, "max_traversals": 3, "on_exhausted": "review_gate" },
+    { "from": "review_gate.retry", "to": "coder_1", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "review_gate.retry", "to": "coder_2", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "review_gate.accept", "to": "integrate" },
+    { "from": "review_gate.stop", "to": "aborted" },
+    { "from": "reviewer.pass", "to": "integrate" },
+    { "from": "integrate.ok", "to": "test" },
+    { "from": "integrate.fail", "to": "resolve_conflicts" },
+    { "from": "resolve_conflicts.done", "to": "test" },
+    { "from": "test.ok", "to": "land_gate" },
+    { "from": "test.fail", "to": "test_gate" },
+    { "from": "test_gate.retry", "to": "coder_1", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "test_gate.retry", "to": "coder_2", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "test_gate.retest", "to": "test", "loop": true, "max_traversals": 3, "on_exhausted": "blocked" },
+    { "from": "test_gate.override", "to": "land_gate" },
+    { "from": "test_gate.stop", "to": "aborted" },
+    { "from": "land_gate.land", "to": "land" },
+    { "from": "land_gate.revise", "to": "coder_1", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "land_gate.revise", "to": "coder_2", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "land_gate.replan", "to": "planner", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "land_gate.stop", "to": "aborted" },
+    { "from": "land.ok", "to": "report" },
+    { "from": "report.out", "to": "done" }
+  ]
+}

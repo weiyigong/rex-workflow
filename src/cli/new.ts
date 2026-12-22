@@ -152,7 +152,6 @@ class Roster {
   }
 }
 
-const ui = (x: number, y: number) => ({ x, y });
 const edge = (from: string, to: string): Json => ({ from, to });
 const loop = (from: string, to: string, max: number, onExhausted: string): Json => ({
   from,
@@ -164,24 +163,22 @@ const loop = (from: string, to: string, max: number, onExhausted: string): Json 
 const ids = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix}_${i + 1}`);
 const andList = (xs: string[]) => (xs.length < 3 ? xs.join(' and ') : `${xs.slice(0, -1).join(', ')}, and ${xs.at(-1)}`);
 
-const TEST_NODE = (x: number, y: number): Json => ({
+const TEST_NODE = (): Json => ({
   id: 'test',
   type: 'shell',
   cwd: 'integration',
   role: 'test',
   cmd: '{{params.test_cmd}}',
-  ui: ui(x, y),
 });
-const LAND_NODE = (x: number, y: number): Json => ({
+const LAND_NODE = (): Json => ({
   id: 'land',
   type: 'shell',
   cwd: 'repo',
   role: 'land',
   cmd: 'git merge --ff-only "$WF_APPROVED_SHA"',
-  ui: ui(x, y),
 });
-const done = (x: number, y: number): Json => ({ id: 'done', type: 'end', outcome: 'completed', ui: ui(x, y) });
-const aborted = (x: number, y: number): Json => ({ id: 'aborted', type: 'end', outcome: 'stopped', ui: ui(x, y) });
+const done = (): Json => ({ id: 'done', type: 'end', outcome: 'completed' });
+const aborted = (): Json => ({ id: 'aborted', type: 'end', outcome: 'stopped' });
 const LAND_SHOW = (node: string) => ['integration_diff', { node }, { node: 'test', artifact: 'log' }];
 
 /**
@@ -216,7 +213,7 @@ function solo(coders: string[] | undefined, pk: Picker): Json {
     params: { test_cmd: 'true' },
     agents: r.defs,
     nodes: [
-      { id: 'start', type: 'start', ui: ui(40, 100) },
+      { id: 'start', type: 'start' },
       {
         id: 'worker',
         type: 'agent',
@@ -227,32 +224,28 @@ function solo(coders: string[] | undefined, pk: Picker): Json {
         prompt: 'Task: {{run.input}}\n\nImplement the task in this worktree, verify your changes, and summarize in output.md.',
         reentry_prompt:
           'Previous check or review did not pass.\n\nArrivals:\n{{arrivals}}\nFeedback: {{feedback}}\n\nFix the issues in this worktree and update output.md.',
-        ui: ui(200, 100),
       },
       {
         id: 'integrate',
         type: 'shell',
         cwd: 'integration',
         cmd: 'set -e; git reset --hard "$WF_BASE_SHA"; git merge --no-ff --no-edit "$WF_REF_WORKER"',
-        ui: ui(380, 100),
       },
-      TEST_NODE(540, 100),
+      TEST_NODE(),
       {
         id: 'land_gate',
         type: 'gate',
         show: LAND_SHOW('worker'),
         confirm_label: 'Land changes onto {{run.base_branch}}?',
-        ui: ui(700, 100),
       },
-      LAND_NODE(860, 100),
+      LAND_NODE(),
       {
         id: 'report',
         type: 'report',
         template:
           '# Solo Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Deliverable:** {{nodes.worker.path}}\n- **Diff:** {{run.integration_diff}}\n',
-        ui: ui(1020, 100),
       },
-      done(1180, 100),
+      done(),
     ],
     edges: [
       edge('start.out', 'worker'),
@@ -279,7 +272,7 @@ function pair(coders: string[] | undefined, pk: Picker): Json {
     params: { test_cmd: 'true' },
     agents: r.defs,
     nodes: [
-      { id: 'start', type: 'start', ui: ui(40, 100) },
+      { id: 'start', type: 'start' },
       {
         id: 'coder',
         type: 'agent',
@@ -290,7 +283,6 @@ function pair(coders: string[] | undefined, pk: Picker): Json {
         prompt: 'Task: {{run.input}}\n\nImplement the task cleanly in this worktree and summarize your changes in output.md.',
         reentry_prompt:
           'Review/human feedback arrived:\n{{arrivals}}\nFeedback: {{feedback}}\n\nAddress every point in this worktree and update output.md.',
-        ui: ui(200, 100),
       },
       {
         id: 'reviewer',
@@ -304,32 +296,28 @@ function pair(coders: string[] | undefined, pk: Picker): Json {
           "Task: {{run.input}}\nCoder deliverable: {{nodes.coder.path}}\nDiff: {{nodes.coder.diff}}\n\nYou are checked out at the coder's snapshot. Inspect the code and run tests if helpful. Write your review to output.md and emit --verdict pass or --verdict revise.",
         reentry_prompt:
           'Coder updated its implementation:\n{{arrivals}}\n\nRe-review the updated snapshot, update output.md, and emit --verdict pass or --verdict revise.',
-        ui: ui(380, 100),
       },
       {
         id: 'integrate',
         type: 'shell',
         cwd: 'integration',
         cmd: 'set -e; git reset --hard "$WF_BASE_SHA"; git merge --no-ff --no-edit "$WF_REF_CODER"',
-        ui: ui(560, 100),
       },
-      TEST_NODE(720, 100),
+      TEST_NODE(),
       {
         id: 'land_gate',
         type: 'gate',
         show: LAND_SHOW('reviewer'),
         confirm_label: 'Land pair changes onto {{run.base_branch}}?',
-        ui: ui(880, 100),
       },
-      LAND_NODE(1040, 100),
+      LAND_NODE(),
       {
         id: 'report',
         type: 'report',
         template:
           '# Pair Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n',
-        ui: ui(1200, 100),
       },
-      done(1360, 100),
+      done(),
     ],
     edges: [
       edge('start.out', 'coder'),
@@ -363,7 +351,7 @@ function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Jso
     name: 'discuss',
     agents: r.defs,
     nodes: [
-      { id: 'start', type: 'start', ui: ui(40, 120) },
+      { id: 'start', type: 'start' },
       {
         id: 'agent_a',
         type: 'agent',
@@ -375,7 +363,6 @@ function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Jso
         prompt: 'Topic: {{run.input}}\n\nWrite your initial position, trade-offs, and open questions to output.md. Emit --verdict reply.',
         reentry_prompt:
           'New input arrived:\n{{arrivals}}\nFeedback: {{feedback}}\n\nRespond concisely in output.md. Emit --verdict agree if you have converged, or --verdict reply to continue.',
-        ui: ui(200, 120),
       },
       {
         id: 'agent_b',
@@ -388,7 +375,6 @@ function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Jso
         prompt:
           'Topic: {{run.input}}\nPeer opening: {{nodes.agent_a.path}}\n\nCritique, refine, and propose alternatives in output.md. Emit --verdict agree if converged, or --verdict reply.',
         reentry_prompt: 'Peer replied:\n{{arrivals}}\n\nRespond in output.md. Emit --verdict agree if converged, or --verdict reply.',
-        ui: ui(400, 120),
       },
       {
         id: 'synthesize',
@@ -397,7 +383,6 @@ function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Jso
         ...(attach ? { target: 'attach', slot: 'agent_a' } : { workspace: 'scratch', session: 'reuse:agent_a' }),
         prompt:
           'The discussion has ended: {{discussion.reason}} (consensus: {{discussion.consensus}}; completed exchanges: {{discussion.exchanges}}).\nLatest arrivals:\n{{arrivals}}\n\nWrite a clean summary (agreements, open disagreements, remaining trade-offs, concrete recommendations) to output.md. If the consensus is unresolved, say so first and set out each position; do not present it as agreed.',
-        ui: ui(600, 120),
       },
       {
         id: 'gate',
@@ -408,17 +393,15 @@ function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Jso
           { id: 'another_round', label: 'Run another round', note: 'required' },
           { id: 'stop', label: 'Stop discussion' },
         ],
-        ui: ui(780, 120),
       },
       {
         id: 'report',
         type: 'report',
         template:
           '# Discussion Report ({{run.id}})\n\n- **Ended:** {{discussion.reason}}\n- **Consensus:** {{discussion.consensus}}\n- **Completed exchanges:** {{discussion.exchanges}}\n- **Synthesis:** {{nodes.synthesize.path}}\n- **Last A:** {{nodes.agent_a.path}}\n- **Last B:** {{nodes.agent_b.path}}\n',
-        ui: ui(960, 80),
       },
-      done(1120, 80),
-      aborted(960, 200),
+      done(),
+      aborted(),
     ],
     edges: [
       edge('start.out', 'agent_a'),
@@ -461,26 +444,24 @@ function attachedPanel(o: NewOptions, pk: Picker): Json {
   return panelGraph(r, agents, (slot) => ({ target: 'attach', slot }), synth, by === 'new' ? null : by);
 }
 
-/** Panelists stack 100 apart from y=40; the main row sits at the middle of the stack. `own`: the panelist that also synthesizes. */
+/** `own`: the panelist that also synthesizes. */
 function panelGraph(r: Roster, agents: unknown[], placement: (id: string) => Json, synth: Json, own: string | null = null): Json {
   const list = agents;
   const panelists = ids('panel', agents.length);
-  const mid = 40 + (list.length - 1) * 50;
   return {
     version: 1,
     name: 'panel',
     agents: r.defs,
     nodes: [
-      { id: 'start', type: 'start', ui: ui(40, mid) },
+      { id: 'start', type: 'start' },
       ...panelists.map((id, i) => ({
         id,
         type: 'agent',
         agent: agents[i],
         ...placement(id),
         prompt: 'Question / review target: {{run.input}}\n\nProvide an independent analysis in output.md.',
-        ui: ui(220, 40 + i * 100),
       })),
-      { id: 'join_panel', type: 'join', ui: ui(420, mid) },
+      { id: 'join_panel', type: 'join' },
       {
         id: 'synthesize',
         type: 'agent',
@@ -488,15 +469,13 @@ function panelGraph(r: Roster, agents: unknown[], placement: (id: string) => Jso
         prompt: `Question: {{run.input}}\n\nPanel submissions:\n{{arrivals}}\n\nSynthesize consensus points, key disagreements, and ranked recommendations into output.md.${
           own ? ` Say which panelist each point comes from. One of the submissions (${own}) is your own: hold it to the same standard as the others, and do not drop a disagreement with it.` : ''
         }`,
-        ui: ui(580, mid),
       },
       {
         id: 'report',
         type: 'report',
         template: `# Panel Report ({{run.id}})\n\n- **Synthesis:** {{nodes.synthesize.path}}\n- **Panelists:** ${panelists.map((p) => `{{nodes.${p}.path}}`).join(', ')}\n${own ? `- **Synthesis by:** ${own}, one of the panelists (it judged its own answer too)\n` : ''}`,
-        ui: ui(760, mid),
       },
-      done(920, mid),
+      done(),
     ],
     edges: [
       ...panelists.map((p) => edge('start.out', p)),
@@ -509,13 +488,11 @@ function panelGraph(r: Roster, agents: unknown[], placement: (id: string) => Jso
 }
 
 /**
- * `team`, optionally with human gates. Any gate switches to the `gated` wording, layout and
- * name (`plan_gate` gets its own column; the tail moves up to make room for `aborted`), so the
+ * `team`, optionally with human gates. Any gate switches to the `gated` wording and name, so the
  * full set `plan,escalate,land` reproduces gated.json:
  * - `plan`: `plan_gate` between planner and coders.
  * - `escalate`: `review_gate` when review loops run out, `test_gate` when tests fail.
  * - `land`: a multi-choice `land_gate` (land / revise / replan / stop) instead of approve/reject.
- * Coders stack 160 apart from y=60; the main row sits at the middle of the stack.
  */
 function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Picker): Json {
   const list = scaledRoles('team', pk.defaults(['claude', 'agy']), coders);
@@ -533,21 +510,11 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
   const coderAgents = list.map((c, i) => r.role(coderIds[i]!, c));
   const reviewerAgent = r.role('reviewer', pk.role('reviewer', 'claude'));
 
-  const mid = 60 + (n - 1) * 80;
-  const tail = gated ? mid - 40 : mid;
-  // With `escalate`, review_gate, resolve_conflicts and test_gate get a lower row of their own, each
-  // between its main-row source and target column, so every edge into and out of them runs forward.
-  const X = escalate
-    ? { planner: 180, plan_gate: 340, coders: 520, join: 700, reviewer: 860, review_gate: 1008, integrate: 1184, resolve: 1328, test: 1552, test_gate: 1696, land_gate: 1856, land: 2032, report: 2192, done: 2352 }
-    : gated
-      ? { planner: 180, plan_gate: 340, coders: 520, join: 700, reviewer: 860, review_gate: 0, integrate: 1020, resolve: 1020, test: 1180, test_gate: 0, land_gate: 1380, land: 1560, report: 1720, done: 1880 }
-      : { planner: 200, plan_gate: 0, coders: 400, join: 600, reviewer: 760, review_gate: 0, integrate: 940, resolve: 940, test: 1120, test_gate: 0, land_gate: 1300, land: 1480, report: 1640, done: 1800 };
-  const lower = escalate ? mid + 160 : mid + 140;
   const branches = coderIds.map((c) => `\`{{nodes.${c}.branch}}\``).join(', ');
   const toCoders = (from: string, max: number, onExhausted: string) => coderIds.map((c) => loop(from, c, max, onExhausted));
 
   const nodes: Json[] = [
-    { id: 'start', type: 'start', ui: ui(40, mid) },
+    { id: 'start', type: 'start' },
     {
       id: 'planner',
       type: 'agent',
@@ -561,7 +528,6 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
       reentry_prompt: gated
         ? 'Human requested plan revisions.\nFeedback: {{feedback}}\n\nUpdate output.md, brief.md, and subtask files.'
         : `Human requested a revised plan.\nFeedback: {{feedback}}\n\nUpdate output.md, brief.md, and ${subtasks.join(' + ')}.`,
-      ui: ui(X.planner, mid),
     },
   ];
   if (planGate) {
@@ -574,7 +540,6 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
         { id: 'revise_plan', label: 'Revise plan', note: 'required' },
         { id: 'stop', label: 'Stop' },
       ],
-      ui: ui(X.plan_gate, mid),
     });
   }
   coderIds.forEach((id, i) => {
@@ -589,12 +554,11 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
         ? `Plan: {{nodes.planner.path}}\nSubtask: {{nodes.planner.dir}}/subtasks/${id}.md\n\nImplement cleanly in this worktree and summarize in output.md.`
         : `Plan: {{nodes.planner.path}}\nYour subtask: {{nodes.planner.dir}}/subtasks/${id}.md\n\nImplement your subtask cleanly in this worktree and summarize in output.md.`,
       reentry_prompt: 'Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate your implementation and output.md.',
-      ui: ui(X.coders, 60 + i * 160),
     });
   });
   const reviseFlags = revises.map((v) => `--verdict ${v}`).join(' / ');
   nodes.push(
-    { id: 'join_coders', type: 'join', ui: ui(X.join, mid) },
+    { id: 'join_coders', type: 'join' },
     {
       id: 'reviewer',
       type: 'agent',
@@ -604,14 +568,12 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
       prompt: gated
         ? `Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nReview all diffs. Write review to output.md and emit --verdict pass or ${reviseFlags}.`
         : `Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nReview all diffs for correctness, edge cases, and cross-subtask consistency. Write notes to output.md. Emit --verdict pass, or ${reviseFlags}${n === 2 ? ' (or both)' : n > 2 ? ' (or several)' : ''}.`,
-      ui: ui(X.reviewer, mid),
     },
     {
       id: 'integrate',
       type: 'shell',
       cwd: 'integration',
       cmd: 'set -e; refs=$("$REX_WF_BIN" refs join_coders) || exit 1; git reset --hard "$WF_BASE_SHA"; for sha in $refs; do git merge --no-ff --no-edit "$sha"; done',
-      ui: ui(X.integrate, mid),
     },
     {
       id: 'resolve_conflicts',
@@ -621,7 +583,6 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
       prompt: gated
         ? 'Merge conflicts occurred (log: {{nodes.integrate.log}}). Resolve conflicts in this integration worktree, finish merging refs from `"$REX_WF_BIN" refs join_coders`, commit cleanly, and summarize in output.md.'
         : 'Merging coder snapshots hit conflicts (log: {{nodes.integrate.log}}). Resolve all conflicts in this integration worktree, finish merging any remaining refs from `"$REX_WF_BIN" refs join_coders`, commit cleanly, and summarize in output.md.',
-      ui: ui(X.resolve, lower),
     },
   );
   if (escalate) {
@@ -634,10 +595,9 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
         { id: 'accept', label: 'Accept diffs & integrate anyway', note: 'optional', confirm: true },
         { id: 'stop', label: 'Stop' },
       ],
-      ui: ui(X.review_gate, lower),
     });
   }
-  nodes.push(TEST_NODE(X.test, mid));
+  nodes.push(TEST_NODE());
   if (escalate) {
     nodes.push({
       id: 'test_gate',
@@ -649,7 +609,6 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
         { id: 'override', label: 'Override & proceed to land gate', note: 'required', confirm: true },
         { id: 'stop', label: 'Stop' },
       ],
-      ui: ui(X.test_gate, lower),
     });
   }
   nodes.push(
@@ -668,21 +627,19 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
           }
         : {}),
       confirm_label: 'Land integrated commits onto {{run.base_branch}}?',
-      ui: ui(X.land_gate, mid),
     },
-    LAND_NODE(X.land, tail),
+    LAND_NODE(),
     {
       id: 'report',
       type: 'report',
       template: gated
         ? `# Gated Run Complete ({{run.id}})\n\n- **Landed:** \`{{run.approved_sha}}\` on \`{{run.base_branch}}\`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Diff:** {{run.integration_diff}}\n- **Coder branches:** ${branches}\n`
         : `# Team Run Complete ({{run.id}})\n\n- **Landed:** \`{{run.approved_sha}}\` onto \`{{run.base_branch}}\`\n- **Tests:** {{run.test_status}}\n- **Review:** {{nodes.reviewer.path}}\n- **Integrated diff:** {{run.integration_diff}}\n- **Coder branches:** ${branches}\n`,
-      ui: ui(X.report, tail),
     },
-    done(X.done, tail),
+    done(),
   );
   // Every gate offers `stop`, so any gate brings the `aborted` end.
-  if (gated) nodes.push(aborted(X.land, mid + 140));
+  if (gated) nodes.push(aborted());
 
   const edges: Json[] = [edge('start.out', 'planner')];
   if (planGate) {
@@ -735,9 +692,7 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
 }
 
 /**
- * Coders stack 120 apart from y=40; the main row sits at the middle of the stack.
- * `--plan` puts a scratch `planner` (writes brief.md) between start and the coders and
- * shifts everything after start one column (180) to the right.
+ * `--plan` puts a scratch `planner` (writes brief.md) between start and the coders.
  */
 function race(coders: string[] | undefined, plan: boolean, pk: Picker): Json {
   const list = scaledRoles('race', pk.defaults(['claude', 'agy', 'codex']), coders);
@@ -745,10 +700,8 @@ function race(coders: string[] | undefined, plan: boolean, pk: Picker): Json {
   const coderIds = ids('coder', list.length);
   const agents = list.map((c) => r.shared(c));
   const judge = r.shared(pk.role('judge', 'claude'));
-  const mid = 40 + (list.length - 1) * 60;
-  const dx = plan ? 180 : 0;
   const planRef = plan ? 'Plan: {{nodes.planner.path}}\n' : '';
-  const nodes: Json[] = [{ id: 'start', type: 'start', ui: ui(40, mid) }];
+  const nodes: Json[] = [{ id: 'start', type: 'start' }];
   if (plan) {
     nodes.push({
       id: 'planner',
@@ -758,7 +711,6 @@ function race(coders: string[] | undefined, plan: boolean, pk: Picker): Json {
       writes_brief: true,
       prompt:
         'Task: {{run.input}}\n\nWrite output.md (a precise implementation spec that every competing coder will follow independently) and brief.md (Context for implementers: path + symbol, invariants, build/test commands, ruled-out approaches).',
-      ui: ui(220, mid),
     });
   }
   nodes.push(
@@ -768,9 +720,8 @@ function race(coders: string[] | undefined, plan: boolean, pk: Picker): Json {
       agent: agents[i],
       workspace: 'worktree',
       prompt: `Task: {{run.input}}\n${planRef}\nImplement a clean, well-tested solution in this worktree and summarize in output.md.`,
-      ui: ui(220 + dx, 40 + i * 120),
     })),
-    { id: 'join_coders', type: 'join', ui: ui(420 + dx, mid) },
+    { id: 'join_coders', type: 'join' },
     {
       id: 'judge',
       type: 'agent',
@@ -779,16 +730,14 @@ function race(coders: string[] | undefined, plan: boolean, pk: Picker): Json {
       verdicts: { pick: { exclusive: true, requires_data: ['winner'] }, none: { exclusive: true } },
       data_schema: { winner: { type: 'node_ref', of: coderIds } },
       prompt: `Task: {{run.input}}\n${planRef}\nCandidate arrivals:\n{{arrivals}}\n\nCompare all implementations, write your evaluation matrix to output.md, and emit \`--verdict pick --data winner=<${coderIds.join('|')}>\` (or \`--verdict none\` if no candidate is acceptable).`,
-      ui: ui(580 + dx, mid),
     },
     {
       id: 'integrate_winner',
       type: 'shell',
       cwd: 'integration',
       cmd: 'set -e; WIN_REF=$("$REX_WF_BIN" ref "$WF_DATA_JUDGE_WINNER"); git reset --hard "$WF_BASE_SHA"; git merge --no-ff --no-edit "$WIN_REF"',
-      ui: ui(760 + dx, mid),
     },
-    TEST_NODE(940 + dx, mid),
+    TEST_NODE(),
     {
       id: 'land_gate',
       type: 'gate',
@@ -798,17 +747,15 @@ function race(coders: string[] | undefined, plan: boolean, pk: Picker): Json {
         { id: 'stop', label: 'Discard and stop' },
       ],
       confirm_label: 'Land winner ({{nodes.judge.data.winner}}) onto {{run.base_branch}}?',
-      ui: ui(1100 + dx, mid),
     },
-    LAND_NODE(1280 + dx, mid - 40),
+    LAND_NODE(),
     {
       id: 'report',
       type: 'report',
       template: `# Race Complete ({{run.id}})\n\n- **Winner:** \`{{nodes.judge.data.winner}}\` (landed \`{{run.approved_sha}}\` on \`{{run.base_branch}}\`)\n- **Tests:** {{run.test_status}}\n- **Judge matrix:** {{nodes.judge.path}}\n- **Diff:** {{run.integration_diff}}\n- **Preserved candidates:** ${coderIds.map((c) => `\`{{nodes.${c}.branch}}\``).join(', ')}\n`,
-      ui: ui(1440 + dx, mid - 40),
     },
-    done(1600 + dx, mid - 40),
-    aborted(1280 + dx, mid + 80),
+    done(),
+    aborted(),
   );
   return {
     version: 1,
@@ -835,7 +782,6 @@ function race(coders: string[] | undefined, plan: boolean, pk: Picker): Json {
 /**
  * `--coders` sets the helper pool (`helper_1..N`); `lead` (claude) and `researcher` (agy) keep their
  * defaults unless `--role` names others.
- * The researcher and helpers stack 120 apart from y=40; the main row sits at the middle of the stack.
  */
 function lead(coders: string[] | undefined, pk: Picker): Json {
   const list = scaledRoles('lead', pk.defaults(['claude', 'agy']), coders);
@@ -844,7 +790,6 @@ function lead(coders: string[] | undefined, pk: Picker): Json {
   const leadAgent = r.role('lead', pk.role('lead', 'claude'));
   const researcherAgent = r.role('researcher', pk.role('researcher', 'agy'));
   const helperAgents = list.map((c, i) => r.role(helpers[i]!, c));
-  const mid = 40 + list.length * 60;
   const dispatch = ['to_research', ...helpers.map((h) => `to_${h}`)];
   return {
     version: 1,
@@ -852,7 +797,7 @@ function lead(coders: string[] | undefined, pk: Picker): Json {
     params: { test_cmd: 'true' },
     agents: r.defs,
     nodes: [
-      { id: 'start', type: 'start', ui: ui(40, mid) },
+      { id: 'start', type: 'start' },
       {
         id: 'lead',
         type: 'agent',
@@ -870,7 +815,6 @@ function lead(coders: string[] | undefined, pk: Picker): Json {
         prompt: `Goal: {{run.input}}\n\nYou are the head orchestrator. Write brief.md (shared context) and task files under tasks/ for whichever helper(s) you want to dispatch in parallel (${dispatch.join(', ')}), summarize in output.md, and emit those verdicts. Keep persistent plan state in notes.md.`,
         reentry_prompt:
           'Round results integrated onto wf/{{run.id}}/integration:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate notes.md, brief.md (if needed), and output.md. Dispatch the next subset of helpers or emit --verdict finish when ready for tests and landing.',
-        ui: ui(220, mid),
       },
       {
         id: 'researcher',
@@ -881,7 +825,6 @@ function lead(coders: string[] | undefined, pk: Picker): Json {
         on_reentry: 'continue',
         prompt: 'Lead task: {{nodes.lead.dir}}/tasks/researcher.md\n\nInvestigate and report findings in output.md.',
         reentry_prompt: 'New lead task: {{nodes.lead.dir}}/tasks/researcher.md\n\nInvestigate and update output.md.',
-        ui: ui(488, 40),
       },
       ...helpers.map((h, i) => ({
         id: h,
@@ -893,15 +836,13 @@ function lead(coders: string[] | undefined, pk: Picker): Json {
         notes: true,
         prompt: `Lead task: {{nodes.lead.dir}}/tasks/${h}.md\n\nImplement cleanly in this worktree and summarize in output.md.`,
         reentry_prompt: `Worktree refreshed to latest integration. New lead task: {{nodes.lead.dir}}/tasks/${h}.md\n\nImplement and update output.md.`,
-        ui: ui(488, 40 + (i + 1) * 120),
       })),
-      { id: 'join_round', type: 'join', mode: 'dispatched', dispatcher: 'lead', ui: ui(688, mid) },
+      { id: 'join_round', type: 'join', mode: 'dispatched', dispatcher: 'lead' },
       {
         id: 'round_integrate',
         type: 'shell',
         cwd: 'integration',
         cmd: 'set -e; refs=$("$REX_WF_BIN" refs join_round) || exit 1; for sha in $refs; do git merge --no-ff --no-edit "$sha"; done',
-        ui: ui(868, mid),
       },
       {
         id: 'round_gate',
@@ -912,9 +853,8 @@ function lead(coders: string[] | undefined, pk: Picker): Json {
           { id: 'finish', label: 'Proceed to test & land' },
           { id: 'stop', label: 'Stop run' },
         ],
-        ui: ui(868, mid + 140),
       },
-      TEST_NODE(1068, mid),
+      TEST_NODE(),
       {
         id: 'land_gate',
         type: 'gate',
@@ -925,18 +865,16 @@ function lead(coders: string[] | undefined, pk: Picker): Json {
           { id: 'stop', label: 'Discard and stop' },
         ],
         confirm_label: 'Land lead integration onto {{run.base_branch}}?',
-        ui: ui(1248, mid),
       },
-      LAND_NODE(1428, mid - 40),
+      LAND_NODE(),
       {
         id: 'report',
         type: 'report',
         template:
           '# Lead Run Complete ({{run.id}})\n\n- **Landed:** `{{run.approved_sha}}` on `{{run.base_branch}}`\n- **Tests:** {{run.test_status}}\n- **Lead summary:** {{nodes.lead.path}}\n- **Diff:** {{run.integration_diff}}\n',
-        ui: ui(1588, mid - 40),
       },
-      done(1748, mid - 40),
-      aborted(1428, mid + 100),
+      done(),
+      aborted(),
     ],
     edges: [
       edge('start.out', 'lead'),

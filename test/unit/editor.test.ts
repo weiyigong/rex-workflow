@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { autoLayout } from '../../src/canvas/autoLayout.ts';
+import { structuredLayout } from '../../src/canvas/autoLayout.ts';
+import { edgeId, parseEdgeFrom } from '../../src/schema/workflow.ts';
 import { WorkflowDoc, renameTemplateRefs } from '../../src/canvas/editor.ts';
 import { EditorApp, parseMaxTraversals } from '../../src/canvas/editorApp.ts';
 import { History } from '../../src/canvas/history.ts';
@@ -55,15 +56,20 @@ describe('WorkflowDoc (M3a editing model)', () => {
     expect(doc.dirty).toBe(false);
   });
 
-  it('L auto-layout is one undo step and undo restores every position', () => {
+  it('L hands a manual layout to the structured one: one undo step, undo restores every position', () => {
     const doc = WorkflowDoc.create(tmpFile(), 'mine', opts);
     author(doc);
     const before = JSON.stringify(doc.json.nodes.map((n) => n.ui));
+    expect(doc.manualLayout).toBe(true);
     doc.autoLayout();
-    const after = doc.json.nodes.map((n) => n.ui as { x: number; y: number });
-    expect(JSON.stringify(after)).not.toBe(before);
+    expect(doc.manualLayout).toBe(false);
+    expect(doc.json.nodes.every((n) => n.ui === undefined)).toBe(true);
     // ranks go left to right: start < coder < test < review < done
-    const x = (id: string) => (doc.node(id)!.ui as { x: number }).x;
+    const { boxes } = structuredLayout(
+      doc.json.nodes.map((n) => ({ id: n.id, type: n.type, label: n.label ?? n.id })),
+      doc.json.edges.map((e) => ({ id: edgeId(e), ...((f) => ({ from: f.node, port: f.port }))(parseEdgeFrom(e.from)), to: e.to, loop: !!e.loop })),
+    );
+    const x = (id: string) => boxes.get(id)!.x;
     expect(x('start')).toBeLessThan(x('coder'));
     expect(x('coder')).toBeLessThan(x('test'));
     expect(x('test')).toBeLessThan(x('review'));
@@ -71,7 +77,7 @@ describe('WorkflowDoc (M3a editing model)', () => {
     expect(doc.undo()).toBe(true);
     expect(JSON.stringify(doc.json.nodes.map((n) => n.ui))).toBe(before);
     expect(doc.redo()).toBe(true);
-    expect(JSON.stringify(doc.json.nodes.map((n) => n.ui))).toBe(JSON.stringify(after));
+    expect(JSON.stringify(doc.json.nodes.map((n) => n.ui))).toBe(JSON.stringify(doc.json.nodes.map(() => undefined)));
   });
 
   it('a drag (many moves) is one undo step; seal starts a new one', () => {
@@ -152,7 +158,7 @@ describe('History', () => {
 
 describe('autoLayout', () => {
   it('centres columns and keeps boxes apart', () => {
-    const pos = autoLayout(
+    const { boxes: pos } = structuredLayout(
       [
         { id: 's', type: 'start', label: 's' },
         { id: 'a', type: 'agent', label: 'a' },
@@ -167,7 +173,11 @@ describe('autoLayout', () => {
       ],
     );
     expect(pos.get('a')!.x).toBe(pos.get('b')!.x);
-    expect(Math.abs(pos.get('a')!.y - pos.get('b')!.y)).toBeGreaterThanOrEqual(6 * 20);
+    expect(Math.abs(pos.get('a')!.y - pos.get('b')!.y)).toBeGreaterThanOrEqual(5);
+    // The one before and the one after a pair sit on the pair's middle.
+    const mid = (id: string) => pos.get(id)!.y + Math.floor(pos.get(id)!.h / 2);
+    expect(Math.abs(mid('s') - (mid('a') + mid('b')) / 2)).toBeLessThanOrEqual(0.5);
+    expect(mid('j')).toBe(mid('s'));
     expect(pos.get('s')!.x).toBeLessThan(pos.get('a')!.x);
   });
 });
@@ -957,7 +967,7 @@ describe('EditorApp R (launch preview + pane picker)', () => {
       ...team,
       name: 'big',
       params: { test_cmd: 'npm test' },
-      nodes: [...team.nodes, { ...test, id: 'lint', cmd: 'make lint', ui: { x: test.ui.x + 40, y: test.ui.y + 80 } }],
+      nodes: [...team.nodes, { ...test, id: 'lint', cmd: 'make lint' }],
       edges: team.edges.flatMap((e: any) => (e.from === 'test.ok' ? [{ ...e, from: 'lint.ok' }, { from: 'test.ok', to: 'lint' }] : [e])),
     };
     const { a, repo, splits } = setup(wf, only('claude'));

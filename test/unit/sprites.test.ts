@@ -440,7 +440,7 @@ describe('scene integration helpers', () => {
     edges: [
       { id: 'e1', from: 'start', port: 'next', to: 'impl', loop: false, max: null, traversals: 0, on_exhausted: null },
       { id: 'e2', from: 'impl', port: 'done', to: 'review', loop: false, max: null, traversals: 0, on_exhausted: null },
-      { id: 'e3', from: 'review', port: 'changes', to: 'impl', loop: true, max: 3, traversals: 1, on_exhausted: 'review' },
+      { id: 'e3', from: 'review', port: 'redo', to: 'impl', loop: true, max: 3, traversals: 1, on_exhausted: 'review' },
     ],
     holds: [], overrides: [], paused: false, generation: 1,
   };
@@ -456,7 +456,8 @@ describe('scene integration helpers', () => {
     expect(f.nodes.find((n) => n.id === 'review')!.fill).toBe(null);
     expect(f.edges.filter((e) => e.bold).map((e) => e.id).sort()).toEqual(['e1', 'e2', 'e3']);
     expect(f.edges.find((e) => e.id === 'e3')!.style).toBe('dashed');
-    expect(f.edges.find((e) => e.id === 'e3')!.gaps).toHaveLength(1);
+    const plain = { ...snap, edges: snap.edges.map((e) => ({ ...e, on_exhausted: null })) }; // room for the label on its lane
+    expect(sceneToSprites(plain, buildScene(plain), { ox: 0, oy: 0, selected: null }, p, { dark: true }, { cols: 120, rows: 30 }).edges.find((e) => e.id === 'e3')!.gaps).toHaveLength(1);
     expect(f.edges.find((e) => e.id === 'e3~exhausted')!.style).toBe('dotted');
     const L = new SpriteLayer({ cell: { w: 8, h: 16 } });
     const out = L.frame(f);

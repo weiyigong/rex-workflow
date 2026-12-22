@@ -6,7 +6,7 @@
     "agent_b": { "provider": "agy",    "effort": "high", "mode": "auto" }
   },
   "nodes": [
-    { "id": "start", "type": "start", "ui": { "x": 40, "y": 120 } },
+    { "id": "start", "type": "start" },
     {
       "id": "agent_a",
       "type": "agent",
@@ -19,8 +19,7 @@
         "agree": { "exclusive": true }
       },
       "prompt": "Topic: {{run.input}}\n\nWrite your initial position, trade-offs, and open questions to output.md. Emit --verdict reply.",
-      "reentry_prompt": "New input arrived:\n{{arrivals}}\nFeedback: {{feedback}}\n\nRespond concisely in output.md. Emit --verdict agree if you have converged, or --verdict reply to continue.",
-      "ui": { "x": 200, "y": 120 }
+      "reentry_prompt": "New input arrived:\n{{arrivals}}\nFeedback: {{feedback}}\n\nRespond concisely in output.md. Emit --verdict agree if you have converged, or --verdict reply to continue."
     },
     {
       "id": "agent_b",
@@ -34,8 +33,7 @@
         "agree": { "exclusive": true }
       },
       "prompt": "Topic: {{run.input}}\nPeer opening: {{nodes.agent_a.path}}\n\nCritique, refine, and propose alternatives in output.md. Emit --verdict agree if converged, or --verdict reply.",
-      "reentry_prompt": "Peer replied:\n{{arrivals}}\n\nRespond in output.md. Emit --verdict agree if converged, or --verdict reply.",
-      "ui": { "x": 400, "y": 120 }
+      "reentry_prompt": "Peer replied:\n{{arrivals}}\n\nRespond in output.md. Emit --verdict agree if converged, or --verdict reply."
     },
     {
       "id": "synthesize",
@@ -43,8 +41,7 @@
       "agent": "agent_a",
       "workspace": "scratch",
       "session": "reuse:agent_a",
-      "prompt": "The discussion has ended: {{discussion.reason}} (consensus: {{discussion.consensus}}; completed exchanges: {{discussion.exchanges}}).\nLatest arrivals:\n{{arrivals}}\n\nWrite a clean summary (agreements, open disagreements, remaining trade-offs, concrete recommendations) to output.md. If the consensus is unresolved, say so first and set out each position; do not present it as agreed.",
-      "ui": { "x": 600, "y": 120 }
+      "prompt": "The discussion has ended: {{discussion.reason}} (consensus: {{discussion.consensus}}; completed exchanges: {{discussion.exchanges}}).\nLatest arrivals:\n{{arrivals}}\n\nWrite a clean summary (agreements, open disagreements, remaining trade-offs, concrete recommendations) to output.md. If the consensus is unresolved, say so first and set out each position; do not present it as agreed."
     },
     {
       "id": "gate",
@@ -54,17 +51,15 @@
         { "id": "approve",       "label": "Accept synthesis" },
         { "id": "another_round", "label": "Run another round", "note": "required" },
         { "id": "stop",          "label": "Stop discussion" }
-      ],
-      "ui": { "x": 780, "y": 120 }
+      ]
     },
     {
       "id": "report",
       "type": "report",
-      "template": "# Discussion Report ({{run.id}})\n\n- **Ended:** {{discussion.reason}}\n- **Consensus:** {{discussion.consensus}}\n- **Completed exchanges:** {{discussion.exchanges}}\n- **Synthesis:** {{nodes.synthesize.path}}\n- **Last A:** {{nodes.agent_a.path}}\n- **Last B:** {{nodes.agent_b.path}}\n",
-      "ui": { "x": 960, "y": 80 }
+      "template": "# Discussion Report ({{run.id}})\n\n- **Ended:** {{discussion.reason}}\n- **Consensus:** {{discussion.consensus}}\n- **Completed exchanges:** {{discussion.exchanges}}\n- **Synthesis:** {{nodes.synthesize.path}}\n- **Last A:** {{nodes.agent_a.path}}\n- **Last B:** {{nodes.agent_b.path}}\n"
     },
-    { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 1120, "y": 80 } },
-    { "id": "aborted", "type": "end", "outcome": "stopped",   "ui": { "x": 960,  "y": 200 } }
+    { "id": "done",    "type": "end", "outcome": "completed" },
+    { "id": "aborted", "type": "end", "outcome": "stopped" }
   ],
   "edges": [
     { "from": "start.out", "to": "agent_a" },

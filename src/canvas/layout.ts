@@ -1,34 +1,11 @@
 /**
- * Cells-tier geometry: node boxes from `ui.x/ui.y` (8 px per column, 20 px per row) or, when a
- * workflow has no positions, a topological-rank auto layout; orthogonal edge routes on a line-bit grid.
+ * Scene geometry: node boxes (the structured layout, or a legacy file's own coordinates) and
+ * orthogonal edge routes on a line-bit grid.
  */
+import { type Box, type Corridor, type LEdge, type LNode, type LayoutMode, PX_PER_COL, PX_PER_ROW, boxSize, isManualLayout, structuredLayout } from './autoLayout.ts';
 import { textWidth } from './buffer.ts';
 
-export interface LNode {
-  id: string;
-  type: string;
-  label: string;
-  ui?: { x?: number; y?: number } | null;
-}
-
-export interface LEdge {
-  id: string;
-  from: string;
-  port: string;
-  to: string;
-  loop: boolean;
-  on_exhausted?: string | null;
-  /** A loop's label text when it differs from ` port ↺ ` (the router keeps that much room clear). */
-  text?: string;
-}
-
-export interface Box {
-  id: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
+export { type Box, type LEdge, type LNode, boxSize, ranks } from './autoLayout.ts';
 
 export type LineStyle = 'solid' | 'dashed' | 'dotted';
 
@@ -42,54 +19,31 @@ export interface Route {
   label: { x: number; y: number; text: string } | null;
 }
 
-const PX_PER_COL = 8;
-const PX_PER_ROW = 20;
-
-export function boxSize(n: LNode): { w: number; h: number } {
-  const len = textWidth(n.label);
-  if (n.type === 'start' || n.type === 'end' || n.type === 'join') return { w: Math.max(9, Math.min(20, len + 6)), h: 3 };
-  return { w: Math.max(14, Math.min(22, len + 5)), h: 4 };
+/** What a scene is placed with: a legacy file's own coordinates (`manual`), or a structured layout. */
+export interface Placement {
+  mode: 'manual' | LayoutMode;
+  boxes: Map<string, Box>;
+  /** Structured layouts: each main-graph node's rank. */
+  rank: Map<string, number>;
+  /** Structured layouts: each node's forward ports, top to bottom. */
+  ports?: Map<string, string[]>;
+  /** Structured layouts: the rows kept free for lines that skip ranks. */
+  corridors?: Corridor[];
 }
 
-/** Longest-path ranks over non-loop edges (stable for cycles by ignoring loop edges). */
-export function ranks(nodes: LNode[], edges: LEdge[]): Map<string, number> {
-  const fwd = edges.filter((e) => !e.loop);
-  const rank = new Map(nodes.map((n) => [n.id, 0]));
-  for (let i = 0; i < nodes.length; i++) {
-    let changed = false;
-    for (const e of fwd) {
-      const r = (rank.get(e.from) ?? 0) + 1;
-      if (r > (rank.get(e.to) ?? 0)) {
-        rank.set(e.to, r);
-        changed = true;
-      }
-    }
-    if (!changed) break;
-  }
-  return rank;
-}
-
-export function layoutBoxes(nodes: LNode[], edges: LEdge[]): Map<string, Box> {
+/** Boxes for the monitor and the editor alike. `cols`: graph columns on screen (picks the density). */
+export function placeNodes(nodes: LNode[], edges: LEdge[], cols?: number): Placement {
+  if (!isManualLayout(nodes)) return structuredLayout(nodes, edges, cols);
   const boxes = new Map<string, Box>();
-  const positioned = nodes.every((n) => typeof n.ui?.x === 'number' && typeof n.ui?.y === 'number');
-  if (positioned) {
-    for (const n of nodes) {
-      const { w, h } = boxSize(n);
-      boxes.set(n.id, { id: n.id, x: Math.max(1, Math.round(n.ui!.x! / PX_PER_COL)), y: Math.max(1, Math.round(n.ui!.y! / PX_PER_ROW)), w, h });
-    }
-    return boxes;
+  for (const n of nodes) {
+    const { w, h } = boxSize(n);
+    boxes.set(n.id, { id: n.id, x: Math.max(1, Math.round(n.ui!.x! / PX_PER_COL)), y: Math.max(1, Math.round(n.ui!.y! / PX_PER_ROW)), w, h });
   }
-  const rank = ranks(nodes, edges);
-  const byRank = new Map<number, LNode[]>();
-  for (const n of nodes) byRank.set(rank.get(n.id)!, [...(byRank.get(rank.get(n.id)!) ?? []), n]);
-  const colW = 26;
-  for (const [r, list] of [...byRank.entries()].sort((a, b) => a[0] - b[0])) {
-    list.forEach((n, i) => {
-      const { w, h } = boxSize(n);
-      boxes.set(n.id, { id: n.id, x: 2 + r * colW + Math.floor((colW - 4 - w) / 2), y: 2 + i * 7 + (h === 3 ? 0 : 0), w, h });
-    });
-  }
-  return boxes;
+  return { mode: 'manual', boxes, rank: new Map() };
+}
+
+export function layoutBoxes(nodes: LNode[], edges: LEdge[], cols?: number): Map<string, Box> {
+  return placeNodes(nodes, edges, cols).boxes;
 }
 
 function midY(b: Box): number {
@@ -106,9 +60,12 @@ function midX(b: Box): number {
  * leave the source's bottom and enter the target's bottom (dashed). Routes never pass through a box;
  * crossing a label, running along another edge, and bends all cost extra, so the search picks the
  * clearest path. Edges that share a source port or a target may share cells (drawn as one bundle).
+ * `structured` (a structured layout): exit rows follow its port order, and each loop bundle gets a lane
+ * of its own under the boxes it spans.
  */
-export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: Set<string>): Route[] {
-  const grid = new RouteGrid(boxes);
+export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: Set<string>, structured?: { ports?: Map<string, string[]>; corridors?: Corridor[] }): Route[] {
+  const grid = new RouteGrid(boxes, structured ? 2 : 3);
+  const corridors = structured?.corridors ?? [];
   const live = edges.filter((e) => boxes.has(e.from) && boxes.has(e.to));
   const out = new Map<LEdge, Route>();
 
@@ -118,6 +75,10 @@ export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: S
     const list = ports.get(e.from) ?? [];
     if (!list.includes(e.port)) list.push(e.port);
     ports.set(e.from, list);
+  }
+  for (const [id, list] of ports) {
+    const order = structured?.ports?.get(id);
+    if (order) list.sort((a, b) => order.indexOf(a) - order.indexOf(b));
   }
   const exitRow = (e: LEdge): number => {
     const a = boxes.get(e.from)!;
@@ -177,6 +138,8 @@ export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: S
     list.forEach((p, k) => bottomX.set(p.key, Math.min(b.x + b.w - 2, x0 + k * step)));
   }
 
+  const lanes = structured ? loopLanes(loops, bottomX, boxes, corridors) : null;
+
   // Arrow heads: other lines keep off them (a line through a head reads as entering that box).
   for (const e of live) {
     const b = boxes.get(e.to)!;
@@ -195,7 +158,7 @@ export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: S
     const ty = midY(b);
     // No stub when another port's label starts right at this exit (more ports than rows): turn at once.
     const stub = stubs.get(f.group) ?? (grid.labelOf(f.sx + 1, f.sy) !== undefined ? 0 : 1);
-    const pts = grid.route({ x: f.sx, y: f.sy, dir: R_, stub }, { x: tx, y: ty, dir: R_ }, f.group, f.e.to, false) ?? fallbackForward(f.sx, f.sy, boxes.get(f.e.from)!, b);
+    const pts = grid.route({ x: f.sx, y: f.sy, dir: R_, stub }, { x: tx, y: ty, dir: R_ }, f.group, f.e.to, false, corridorFor(f.e, boxes, corridors)) ?? fallbackForward(f.sx, f.sy, boxes.get(f.e.from)!, b);
     grid.claim(pts, f.group, f.e.to, false);
     out.set(f.e, { edge: f.e, style: f.e.on_exhausted ? 'dotted' : 'solid', points: pts, head: { x: tx, y: ty, ch: '▶' }, label: f.label });
   }
@@ -211,7 +174,7 @@ export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: S
     const sx = bottomX.get(`${i}:s`)!;
     const tx = bottomX.get(`${i}:t`)!;
     const group = `${e.from}.${e.port}`;
-    const pts = grid.route({ x: sx, y: a.y + a.h, dir: D_, stub: 1 }, { x: tx, y: b.y + b.h, dir: U_ }, group, e.to, true) ?? fallbackLoop(sx, tx, a, b, boxes);
+    const pts = grid.route({ x: sx, y: a.y + a.h, dir: D_, stub: 1 }, { x: tx, y: b.y + b.h, dir: U_ }, group, e.to, true, lanes?.has(group) ? { lowest: lanes.get(group)!, at: () => lanes.get(group) } : undefined) ?? fallbackLoop(sx, tx, a, b, boxes);
     grid.claim(pts, group, e.to, true);
     out.set(e, { edge: e, style: 'dashed', points: pts, head: { x: tx, y: b.y + b.h, ch: '▲' }, label: null });
   });
@@ -229,6 +192,44 @@ export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: S
     placed.push(r.label);
   }
   return live.map((e) => out.get(e)!);
+}
+
+/** Where a route should run sideways: the row for a column, if that column has one. */
+interface Guide {
+  lowest: number;
+  at(x: number): number | undefined;
+}
+
+function corridorFor(e: LEdge, boxes: Map<string, Box>, corridors: Corridor[]): Guide | undefined {
+  const a = boxes.get(e.from)!;
+  const mine = corridors.filter((c) => c.to === e.to && c.x0 >= a.x + a.w);
+  if (!mine.length) return undefined;
+  return { lowest: Math.max(...mine.map((c) => c.y)), at: (x) => mine.find((c) => x >= c.x0 && x <= c.x1)?.y };
+}
+
+/**
+ * One row per loop bundle (loops of one source port), under every box between its ends. Short loops
+ * take the nearest free row, so longer ones nest below them and no two that overlap share a row.
+ */
+export function loopLanes(loops: LEdge[], bottomX: Map<string, number>, boxes: Map<string, Box>, corridors: Corridor[] = []): Map<string, number> {
+  const spans = new Map<string, { x0: number; x1: number }>();
+  loops.forEach((e, i) => {
+    const xs = [bottomX.get(`${i}:s`)!, bottomX.get(`${i}:t`)!];
+    const s = spans.get(`${e.from}.${e.port}`);
+    if (s) xs.push(s.x0, s.x1);
+    spans.set(`${e.from}.${e.port}`, { x0: Math.min(...xs), x1: Math.max(...xs) });
+  });
+  const taken: { x0: number; x1: number; y: number }[] = [];
+  const out = new Map<string, number>();
+  for (const [group, s] of [...spans].sort((a, b) => a[1].x1 - a[1].x0 - (b[1].x1 - b[1].x0))) {
+    let y = 2;
+    for (const b of boxes.values()) if (b.x <= s.x1 && b.x + b.w > s.x0) y = Math.max(y, b.y + b.h + 1);
+    for (const c of corridors) if (c.x0 <= s.x1 && c.x1 >= s.x0) y = Math.max(y, c.y + 1);
+    while (taken.some((t) => t.y === y && t.x0 <= s.x1 + 1 && s.x0 <= t.x1 + 1)) y++;
+    taken.push({ ...s, y });
+    out.set(group, y);
+  }
+  return out;
 }
 
 function fallbackForward(sx: number, sy: number, a: Box, b: Box): [number, number][] {
@@ -255,6 +256,7 @@ const NEAR_BOX = 1; // running right next to a box border
 const CROSS = 4; // crossing another edge at right angles
 const ALONG = 24; // sharing cells with an unrelated edge in the same direction
 const OVER_LABEL = 400; // drawing through a label (all but forbidden)
+const OFF_LANE = 12; // running sideways outside the lane or corridor reserved for this line
 const MARGIN = 16; // search window around the two endpoints, in cells
 const H_WEIGHT = 1.5; // greedier than admissible A*: near-best routes, far fewer cells explored
 const MAX_POPS = 60_000; // search budget per edge; past it the edge takes the fixed-shape fallback
@@ -269,7 +271,7 @@ const U_ = 3;
 class RouteGrid {
   private readonly walls = new Set<number>();
   private readonly near = new Set<number>();
-  /** The three cells left of each box's arrow head (every line into the box passes there): never under a label. */
+  /** The cells just left of each box, its arrow head included (every line into the box passes there): never under a label. */
   private readonly approach = new Set<number>();
   /** Arrow-head cells -> the box (and kind) they point into. */
   private readonly heads = new Map<number, { to: string; loop: boolean }[]>();
@@ -278,11 +280,11 @@ class RouteGrid {
   /** cell -> claims: axis (0 horizontal, 1 vertical), source group, target, loop or forward. */
   private readonly used = new Map<number, { axis: number; group: string; to: string; loop: boolean }[]>();
 
-  constructor(boxes: Map<string, Box>) {
+  constructor(boxes: Map<string, Box>, approach: number) {
     for (const b of boxes.values()) {
       for (let y = b.y; y < b.y + b.h; y++) for (let x = b.x; x < b.x + b.w; x++) this.walls.add(this.k(x, y));
       for (let y = b.y - 1; y <= b.y + b.h; y++) for (let x = b.x - 1; x <= b.x + b.w; x++) this.near.add(this.k(x, y));
-      for (let x = b.x - 3; x < b.x; x++) this.approach.add(this.k(x, midY(b)));
+      for (let x = b.x - approach; x < b.x; x++) this.approach.add(this.k(x, midY(b)));
     }
   }
 
@@ -350,7 +352,7 @@ class RouteGrid {
    * Cheapest orthogonal path from `from` (leaving in from.dir, going straight for from.stub cells)
    * to `to` (arriving moving in to.dir). Null when no path exists inside the search window.
    */
-  route(from: { x: number; y: number; dir: number; stub: number }, to: { x: number; y: number; dir: number }, group: string, target: string, loop: boolean): [number, number][] | null {
+  route(from: { x: number; y: number; dir: number; stub: number }, to: { x: number; y: number; dir: number }, group: string, target: string, loop: boolean, guide?: Guide): [number, number][] | null {
     if (this.walls.has(this.k(from.x, from.y)) || this.walls.has(this.k(to.x, to.y))) return null;
     // The stub: straight out of the box (it carries the port label), as long as it is clear.
     const path: [number, number][] = [[from.x, from.y]];
@@ -367,7 +369,7 @@ class RouteGrid {
     const x0 = Math.max(0, Math.min(sx, to.x) - MARGIN);
     const x1 = Math.max(sx, to.x) + MARGIN;
     const y0 = 0;
-    const y1 = Math.max(sy, to.y) + MARGIN;
+    const y1 = Math.max(sy, to.y, guide?.lowest ?? 0) + MARGIN;
     const W = x1 - x0 + 1;
     const H = y1 - y0 + 1;
     const n = W * H * 4;
@@ -400,7 +402,7 @@ class RouteGrid {
         if (nx === to.x && ny === to.y && nd !== to.dir) continue; // the head is entered from behind only
         const c = this.cost(nx, ny, nd >> 1, group, target, loop);
         if (c === Infinity) continue;
-        const ng = g[cur]! + c + (nd === d ? 0 : BEND);
+        const ng = g[cur]! + c + (nd === d ? 0 : BEND) + (guide && nd < 2 && ny !== (guide.at(nx) ?? ny) ? OFF_LANE : 0);
         const ni = idx(nx, ny, nd);
         if (ng < g[ni]!) {
           g[ni] = ng;

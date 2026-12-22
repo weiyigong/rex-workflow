@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "name": "linear-m1a",
+  "agents": { "worker": { "provider": "claude", "effort": "medium", "mode": "auto" } },
+  "nodes": [
+    { "id": "start", "type": "start", "ui": { "x": 40, "y": 80 } },
+    {
+      "id": "worker",
+      "type": "agent",
+      "agent": "worker",
+      "workspace": "scratch",
+      "prompt": "Task: {{run.input}}\nWrite your deliverable to output.md.",
+      "ui": { "x": 200, "y": 80 }
+    },
+    { "id": "check", "type": "shell", "cwd": "repo", "cmd": "git status --short", "ui": { "x": 380, "y": 80 } },
+    { "id": "report", "type": "report", "template": "# Done ({{run.id}})\n\nDeliverable: {{nodes.worker.path}}\nCheck log: {{nodes.check.log}}\n", "ui": { "x": 540, "y": 80 } },
+    { "id": "done", "type": "end", "outcome": "completed", "ui": { "x": 700, "y": 80 } }
+  ],
+  "edges": [
+    { "from": "start.out", "to": "worker" },
+    { "from": "worker.done", "to": "check" },
+    { "from": "check.ok", "to": "report" },
+    { "from": "report.out", "to": "done" }
+  ]
+}

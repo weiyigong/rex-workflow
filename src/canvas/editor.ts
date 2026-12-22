@@ -12,7 +12,7 @@ import { CLI_NODE_ARG_RE, type Diagnostic, cliNodeArgIsLocal, SHELL_ENV_RE, type
 /** Dangling shell references are part of workflow validation (`rex-wf validate` / `run` see them too). */
 export { shellRefDiagnostics } from '../schema/validate.ts';
 import { NODE_ID_RE, type NodeType, WorkflowNodeSchema, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
-import { autoLayout } from './autoLayout.ts';
+import { isManualLayout } from './autoLayout.ts';
 import { History } from './history.ts';
 import type { ConnectCheck, InsertSubject } from './interaction.ts';
 
@@ -41,40 +41,6 @@ export function isWorkflowShape(x: unknown): x is RawWorkflow {
 /** A loop edge's `on_exhausted` node, if it routes to one (`blocked` and empty are not routes). */
 function exhaustTarget(e: RawEdge): string | null {
   return e.loop && typeof e.on_exhausted === 'string' && e.on_exhausted && e.on_exhausted !== 'blocked' ? e.on_exhausted : null;
-}
-
-/**
- * Edges for `L`: every edge, plus each exhaustion route as a forward step (as in schema/graph.ts), so
- * its target ranks after the loop source. A route that would close a forward cycle (an invalid
- * document) is left out: ranks over a cycle would grow without bound.
- */
-function layoutEdges(edges: RawEdge[]): { id: string; from: string; port: string; to: string; loop: boolean }[] {
-  const out = edges.map((e) => {
-    const { node, port } = parseEdgeFrom(e.from);
-    return { id: edgeId(e), from: node, port, to: e.to, loop: !!e.loop };
-  });
-  const succ = new Map<string, string[]>();
-  for (const e of out) if (!e.loop) succ.set(e.from, [...(succ.get(e.from) ?? []), e.to]);
-  const reaches = (from: string, to: string) => {
-    const seen = new Set<string>();
-    const stack = [from];
-    while (stack.length) {
-      const id = stack.pop()!;
-      if (id === to) return true;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      stack.push(...(succ.get(id) ?? []));
-    }
-    return false;
-  };
-  edges.forEach((e, i) => {
-    const ex = exhaustTarget(e);
-    const own = out[i]!;
-    if (!ex || reaches(ex, own.from)) return;
-    out.push({ id: `${own.id}~exhausted`, from: own.from, port: own.port, to: ex, loop: false });
-    succ.set(own.from, [...(succ.get(own.from) ?? []), ex]);
-  });
-  return out;
 }
 
 /** Parse a workflow file's text; null when it is not JSON or not workflow-shaped. */
@@ -392,16 +358,22 @@ export class WorkflowDoc {
     });
   }
 
-  /** `L`: lay every node out by rank (one undo step). */
+  /** Whether nodes sit where a legacy file put them; otherwise the shared structured layout places them. */
+  get manualLayout(): boolean {
+    return isManualLayout(this.wf.nodes);
+  }
+
+  /**
+   * `L`: hand the workflow to the structured layout (one undo step): legacy coordinates and sibling
+   * orders go, and every canvas lays the graph out from its structure.
+   */
   autoLayout(): void {
-    const pos = autoLayout(
-      this.wf.nodes.map((n) => ({ id: n.id, type: n.type, label: n.label ?? n.id })),
-      layoutEdges(this.wf.edges),
-    );
     this.change(null, () => {
       for (const n of this.wf.nodes) {
-        const p = pos.get(n.id);
-        if (p) n.ui = { ...(n.ui ?? {}), x: p.x, y: p.y };
+        if (!n.ui) continue;
+        const { x: _x, y: _y, order: _order, ...ui } = n.ui;
+        if (Object.keys(ui).length) n.ui = ui;
+        else delete n.ui;
       }
     });
   }

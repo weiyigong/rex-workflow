@@ -28,6 +28,10 @@ describe('generateWorkflow — defaults reproduce the fixtures', () => {
     });
   }
 
+  it('carries no positions: the canvas lays templates out itself', () => {
+    for (const name of TEMPLATE_NAMES) expect((generateWorkflow(name, {}) as Raw).nodes.some((n: Raw) => 'ui' in n), name).toBe(false);
+  });
+
   it('team --gates plan,escalate,land equals gated.json', () => {
     expect(generateWorkflow('team', { gates: ['plan', 'escalate', 'land'] })).toStrictEqual(fixture('gated'));
   });
@@ -87,9 +91,6 @@ describe('generateWorkflow — --coders', () => {
     expect(Object.keys(wf.agents).sort()).toEqual(['agy', 'claude', 'codex']);
     expect(node(wf, 'synthesize')!.agent).toBe('claude');
     expect(node(wf, 'report')!.template).toContain('{{nodes.panel_4.path}}');
-    // Panelists stack 100 apart; the main row is centred on the stack.
-    expect(['panel_1', 'panel_2', 'panel_3', 'panel_4'].map((id) => node(wf, id)!.ui.y)).toEqual([40, 140, 240, 340]);
-    expect(node(wf, 'join_panel')!.ui.y).toBe(190);
   });
 
   it('team scales coders, subtasks, revise verdicts and edges', () => {
@@ -102,8 +103,6 @@ describe('generateWorkflow — --coders', () => {
     expect(edgeKeys(wf)).toContain('reviewer.revise_3->coder_3');
     expect(edgeKeys(wf)).toContain('planner.done->coder_3');
     expect(node(wf, 'report')!.template).toContain('`{{nodes.coder_3.branch}}`');
-    expect(coders.map((c) => node(wf, c)!.ui.y)).toEqual([60, 220, 380]);
-    expect(node(wf, 'reviewer')!.ui.y).toBe(220);
   });
 
   it('team with one coder', () => {
@@ -242,14 +241,6 @@ describe('generateWorkflow — race --plan', () => {
       expect(node(wf, c)!.prompt).toContain('{{nodes.planner.path}}');
     }
     expect(node(wf, 'judge')!.prompt).toContain('{{nodes.planner.path}}');
-  });
-
-  it('shifts everything after start one column right', () => {
-    const base = fixture('race');
-    for (const n of base.nodes as Raw[]) {
-      const dx = n.id === 'start' ? 0 : 180;
-      expect(node(wf, n.id)!.ui).toEqual({ x: n.ui.x + dx, y: n.ui.y });
-    }
   });
 
   it('validates with any coder list', () => {

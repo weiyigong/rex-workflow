@@ -99,7 +99,7 @@ function gitRepo(): void {
  */
 function withLint(wf: any, testDefault: string | null): any {
   const test = wf.nodes.find((n: any) => n.id === 'test');
-  const lint = { ...test, id: 'lint', cmd: 'make lint', ui: { x: test.ui.x + 40, y: test.ui.y + 80 } };
+  const lint = { ...test, id: 'lint', cmd: 'make lint' };
   const edges = wf.edges.flatMap((e: any) => (e.from === 'test.ok' ? [{ ...e, from: 'lint.ok' }, { from: 'test.ok', to: 'lint' }] : [e]));
   return { ...wf, params: testDefault === null ? wf.params : { ...wf.params, test_cmd: testDefault }, nodes: [...wf.nodes, lint], edges };
 }

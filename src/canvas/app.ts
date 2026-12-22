@@ -12,7 +12,7 @@ import { DaemonVersionError, type IpcClient, connectDaemon } from '../engine/ipc
 import { forgetReturns, rememberReturn } from '../engine/canvasReturn.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
-import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
+import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, fitScene, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
 import { GestureTracker } from './gesture.ts';
 import { drawRunList } from './listView.ts';
 import { type Rect, clampList, listHit, listKey, listWheel, newList } from './widgets.ts';
@@ -70,6 +70,7 @@ export class CanvasApp {
   private readonly pixels = new PixelTier();
   private snap: RunSnapshot | null = null;
   private scene: Scene | null = null;
+  private sceneCols = 0;
   private view: ViewState = { ox: 0, oy: 0, selected: null };
   private mode: Mode = { kind: 'normal' };
   private message: { text: string; error: boolean; at: number } | null = null;
@@ -277,7 +278,8 @@ export class CanvasApp {
     this.snap = s;
     if (this.live && s.nodes.some((n) => n.block_id && !this.openPanes.has(n.block_id) && prev.get(n.id) !== n.status)) void this.refreshPanes();
     this.listRows = s.nodes.map((n) => ({ ...n, selectable: true }));
-    this.scene = buildScene(s);
+    this.scene = buildScene(s, { cols: this.scr.cols });
+    this.sceneCols = this.scr.cols;
     // A node that newly needs a human is queued for the selection; maybeAutoSelect decides when.
     const urgent = s.nodes.find((n) => URGENT.has(n.status) && prev.get(n.id) !== n.status);
     if (urgent && !first) this.pendingUrgent = urgent.id;
@@ -445,6 +447,10 @@ export class CanvasApp {
         if (!this.view.selected) this.list.cursor = -1;
         if (r.h) drawRunList(scr, p, r, this.list, this.listRows, Date.now(), this.openPanes);
       } else {
+        if (this.sceneCols !== scr.cols) {
+          this.scene = fitScene(s, this.scene, scr.cols);
+          this.sceneCols = scr.cols;
+        }
         clampView(this.view, this.scene, scr.cols, graphRows);
         drawGraph(scr, s, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene), openPanes: this.openPanes });
       }

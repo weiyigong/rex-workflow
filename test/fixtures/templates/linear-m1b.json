@@ -3,16 +3,15 @@
   "name": "linear-m1b",
   "agents": { "worker": { "provider": "claude", "effort": "medium", "mode": "auto" } },
   "nodes": [
-    { "id": "start", "type": "start", "ui": { "x": 40, "y": 80 } },
+    { "id": "start", "type": "start" },
     {
       "id": "worker",
       "type": "agent",
       "agent": "worker",
       "workspace": "scratch",
-      "prompt": "Task: {{run.input}}\nWrite your deliverable to output.md.",
-      "ui": { "x": 200, "y": 80 }
+      "prompt": "Task: {{run.input}}\nWrite your deliverable to output.md."
     },
-    { "id": "check", "type": "shell", "cwd": "repo", "cmd": "git status --short", "ui": { "x": 380, "y": 80 } },
+    { "id": "check", "type": "shell", "cwd": "repo", "cmd": "git status --short" },
     {
       "id": "gate",
       "type": "gate",
@@ -21,12 +20,11 @@
         { "id": "approved", "label": "Approve", "key": "y", "confirm": true },
         { "id": "rejected", "label": "Reject", "key": "n", "note": "optional" }
       ],
-      "confirm_label": "Publish the report",
-      "ui": { "x": 540, "y": 80 }
+      "confirm_label": "Publish the report"
     },
-    { "id": "report", "type": "report", "template": "# Done ({{run.id}})\n\nDeliverable: {{nodes.worker.path}}\nCheck log: {{nodes.check.log}}\n", "ui": { "x": 700, "y": 80 } },
-    { "id": "done", "type": "end", "outcome": "completed", "ui": { "x": 860, "y": 80 } },
-    { "id": "aborted", "type": "end", "outcome": "stopped", "ui": { "x": 700, "y": 200 } }
+    { "id": "report", "type": "report", "template": "# Done ({{run.id}})\n\nDeliverable: {{nodes.worker.path}}\nCheck log: {{nodes.check.log}}\n" },
+    { "id": "done", "type": "end", "outcome": "completed" },
+    { "id": "aborted", "type": "end", "outcome": "stopped" }
   ],
   "edges": [
     { "from": "start.out", "to": "worker" },

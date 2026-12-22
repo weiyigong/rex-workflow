@@ -10,14 +10,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
-import { type Box, type LEdge, boxSize, layoutBoxes, routeEdges } from '../../src/canvas/layout.ts';
+import { type Box, type LEdge, boxSize, routeEdges } from '../../src/canvas/layout.ts';
 import { buildScene, palette } from '../../src/canvas/renderer.ts';
 import { sceneToSprites } from '../../src/canvas/sprites.ts';
 import { GATE_NAMES, TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
 import { edgeId, parseEdgeFrom } from '../../src/schema/workflow.ts';
 
-const FIXTURE = path.join(import.meta.dirname, '../fixtures/templates/gated.json');
+/** The templates as they were saved with hand-placed coordinates: legacy files must keep drawing well. */
+const MANUAL = path.join(import.meta.dirname, '../fixtures/templates-manual');
+const FIXTURE = path.join(MANUAL, 'gated.json');
 const opts = { forkProviders: ['claude'] as const };
 
 type Raw = { nodes: { id: string; type: string; label?: string; ui?: { x: number; y: number } }[]; edges: { from: string; to: string; loop?: boolean; max_traversals?: number; on_exhausted?: string }[] };
@@ -73,7 +75,7 @@ function variants(): [string, Raw][] {
   for (const coders of [['claude'], ['claude', 'agy', 'codex']]) out.push([`gated ${coders.length} coders`, generateWorkflow('gated', { coders }) as unknown as Raw]);
   // lead with 3 and 5 helpers: more ports than its box has rows, long port labels.
   for (const n of [3, 5]) out.push([`lead ${n} helpers`, generateWorkflow('lead', { coders: Array.from({ length: n }, (_, i) => ['claude', 'agy', 'codex'][i % 3]!) }) as unknown as Raw]);
-  out.push(['gated.json', JSON.parse(fs.readFileSync(FIXTURE, 'utf8')) as Raw]);
+  for (const t of TEMPLATE_NAMES) out.push([`manual ${t}.json`, JSON.parse(fs.readFileSync(path.join(MANUAL, `${t}.json`), 'utf8')) as Raw]);
   return out;
 }
 
@@ -107,24 +109,23 @@ describe('editor follows on_exhausted routes', () => {
   });
 
   it('L leaves out an exhaustion route that closes a forward cycle (invalid document), so ranks stay bounded', () => {
+    const wide = (d: WorkflowDoc) => buildScene(snapOf(d.json as unknown as Raw)).width;
     const valid = docOf(gated);
     valid.autoLayout();
-    const maxX = (d: WorkflowDoc) => Math.max(...d.json.nodes.map((n) => (n.ui as { x: number }).x));
     const cyclic = docOf(gated);
     cyclic.setEdgeField('reviewer.revise_1->coder_1', 'on_exhausted', 'planner');
     expect(cyclic.validate().diagnostics.some((d) => d.code === 'forward_cycle')).toBe(true);
     cyclic.autoLayout();
-    expect(maxX(cyclic)).toBeLessThanOrEqual(maxX(valid));
+    expect(wide(cyclic)).toBeLessThanOrEqual(wide(valid));
   });
 
   it('L ranks review_gate after reviewer (not beside start) and lays gated.json out without overlaps', () => {
     const doc = docOf(gated);
     doc.autoLayout();
-    const x = (id: string) => (doc.node(id)!.ui as { x: number }).x;
-    expect(x('review_gate')).toBeGreaterThan(x('reviewer'));
-    expect(x('review_gate')).toBeGreaterThan(x('start'));
-    const nodes = doc.json.nodes.map((n) => ({ id: n.id, type: n.type, label: (n.label as string | undefined) ?? n.id, ui: n.ui as { x: number; y: number } }));
-    expect(overlaps([...layoutBoxes(nodes, []).values()])).toEqual([]);
+    const { boxes, mode } = buildScene(snapOf(doc.json as unknown as Raw));
+    expect(mode).not.toBe('manual');
+    expect(boxes.get('review_gate')!.x).toBeGreaterThan(boxes.get('reviewer')!.x);
+    expect(overlaps([...boxes.values()])).toEqual([]);
   });
 });
 

@@ -7,47 +7,42 @@
     "codex":  { "provider": "codex",  "mode": "auto" }
   },
   "nodes": [
-    { "id": "start", "type": "start", "ui": { "x": 40, "y": 140 } },
+    { "id": "start", "type": "start" },
     {
       "id": "panel_1",
       "type": "agent",
       "agent": "claude",
       "workspace": "scratch",
-      "prompt": "Question / review target: {{run.input}}\n\nProvide an independent analysis in output.md.",
-      "ui": { "x": 220, "y": 40 }
+      "prompt": "Question / review target: {{run.input}}\n\nProvide an independent analysis in output.md."
     },
     {
       "id": "panel_2",
       "type": "agent",
       "agent": "agy",
       "workspace": "scratch",
-      "prompt": "Question / review target: {{run.input}}\n\nProvide an independent analysis in output.md.",
-      "ui": { "x": 220, "y": 140 }
+      "prompt": "Question / review target: {{run.input}}\n\nProvide an independent analysis in output.md."
     },
     {
       "id": "panel_3",
       "type": "agent",
       "agent": "codex",
       "workspace": "scratch",
-      "prompt": "Question / review target: {{run.input}}\n\nProvide an independent analysis in output.md.",
-      "ui": { "x": 220, "y": 240 }
+      "prompt": "Question / review target: {{run.input}}\n\nProvide an independent analysis in output.md."
     },
-    { "id": "join_panel", "type": "join", "ui": { "x": 420, "y": 140 } },
+    { "id": "join_panel", "type": "join" },
     {
       "id": "synthesize",
       "type": "agent",
       "agent": "claude",
       "workspace": "scratch",
-      "prompt": "Question: {{run.input}}\n\nPanel submissions:\n{{arrivals}}\n\nSynthesize consensus points, key disagreements, and ranked recommendations into output.md.",
-      "ui": { "x": 580, "y": 140 }
+      "prompt": "Question: {{run.input}}\n\nPanel submissions:\n{{arrivals}}\n\nSynthesize consensus points, key disagreements, and ranked recommendations into output.md."
     },
     {
       "id": "report",
       "type": "report",
-      "template": "# Panel Report ({{run.id}})\n\n- **Synthesis:** {{nodes.synthesize.path}}\n- **Panelists:** {{nodes.panel_1.path}}, {{nodes.panel_2.path}}, {{nodes.panel_3.path}}\n",
-      "ui": { "x": 760, "y": 140 }
+      "template": "# Panel Report ({{run.id}})\n\n- **Synthesis:** {{nodes.synthesize.path}}\n- **Panelists:** {{nodes.panel_1.path}}, {{nodes.panel_2.path}}, {{nodes.panel_3.path}}\n"
     },
-    { "id": "done", "type": "end", "outcome": "completed", "ui": { "x": 920, "y": 140 } }
+    { "id": "done", "type": "end", "outcome": "completed" }
   ],
   "edges": [
     { "from": "start.out", "to": "panel_1" },

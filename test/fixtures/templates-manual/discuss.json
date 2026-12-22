@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "name": "discuss",
+  "agents": {
+    "agent_a": { "provider": "claude", "effort": "high", "mode": "auto" },
+    "agent_b": { "provider": "agy",    "effort": "high", "mode": "auto" }
+  },
+  "nodes": [
+    { "id": "start", "type": "start", "ui": { "x": 40, "y": 120 } },
+    {
+      "id": "agent_a",
+      "type": "agent",
+      "agent": "agent_a",
+      "workspace": "scratch",
+      "on_reentry": "continue",
+      "notes": true,
+      "verdicts": {
+        "reply": { "exclusive": true },
+        "agree": { "exclusive": true }
+      },
+      "prompt": "Topic: {{run.input}}\n\nWrite your initial position, trade-offs, and open questions to output.md. Emit --verdict reply.",
+      "reentry_prompt": "New input arrived:\n{{arrivals}}\nFeedback: {{feedback}}\n\nRespond concisely in output.md. Emit --verdict agree if you have converged, or --verdict reply to continue.",
+      "ui": { "x": 200, "y": 120 }
+    },
+    {
+      "id": "agent_b",
+      "type": "agent",
+      "agent": "agent_b",
+      "workspace": "scratch",
+      "on_reentry": "continue",
+      "notes": true,
+      "verdicts": {
+        "reply": { "exclusive": true },
+        "agree": { "exclusive": true }
+      },
+      "prompt": "Topic: {{run.input}}\nPeer opening: {{nodes.agent_a.path}}\n\nCritique, refine, and propose alternatives in output.md. Emit --verdict agree if converged, or --verdict reply.",
+      "reentry_prompt": "Peer replied:\n{{arrivals}}\n\nRespond in output.md. Emit --verdict agree if converged, or --verdict reply.",
+      "ui": { "x": 400, "y": 120 }
+    },
+    {
+      "id": "synthesize",
+      "type": "agent",
+      "agent": "agent_a",
+      "workspace": "scratch",
+      "session": "reuse:agent_a",
+      "prompt": "The discussion has ended: {{discussion.reason}} (consensus: {{discussion.consensus}}; completed exchanges: {{discussion.exchanges}}).\nLatest arrivals:\n{{arrivals}}\n\nWrite a clean summary (agreements, open disagreements, remaining trade-offs, concrete recommendations) to output.md. If the consensus is unresolved, say so first and set out each position; do not present it as agreed.",
+      "ui": { "x": 600, "y": 120 }
+    },
+    {
+      "id": "gate",
+      "type": "gate",
+      "show": [{ "node": "synthesize" }],
+      "choices": [
+        { "id": "approve",       "label": "Accept synthesis" },
+        { "id": "another_round", "label": "Run another round", "note": "required" },
+        { "id": "stop",          "label": "Stop discussion" }
+      ],
+      "ui": { "x": 780, "y": 120 }
+    },
+    {
+      "id": "report",
+      "type": "report",
+      "template": "# Discussion Report ({{run.id}})\n\n- **Ended:** {{discussion.reason}}\n- **Consensus:** {{discussion.consensus}}\n- **Completed exchanges:** {{discussion.exchanges}}\n- **Synthesis:** {{nodes.synthesize.path}}\n- **Last A:** {{nodes.agent_a.path}}\n- **Last B:** {{nodes.agent_b.path}}\n",
+      "ui": { "x": 960, "y": 80 }
+    },
+    { "id": "done",    "type": "end", "outcome": "completed", "ui": { "x": 1120, "y": 80 } },
+    { "id": "aborted", "type": "end", "outcome": "stopped",   "ui": { "x": 960,  "y": 200 } }
+  ],
+  "edges": [
+    { "from": "start.out", "to": "agent_a" },
+    { "from": "agent_a.reply", "to": "agent_b" },
+    { "from": "agent_a.agree", "to": "synthesize" },
+    { "from": "agent_b.agree", "to": "synthesize" },
+    { "from": "agent_b.reply", "to": "agent_a", "loop": true, "max_traversals": 3, "on_exhausted": "synthesize" },
+    { "from": "synthesize.done", "to": "gate" },
+    { "from": "gate.approve", "to": "report" },
+    { "from": "gate.another_round", "to": "agent_a", "loop": true, "max_traversals": 2, "on_exhausted": "blocked" },
+    { "from": "gate.stop", "to": "aborted" },
+    { "from": "report.out", "to": "done" }
+  ]
+}
