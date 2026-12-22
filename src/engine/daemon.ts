@@ -9,6 +9,7 @@ import net from 'node:net';
 import { attentionNode } from '../schema/attention.ts';
 import { type CanvasFocus, type CanvasFocusEvent, type CanvasFocusResult, type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
 import { tryLock } from './fsutil.ts';
+import { Notifier, type NotifySender } from './notify.ts';
 import { daemonLogFile, daemonPidFile, daemonSocket, stateDir } from './paths.ts';
 import { RunHost, type Timing } from './reconciler.ts';
 import { RexClient, RexEventStream } from './rexClient.ts';
@@ -22,6 +23,8 @@ export interface DaemonOptions {
   timing?: Partial<Timing>;
   /** How long `start_run` waits for the Rex session when RunHost has no `ready()` (default 60 s). */
   startTimeoutMs?: number;
+  /** Sends macOS notifications and sounds (tests pass their own; the default runs osascript / afplay). */
+  notify?: NotifySender;
 }
 
 type Sub = {
@@ -60,9 +63,11 @@ export class Daemon {
   private tick: NodeJS.Timeout | null = null;
   private lastBusy = Date.now();
   private readonly opts: DaemonOptions;
+  private readonly notifier: Notifier;
 
   constructor(opts: DaemonOptions = {}) {
     this.opts = opts;
+    this.notifier = new Notifier({ ...(opts.notify ? { send: opts.notify } : {}), log: (m) => this.log(m) });
     this.events = new RexEventStream(this.rex, (e) => {
       for (const h of this.hosts.values()) {
         if (isStale(h)) continue; // its run folder is gone: the next tick evicts it, never reconcile into it
@@ -132,13 +137,17 @@ export class Daemon {
         rex: this.rex,
         log: (m) => this.log(m),
         timing: this.opts.timing,
-        onUpdate: (snap) => this.broadcast(snap),
+        onUpdate: (snap) => {
+          this.broadcast(snap);
+          if (!isStale(host)) this.notifier.update(host.paths.engineDir, snap);
+        },
       });
     } catch (e) {
       this.log(`cannot open run ${runId}: ${(e as Error).message}`);
       return null;
     }
     this.hosts.set(runId, host);
+    if (!host.ended) this.notifier.follow(host.paths.engineDir);
     this.events.sessions.clear();
     for (const h of this.hosts.values()) if (h.core.state.rexSession) this.events.sessions.add(h.core.state.rexSession);
     try {
@@ -187,6 +196,7 @@ export class Daemon {
     this.watchers.get(id)?.close();
     this.watchers.delete(id);
     this.hosts.delete(id);
+    if (h.paths) this.notifier.forget(h.paths.engineDir);
     disposeHost(h);
   }
 
@@ -262,7 +272,7 @@ export class Daemon {
     this.lastBusy = Date.now();
     switch (method) {
       case 'hello':
-        return { protocol: PROTOCOL_VERSION, pid: process.pid, version: VERSION };
+        return { protocol: PROTOCOL_VERSION, pid: process.pid, version: VERSION, features: ['notify'] };
       case 'wake': {
         const p = params as IpcMethods['wake']['params'];
         if (p.run_id) {

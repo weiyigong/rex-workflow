@@ -193,7 +193,7 @@ base commit and each agent's resolved definition. It also says where the run wou
 `run` and `preview` take the same flags. A bare name is a saved workflow first
 (`.rex-wf/workflows/<name>.json` or a path), else a template; `template:<name>` and
 `workflow:<name>` force one. Templates take the `new` flags (`--coders`, `--role id=agent`,
-`--gates`, `--plan`, `--attach`, `--synthesizer`), and `--param` sets their defaults. `run` goes through the preview
+`--gates`, `--plan`, `--attach`, `--synthesizer`, `--max-rounds`), and `--param` sets their defaults. `run` goes through the preview
 and refuses to start when it reports an error. `run --expect-plan=<plan_sha>` (what Home, the editor
 and the palette pass after you confirm) also refuses, with exit code 3 and the plan as it is now, if
 anything in the plan changed since that preview, e.g. the saved workflow, a `.rex-wf/agents/` file or
@@ -206,6 +206,12 @@ Templates pick agent CLIs that are installed. rex-wf looks for `claude`, `agy` a
 `--coders` and `--role` are used as given, and the preview flags any that are missing.
 `REX_WF_PROVIDERS=codex,agy` overrides the scan (case-insensitive, commas or spaces; unknown
 names are reported).
+
+`--include <file>` (repeat it for more) gives the agents a copy of a text file next to the task, for a
+template or a saved workflow. The task text names each copy; the agents open the ones they need. The
+copies are taken when the run starts and are part of the plan you confirm, so a file that changes after
+the preview stops the start. A file that is missing, not UTF-8 text or too big (256 KB each, 1 MB and 20
+files together) is an error in the preview. `--last` does not repeat `--include`.
 
 With open agents (`--attach`), each slot follows the agent already running in the pane picked for
 it, and the preview refuses a pane that runs another agent than its slot's, or one pane picked for
@@ -241,6 +247,22 @@ Open a **Needs you** row in Home to jump to the exact node iteration, or use
 `rex-wf canvas --run <id> --node <id> --iter <n>`. A stale target shows a notice. After an exact
 jump or an automatic selection change, the canvas swallows the first decision key. Pending gates
 and holds also appear in Rex’s Activity sidebar through OSC 7501.
+
+### Notifications
+
+`rex-wf notify` shows how you are told that a gate waits, a hold was raised or a run finished, and sets it
+for this machine:
+
+```sh
+rex-wf notify --gate rex,macos,sound --finish macos   # --hold as before
+rex-wf notify --gate rex --finish rex                 # back to the default: Rex only
+```
+
+`rex` is the Activity sidebar and needs an open canvas. `macos` (a notification) and `sound` are off until
+you turn them on; they come from the background process, so they also work with the canvas closed, and
+once per event however many canvases are open. Changes apply at once. macOS shows the notifications as
+coming from Script Editor and may first ask you to allow them. A notification that fails is only logged
+in the state folder; the run goes on.
 
 ### Live logs
 
@@ -342,14 +364,14 @@ you drag. Set `REX_WF_DOUBLE_CLICK_MS` (100–3000, default 400) if double-click
 
 ## Templates
 
-`rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach] [--synthesizer panel_<n>|new] [--param k=v]... [--out file] [--force]`
+`rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach] [--synthesizer panel_<n>|new] [--max-rounds n] [--param k=v]... [--out file] [--force]`
 generates and validates a ready-to-run workflow. Without `--out` it prints to stdout.
 
 | Template | Kind | What it does |
 |---|---|---|
 | `solo` | lands code | One agent in a worktree → check loop (max 3) → land gate → land |
 | `pair` | lands code | Coder + reviewer on a different model, revise loop → test → land gate → land |
-| `discuss` | report | Two agents trade bounded rounds (`reply` / `agree`) → synthesize → gate → report. `--attach` borrows your panes |
+| `discuss` | report | Two agents trade bounded rounds (`reply` / `agree`) → synthesize → gate → report. `--max-rounds 2`..`20` sets the limit (default 4; a round is one message from each). `--attach` borrows your panes |
 | `panel` | report | Several agents review or research in parallel → synthesize → report. `--attach` asks agents you have open |
 | `team` | lands code | Planner → parallel worktree coders → reviewer (targeted revise loops) → integrate → test → land gate → land |
 | `race` | lands code | Several models solve the same task in parallel (optional `--plan`) → judge picks a winner → integrate → test → land |

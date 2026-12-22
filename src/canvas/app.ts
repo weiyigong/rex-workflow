@@ -12,6 +12,7 @@ import { DaemonVersionError, type IpcClient, binPath, connectDaemon } from '../e
 import { runEnv } from '../cli/launch.ts';
 import { forgetReturns, rememberReturn } from '../engine/canvasReturn.ts';
 import { RexClient } from '../engine/rexClient.ts';
+import { readNotifyPrefs } from '../engine/notify.ts';
 import { runInputInfos } from '../engine/runInputs.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
 import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
@@ -396,14 +397,16 @@ export class CanvasApp {
     if (this.closed) return;
     const s = this.snap!;
     const want = new Map<string, string>();
+    const prefs = readNotifyPrefs();
+    const [gate, hold, finish] = [prefs.gate.includes('rex'), prefs.hold.includes('rex'), prefs.finish.includes('rex')];
     for (const n of s.nodes) {
-      if (n.type === 'gate' && n.status === 'waiting on you') want.set(`gate/${n.id}`, `state=blocked:kind=permission:msg=${b64(`Gate ${n.label}: your decision`)}`);
-      for (const h of n.holds ?? []) want.set(`hold/${n.id}`, `state=blocked:kind=question:msg=${b64(`${n.label}: ${h.reason.replace(/_/g, ' ')}`)}`);
-      if (n.type === 'agent' && n.status === 'quiet' && !(n.holds ?? []).length) want.set(`hold/${n.id}`, `state=blocked:kind=question:msg=${b64(`${n.label}: quiet`)}`);
-      if (n.type === 'report' && n.status.startsWith('out')) want.set(`report/${n.id}`, `state=done:msg=${b64(`Report ${n.label} ready`)}`);
+      if (gate && n.type === 'gate' && n.status === 'waiting on you') want.set(`gate/${n.id}`, `state=blocked:kind=permission:msg=${b64(`Gate ${n.label}: your decision`)}`);
+      for (const h of hold ? (n.holds ?? []) : []) want.set(`hold/${n.id}`, `state=blocked:kind=question:msg=${b64(`${n.label}: ${h.reason.replace(/_/g, ' ')}`)}`);
+      if (hold && n.type === 'agent' && n.status === 'quiet' && !(n.holds ?? []).length) want.set(`hold/${n.id}`, `state=blocked:kind=question:msg=${b64(`${n.label}: quiet`)}`);
+      if (finish && n.type === 'report' && n.status.startsWith('out')) want.set(`report/${n.id}`, `state=done:msg=${b64(`Report ${n.label} ready`)}`);
     }
-    if (s.state === 'ended') want.set(`run/${s.run_id}`, `state=done:msg=${b64(`Run ${s.detail}`)}`);
-    if (s.state === 'paused' && s.detail === 'stalled') want.set(`run/${s.run_id}`, `state=blocked:kind=question:msg=${b64('Run stalled')}`);
+    if (finish && s.state === 'ended') want.set(`run/${s.run_id}`, `state=done:msg=${b64(`Run ${s.detail}`)}`);
+    if (hold && s.state === 'paused' && s.detail === 'stalled') want.set(`run/${s.run_id}`, `state=blocked:kind=question:msg=${b64('Run stalled')}`);
     for (const [id, v] of want) {
       if (this.records.get(id) !== v) this.term.write(`\x1b]7501;id=${id}:${v}\x07`);
     }
@@ -1058,7 +1061,7 @@ export class CanvasApp {
             ? Object.entries(bound).flatMap(([s, b]) => (s === slot ? [] : [b]))
             : (this.snap?.nodes ?? []).filter((x) => x.slot && x.slot !== slot && x.block_id).map((x) => x.block_id!);
           // Nor the tabs whose replies this run combines: nothing is ever typed into those.
-          const sources = runInputInfos(runPathsOf(this.snap!.repo, this.runId)).map((x) => x.source);
+          const sources = runInputInfos(runPathsOf(this.snap!.repo, this.runId)).flatMap((x) => (x.kind === 'reply' ? [x.source] : []));
           const picker = new PanePicker({ rex: this.rex, title: `Rebind slot "${slot}" (${n.label}) to a pane`, exclude: [...taken, ...sources], onChange: () => this.render() });
           this.mode = { kind: 'panes', node: n.id, slot, picker };
           void picker.refresh();

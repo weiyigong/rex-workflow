@@ -31,7 +31,7 @@ export type CanvasFocus = FocusTarget & (
 export type CanvasFocusResult = { status: 'current' | 'stale'; handled: string[] };
 
 export type IpcMethods = {
-  hello: { params: { protocol: number; client: string }; result: { protocol: number; pid: number; version: string } };
+  hello: { params: { protocol: number; client: string }; result: { protocol: number; pid: number; version: string; /** Absent from daemons older than the first one. */ features?: string[] } };
   wake: { params: { run_id?: string; reason?: string }; result: { ok: true } };
   start_run: { params: { repo: string; run_id: string }; result: { ok: true } };
   status: { params: { run_id?: string; repo?: string }; result: { runs: RunSnapshot[] } };

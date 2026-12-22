@@ -11,7 +11,7 @@ import { nowIso, readJson, sha256, writeJsonAtomic } from './fsutil.ts';
 import { stateDir } from './paths.ts';
 import { type PaneInfo, type PaneRex, paneAgent, recheckPane } from './panes.ts';
 import type { RexClient } from './rexClient.ts';
-import { MAX_REPLIES, MAX_REPLY_BYTES, type RunInput, inputFile, plainName, size } from './runInputs.ts';
+import { MAX_REPLIES, MAX_REPLY_BYTES, type ReplyInput, inputFile, plainName, size } from './runInputs.ts';
 import { LOG_TAIL_BYTES, LOG_TAIL_LINES, plainLine } from './shellLog.ts';
 
 export type ReplyRex = PaneRex & Pick<RexClient, 'capture' | 'screen'>;
@@ -85,9 +85,9 @@ export function saveReplies(dir: string, replies: readonly { capture: Capture; t
 }
 
 /** The replies of a folder as run inputs; a deleted text file leaves that reply out. Throws with a reason to fix. */
-export function readReplies(dir: string): RunInput[] {
+export function readReplies(dir: string): ReplyInput[] {
   const raw = readSaved(dir);
-  const out: RunInput[] = [];
+  const out: ReplyInput[] = [];
   for (const s of raw) {
     const f = path.join(dir, s.file);
     if (!fs.lstatSync(f, { throwIfNoEntry: false })?.isFile()) continue;

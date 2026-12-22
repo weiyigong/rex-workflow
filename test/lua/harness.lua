@@ -1256,6 +1256,9 @@ do -- Ask open agents: any number of panes, no agent names or block ids typed, t
   write_file(state .. "/choices.json", real_json.encode({ [REPO] = { source = "template:panel", coders = { "claude", "codex" }, attach = true, synthesizer = "panel_2" } }))
   res, fake = run_with({ picks = { "last", "2", "1", "start" }, inputs = { "t" }, panes = PANES }, { state_dir = state })
   check("ask last: label", fake.picks[1].items[1].title == "Last: Panel (open agents; claude, codex)", fake.picks[1].items[1].title)
+  write_file(state .. "/choices.json", real_json.encode({ [REPO] = { source = "template:discuss", max_rounds = 6 } }))
+  local rounds = run_with({ picks = { "last", "start" }, inputs = { "t" }, panes = PANES }, { state_dir = state })
+  check("last: the round limit is kept", argv_str(rounds.args or {}) == "template:discuss --max-rounds=6", argv_str(rounds.args or {}))
   check("ask last: one pick per slot", argv_str(res.args or {}) == "template:panel --coders=claude,codex --attach --synthesizer=panel_2 --bind=panel_1=block:p2 --bind=panel_2=block:p1", argv_str(res.args or {}))
 end
 

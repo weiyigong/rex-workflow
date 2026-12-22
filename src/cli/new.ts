@@ -40,6 +40,8 @@ export interface NewOptions {
    * pane; `new` starts a fresh agent in a scratch checkout (needs a Git repository).
    */
   synthesizer?: string;
+  /** discuss: how many rounds at most before the synthesis (a round: both agents spoke). */
+  maxRounds?: number;
   /**
    * Installed providers in preference order (detectProviders). Defaults that are not installed get
    * replaced (see Picker); absent = every default as written (the fixtures).
@@ -77,6 +79,18 @@ export function isTemplateRole(template: LaunchTemplate, id: string, opts: Pick<
 export class NewError extends Error {}
 
 export const MAX_CODERS = 8;
+/** The loop needs a second round to exist; for one answer from each agent there is `panel`. */
+const ROUNDS = { min: 2, max: 20, dflt: 4 };
+
+/** `--max-rounds <n>` as typed. */
+export function parseMaxRounds(s: string): number {
+  const n = /^\d{1,3}$/.test(s.trim()) ? Number(s) : NaN;
+  checkMaxRounds(n, s);
+  return n;
+}
+function checkMaxRounds(n: number, given: string | number = n): void {
+  if (!Number.isInteger(n) || n < ROUNDS.min || n > ROUNDS.max) throw new NewError(`--max-rounds: "${given}" is not a whole number from ${ROUNDS.min} to ${ROUNDS.max}${n === 1 ? ' (for one answer from each agent, use panel)' : ''}`);
+}
 const CODER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 type Json = Record<string, unknown>;
@@ -346,7 +360,7 @@ function pair(coders: string[] | undefined, pk: Picker): Json {
  * `--attach` binds both debaters to already-running Rex panes (slots `agent_a` / `agent_b`).
  * Attach nodes take no `workspace` or `session`; `synthesize` reuses agent_a's pane through its slot.
  */
-function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Json {
+function discuss(coders: string[] | undefined, attach: boolean, maxRounds: number, pk: Picker): Json {
   const [a, b] = fixedRoles('discuss', ['agent_a', 'agent_b'], pk.defaults(['claude', 'agy']), coders);
   const r = new Roster(pk);
   const agentA = r.role('agent_a', pk.override('agent_a') ?? a!);
@@ -415,7 +429,7 @@ function discuss(coders: string[] | undefined, attach: boolean, pk: Picker): Jso
       edge('agent_a.reply', 'agent_b'),
       edge('agent_a.agree', 'synthesize'),
       edge('agent_b.agree', 'synthesize'),
-      loop('agent_b.reply', 'agent_a', 3, 'synthesize'),
+      loop('agent_b.reply', 'agent_a', maxRounds - 1, 'synthesize'), // the first round comes before the loop
       edge('synthesize.done', 'gate'),
       edge('gate.approve', 'report'),
       loop('gate.another_round', 'agent_a', 2, 'blocked'),
@@ -970,6 +984,10 @@ export function generateWorkflow(template: string, opts: NewOptions = {}): Recor
   if (!isLaunchTemplate(template)) throw new NewError(`unknown template "${template}" (choose from ${TEMPLATE_NAMES.join(', ')})`);
   if (opts.attach && template !== 'discuss' && template !== 'panel' && template !== 'synthesize') throw new NewError(`--attach only applies to discuss and panel (not ${template})`);
   if (opts.synthesizer !== undefined && !(template === 'panel' && opts.attach)) throw new NewError('--synthesizer only applies to panel --attach');
+  if (opts.maxRounds !== undefined) {
+    if (template !== 'discuss') throw new NewError(`--max-rounds only applies to discuss (not ${template})`);
+    checkMaxRounds(opts.maxRounds);
+  }
   if (opts.plan && template !== 'race') {
     throw new NewError(`--plan only applies to race (not ${template})${template === 'team' || template === 'gated' ? `; ${template} always has a planner` : ''}`);
   }
@@ -990,7 +1008,7 @@ export function generateWorkflow(template: string, opts: NewOptions = {}): Recor
     case 'pair':
       return pair(opts.coders, pk);
     case 'discuss':
-      return discuss(opts.coders, opts.attach === true, pk);
+      return discuss(opts.coders, opts.attach === true, opts.maxRounds ?? ROUNDS.dflt, pk);
     case 'panel':
       return opts.attach ? attachedPanel(opts, pk) : panel(opts.coders, pk);
     case 'team':
@@ -1017,7 +1035,7 @@ export function setParamDefaults(wf: Record<string, unknown>, params: Readonly<R
   return unknown;
 }
 
-export const NEW_USAGE = `usage: rex-wf new <${TEMPLATE_NAMES.join('|')}> [--coders claude,agy,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach [--synthesizer panel_1|...|new]] [--param k=v]... [--out <file>] [--force]
+export const NEW_USAGE = `usage: rex-wf new <${TEMPLATE_NAMES.join('|')}> [--coders claude,agy,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach [--synthesizer panel_1|...|new]] [--max-rounds n] [--param k=v]... [--out <file>] [--force]
 
   --coders  agents for the coder roles, in order: claude, agy, codex, or the name of an
             agent defined in .rex-wf/agents/<name>.json (panel/team/race/lead: 1..${MAX_CODERS})
@@ -1033,6 +1051,8 @@ export const NEW_USAGE = `usage: rex-wf new <${TEMPLATE_NAMES.join('|')}> [--cod
             the workflow is run (--bind slot=<block_id>) and never saved
   --synthesizer  panel --attach only: panel_<n> has that open agent also write the synthesis (default
             panel_1; it judges its own answer), new starts a separate agent (needs a Git repository)
+  --max-rounds  discuss only: rounds before the synthesis if the agents do not agree (${ROUNDS.min}..${ROUNDS.max}, default ${ROUNDS.dflt};
+            a round is one message from each)
   --out     write to this file (parent folders are created) instead of stdout
   --force   overwrite an existing --out file
 `;
@@ -1080,7 +1100,7 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
     return code;
   };
 
-  let values: { coders?: string; role?: string[]; gates?: string; plan?: boolean; attach?: boolean; synthesizer?: string; param?: string[]; out?: string; force?: boolean; help?: boolean };
+  let values: { coders?: string; role?: string[]; gates?: string; plan?: boolean; attach?: boolean; synthesizer?: string; 'max-rounds'?: string; param?: string[]; out?: string; force?: boolean; help?: boolean };
   let positionals: string[];
   try {
     ({ values, positionals } = parseArgs({
@@ -1094,6 +1114,7 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
         plan: { type: 'boolean' },
         attach: { type: 'boolean' },
         synthesizer: { type: 'string' },
+        'max-rounds': { type: 'string' },
         param: { type: 'string', multiple: true },
         out: { type: 'string', short: 'o' },
         force: { type: 'boolean', short: 'f' },
@@ -1138,6 +1159,7 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
       plan: values.plan,
       attach: values.attach,
       ...(values.synthesizer !== undefined ? { synthesizer: values.synthesizer } : {}),
+      ...(values['max-rounds'] !== undefined ? { maxRounds: parseMaxRounds(values['max-rounds']) } : {}),
       ...(providers.length ? { providers } : {}),
       ...(Object.keys(roles).length ? { roles } : {}),
     });

@@ -4,7 +4,7 @@
  * one run). Lock-free: concurrent starts may drop one entry, which only costs a remembered default.
  *
  *   { "<repo abs>": { "source": "template:solo" | "workflow:<name>", "coders"?: [...], "roles"?: {...},
- *                     "gates"?: [...], "plan"?: true, "attach"?: true, "synthesizer"?: "panel_<n>" | "new", "params"?: {...}, "layout"?: "tabs",
+ *                     "gates"?: [...], "plan"?: true, "attach"?: true, "synthesizer"?: "panel_<n>" | "new", "max_rounds"?: 6, "params"?: {...}, "layout"?: "tabs",
  *                     "at": "<iso>" } }
  */
 import path from 'node:path';
@@ -22,6 +22,7 @@ export interface LastChoice {
   plan?: boolean;
   attach?: boolean;
   synthesizer?: string;
+  max_rounds?: number;
   params?: Record<string, string>;
   layout?: Layout;
   at: string;
@@ -63,6 +64,7 @@ export function choiceFor(repo: string, source: PreviewSource, params: Readonly<
     if (o.plan) c.plan = true;
     if (o.attach) c.attach = true;
     if (o.synthesizer !== undefined) c.synthesizer = o.synthesizer;
+    if (o.maxRounds !== undefined) c.max_rounds = o.maxRounds;
   } else {
     const file = path.resolve(source.path);
     const saved = path.join(path.resolve(repo), '.rex-wf', 'workflows');
@@ -76,8 +78,8 @@ export function choiceFor(repo: string, source: PreviewSource, params: Readonly<
 export function rememberChoice(repo: string, choice: Omit<LastChoice, 'at'>, at: string = nowIso()): void {
   const all = readChoices();
   // Rebuild from known fields only, so nothing else (e.g. a stray bindings key) is ever persisted.
-  const { source, coders, roles, gates, plan, attach, synthesizer, params, layout } = choice;
-  all[path.resolve(repo)] = { source, ...(coders ? { coders } : {}), ...(roles ? { roles } : {}), ...(gates ? { gates } : {}), ...(plan ? { plan } : {}), ...(attach ? { attach } : {}), ...(synthesizer !== undefined ? { synthesizer } : {}), ...(params ? { params } : {}), ...(layout ? { layout } : {}), at };
+  const { source, coders, roles, gates, plan, attach, synthesizer, max_rounds, params, layout } = choice;
+  all[path.resolve(repo)] = { source, ...(coders ? { coders } : {}), ...(roles ? { roles } : {}), ...(gates ? { gates } : {}), ...(plan ? { plan } : {}), ...(attach ? { attach } : {}), ...(synthesizer !== undefined ? { synthesizer } : {}), ...(max_rounds !== undefined ? { max_rounds } : {}), ...(params ? { params } : {}), ...(layout ? { layout } : {}), at };
   writeJsonAtomic(choicesFile(), all);
 }
 
@@ -90,6 +92,7 @@ export function choiceArgs(c: LastChoice): string[] {
     ...(c.plan ? { plan: true } : {}),
     ...(c.attach ? { attach: true } : {}),
     ...(c.synthesizer !== undefined ? { synthesizer: c.synthesizer } : {}),
+    ...(c.max_rounds !== undefined ? { maxRounds: c.max_rounds } : {}),
   };
   return previewArgs(c.source, opts, c.params ?? {}, {}, c.layout);
 }

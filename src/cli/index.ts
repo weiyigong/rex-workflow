@@ -44,15 +44,17 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
                              (what a run would do: agents, worktrees, tests, landing; writes nothing)
   rex-wf run <workflow|template> [--input "..." | --input-file f] [template flags] [--param k=v]... [--bind slot=block]... [--layout stage-splits|tabs] [--run-id id] [--expect-plan sha] | run --last ...
                              (a bare name is a saved workflow first; template:<name> / workflow:<name> force it;
-                              template flags: --coders, --role, --gates, --plan, --attach, --synthesizer, as for new;
+                              template flags: --coders, --role, --gates, --plan, --attach, --synthesizer, --max-rounds, as for new;
+                              --include file (repeatable): give the agents a frozen copy of a text file;
                               --expect-plan: preview's plan_sha; exit 3 and start nothing if the plan changed;
                               outside Git only report workflows between open agents run: discuss --attach, panel --attach, synthesize --attach)
   rex-wf replies --out <folder> <block>...   (copy what open agents already answered, sending them nothing; then
                              trim or delete the files and rex-wf run synthesize --replies <folder> [--attach --bind synthesize=block])
-  rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--attach [--synthesizer panel_n|new]] [--plan] [--param k=v]... [--out file] [--force]
+  rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--attach [--synthesizer panel_n|new]] [--max-rounds n] [--plan] [--param k=v]... [--out file] [--force]
   rex-wf validate <workflow.json>
   rex-wf panes [--json] [--session S]   (open agent panes an attach slot can bind to)
   rex-wf status [--run <id>] [--json]
+  rex-wf notify [--gate rex,macos,sound|none] [--hold ...] [--finish ...]   (how you are told; no flags: show)
   rex-wf canvas [--run <id> [--node <id> --iter <n>]] | canvas --edit <workflow>
                              (no --run and not exactly one active run here: Home)
   rex-wf log <node> [--run <id>] [--iter <n>]   (follow a Command/Script/Test log; closing it stops nothing)
@@ -449,6 +451,11 @@ async function main(argv: string[]): Promise<number> {
       else if (!panes.length) process.stdout.write('no agent panes are open\n');
       else for (const p of panes) process.stdout.write(`${p.block_id}  ${p.session_label ?? p.session_id} · ${p.label} · ${paneAgent(p)} · ${p.state}\n`);
       return 0;
+    }
+
+    case 'notify': {
+      const { runNotify } = await import('./notify.ts');
+      return runNotify(rest);
     }
 
     case 'replies': {

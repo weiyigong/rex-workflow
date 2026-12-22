@@ -24,8 +24,8 @@ import { readReplies } from '../engine/replies.ts';
 import { instructionsFilePath } from '../engine/prompt.ts';
 import { isShellName } from '../engine/procs.ts';
 import { RexClient } from '../engine/rexClient.ts';
-import { type RunInput, type RunInputInfo, inputInfos, inputLine, sourceRefusal } from '../engine/runInputs.ts';
-import { type LaunchTemplate, MAX_CODERS, NewError, type NewOptions, PANEL_SLOT, TEMPLATE_NAMES, generateWorkflow, isLaunchTemplate, isTemplateRole, setParamDefaults } from './new.ts';
+import { type RunInput, type RunInputInfo, inputInfos, inputLine, readIncludes, sourceRefusal } from '../engine/runInputs.ts';
+import { type LaunchTemplate, MAX_CODERS, NewError, type NewOptions, PANEL_SLOT, TEMPLATE_NAMES, generateWorkflow, isLaunchTemplate, isTemplateRole, parseMaxRounds, setParamDefaults } from './new.ts';
 import { CliError, kv, loadRepoAgents, resolveWorkflowFile } from './workflowFiles.ts';
 
 export type PreviewSource =
@@ -44,6 +44,8 @@ export type Layout = 'stage-splits' | 'tabs';
 export interface LaunchFiles {
   /** The folder of copied replies `template:synthesize` works on (`rex-wf replies`). */
   replies?: string;
+  /** Files the agents may read (`--include`). */
+  include?: string[];
 }
 
 export interface PreviewInput {
@@ -162,9 +164,11 @@ const LAUNCH_OPTIONS = {
   plan: { type: 'boolean' },
   attach: { type: 'boolean' },
   synthesizer: { type: 'string' },
+  'max-rounds': { type: 'string' },
   param: { type: 'string', multiple: true },
   bind: { type: 'string', multiple: true },
   replies: { type: 'string' },
+  include: { type: 'string', multiple: true },
   layout: { type: 'string' },
   input: { type: 'string' },
   'input-file': { type: 'string' },
@@ -208,6 +212,12 @@ export function parseLaunchArgs(args: readonly string[]): LaunchArgs {
   if (v.coders !== undefined && !splitList(v.coders).every(Boolean)) throw new CliError('--coders needs a comma-separated list of agents', 2);
   if (v.gates !== undefined && !splitList(v.gates).some(Boolean)) throw new CliError('--gates needs at least one of plan, escalate, land', 2);
   const roles = kv(v.role, '--role');
+  let maxRounds: number | undefined;
+  try {
+    if (v['max-rounds'] !== undefined) maxRounds = parseMaxRounds(v['max-rounds']);
+  } catch (e) {
+    throw new CliError((e as Error).message, 2);
+  }
   const opts: NewOptions = {
     ...(v.coders !== undefined ? { coders: splitList(v.coders) } : {}),
     ...(Object.keys(roles).length ? { roles } : {}),
@@ -215,13 +225,14 @@ export function parseLaunchArgs(args: readonly string[]): LaunchArgs {
     ...(v.plan ? { plan: true } : {}),
     ...(v.attach ? { attach: true } : {}),
     ...(v.synthesizer !== undefined ? { synthesizer: v.synthesizer } : {}),
+    ...(maxRounds !== undefined ? { maxRounds } : {}),
   };
   return {
     spec: positionals[0] ?? null,
     opts,
     params: kv(v.param, '--param'),
     bindings: kv(v.bind, '--bind'),
-    files: { ...(v.replies !== undefined ? { replies: v.replies } : {}) },
+    files: { ...(v.replies !== undefined ? { replies: v.replies } : {}), ...(v.include?.length ? { include: v.include } : {}) },
     ...(v.layout ? { layout: v.layout as Layout } : {}),
     ...(v.input !== undefined ? { input: v.input } : {}),
     ...(v['input-file'] !== undefined ? { inputFile: v['input-file'] } : {}),
@@ -232,7 +243,7 @@ export function parseLaunchArgs(args: readonly string[]): LaunchArgs {
   };
 }
 
-const hasTemplateFlags = (o: NewOptions) => o.coders !== undefined || !!o.roles || o.gates !== undefined || !!o.plan || !!o.attach || o.synthesizer !== undefined;
+const hasTemplateFlags = (o: NewOptions) => o.coders !== undefined || !!o.roles || o.gates !== undefined || !!o.plan || !!o.attach || o.synthesizer !== undefined || o.maxRounds !== undefined;
 
 /**
  * What a spec names: `template:<t>` / `workflow:<name>` force one kind; a bare name is a saved
@@ -244,7 +255,7 @@ export function resolveSource(repo: string, spec: string, opts: NewOptions = {})
     return { kind: 'template', name, opts };
   };
   const file = (p: string): PreviewSource => {
-    if (hasTemplateFlags(opts)) throw new CliError(`--coders, --role, --gates, --plan, --attach and --synthesizer apply to templates only; ${spec} is a saved workflow${isLaunchTemplate(spec) ? ` (use template:${spec} for the template)` : ''}`, 2);
+    if (hasTemplateFlags(opts)) throw new CliError(`--coders, --role, --gates, --plan, --attach, --synthesizer and --max-rounds apply to templates only; ${spec} is a saved workflow${isLaunchTemplate(spec) ? ` (use template:${spec} for the template)` : ''}`, 2);
     return { kind: 'file', path: p };
   };
   // A plain name means .rex-wf/workflows/<name>(.json) only: a stray file called `race` in the
@@ -300,10 +311,12 @@ export function previewArgs(
   if (opts.plan) out.push('--plan');
   if (opts.attach) out.push('--attach');
   if (opts.synthesizer !== undefined) out.push(`--synthesizer=${opts.synthesizer}`);
+  if (opts.maxRounds !== undefined) out.push(`--max-rounds=${opts.maxRounds}`);
   for (const [k, v] of Object.entries(params)) out.push(`--param=${k}=${v}`);
   for (const [k, v] of Object.entries(bindings)) out.push(`--bind=${k}=${v}`);
   if (layout) out.push(`--layout=${layout}`);
   if (files.replies !== undefined) out.push(`--replies=${path.resolve(files.replies)}`);
+  for (const f of files.include ?? []) out.push(`--include=${path.resolve(f)}`);
   return out;
 }
 
@@ -606,13 +619,21 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
       err('replies', `--replies: ${(e as Error).message}`);
     }
   }
-  for (const x of inputs) if (x.cut) diagnostics.push({ level: 'warning', code: 'reply_cut', message: `the reply from "${x.name}" may be cut off: ${x.cut}` });
+  if (i.files?.include?.length) {
+    const inc = readIncludes(i.files.include, repo);
+    inputs.push(...inc.inputs);
+    for (const e of inc.errors) err('include', `--include: ${e}`);
+    if (workflow && !workflow.nodes.some((n) => n.type === 'agent' && parseTemplate(n.prompt).some((r) => r.ok && r.ref.kind === 'run' && r.ref.field === 'input'))) {
+      diagnostics.push({ level: 'warning', code: 'include_unused', message: 'no agent of this workflow gets the task ({{run.input}}), which is where the included files are named: nobody will know of them' });
+    }
+  }
+  for (const x of inputs) if (x.kind === 'reply' && x.cut) diagnostics.push({ level: 'warning', code: 'reply_cut', message: `the reply from "${x.name}" may be cut off: ${x.cut}` });
 
   const providerOf = (node: string) => roles.find((r) => r.node === node)?.provider ?? null;
   const { attach, diagnostics: attachDiags } = workflow ? await checkAttachSlots(workflow, bindings, () => probe, providerOf) : { attach: [], diagnostics: [] };
   diagnostics.push(...attachDiags);
   for (const a of attach) {
-    const from = inputs.find((x) => x.source === a.block_id);
+    const from = inputs.find((x) => x.kind === 'reply' && x.source === a.block_id);
     if (!from) continue;
     diagnostics.push({ level: 'error', code: 'attach_reply_source', message: `--bind ${a.slot}=${a.block_id}: ${sourceRefusal(from)}`, at: a.nodes[0]! });
     a.status = 'reply_source';
@@ -664,7 +685,7 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     agents: nodeAgents,
     instructions_digests: instructionsDigests,
     inputs: inputInfos(inputs),
-    summary: summarize({ template: i.source.kind === 'template' ? i.source.name : name, replies: inputs.length, roles, attach, tests, landing, landsCode, target }),
+    summary: summarize({ template: i.source.kind === 'template' ? i.source.name : name, replies: inputs.filter((x) => x.kind === 'reply').length, maxRounds: i.source.kind === 'template' ? i.source.opts.maxRounds : undefined, roles, attach, tests, landing, landsCode, target }),
     diagnostics,
     args: previewArgs(i.source, i.source.kind === 'template' ? stripProviders(i.source.opts) : {}, params, bindings, i.layout, i.files),
     workflow_json: raw,
@@ -777,6 +798,7 @@ export function skippedTestsNote(t: PreviewTests, wf?: Pick<Workflow, 'nodes'>):
 function summarize(s: {
   template: string;
   replies: number;
+  maxRounds: number | undefined;
   roles: PreviewRole[];
   attach: PreviewAttach[];
   tests: PreviewTests;
@@ -804,6 +826,7 @@ function summarize(s: {
       if (has('agent_a', 'agent_b')) {
         placed = true;
         who = by.get('agent_a')!.placement === 'attach' ? '2 agents talk in open panes' : `${label(by.get('agent_a'))} + ${label(by.get('agent_b'))} talk in new panes`;
+        if (s.maxRounds !== undefined) who += `, at most ${s.maxRounds} rounds`;
       }
       break;
     case 'panel': {
@@ -860,7 +883,7 @@ function summarize(s: {
 // ---------------------------------------------------------------------------
 
 /** Error codes that mean "bad command line" (exit 2 for `run`, as before the preview existed). */
-const USAGE_CODES = new Set(['bad_options', 'unknown_param', 'attach_unknown_slot', 'attach_unbound', 'attach_missing', 'attach_not_agent', 'attach_wrong_agent', 'attach_duplicate', 'attach_reply_source', 'replies']);
+const USAGE_CODES = new Set(['bad_options', 'unknown_param', 'attach_unknown_slot', 'attach_unbound', 'attach_missing', 'attach_not_agent', 'attach_wrong_agent', 'attach_duplicate', 'attach_reply_source', 'replies', 'include']);
 
 /** Exit code for a run refused by its preview: 2 for flag/binding problems, else 1. */
 export function refusalCode(p: LaunchPreview): number {

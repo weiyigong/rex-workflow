@@ -1,0 +1,220 @@
+/** 3c.4: notification preferences, and notices that are sent once however often a run is replayed. No test sends a real one. */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { CanvasApp } from '../../src/canvas/app.ts';
+import { runNotify } from '../../src/cli/notify.ts';
+import { Daemon } from '../../src/engine/daemon.ts';
+import { type Notice, Notifier, macosArgv, noticesOf, notifyFile, readNotifyPrefs, writeNotifyPrefs } from '../../src/engine/notify.ts';
+import { createRun } from '../../src/engine/reconciler.ts';
+import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { parseWorkflowOrThrow } from '../../src/schema/validate.ts';
+
+let tmp: string;
+const saved = process.env.REX_WF_STATE_DIR;
+beforeEach(() => {
+  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-notify-')));
+  process.env.REX_WF_STATE_DIR = path.join(tmp, 'state');
+});
+afterEach(() => {
+  if (saved === undefined) delete process.env.REX_WF_STATE_DIR;
+  else process.env.REX_WF_STATE_DIR = saved;
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+const everything = () => writeNotifyPrefs({ gate: ['rex', 'macos', 'sound'], hold: ['rex', 'macos', 'sound'], finish: ['rex', 'macos', 'sound'] });
+const snap = (nodes: Partial<NodeView>[], extra: Partial<RunSnapshot> = {}) =>
+  ({ run_id: 'r1', workflow: 'ship', state: 'running', detail: '', nodes: nodes.map((n) => ({ label: n.id, iter: 1, type: 'agent', status: 'working', ...n })), ...extra }) as RunSnapshot;
+const gate = (iter = 1) => ({ id: 'review', label: 'Review', type: 'gate', status: 'waiting on you', iter }) as Partial<NodeView>;
+const held = (...ids: string[]) => ({ id: 'w', holds: ids.map((id) => ({ id, reason: 'dead_agent', detail: 'x' })) }) as Partial<NodeView>;
+
+function notifier() {
+  const sent: string[] = [];
+  const log: string[] = [];
+  return { sent, log, n: new Notifier({ send: (c, x) => void sent.push(`${c} ${x.body}`), log: (m) => log.push(m) }) };
+}
+const engine = () => path.join(tmp, 'engine');
+
+describe('preferences', () => {
+  it('default to Rex only, whatever the file holds', () => {
+    const dflt = { gate: ['rex'], hold: ['rex'], finish: ['rex'] };
+    expect(readNotifyPrefs()).toEqual(dflt);
+    fs.mkdirSync(path.dirname(notifyFile()), { recursive: true });
+    for (const bad of ['{', 'null', '[]', '{"gate":"macos"}']) {
+      fs.writeFileSync(notifyFile(), bad);
+      expect(readNotifyPrefs()).toEqual(dflt);
+    }
+    fs.writeFileSync(notifyFile(), '{"gate":["sound","pager","rex"],"finish":[]}');
+    expect(readNotifyPrefs()).toEqual({ gate: ['rex', 'sound'], hold: ['rex'], finish: [] });
+  });
+
+  it('rex-wf notify shows and sets them, one event at a time', async () => {
+    let text = '';
+    const run = (args: string[], platform = 'darwin') => ((text = ''), runNotify(args, { platform, out: (s) => void (text += s) }));
+    expect(await run([])).toBe(0);
+    expect(text).toBe('gate waiting  rex\nhold raised   rex\nrun finished  rex\n');
+    expect(fs.existsSync(notifyFile())).toBe(false);
+    await run(['--gate', 'sound,macos', '--finish', 'none']);
+    expect(text).toBe('gate waiting  macos, sound\nhold raised   rex\nrun finished  none\n');
+    await run(['--hold', 'rex,macos']);
+    expect(readNotifyPrefs()).toEqual({ gate: ['macos', 'sound'], hold: ['rex', 'macos'], finish: [] });
+    await expect(run(['--gate', 'email'])).rejects.toThrow(/"email" is not a channel/);
+    await expect(run(['--gate', 'macos'], 'linux')).rejects.toThrow(/need macOS/);
+    await expect(run(['gate'])).rejects.toThrow(/usage: rex-wf notify/);
+    expect(readNotifyPrefs().gate).toEqual(['macos', 'sound']);
+  });
+
+  it('the canvas writes no Rex record for an event that has rex turned off', () => {
+    const records = () => {
+      const c = new CanvasApp('r1') as any;
+      const out: string[] = [];
+      c.closed = false;
+      c.live = true;
+      c.term.write = (s: string) => void out.push(s);
+      c.snap = snap([gate(), held('h')]);
+      c.emitRecords();
+      return out.join('').match(/id=[^:]+/g) ?? [];
+    };
+    expect(records()).toEqual(['id=gate/review', 'id=hold/w']);
+    writeNotifyPrefs({ gate: ['macos'], hold: ['rex'], finish: [] });
+    expect(records()).toEqual(['id=hold/w']);
+  });
+});
+
+describe('notices', () => {
+  it('are a waiting gate, each hold, a stall and the end; ordinary progress is none', () => {
+    const of = (s: RunSnapshot) => [...noticesOf(s)].map(([k, n]) => [k, n.event, n.body]);
+    expect(of(snap([{ id: 'a' }, { id: 'q', status: 'quiet' }]))).toEqual([]);
+    expect(of(snap([gate(3), held('w:1:dead_agent')]))).toEqual([['gate/review/3', 'gate', 'Review: your decision'], ['hold/w:1:dead_agent', 'hold', 'w: dead agent']]);
+    expect(of(snap([], { state: 'paused', detail: 'stalled' }))).toEqual([['stalled', 'hold', 'Run r1 is stalled']]);
+    expect(of(snap([], { state: 'paused', detail: 'you paused' }))).toEqual([]);
+    expect(of(snap([gate()], { state: 'ended', detail: 'completed' }))).toEqual([['ended', 'finish', 'Run r1: completed']]);
+  });
+
+  it('text from a run is an argument of the script, as plain text', () => {
+    const evil = '-e"\x1b]0;x\x07 & (do shell script "id")\nsecond';
+    const n = [...noticesOf(snap([{ ...gate(), label: evil }])).values()][0]!;
+    expect(n.body).not.toMatch(/[\x00-\x1f]/);
+    expect(n.body).toContain('(do shell script "id") second: your decision');
+    const argv = macosArgv(n.title, n.body);
+    expect(argv.slice(-2)).toEqual(['rex-wf · ship', n.body]);
+    expect(argv.slice(0, -2)).toEqual(macosArgv('', '').slice(0, -2)); // the script never changes
+  });
+});
+
+describe('Notifier', () => {
+  it('tells each thing once, over the channels chosen for it, with one sound for all that came together', () => {
+    writeNotifyPrefs({ gate: ['macos', 'sound'], hold: ['sound'], finish: ['rex'] });
+    const { n, sent } = notifier();
+    n.follow(engine());
+    n.update(engine(), snap([gate(), held('a')]));
+    n.update(engine(), snap([gate(), held('a')]));
+    expect(sent).toEqual(['macos Review: your decision', 'sound Review: your decision']);
+    n.update(engine(), snap([held('a')]));
+    n.update(engine(), snap([gate(2), held('a')]));
+    n.update(engine(), snap([], { state: 'ended', detail: 'completed' }));
+    expect(sent.slice(2)).toEqual(['macos Review: your decision', 'sound Review: your decision']);
+  });
+
+  it('a restart, a replay and a channel turned on later repeat nothing; a hold raised again is told again', () => {
+    const first = notifier();
+    first.n.follow(engine());
+    first.n.update(engine(), snap([gate(), held('a')])); // Rex only: nothing to send, but it has been told
+    everything();
+    const second = notifier();
+    second.n.follow(engine());
+    second.n.update(engine(), snap([gate(), held('a')]));
+    expect([...first.sent, ...second.sent]).toEqual([]);
+    second.n.update(engine(), snap([gate()]));
+    second.n.update(engine(), snap([gate(), held('a')]));
+    expect(second.sent).toEqual(['macos w: dead agent', 'sound w: dead agent']);
+  });
+
+  it('a run that ended before anyone kept count is no news', () => {
+    everything();
+    const { n, sent } = notifier();
+    n.update(engine(), snap([], { state: 'ended', detail: 'completed' }));
+    expect(sent).toEqual([]);
+  });
+
+  it('a channel that throws, rejects or never answers, and a folder that cannot be written, are only logged', async () => {
+    everything();
+    const log: string[] = [];
+    const how = [() => { throw new Error('sync'); }, () => Promise.reject(new Error('async')), () => new Promise<void>(() => {})];
+    let i = 0;
+    new Notifier({ send: () => how[i++ % 3]!(), log: (m) => log.push(m) }).update(engine(), snap([gate(), held('a', 'b')]));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(log).toEqual(['macos notification failed: sync', 'sound notification failed: sync', 'macos notification failed: async']);
+    const file = path.join(tmp, 'file');
+    fs.writeFileSync(file, '');
+    const blocked = notifier();
+    blocked.n.update(file, snap([gate()]));
+    blocked.n.update(file, snap([gate()]));
+    expect(blocked.sent).toHaveLength(2); // macos and sound, once
+    expect(blocked.log[0]).toMatch(/cannot write/);
+  });
+});
+
+describe('the daemon', () => {
+  it('tells of a gate and of the end once, across restarts and with a sender that fails', async () => {
+    everything();
+    const repo = path.join(tmp, 'plain');
+    fs.mkdirSync(repo);
+    const { workflow } = parseWorkflowOrThrow({ version: 1, name: 'ask', nodes: [{ id: 'start', type: 'start' }, { id: 'ok', label: 'Go on?', type: 'gate' }, { id: 'done', type: 'end', outcome: 'completed' }], edges: [{ from: 'start.out', to: 'ok' }, { from: 'ok.approved', to: 'done' }, { from: 'ok.rejected', to: 'done' }] }, {});
+    const paths = await createRun({ repo, workspaceKind: 'non-git', runId: 'r1', workflow, agents: {}, source: null, input: '', params: {}, bindings: {}, worktreesRoot: tmp });
+    const sent: Notice[] = [];
+    const rex = new Proxy(
+      { server: null, createSession: async () => ({ session_id: 's', block_ids: ['c'], window_id: 'w' }), blockExists: async () => true, process: async () => ({ foreground: { pid: 1, name: 'node' } }), programStatus: async () => [] } as Record<string | symbol, unknown>,
+      { get: (t, k) => (k in t ? t[k] : k === 'then' ? undefined : async () => null) },
+    );
+    const daemon = () => {
+      const d = new Daemon({
+        idleExitMs: 0,
+        startTimeoutMs: 5000,
+        notify: (c, n) => {
+          if (c === 'macos') sent.push(n);
+          throw new Error('no');
+        },
+      }) as any;
+      d.rex = rex;
+      return d;
+    };
+    const until = async (what: () => boolean) => {
+      for (let i = 0; i < 100 && !what(); i++) await new Promise((r) => setTimeout(r, 50));
+    };
+    const stop = (d: any) => {
+      for (const [id, h] of [...d.hosts]) d.evict(id, h);
+    };
+    const look = async () => {
+      const d = daemon();
+      const { runs } = await d.handle('status', { run_id: 'r1' }, null);
+      await d.hosts.get('r1')?.kick();
+      return { d, run: runs[0] as RunSnapshot };
+    };
+
+    const a = daemon();
+    await a.handle('start_run', { repo, run_id: 'r1' }, null);
+    await until(() => sent.length > 0);
+    expect(sent.map((n) => n.body)).toEqual(['Go on?: your decision']);
+    stop(a);
+
+    const b = await look();
+    expect(b.run.nodes.find((n) => n.id === 'ok')!.status).toBe('waiting on you');
+    expect(sent).toHaveLength(1);
+    expect(await b.d.handle('gate_decide', { run_id: 'r1', node: 'ok', iter: 1, choice: 'approved' }, null)).toMatchObject({ ok: true });
+    await until(() => sent.length > 1);
+    expect(sent.map((n) => [n.event, n.body])).toEqual([['gate', 'Go on?: your decision'], ['finish', 'Run r1: completed']]);
+    stop(b.d);
+
+    // Looking at the finished run again, with or without the record, is no news either.
+    stop((await look()).d);
+    fs.rmSync(path.join(paths.engineDir, 'notified.json'));
+    stop((await look()).d);
+    expect(sent).toHaveLength(2);
+  });
+
+  it('says in hello that it can', async () => {
+    expect((await (new Daemon({ idleExitMs: 0 }) as any).handle('hello', {}, null)).features).toContain('notify');
+  });
+});

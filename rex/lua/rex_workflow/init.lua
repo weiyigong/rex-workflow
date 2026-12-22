@@ -819,6 +819,7 @@ local function template_flags(L)
   if L.plan then out[#out + 1] = "--plan" end
   if L.attach then out[#out + 1] = "--attach" end
   if L.synthesizer ~= nil then out[#out + 1] = "--synthesizer=" .. L.synthesizer end
+  if L.max_rounds ~= nil then out[#out + 1] = string.format("--max-rounds=%d", L.max_rounds) end
   return out
 end
 
@@ -862,6 +863,7 @@ local function last_launch(repo)
     L.plan = c.plan == true
     L.attach = c.attach == true
     L.synthesizer = str(c.synthesizer)
+    if type(c.max_rounds) == "number" then L.max_rounds = c.max_rounds end
   else
     local ref = c.source:match("^workflow:(.+)$")
     if ref == nil then return nil end

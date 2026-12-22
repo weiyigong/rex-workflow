@@ -244,4 +244,30 @@ describe.skipIf(!ok)('Phase 3c acceptance (isolated Rex)', () => {
     expect(tabs.typed()).toBe('');
     expect(fs.readdirSync(e.repo).sort()).toEqual(['AGENTS.md', 'other-project']);
   }, 120_000);
+
+  it('3c.4 · a discussion of two rounds over an included file stops at its gate, once told', async () => {
+    const e = makeEnv('rounds', { version: 1, name: 'x', nodes: [], edges: [] }, { agent_a: { verdict: 'reply' }, agent_b: { verdict: 'reply' }, synthesize: {} });
+    const run = 'rounds';
+    cleanups.push(() => teardown(e, run));
+    const notes = path.join(e.dir, 'notes.md');
+    fs.writeFileSync(notes, 'first version\n');
+    const flags = ['discuss', '--max-rounds', '2', '--include', '../notes.md'];
+    const seen = JSON.parse((await cli(e, ['preview', ...flags, '--json'])).stdout) as { ok: boolean; plan_sha: string; summary: string };
+    expect(seen).toMatchObject({ ok: true, summary: expect.stringContaining('at most 2 rounds') });
+    fs.writeFileSync(notes, 'second version\n');
+    const go = (sha: string) => cli(e, ['run', ...flags, '--input', 'Which parser?', '--expect-plan', sha, '--run-id', run]);
+    expect((await go(seen.plan_sha)).code).toBe(3);
+    const started = await go((JSON.parse((await cli(e, ['preview', ...flags, '--json'])).stdout) as { plan_sha: string }).plan_sha);
+    expect(started.code, started.stderr).toBe(0);
+    fs.writeFileSync(notes, 'third version\n');
+    const nodes = await waitFor('the gate', async () => {
+      const s = await status(e, run);
+      return s.nodes.some((n) => n.id === 'gate' && n.status === 'waiting on you') ? s.nodes : null;
+    }, 90_000);
+    expect(['agent_a', 'agent_b', 'synthesize'].map((id) => nodes.find((n) => n.id === id)!.iter)).toEqual([2, 2, 1]);
+    const at = (...p: string[]) => path.join(e.repo, '.rex-wf', 'runs', run, ...p);
+    expect(fs.readFileSync(at('nodes', '_inputs', '1-notes.md'), 'utf8')).toBe('second version\n');
+    expect(fs.readFileSync(at('nodes', 'agent_b', 'iter-1', 'prompt.md'), 'utf8')).toContain(at('nodes', '_inputs', '1-notes.md'));
+    await waitFor('the gate noted', () => fs.readFileSync(at('engine', 'notified.json'), 'utf8').includes('gate/gate/1'), 5_000);
+  }, 150_000);
 });

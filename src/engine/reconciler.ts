@@ -33,7 +33,7 @@ import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
 import { approvedTestStatus, landingText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
-import { type RunInput, sourcePaneRefusal, withReplies, writeRunInputs } from './runInputs.ts';
+import { type RunInput, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
 import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { killGroup, readShellExit, startShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
@@ -2654,7 +2654,7 @@ export async function createRun(o: {
         ...(nonGit ? { workspace_kind: 'non-git' as const } : {}),
         base_branch: baseBranch,
         base_sha: baseSha,
-        input: withReplies(o.input, o.inputs ?? []),
+        input: runInputText(o.input, o.inputs ?? [], paths),
         params: { ...o.workflow.params, ...o.params },
         bindings: o.bindings,
         rex_session: null,
