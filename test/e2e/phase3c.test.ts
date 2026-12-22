@@ -230,11 +230,11 @@ describe.skipIf(!ok)('Phase 3c acceptance (isolated Rex)', () => {
     const home = openPane(e, []);
     const pick = async (name: string) => {
       await home.shows(`· ${name} `);
-      for (let i = 0; i < 6 && !new RegExp(`Reply from "${name}"|Run synthesize`).test(home.screen()); i++) {
-        home.key('enter');
-        await waitFor('the choice', () => new RegExp(`Reply from "${name}"|Run synthesize`).test(home.screen()), 3_000).catch(() => home.key('down'));
-        if (/Reply from "(?!${name})/.test(home.screen()) && !home.screen().includes(`Reply from "${name}"`)) home.type('x');
-      }
+      // The cursor starts on the first row; the server may still have panes of other test files above ours.
+      const rows = home.screen().split('\n').filter((l) => /│ .+ · .+ · .+ · (idle|done|working|blocked|unknown) /.test(l));
+      for (let i = rows.findIndex((l) => l.includes(`· ${name} `)); i > 0; i--) home.key('down');
+      home.key('enter');
+      await home.shows(new RegExp(`Reply from "${name}"|Run synthesize`));
     };
     await home.shows('Combine replies…');
     for (let i = 0; i < 6 && !home.screen().includes('copy from which tab?'); i++) {
