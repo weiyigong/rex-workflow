@@ -66,8 +66,8 @@ describe('what there is to read', () => {
       '    handoff:', '    Renamed the inbox.', '    ## Choices', '- **test** (iter 1) → ok', '  - log: /x/shell.log', '', '## Choices', '', '1. Approve (`approved`)', '',
     ].join('\n');
     expect(m.summary).toEqual([
-      `Integration: ${SHA} (3 commits over main)`, 'Tests at this SHA: passed', '', 'Discussion: agreed; consensus: yes; completed exchanges: 2', '',
-      '- coder (iter 2) → done', '    Renamed the inbox.', '    ## Choices', '- test (iter 1) → ok',
+      'Integration: 1a2b3c4d5e (3 commits over main)', 'Tests at this SHA: passed', 'Discussion: agreed; consensus: yes; completed exchanges: 2',
+      '- coder (iter 2) → done', '  Renamed the inbox.', '  ## Choices', '- test (iter 1) → ok',
     ]);
   });
 });

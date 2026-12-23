@@ -267,9 +267,8 @@ function excerpt(review: string): string[] {
   for (const line of review.split('\n')) {
     if (line.startsWith('## ')) skip = /^## (Review|Choices)\b/.test(line);
     if (skip || /^#{1,2} /.test(line) || /^ +- (output|diff|log|human note): \//.test(line) || line.trim() === 'handoff:') continue;
-    const text = line.replace(/\*\*|`/g, '').trimEnd();
-    if (text || out.at(-1)) out.push(text);
+    const text = line.replace(/\*\*|`/g, '').replace(/\b([0-9a-f]{10})[0-9a-f]{30}\b/g, '$1').replace(/^ {4}/, '  ').trimEnd();
+    if (text) out.push(text);
   }
-  while (out.at(-1) === '') out.pop();
   return out;
 }
