@@ -246,6 +246,17 @@ describe('drag and drop', () => {
 });
 
 describe('keyboard', () => {
+  it('J / K keep the expected way where it is: what lies beside it is ordered on its own', async () => {
+    const h = open(generateWorkflow('discuss', {}));
+    const before = h.a.doc.text();
+    for (const [id, key, where] of [['report', 'J', 'below'], ['aborted', 'K', 'above']] as const) {
+      h.a.view.selected = id;
+      await h.key(ch(key));
+      expect(h.dump()).toContain(`nothing ${where} ${id} to swap with`);
+    }
+    expect(h.a.doc.text()).toBe(before);
+  });
+
   it('i inserts after the selection, b adds a branch beside it, J / K reorder', async () => {
     const h = open();
     h.a.view.selected = 'start';

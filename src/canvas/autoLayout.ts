@@ -6,7 +6,7 @@
  * `ui.x`/`ui.y` is a legacy manual layout and keeps its coordinates (see `layoutBoxes` in layout.ts).
  */
 import { textWidth } from './buffer.ts';
-import { type Box, boxSize, midRow } from './shapes.ts';
+import { type Box, boxSize, exitLead, midRow } from './shapes.ts';
 
 export { type Box, boxSize } from './shapes.ts';
 
@@ -40,22 +40,27 @@ export interface LEdge {
 export const PX_PER_COL = 8;
 export const PX_PER_ROW = 20;
 
-/** Density of a structured layout; `layoutMode` picks the roomiest one that fits the terminal. */
-export type LayoutMode = 'wide' | 'compact' | 'narrow';
-export const LAYOUT_MODES: readonly LayoutMode[] = ['wide', 'compact', 'narrow'];
+/** Density of a structured layout; `structuredLayout` picks the roomiest one that fits the terminal. */
+export type LayoutMode = 'wide' | 'compact' | 'narrow' | 'tight';
+export const LAYOUT_MODES: readonly LayoutMode[] = ['wide', 'compact', 'narrow', 'tight'];
 
 interface Density {
-  /** Cells between two ranks when no port label needs more. */
+  /** Cells between two ranks when no label or turn needs more. */
   gap: number;
   /** Free rows between two stacked boxes. */
   rowGap: number;
-  maxLabelBox: number;
+  /** Widest and narrowest box with a name and a badge. */
+  maxBox: number;
+  minBox: number;
+  /** Optional labels only where they cost no column. */
+  dense: boolean;
 }
 
 const DENSITY: Record<LayoutMode, Density> = {
-  wide: { gap: 4, rowGap: 2, maxLabelBox: 22 },
-  compact: { gap: 3, rowGap: 1, maxLabelBox: 22 },
-  narrow: { gap: 3, rowGap: 1, maxLabelBox: 16 },
+  wide: { gap: 4, rowGap: 2, maxBox: 22, minBox: 14, dense: false },
+  compact: { gap: 3, rowGap: 1, maxBox: 22, minBox: 14, dense: false },
+  narrow: { gap: 3, rowGap: 1, maxBox: 18, minBox: 12, dense: true },
+  tight: { gap: 2, rowGap: 1, maxBox: 16, minBox: 11, dense: true },
 };
 
 /** Longest-path ranks over non-loop edges (stable for cycles by ignoring loop edges). */
@@ -102,6 +107,8 @@ interface Item {
   corridor: boolean;
   /** Corridors: the node their lines go to. */
   target?: string;
+  /** On the expected way through the graph (else beside it, below). */
+  main: boolean;
   y: number;
 }
 
@@ -113,6 +120,7 @@ interface Link {
   port: string;
   /** Row its line leaves the source on, from the source's top. */
   row: number;
+  main: boolean;
 }
 
 /** Free row a line to `to` runs along while it passes a rank it skips (columns x0..x1). */
@@ -126,11 +134,19 @@ export interface Corridor {
 export interface StructuredLayout {
   mode: LayoutMode;
   boxes: Map<string, Box>;
-  /** Rank of each node of the main graph (loose nodes are not in it): what sibling reordering works on. */
+  /** Rank of each node of the main graph (loose nodes are not in it). */
   rank: Map<string, number>;
-  /** Each node's forward ports, top to bottom (the order of their exit rows). */
-  ports: Map<string, string[]>;
+  /** Ids of the lines of the expected way. */
+  main: Set<string>;
+  /** Nodes beside the expected way: they are ordered among themselves, always under it. */
+  side: Set<string>;
+  /** `<node>.<port>` → the row its lines leave the node's box on. The expected way on leaves on the middle row. */
+  exits: Map<string, number>;
   corridors: Corridor[];
+  /** Edge id → the free row above the boxes it passes over: shortcuts between nodes of the expected way. */
+  bridges: Map<string, number>;
+  /** Edges whose optional label has no room. */
+  unlabelled: Set<string>;
 }
 
 /**
@@ -149,23 +165,25 @@ export function structuredLayout(nodes: LNode[], edges: LEdge[], cols?: number):
 
 export function layoutIn(mode: LayoutMode, nodes: LNode[], edges: LEdge[]): StructuredLayout {
   const live = edges.filter((e) => nodes.some((n) => n.id === e.from) && nodes.some((n) => n.id === e.to));
-  const parts = components(nodes, live);
-  const boxes = new Map<string, Box>();
-  let rank = new Map<string, number>();
-  const ports = new Map<string, string[]>();
-  const corridors: Corridor[] = [];
+  const out: StructuredLayout = { mode, boxes: new Map(), rank: new Map(), main: new Set(), side: new Set(), exits: new Map(), corridors: [], bridges: new Map(), unlabelled: new Set() };
   let top = 1;
-  parts.forEach((part, i) => {
+  components(nodes, live).forEach((part, i) => {
     const ids = new Set(part.map((n) => n.id));
-    const r = layoutComponent(mode, part, live.filter((e) => ids.has(e.from)));
-    if (i === 0) rank = r.rank;
-    for (const [id, list] of r.ports) ports.set(id, list);
-    for (const c of r.corridors) corridors.push({ ...c, y: c.y - Math.min(...[...r.boxes.values()].map((b) => b.y)) + top });
-    const y0 = Math.min(...[...r.boxes.values()].map((b) => b.y));
-    for (const b of r.boxes.values()) boxes.set(b.id, { ...b, y: b.y - y0 + top });
-    top = Math.max(...[...boxes.values()].map((b) => b.y + b.h)) + r.loopRows + 2;
+    const r = layoutComponent(DENSITY[mode], part, live.filter((e) => ids.has(e.from)));
+    if (i === 0) {
+      out.rank = r.rank;
+      out.main = r.main;
+      out.side = r.side;
+    }
+    const dy = top - Math.min(...[...r.boxes.values()].map((b) => b.y), ...r.bridges.values());
+    for (const b of r.boxes.values()) out.boxes.set(b.id, { ...b, y: b.y + dy });
+    for (const [k, y] of r.exits) out.exits.set(k, y + dy);
+    for (const c of r.corridors) out.corridors.push({ ...c, y: c.y + dy });
+    for (const [k, y] of r.bridges) out.bridges.set(k, y + dy);
+    for (const id of r.unlabelled) out.unlabelled.add(id);
+    top = Math.max(...[...out.boxes.values()].map((b) => b.y + b.h)) + r.loopRows + 2;
   });
-  return { mode, boxes, rank, ports, corridors };
+  return out;
 }
 
 /**
@@ -192,18 +210,32 @@ function components(nodes: LNode[], edges: LEdge[]): LNode[][] {
   return [...parts.values()];
 }
 
-function layoutComponent(mode: LayoutMode, nodes: LNode[], edges: LEdge[]): Omit<StructuredLayout, 'mode'> & { loopRows: number } {
-  const d = DENSITY[mode];
+function layoutComponent(d: Density, nodes: LNode[], edges: LEdge[]): Omit<StructuredLayout, 'mode'> & { loopRows: number } {
   const fwd = acyclic(edges.filter((e) => !e.loop));
   const loops = edges.filter((e) => e.loop);
   const rank = ranks(nodes, fwd);
   settleSources(nodes, fwd, rank);
+  const way = expectedWay(nodes, fwd, rank);
+  const byExit = Map.groupBy(fwd, exitOf);
 
-  const ports = new Map<string, string[]>();
-  for (const e of fwd) {
-    const list = ports.get(e.from) ?? [];
-    if (!list.includes(e.port)) list.push(e.port);
-    ports.set(e.from, list);
+  // A column the expected way crosses in one place is on the axis: a row the spine never leaves.
+  const crossing = new Map<number, number>();
+  for (const id of way.nodes) crossing.set(rank.get(id)!, (crossing.get(rank.get(id)!) ?? 0) + 1);
+  for (const e of way.lines) for (let r = rank.get(e.from)! + 1; r < rank.get(e.to)!; r++) crossing.set(r, (crossing.get(r) ?? 0) + 1);
+  const firstEnd = Math.min(...[...way.nodes].filter((id) => !fwd.some((e) => e.from === id && way.lines.has(e))).map((id) => rank.get(id)!));
+  const onAxis = (r: number) => crossing.get(r) === 1 && r <= firstEnd;
+  const spine = (id: string) => way.nodes.has(id) && onAxis(rank.get(id)!);
+  // A shortcut between two nodes of the spine passes over what it skips.
+  const isBridge = (e: LEdge) => !way.lines.has(e) && spine(e.from) && spine(e.to) && rank.get(e.to)! - rank.get(e.from)! > 1;
+  const over = new Set([...byExit.values()].filter((g) => g.every(isBridge)).flat());
+
+  // Exits, by side: shortcuts above the expected way on, everything else below it.
+  const sides = new Map<string, { above: string[]; below: string[] }>();
+  for (const [exit, group] of byExit) {
+    const from = group[0]!.from;
+    const s = sides.get(from) ?? { above: [], below: [] };
+    if (way.exit.get(from) !== exit) (over.has(group[0]!) ? s.above : s.below).push(exit);
+    sides.set(from, s);
   }
 
   // Rows a box keeps free below it: its loop lines and arrow heads attach to its bottom.
@@ -214,29 +246,32 @@ function layoutComponent(mode: LayoutMode, nodes: LNode[], edges: LEdge[]): Omit
   };
   const items = new Map<string, Item>();
   for (const n of nodes) {
-    const { w, h } = boxSize(n, ports.get(n.id)?.length ?? 1, d.maxLabelBox);
+    const s = sides.get(n.id);
+    const { w, h } = boxSize(n, { above: s?.above.length ?? 0, below: s?.below.length ?? 0 }, d.maxBox, d.minBox);
     const order = typeof n.ui?.order === 'number' ? n.ui.order : null;
-    items.set(n.id, { id: n.id, rank: rank.get(n.id)!, w, h, type: n.type, mid: midRow({ w, h, type: n.type }), below: d.rowGap + loopRows(n.id), order, corridor: false, y: 0 });
+    items.set(n.id, { id: n.id, rank: rank.get(n.id)!, w, h, type: n.type, mid: midRow({ w, h, type: n.type }), below: d.rowGap + loopRows(n.id), order, corridor: false, main: way.nodes.has(n.id), y: 0 });
   }
 
-  // Lines that skip ranks get a corridor in each (lines to one target share it).
+  // Lines that skip ranks get a corridor in each: branches of the expected way one each, the others one per target.
   const links: Link[] = [];
   const linked = new Set<string>();
   for (const e of fwd) {
+    if (over.has(e)) continue;
     const a = items.get(e.from)!;
     const b = items.get(e.to)!;
-    const list = ports.get(e.from)!;
+    const main = way.lines.has(e);
+    const exit = exitOf(e);
+    const s = sides.get(e.from)!;
+    const at = way.exit.get(e.from) === exit ? 0 : s.below.indexOf(exit) + 1;
     let from = a;
-    let at = (list.indexOf(e.port) + 1) / (list.length + 1);
     for (let r = a.rank + 1; r <= b.rank; r++) {
-      const id = r === b.rank ? b.id : `→${b.id}@${r}`;
-      const to: Item = items.get(id) ?? { id, target: b.id, rank: r, w: 0, h: 1, mid: 0, below: 1, order: null, corridor: true, y: 0 };
+      const id = r === b.rank ? b.id : `→${b.id}@${r}${main ? `<${exit}` : ''}`;
+      const to: Item = items.get(id) ?? { id, target: b.id, rank: r, w: 0, h: 1, mid: 0, below: 1, order: null, corridor: true, main, y: 0 };
       items.set(id, to);
       const key = `${from.id}|${from === a ? e.port : ''}|${id}`;
-      if (!linked.has(key)) links.push({ from, to, at, port: from === a ? e.port : '', row: 0 });
+      if (!linked.has(key)) links.push({ from, to, at: from === a ? (at + 1) / (s.below.length + 2) : 0.5, port: from === a ? e.port : '', row: 0, main });
       linked.add(key);
       from = to;
-      at = 0.5;
     }
   }
 
@@ -244,42 +279,174 @@ function layoutComponent(mode: LayoutMode, nodes: LNode[], edges: LEdge[]): Omit
   for (const it of items.values()) (cols[it.rank] ??= []).push(it);
   for (let r = 0; r < cols.length; r++) cols[r] ??= [];
   orderRanks(cols, links);
-  // Exit rows follow the targets' order, so lines leaving one box do not cross.
+  // Exit rows follow their targets' order, so lines leaving one box do not cross; the longest shortcut leaves highest.
   const pos = new Map(cols.flatMap((c) => c.map((it, i) => [it, i] as const)));
-  for (const [id, list] of ports) {
-    const at = (p: string) => {
-      const to = links.filter((l) => l.from.id === id && l.port === p).map((l) => pos.get(l.to)!);
-      return to.length ? to.reduce((a, b) => a + b, 0) / to.length : 0;
+  const rows = new Map<string, number>();
+  for (const [id, s] of sides) {
+    const { mid } = items.get(id)!;
+    const reach = (exit: string) => Math.max(...byExit.get(exit)!.map((e) => rank.get(e.to)!));
+    const place = (exit: string) => {
+      const to = links.filter((l) => l.from.id === id && exit === `${id}.${l.port}`).map((l) => pos.get(l.to)!);
+      return to.length ? to.reduce((p, q) => p + q, 0) / to.length : 0;
     };
-    const key = new Map(list.map((p, i) => [p, [at(p), i] as const]));
-    list.sort((a, b) => key.get(a)![0] - key.get(b)![0] || key.get(a)![1] - key.get(b)![1]);
+    const by = (list: string[], key: (exit: string) => number) => {
+      const at = new Map(list.map((x, i) => [x, [key(x), i] as const]));
+      return list.sort((p, q) => at.get(p)![0] - at.get(q)![0] || at.get(p)![1] - at.get(q)![1]);
+    };
+    const main = way.exit.get(id);
+    if (main) rows.set(main, mid);
+    by(s.above, (x) => -reach(x)).forEach((x, i) => rows.set(x, mid - s.above.length + i));
+    by(s.below, place).forEach((x, i) => rows.set(x, mid + 1 + i));
   }
-  for (const l of links) {
-    const list = ports.get(l.from.id) ?? [];
-    l.row = l.from.corridor || list.length < 2 ? l.from.mid : 1 + list.indexOf(l.port);
+  for (const l of links) l.row = l.from.corridor ? 0 : rows.get(`${l.from.id}.${l.port}`)!;
+
+  // The spine first, on row 0; then its parallel branches, balanced around it; what hangs off it last.
+  const mainCols = cols.map((c) => c.filter((it) => it.main));
+  mainCols.forEach((c, r) => {
+    if (onAxis(r)) c[0]!.y = -c[0]!.mid;
+  });
+  const mainLinks = links.filter((l) => l.main);
+  for (let r = 0; r < mainCols.length; r++) {
+    if (onAxis(r) || !mainCols[r]!.length) continue;
+    let end = r;
+    while (end + 1 < mainCols.length && mainCols[end + 1]!.length && !onAxis(end + 1)) end++;
+    const region = mainCols.map((c, i) => (i >= r && i <= end ? c : []));
+    if (!balance(region.flat(), mainLinks)) placeRows(region, mainLinks);
+    r = end;
   }
-  placeRows(cols, links);
+  const floors = mainCols.map((c) => Math.max(-Infinity, ...c.map((it) => it.y + it.h + it.below)));
+  placeRows(cols.map((c) => c.filter((it) => !it.main)), links, floors);
 
   const boxes = new Map<string, Box>();
   const corridors: Corridor[] = [];
-  let x = 2;
+  const unlabelled = new Set<string>();
+  let x = Math.min(2, d.gap - 1);
   cols.forEach((col, r) => {
     const w = Math.max(0, ...col.map((it) => it.w));
-    let gap = d.gap;
+    let gap = Math.max(d.gap, turnColumns(links.filter((l) => l.from.rank === r)) + 2);
+    const optional: { id: string; need: number }[] = [];
     for (const it of col) {
       if (it.corridor) {
         corridors.push({ to: it.target!, x0: x, x1: x + w - 1, y: it.y });
         continue;
       }
-      const bx = x + Math.floor((w - it.w) / 2);
-      boxes.set(it.id, { id: it.id, x: bx, y: it.y, w: it.w, h: it.h, type: it.type });
-      // A port label rides its line just outside the box: the label, a turn, and the arrow approach.
-      for (const e of fwd) if (e.from === it.id && e.text) gap = Math.max(gap, bx + it.w + textWidth(e.text) + 1 - (x + w));
+      const b: Box = { id: it.id, x: x + Math.floor((w - it.w) / 2), y: it.y, w: it.w, h: it.h, type: it.type };
+      boxes.set(it.id, b);
+      // A label rides its line between the figure and the next rank, a bit of line on both sides of it.
+      // The lines under it turn before it. The expected way on has room further along when it goes further.
+      for (const e of fwd) {
+        if (e.from !== it.id || !e.text || over.has(e) || (rank.get(e.to)! > r + 1 && way.exit.get(it.id) === exitOf(e))) continue;
+        const lead = exitLead(b, it.mid);
+        const fan = byExit.get(exitOf(e))!.length > 1 ? 1 : 0;
+        const under = [...rows].filter(([exit, y]) => y > rows.get(exitOf(e))! && y > it.mid && byExit.get(exit)![0]!.from === it.id).length;
+        const need = textWidth(e.text) + 3 + fan + (way.exit.get(it.id) === exitOf(e) ? 0 : under) - (x + w - b.x - b.w) - (lead ? lead[1] - lead[0] + 1 : 0);
+        if (e.textOptional && d.dense) optional.push({ id: e.id, need: need - 1 });
+        else gap = Math.max(gap, need);
+      }
     }
-    gap = Math.max(gap, turnColumns(links.filter((l) => l.from.rank === r)) + 2);
+    for (const o of optional) if (o.need > gap) unlabelled.add(o.id);
     x += w + gap;
   });
-  return { boxes, rank, ports, corridors, loopRows: new Set(loops.map((e) => `${e.from}.${e.port}`)).size };
+
+  const exits = new Map([...rows].map(([exit, row]) => [exit, boxes.get(byExit.get(exit)![0]!.from)!.y + row]));
+  return { boxes, rank, main: new Set([...way.lines].map((e) => e.id)), side: new Set(nodes.map((n) => n.id).filter((id) => !way.nodes.has(id))), exits, corridors, bridges: bridgeRows([...over], boxes, corridors), unlabelled, loopRows: new Set(loops.map(exitOf)).size };
+}
+
+/** Lines of one output leave together. */
+const exitOf = (e: Pick<LEdge, 'from' | 'port'>) => `${e.from}.${e.port}`;
+
+interface Way {
+  nodes: Set<string>;
+  lines: Set<LEdge>;
+  /** Every node's expected output (`<node>.<port>`), also off the way. */
+  exit: Map<string, string>;
+}
+
+/**
+ * The way through the graph when all goes well: from the start, each node's expected output, with all the
+ * lines of that output (they run in parallel). An output is expected before another when it leads to a
+ * better end; then with fewer failures and exhausted loops on the way; then by the order its node declares
+ * them; then when it skips less.
+ */
+function expectedWay(nodes: LNode[], fwd: LEdge[], rank: Map<string, number>): Way {
+  interface Cost {
+    end: number;
+    bad: number;
+    len: number;
+  }
+  const END = { completed: 0, stopped: 2, failed: 3 };
+  const cost = new Map<string, Cost>();
+  const exit = new Map<string, string>();
+  const byExit = Map.groupBy(fwd, exitOf);
+  for (const n of [...nodes].sort((a, b) => rank.get(b.id)! - rank.get(a.id)!)) {
+    let best: (Cost & { priority: number }) | null = null;
+    for (const x of new Set(fwd.filter((e) => e.from === n.id).map(exitOf))) {
+      const lines = byExit.get(x)!;
+      const after = lines.map((e) => cost.get(e.to)!);
+      const c = {
+        end: Math.max(...after.map((a) => a.end)),
+        bad: Math.max(...lines.map((e, i) => after[i]!.bad + (e.kind === 'failure' || e.kind === 'exhausted' ? 1 : 0))),
+        len: Math.max(...after.map((a) => a.len)) + 1,
+        priority: Math.min(...lines.map((e) => e.priority ?? 0)),
+      };
+      if (!best || (c.end - best.end || c.bad - best.bad || c.priority - best.priority || best.len - c.len) < 0) {
+        best = c;
+        exit.set(n.id, x);
+      }
+    }
+    // A graph that stops short (one being drawn) is better than one that ends badly.
+    cost.set(n.id, best ?? { end: n.type === 'end' ? END[n.outcome ?? 'completed'] : 1, bad: 0, len: 0 });
+  }
+  const way: Way = { nodes: new Set(), lines: new Set(), exit };
+  const start = nodes.find((n) => n.type === 'start') ?? nodes.find((n) => !fwd.some((e) => e.to === n.id)) ?? nodes[0];
+  const stack = start ? [start.id] : [];
+  while (stack.length) {
+    const id = stack.pop()!;
+    if (way.nodes.has(id)) continue;
+    way.nodes.add(id);
+    for (const e of byExit.get(exit.get(id) ?? '') ?? []) {
+      way.lines.add(e);
+      stack.push(e.to);
+    }
+  }
+  return way;
+}
+
+/** Parallel branches that neither split nor join on the way: evenly spaced rows around the spine's. False when they do. */
+function balance(region: Item[], links: Link[]): boolean {
+  const inside = new Set(region);
+  const next = new Map<Item, Item>();
+  const fed = new Set<Item>();
+  for (const l of links) {
+    if (!inside.has(l.from) || !inside.has(l.to)) continue;
+    if (next.has(l.from) || fed.has(l.to)) return false;
+    next.set(l.from, l.to);
+    fed.add(l.to);
+  }
+  const tracks = region.filter((it) => !fed.has(it)).map((first) => {
+    const track = [first];
+    for (let it = next.get(first); it; it = next.get(it)) track.push(it);
+    return track;
+  });
+  if (tracks.some((t) => t[0]!.rank !== tracks[0]![0]!.rank)) return false;
+  let pitch = Math.max(...region.map((it) => it.h - it.mid + it.below)) + Math.max(...region.map((it) => it.mid));
+  if (tracks.length % 2 === 0 && pitch % 2) pitch++; // the spine's row is a whole one
+  tracks.forEach((t, i) => t.forEach((it) => (it.y = (pitch * (2 * i - tracks.length + 1)) / 2 - it.mid)));
+  return true;
+}
+
+/** A row per shortcut, two above whatever it passes over; longer ones above shorter ones. */
+function bridgeRows(over: LEdge[], boxes: Map<string, Box>, corridors: Corridor[]): Map<string, number> {
+  const out = new Map<string, number>();
+  const taken: { x0: number; x1: number; y: number }[] = [];
+  const spans = over.map((e) => ({ e, x0: boxes.get(e.from)!.x + boxes.get(e.from)!.w, x1: boxes.get(e.to)!.x - 1 }));
+  for (const { e, x0, x1 } of spans.sort((a, b) => a.x1 - a.x0 - (b.x1 - b.x0))) {
+    let y = Math.min(...[...boxes.values()].filter((b) => b.x <= x1 && b.x + b.w > x0).map((b) => b.y - 2), ...corridors.filter((c) => c.x0 <= x1 && c.x1 >= x0).map((c) => c.y - 1));
+    while (taken.some((t) => t.y === y && t.x0 <= x1 && x0 <= t.x1)) y--;
+    taken.push({ x0, x1, y });
+    out.set(e.id, y);
+  }
+  return out;
 }
 
 /**
@@ -320,13 +487,10 @@ function settleSources(nodes: LNode[], fwd: LEdge[], rank: Map<string, number>):
   }
 }
 
-/** Vertical tracks a gap needs: lines from different exits that turn there must not share a column. */
+/** Vertical tracks a gap needs: lines that turn there share one only when they leave or arrive together. */
 function turnColumns(links: Link[]): number {
-  const turning = new Set<string>();
-  for (const l of links) {
-    if (l.from.y + l.row !== entryRow(l.to)) turning.add(`${l.from.id}.${l.port}`);
-  }
-  return Math.min(4, turning.size);
+  const turning = links.filter((l) => l.from.y + l.row !== entryRow(l.to));
+  return Math.min(4, new Set(turning.map((l) => `${l.from.id}.${l.port}`)).size, new Set(turning.map((l) => l.to)).size);
 }
 
 /** The row lines enter a box on. */
@@ -351,7 +515,7 @@ function crossings(cols: Item[][], links: Link[]): number {
  * Order each rank: by document order, then under its parents, then by barycentre sweeps that are kept
  * only when they remove a crossing. Siblings (nodes fed by the same outputs) always stay in document
  * order, so an edit elsewhere never shuffles them; nodes the user reordered (`ui.order`) keep that
- * order among themselves.
+ * order among themselves. What is beside the expected way stays under it.
  */
 function orderRanks(cols: Item[][], links: Link[]): void {
   const doc = new Map(cols.flatMap((c) => c.map((it, i) => [it, i] as const)));
@@ -366,7 +530,8 @@ function orderRanks(cols: Item[][], links: Link[]): void {
   const pin = (col: Item[]) => {
     let out = col;
     for (const f of new Set(col.flatMap((it) => feeds.get(it) || []))) out = refill(out, (it) => feeds.get(it) === f, (it) => doc.get(it)!);
-    return refill(out, (it) => it.order !== null, (it) => it.order!);
+    out = refill(out, (it) => it.order !== null, (it) => it.order!);
+    return [...out.filter((it) => it.main), ...out.filter((it) => !it.main)];
   };
   const sweep = (from: Item[][], down: boolean): Item[][] => {
     const next = from.map((c) => [...c]);
@@ -398,10 +563,14 @@ function orderRanks(cols: Item[][], links: Link[]): void {
   best.forEach((c, r) => (cols[r] = c));
 }
 
-/** Rows: each item as near the middle of what it connects to as its rank's order and gaps allow. */
-function placeRows(cols: Item[][], links: Link[]): void {
-  for (const col of cols) {
-    let y = 0;
+/**
+ * Rows: each item of `cols` as near the middle of what it connects to as its rank's order and gaps allow, and
+ * not above its rank's `floor`. Items that are linked but not in `cols` stay where they are.
+ */
+function placeRows(cols: Item[][], links: Link[], floors: number[] = []): void {
+  const floorOf = (r: number) => floors[r] ?? -Infinity;
+  for (const [r, col] of cols.entries()) {
+    let y = Math.max(0, floorOf(r));
     for (const it of col) {
       it.y = y;
       y += it.h + it.below;
@@ -441,6 +610,11 @@ function placeRows(cols: Item[][], links: Link[]): void {
       const y = p.n ? p.sum / p.n : p.items[0]!.it.y;
       for (const m of p.items) m.it.y = y + m.off;
     }
+    let floor = col[0] ? floorOf(col[0].rank) : 0;
+    for (const it of col) {
+      it.y = Math.max(it.y, floor);
+      floor = it.y + it.h + it.below;
+    }
   };
   for (let i = 0; i < 4; i++) {
     for (let r = 1; r < cols.length; r++) settle(cols[r]!, 'from');
@@ -448,18 +622,18 @@ function placeRows(cols: Item[][], links: Link[]): void {
   }
   for (const col of cols) settle(col, 'both');
   // Whole rows, pushing down whatever rounding made touch.
-  for (const col of cols) {
-    let floor = -Infinity;
+  for (const [r, col] of cols.entries()) {
+    let floor = floorOf(r);
     for (const it of col) {
       it.y = Math.max(floor, Math.round(it.y));
       floor = it.y + it.h + it.below;
     }
   }
-  straighten(cols, links);
+  straighten(cols, links, floorOf);
 }
 
 /** Take out one- and two-row jogs: move a box when that leaves its lines straighter and room allows. */
-function straighten(cols: Item[][], links: Link[]): void {
+function straighten(cols: Item[][], links: Link[], floorOf: (rank: number) => number): void {
   // A fan (several lines from one exit, or into one box) counts once, by its middle: straightening one
   // branch of it would pull the fan off centre.
   const fans = new Map<Link[], (l: Link) => number>();
@@ -490,7 +664,7 @@ function straighten(cols: Item[][], links: Link[]): void {
     const i = col.indexOf(it);
     const above = col[i - 1];
     const below = col[i + 1];
-    return !(above && above.y + above.h + above.below > y) && !(below && y + it.h + it.below > below.y);
+    return y >= floorOf(it.rank) && !(above && above.y + above.h + above.below > y) && !(below && y + it.h + it.below > below.y);
   };
   // A line that skips several ranks runs on one row through all of them when the rows allow.
   const chains = new Map<string, Item[]>();

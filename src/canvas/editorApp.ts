@@ -995,12 +995,12 @@ export class EditorApp {
     } else if (t.kind === 'canvas' || t.kind === 'slot') this.startPan(x0, y0);
   }
 
-  /** The nodes drawn in one column with `id`, top to bottom ([] for a node not wired in yet). */
+  /** The nodes `id` can change places with, itself included, top to bottom: its column's, on its side of the expected way ([] for a node not wired in yet). */
   private rankOf(id: string): string[] {
-    const rank = this.scene?.rank;
+    const { rank, side } = this.scene ?? {};
     const r = rank?.get(id);
     if (!rank || r === undefined) return [];
-    return [...rank].filter(([, q]) => q === r).map(([n]) => n).sort((a, b) => this.scene!.boxes.get(a)!.y - this.scene!.boxes.get(b)!.y);
+    return [...rank].filter(([n, q]) => q === r && side?.has(n) === side?.has(id)).map(([n]) => n).sort((a, b) => this.scene!.boxes.get(a)!.y - this.scene!.boxes.get(b)!.y);
   }
 
   private startPan(x0: number, y0: number): void {

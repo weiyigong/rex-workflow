@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
-import { type Box, type LEdge, boxSize, routeEdges } from '../../src/canvas/layout.ts';
+import { type Box, type LEdge, boxSize, exitRun, routeEdges } from '../../src/canvas/layout.ts';
 import { buildScene, palette } from '../../src/canvas/renderer.ts';
 import { sceneToSprites } from '../../src/canvas/sprites.ts';
 import { GATE_NAMES, TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
@@ -156,7 +156,7 @@ describe('template layouts and edge routes', () => {
         if (r.label) {
           const l = r.label;
           for (const o of labels) if (o.l !== l && o.l.y === l.y && o.l.x < l.x + l.text.length && l.x < o.l.x + o.l.text.length) problems.push(`label "${l.text.trim()}" overlaps "${o.l.text.trim()}"`);
-          const d = Math.min(...cells.map(([x, y]) => Math.abs(y - l.y) + Math.max(0, l.x - x, x - (l.x + l.text.length - 1))));
+          const d = Math.min(...[...cells, ...cellsOf(exitRun(r, scene.boxes))].map(([x, y]) => Math.abs(y - l.y) + Math.max(0, l.x - x, x - (l.x + l.text.length - 1))));
           if (d > 2) problems.push(`label "${l.text.trim()}" is ${d} cells from ${r.edge.id}`);
         }
       }

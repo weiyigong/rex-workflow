@@ -8,7 +8,7 @@ import type { NodeView } from '../../src/schema/ipc.ts';
 
 const TYPES = ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report'];
 const CELLS = [{ w: 8, h: 16 }, { w: 16, h: 32 }, { w: 9, h: 21 }, { w: 14, h: 28 }];
-const box = (type: string, label = type, ports = 1): ShapeBox => ({ type, ...boxSize({ type, label }, ports) });
+const box = (type: string, label = type, ports = 1): ShapeBox => ({ type, ...boxSize({ type, label }, { above: 0, below: ports - 1 }) });
 const all = TYPES.flatMap((t) => [box(t), box(t, 'a rather long label here'), ...(t === 'gate' || t === 'agent' ? [box(t, t, 3), box(t, t, 5)] : [])]);
 const name = (b: ShapeBox) => `${b.type} ${b.w}x${b.h}`;
 
@@ -58,15 +58,16 @@ describe('shape geometry', () => {
     for (const cell of CELLS) for (const b of all) {
       const s = cell.h / 16;
       const o = outlinePx(b, cell, s);
+      const slack = b.h > 8 ? 1.7 : 1.4; // the steeper sides of a gate with many exits step a little further
       for (const row of [midRow(b), ...portRows(b)]) {
         const span = figureSpan(b, row)!;
         const l = anchorPx(b, cell, s, 'left', row);
         const r = anchorPx(b, cell, s, 'right', row);
         for (const x of [l, r]) expect(Math.abs(sdOutline(o, x, (row + 0.5) * cell.h)), `${name(b)} row ${row}`).toBeLessThan(0.1);
         expect(l / cell.w - span[0]).toBeGreaterThanOrEqual(0);
-        expect(l / cell.w - span[0]).toBeLessThan(1.4);
+        expect(l / cell.w - span[0]).toBeLessThan(slack);
         expect(span[1] + 1 - r / cell.w).toBeGreaterThanOrEqual(0);
-        expect(span[1] + 1 - r / cell.w).toBeLessThan(1.4);
+        expect(span[1] + 1 - r / cell.w).toBeLessThan(slack);
       }
       if (['start', 'end'].includes(b.type!)) continue; // no loop line ever attaches there
       for (const n of [1, 2]) for (const x of bottomSpan(b, n)) expect(Math.abs(sdOutline(o, (x + 0.5) * cell.w, anchorPx(b, cell, s, 'bottom', x))), `${name(b)} col ${x}`).toBeLessThan(0.1);
@@ -120,7 +121,7 @@ describe('cells renderer', () => {
     expect(at('start')).toEqual(['╭───╮', '│ ▶ │', '╰───╯', 'start']);
     expect(at('done')).toEqual(['╭═══╮', '║ ■ ║', '╰═══╯', 'done']);
     expect(at('check')).toEqual(['╱────────────╲', '│ >_ check   │', '│ ✗ fail     │', '╲────────────╱']);
-    expect(at('sign')).toEqual([' ╱╲  sign', '╱  ╲', '╲  ╱────────────', ' ╲╱  ◆ your call']);
+    expect(at('sign')).toEqual([' ╱╲  sign', '╱  ╲', '╲  ╱─── Approved', ' ╲╱  ◆ your call']);
     expect(at('meet')).toEqual([' ╭──────╮', '< … meet >', ' ╰──────╯']);
     expect(at('write')).toEqual(['┌───────────┬╲', '│ ≡ write   └┤', '│ · not yet  │', '└────────────┘']);
   });

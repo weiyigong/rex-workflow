@@ -72,8 +72,9 @@ export interface Scene {
   width: number;
   height: number;
   mode?: Placement['mode'];
-  /** Structured layouts: each main-graph node's rank. */
+  /** Structured layouts: each main-graph node's rank, and which nodes lie beside the expected way. */
   rank?: Map<string, number>;
+  side?: ReadonlySet<string>;
 }
 
 /** What the layout needs of a graph: nothing that changes while a run goes on, except the digits of a count. */
@@ -88,10 +89,10 @@ export function layoutInput(g: GraphViewModel): { nodes: LNode[]; edges: LEdge[]
 export function buildScene(g: GraphViewModel, opts: { cols?: number } = {}): Scene {
   const { nodes, edges } = layoutInput(g);
   const placed = placeNodes(nodes, edges, opts.cols);
-  const { boxes, mode, rank } = placed;
+  const { boxes, mode, rank, side } = placed;
   const routes = routeEdges(edges, boxes, placed.mode === 'manual' ? undefined : placed);
   const { w, h } = extent(boxes, routes);
-  return { boxes, routes, width: w, height: h, mode, rank };
+  return { boxes, routes, width: w, height: h, mode, rank, side };
 }
 
 /** `scene`, or a new one when `cols` columns call for another density (a view change; nothing is written). */

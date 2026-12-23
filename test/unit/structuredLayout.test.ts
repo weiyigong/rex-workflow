@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { LAYOUT_MODES, layoutIn } from '../../src/canvas/autoLayout.ts';
-import { type Box, routeCells } from '../../src/canvas/layout.ts';
+import { type Box, exitRun, routeCells } from '../../src/canvas/layout.ts';
 import { midRow } from '../../src/canvas/shapes.ts';
 import { type Scene, buildScene, fitScene, layoutInput } from '../../src/canvas/renderer.ts';
 import { TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
@@ -28,7 +28,10 @@ function problems(s: Scene): string[] {
     const cells = routeCells(r.points);
     for (const b of boxes) if (cells.some(([x, y]) => hits({ id: '', x, y, w: 1, h: 1 }, b))) out.push(`${r.edge.id} runs through ${b.id}`);
     const l = r.label;
-    if (l) for (const b of boxes) if (hits({ id: '', x: l.x, y: l.y, w: l.text.length, h: 1 }, b)) out.push(`label ${l.text} is under ${b.id}`);
+    // A gate's name for an exit sits on the line between its diamond and its box's edge.
+    const [lead] = exitRun(r, s.boxes);
+    const from = l && lead && l.y === lead[1] && l.x > lead[0] ? s.boxes.get(r.edge.from) : null;
+    if (l) for (const b of boxes) if (b !== from && hits({ id: '', x: l.x, y: l.y, w: l.text.length, h: 1 }, b)) out.push(`label ${l.text} is under ${b.id}`);
     for (const o of s.routes) {
       if (o === r || !o.label) continue;
       const m = o.label;
@@ -142,11 +145,12 @@ describe('structured layout: rules', () => {
     expect(widths[1]).toBeGreaterThanOrEqual(widths[2]!);
     expect(buildScene(snap, { cols: widths[0]! + 1 }).mode).toBe('wide');
     expect(buildScene(snap, { cols: widths[1]! + 1 }).mode).toBe('compact');
-    expect(buildScene(snap, { cols: 80 }).mode).toBe('narrow');
+    expect(buildScene(snap, { cols: widths[2]! + 1 }).mode).toBe('narrow');
+    expect(buildScene(snap, { cols: 80 }).mode).toBe('tight');
     expect(buildScene(graphOf(template('gated')), { cols: 160 }).mode).toBe('compact'); // it scrolls anyway
     const s = buildScene(snap, { cols: 160 });
     expect(fitScene(snap, s, 158)).toBe(s);
-    expect(fitScene(snap, s, 80).mode).toBe('narrow');
+    expect(fitScene(snap, s, 80).mode).toBe('tight');
   });
 
   it('editing one branch leaves the order of its siblings alone', () => {

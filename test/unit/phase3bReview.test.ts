@@ -257,7 +257,10 @@ describe('8 · the line out of a gate', () => {
       for (const [i, [x, y]] of cells.entries()) {
         const h = open(GATED);
         const at = toScreen(h.a.view, h.a.layout().graph, x, y);
-        if (i < cells.length - 2) expect([...h.dump().split('\n')[at.y]!][at.x], `${id} ${i}`).toBe('─');
+        // The line, or the exit's name on it.
+        const l = r.label;
+        const named = !!l && y === l.y && x >= l.x && x < l.x + l.text.length;
+        if (i < cells.length - 2) expect([...h.dump().split('\n')[at.y]!][at.x], `${id} ${i}`).toBe(named ? l.text[x - l.x] : '─');
         h.drag(toolCell(h, 'command'), at);
         expect(edges(h), `${id} ${i}`).toEqual(expect.arrayContaining([`${id.split('->')[0]}->command_1`, `command_1.ok->${id.split('->')[1]}`]));
       }

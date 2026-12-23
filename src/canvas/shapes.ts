@@ -50,11 +50,20 @@ const DIAMOND_TEXT = DIAMOND_W + 1;
 /** Free cells the router pays extra to use around a box (its borders stay readable). */
 export const CLEARANCE = 1;
 
-/** A node's box. `ports`: how many labelled exits its right side carries (each needs its own row). */
-export function boxSize(n: { id?: string; type: string; label: string }, ports = 1, maxW = 22): { w: number; h: number } {
+/** Exits on a node's right side besides the one on its middle row. */
+export interface SideExits {
+  above: number;
+  below: number;
+}
+
+/**
+ * A node's box, high enough for a row of its own for each exit. `min`: the narrowest a box with a badge may be.
+ */
+export function boxSize(n: { id?: string; type: string; label: string }, exits: SideExits = { above: 0, below: 0 }, maxW = 22, min = 14): { w: number; h: number } {
   const len = textWidth(n.label);
   const w = (min: number, extra: number) => Math.max(min, Math.min(maxW, len + extra));
-  const h = Math.max(4, ports + 2);
+  let h = 4;
+  while (Math.floor(h / 2) - 1 < exits.above || h - 2 - Math.floor(h / 2) < exits.below) h++;
   switch (shapeOf(n.type)) {
     case 'circle':
       return { w: w(CIRCLE.w, 0), h: CIRCLE.h + 1 };
@@ -63,12 +72,12 @@ export function boxSize(n: { id?: string; type: string; label: string }, ports =
     case 'hexagon':
       return { w: w(9, 6), h: 3 };
     case 'diamond':
-      return { w: w(DIAMOND_TEXT + 11, DIAMOND_TEXT), h };
+      return { w: w(DIAMOND_TEXT + min - 3, DIAMOND_TEXT), h };
     case 'chamfer':
     case 'document':
-      return { w: w(14, 6), h };
+      return { w: w(min, 6), h };
     case 'card':
-      return { w: w(14, 5), h };
+      return { w: w(min, 5), h };
   }
 }
 
