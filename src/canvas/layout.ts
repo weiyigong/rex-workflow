@@ -17,7 +17,8 @@ export interface Route {
   points: [number, number][];
   /** Arrow head position and glyph. */
   head: { x: number; y: number; ch: string };
-  label: { x: number; y: number; text: string } | null;
+  /** `edges`: the ids of all it names, its own route's and those that go without a label because of it. */
+  label: { x: number; y: number; text: string; edges: string[] } | null;
 }
 
 /** What a scene is placed with: a legacy file's own coordinates (`manual`), or a structured layout. */
@@ -52,6 +53,9 @@ export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, placed?: Str
 }
 
 const exitOf = (e: LEdge) => `${e.from}.${e.port}`;
+
+/** The edges the label of `e` names, out of the forward ones of its output: all of them when it is the only one there. */
+const namedBy = (e: LEdge, output: LEdge[]) => (output.filter((o) => o.text).length > 1 ? [e.id] : output.map((o) => o.id));
 
 interface LoopEnds {
   sx: number;
@@ -113,14 +117,18 @@ function attachLoops(loops: LEdge[], boxes: Map<string, Box>): Map<LEdge, LoopEn
 }
 
 /** Every loop gets its own label, unless its line already runs under the same text (a bundle of one port). */
-function labelLoops(loops: LEdge[], out: Map<LEdge, Route>, place: (r: Route, text: string, group: string) => NonNullable<Route['label']>, grid: RouteGrid): void {
-  const placed: { x: number; y: number; text: string }[] = [];
+function labelLoops(loops: LEdge[], out: Map<LEdge, Route>, place: (r: Route, text: string, group: string) => { x: number; y: number; text: string }, grid: RouteGrid): void {
+  const placed: NonNullable<Route['label']>[] = [];
   for (const e of loops) {
     if (!e.text) continue;
     const r = out.get(e)!;
     const cells = routeCells(r.points);
-    if (placed.some((l) => l.text === e.text && cells.some(([x, y]) => y === l.y && x >= l.x && x < l.x + textWidth(l.text)))) continue;
-    r.label = place(r, e.text, exitOf(e));
+    const same = placed.find((l) => l.text === e.text && cells.some(([x, y]) => y === l.y && x >= l.x && x < l.x + textWidth(l.text)));
+    if (same) {
+      same.edges.push(e.id);
+      continue;
+    }
+    r.label = { ...place(r, e.text, exitOf(e)), edges: [e.id] };
     grid.reserveLabel(r.label, exitOf(e));
     placed.push(r.label);
   }
@@ -245,7 +253,8 @@ function designedRoutes(edges: LEdge[], boxes: Map<string, Box>, placed: Structu
     const group = exits.get(exitOf(e))!;
     // The name of a split goes before the split; on a shortcut the bridge carries it.
     const where = group.length > 1 && group.filter((o) => o.text).length === 1 ? 'exit' : placed.bridges.has(e.id) ? 'longest' : 'first';
-    r.label = grid.centreLabel(r, e.text, exitOf(e), where, exitRun(r, boxes)) ?? grid.placeLabel(r.points, e.text, exitOf(e), e.to, false);
+    const at = grid.centreLabel(r, e.text, exitOf(e), where, exitRun(r, boxes)) ?? grid.placeLabel(r.points, e.text, exitOf(e), e.to, false);
+    r.label = { ...at, edges: namedBy(e, group) };
     grid.reserveLabel(r.label, exitOf(e));
   }
   labelLoops([...loops].sort((p, q) => span(p) - span(q)), out, (r, text, group) => grid.centreLabel(r, text, group, 'longest') ?? grid.placeLabel(r.points, text, group, r.edge.to, true), grid);
@@ -302,11 +311,12 @@ function searchRoutes(edges: LEdge[], boxes: Map<string, Box>): Route[] {
     // narrower than the label, the line turns away from under the label's tail.
     const onStub = !!text && grid.clearRun(sx, sy, textWidth(text) + 1);
     if (text && onStub) stubs.set(group, Math.max(1, Math.min(textWidth(text), (nearestTx.get(group) ?? Infinity) - 1 - sx)));
-    const label = text && onStub ? { x: sx + 1, y: sy, text } : null;
+    const edges = namedBy(e, live.filter((o) => !o.loop && exitOf(o) === group));
+    const label = text && onStub ? { x: sx + 1, y: sy, text, edges } : null;
     // Reserved at once (so a second port on the same row cannot stack its label on this one) and
     // before routing (so no route is drawn through it).
     grid.reserveLabel(label, group);
-    return { e, group, sx, sy, text, label };
+    return { e, group, sx, sy, text, edges, label };
   });
 
   const loops = live.filter((e) => e.loop);
@@ -337,7 +347,7 @@ function searchRoutes(edges: LEdge[], boxes: Map<string, Box>): Route[] {
   // Port labels with no room on their stub go beside their line now, before loops are routed round them.
   for (const f of forward) if (f.text && !f.label) {
     const r = out.get(f.e)!;
-    r.label = grid.placeLabel(r.points, f.text, f.group, f.e.to, false);
+    r.label = { ...grid.placeLabel(r.points, f.text, f.group, f.e.to, false), edges: f.edges };
     grid.reserveLabel(r.label, f.group);
   }
   for (const e of loops) {
@@ -846,9 +856,16 @@ export function extent(boxes: Map<string, Box>, routes: Route[]): { w: number; h
     w = Math.max(w, b.x + b.w + 2);
     h = Math.max(h, b.y + b.h + 1);
   }
-  for (const r of routes) for (const [x, y] of r.points) {
-    w = Math.max(w, x + 2);
-    h = Math.max(h, y + 2);
+  for (const r of routes) {
+    for (const [x, y] of r.points) {
+      w = Math.max(w, x + 2);
+      h = Math.max(h, y + 2);
+    }
+    // A label may be longer than its line (a loop of one box to itself).
+    if (r.label) {
+      w = Math.max(w, r.label.x + textWidth(r.label.text) + 1);
+      h = Math.max(h, r.label.y + 2);
+    }
   }
   return { w, h };
 }

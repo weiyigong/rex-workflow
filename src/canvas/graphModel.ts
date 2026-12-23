@@ -119,7 +119,8 @@ export function graphEdges(edges: readonly EdgeSource[], kindOf: (node: string) 
   const out: GraphEdge[] = [];
   const exhausted: GraphEdge[] = [];
   for (const e of edges) {
-    const own = e.label?.replace(/\s+/g, ' ').trim();
+    // The editor opens files that are not valid (yet): a label may be anything there.
+    const own = typeof e.label === 'string' ? e.label.replace(/\s+/g, ' ').trim() : '';
     const source = `${e.from}.${e.port}`;
     let label = own || null;
     // Lines of one output say its name once; an output with no alternative needs none.

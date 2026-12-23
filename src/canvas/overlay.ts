@@ -8,7 +8,7 @@ import type { NodeType } from '../schema/workflow.ts';
 import { type Screen, type Style, clusterWidth, fit, graphemes, textWidth } from './buffer.ts';
 import type { Handle, Rect, Slot } from './interaction.ts';
 import { LineGrid, type Route, exitRun, routeCells } from './layout.ts';
-import { ICON, type Palette, type Scene, type ViewState } from './renderer.ts';
+import { ICON, type Palette, type Scene, type ViewState, labelledRoutes } from './renderer.ts';
 import { boxSize, exitLead, midRow, portRows, textSpots } from './shapes.ts';
 import { inRect } from './viewport.ts';
 
@@ -150,19 +150,25 @@ export function drawHandles(scr: Screen, p: Palette, hs: readonly Handle[], sv: 
 
 /** edgeIndex value of a cell held only by a line nothing is ever inserted into: a loop or its dotted `~exhausted` route. */
 export const NO_INSERT = '';
+/** edgeIndex value of a cell of a label that names several lines. */
+export const SHARED_LABEL = '*';
 
 /** Every cell a route's line shows on: its cells, and before them its run out of a gate's diamond. */
 function lineCells(scene: Scene, r: Route): [number, number][] {
   return [...routeCells(exitRun(r, scene.boxes)), ...routeCells(r.points)];
 }
 
-/** `exact`: cells that name an edge only when hit themselves, never as or through a neighbour. */
-export type EdgeIndex = Map<string, string> & { exact?: ReadonlySet<string> };
+/**
+ * `exact`: cells that name an edge only when hit themselves, never as or through a neighbour.
+ * `labels`: cells of a label, which stand for what it names and never for a neighbour.
+ */
+export type EdgeIndex = Map<string, string> & { exact?: ReadonlySet<string>; labels?: ReadonlySet<string> };
 
 /**
  * "x,y" (scene cells) → doc edge id, over every line cell and arrow head. Forward edges are
  * indexed first, so a shared cell names the forward edge; loops and `~exhausted` routes (never
  * insert targets) then hold their remaining cells as NO_INSERT. The first route on a cell keeps it.
+ * A label is drawn over the lines and names its own, whichever of them share the cells under it.
  * Right of a gate's diamond the rows of its ports lie side by side, with its name and badge: `exact`.
  */
 export function edgeIndex(scene: Scene): EdgeIndex {
@@ -178,7 +184,19 @@ export function edgeIndex(scene: Scene): EdgeIndex {
     const run = exitRun(r, scene.boxes)[0];
     if (b && run) for (let y = b.y; y < b.y + b.h; y++) for (let x = run[0]; x < b.x + b.w; x++) exact.add(`${x},${y}`);
   }
-  return Object.assign(idx, { exact });
+  const labels = new Set<string>();
+  for (const r of scene.routes) {
+    if (!r.label) continue;
+    const named = labelledRoutes(scene, r);
+    const id = named.every(ineligible) ? NO_INSERT : named.length > 1 ? SHARED_LABEL : r.edge.id;
+    for (let i = 0; i < textWidth(r.label.text); i++) {
+      const cell = `${r.label.x + i},${r.label.y}`;
+      if (labels.has(cell)) continue;
+      labels.add(cell);
+      idx.set(cell, id);
+    }
+  }
+  return Object.assign(idx, { exact, labels });
 }
 
 const NEIGHBOURS: readonly [number, number][] = [[0, -1], [1, 0], [0, 1], [-1, 0], [1, -1], [1, 1], [-1, 1], [-1, -1]];
@@ -186,14 +204,14 @@ const NEIGHBOURS: readonly [number, number][] = [[0, -1], [1, 0], [0, 1], [-1, 0
 /**
  * The edge on a scene cell, else on its 8 neighbours (N, E, S, W, NE, SE, SW, NW); `exclude` skips
  * ids. A cell on a NO_INSERT line is that line's: null, never a neighbouring edge. An `exact` cell has
- * no neighbours, and is nobody's.
+ * no neighbours, and is nobody's; a label's cell has none either, and that of a SHARED_LABEL gives null.
  */
 export function edgeAt(idx: EdgeIndex, x: number, y: number, exclude?: (edgeId: string) => boolean): string | null {
   if (idx.get(`${x},${y}`) === NO_INSERT) return null;
-  const near = idx.exact?.has(`${x},${y}`) ? [] : NEIGHBOURS.filter(([dx, dy]) => !idx.exact?.has(`${x + dx},${y + dy}`));
+  const near = idx.exact?.has(`${x},${y}`) || idx.labels?.has(`${x},${y}`) ? [] : NEIGHBOURS.filter(([dx, dy]) => !idx.exact?.has(`${x + dx},${y + dy}`));
   for (const [dx, dy] of [[0, 0] as [number, number], ...near]) {
     const id = idx.get(`${x + dx},${y + dy}`);
-    if (id !== undefined && id !== NO_INSERT && !exclude?.(id)) return id;
+    if (id !== undefined && id !== NO_INSERT && id !== SHARED_LABEL && !exclude?.(id)) return id;
   }
   return null;
 }

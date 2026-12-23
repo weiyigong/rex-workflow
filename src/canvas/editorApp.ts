@@ -44,7 +44,7 @@ import { type SaveStatus, drawChrome, editorLayout, hitChrome, hotspotAt, scanHo
 import { GestureTracker } from './gesture.ts';
 import { type ConnectCheck, type EditorLayout, type GestureEvent, type Handle, type Hotspot, type Rect, type Slot, TOOL_KEYS, type Target, type ToolAction, WHEEL_ROWS, targetKey } from './interaction.ts';
 import { boxSize } from './layout.ts';
-import { type EdgeIndex, NO_INSERT, drawDropBar, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawSlots, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand, slotAt, slotsOf } from './overlay.ts';
+import { type EdgeIndex, NO_INSERT, SHARED_LABEL, drawDropBar, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawSlots, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand, slotAt, slotsOf } from './overlay.ts';
 import { cellToPx, clampPan, doubleClickMs, dropOrigin, fitView, freeCell, inRect, makeRoom, screenView, toScene, toScreen } from './viewport.ts';
 
 type MenuItem = { label: string; run: () => Promise<void> | void };
@@ -95,11 +95,14 @@ interface Launch {
  * - pan: the view at the press, restored by Esc.
  */
 type Drag =
-  | { kind: 'order'; node: string; iso: boolean; col: string[]; to: number | null; over: string | null; beside: string | null; x: number; y: number }
-  | { kind: 'move'; node: string; offX: number; offY: number; moved: boolean; iso: boolean; base: EdgeIndex; over: string | null; x: number; y: number; before: string }
+  | { kind: 'order'; node: string; iso: boolean; col: string[]; to: number | null; over: string | null; beside: string | null; reason: string | null; x: number; y: number }
+  | { kind: 'move'; node: string; offX: number; offY: number; moved: boolean; iso: boolean; base: EdgeIndex; over: string | null; reason: string | null; x: number; y: number; before: string }
   | { kind: 'link'; from: string; port: string | null; ax: number; ay: number; x: number; y: number; to: string | null; check: ConnectCheck | null }
   | { kind: 'create'; preset: Preset; x: number; y: number; inGraph: boolean; over: string | null; beside: string | null; reason: string | null }
   | { kind: 'pan'; x0: number; y0: number; ox0: number; oy0: number; panned0: boolean; followed0: string | null };
+
+/** Why nothing goes into a line whose label was dropped on, when that label names several. */
+const SHARED_REASON = 'that name is on several lines: drop on the line itself';
 
 const ESC_KEY: Key = { kind: 'key', name: 'esc', shift: false };
 const ENTER_KEY: Key = { kind: 'key', name: 'enter', shift: false };
@@ -741,6 +744,7 @@ export class EditorApp {
       if (d.beside) return { text: `Add ${d.preset.label}: release to run it in parallel with ${d.beside} · Esc cancels`, fg: p.gate };
       return { text: `Add ${d.preset.label}: release on the canvas (onto a line to insert) · Esc cancels`, fg: p.accent };
     }
+    if ((d.kind === 'order' || d.kind === 'move') && d.reason) return { text: `${d.node}: not here (${d.reason}) · Esc cancels`, fg: p.needs };
     if (d.kind === 'order') {
       const e = d.over ? this.doc.edge(d.over) : null;
       if (e) return { text: `release to insert ${d.node} into ${e.from} → ${e.to} · Esc cancels`, fg: p.gate };
@@ -995,11 +999,11 @@ export class EditorApp {
       const b = scene.boxes.get(t.node);
       if (!b) return;
       if (!this.doc.manualLayout) {
-        this.drag = { kind: 'order', node: t.node, iso: this.isolated(t.node), col: this.rankOf(t.node), to: null, over: null, beside: null, x: x0, y: y0 };
+        this.drag = { kind: 'order', node: t.node, iso: this.isolated(t.node), col: this.rankOf(t.node), to: null, over: null, beside: null, reason: null, x: x0, y: y0 };
         return;
       }
       const s = toScreen(this.view, g, b.x, b.y);
-      this.drag = { kind: 'move', node: t.node, offX: x0 - s.x, offY: y0 - s.y, moved: false, iso: this.isolated(t.node), base: edgeIndex(scene), over: null, x: x0, y: y0, before: this.doc.text() };
+      this.drag = { kind: 'move', node: t.node, offX: x0 - s.x, offY: y0 - s.y, moved: false, iso: this.isolated(t.node), base: edgeIndex(scene), over: null, reason: null, x: x0, y: y0, before: this.doc.text() };
     } else if (t.kind === 'canvas' || t.kind === 'slot' || t.kind === 'edgeLabel') this.startPan(x0, y0);
   }
 
@@ -1048,17 +1052,21 @@ export class EditorApp {
       const raw = d.inGraph ? edgeAt(idx, c.x, c.y) : null;
       // Right on a loop (or its dotted when-exhausted line): refused, never a neighbouring line.
       const onLoop = d.inGraph && idx.get(`${c.x},${c.y}`) === NO_INSERT;
+      const shared = d.inGraph && idx.get(`${c.x},${c.y}`) === SHARED_LABEL;
       const beside = d.inGraph && !idx.has(`${c.x},${c.y}`) ? this.besideAt(c) : null;
       const s = { type: d.preset.type };
-      d.reason = beside ? this.doc.branchCheck(beside, s) : raw ? this.doc.insertCheck(raw, s) : onLoop ? "can't insert into a loop edge" : null;
+      d.reason = beside ? this.doc.branchCheck(beside, s) : raw ? this.doc.insertCheck(raw, s) : onLoop ? "can't insert into a loop edge" : shared ? SHARED_REASON : null;
       d.beside = beside && !d.reason ? beside : null;
       d.over = !beside && raw && !d.reason ? raw : null;
     } else if (d.kind === 'order') {
       const inGraph = inRect(g, x, y);
       const s = { node: d.node };
-      const beside = d.iso && inGraph ? this.besideAt(c) : null;
+      const idx = edgeIndex(scene);
+      const cell = `${c.x},${c.y}`;
+      const beside = d.iso && inGraph && !idx.labels?.has(cell) ? this.besideAt(c) : null;
       d.beside = beside && !this.doc.branchCheck(beside, s) ? beside : null;
-      d.over = d.iso && inGraph && !d.beside ? edgeAt(edgeIndex(scene), c.x, c.y, (e) => !!this.doc.insertCheck(e, s)) : null;
+      d.over = d.iso && inGraph && !d.beside ? edgeAt(idx, c.x, c.y, (e) => !!this.doc.insertCheck(e, s)) : null;
+      d.reason = d.iso && inGraph && idx.get(cell) === SHARED_LABEL ? SHARED_REASON : null;
       const others = d.col.filter((id) => id !== d.node);
       const at = others.filter((id) => {
         const b = scene.boxes.get(id)!;
@@ -1072,7 +1080,9 @@ export class EditorApp {
       d.moved = true;
       this.rebuild();
       // Only over the visible graph: a line hidden behind the toolbox or the inspector is no target.
-      d.over = d.iso && inRect(g, x, y) ? edgeAt(d.base, c.x, c.y, (e) => !!this.doc.insertCheck(e, { node: id })) : null;
+      const on = d.iso && inRect(g, x, y);
+      d.over = on ? edgeAt(d.base, c.x, c.y, (e) => !!this.doc.insertCheck(e, { node: id })) : null;
+      d.reason = on && d.base.get(`${c.x},${c.y}`) === SHARED_LABEL ? SHARED_REASON : null;
     }
   }
 
@@ -1248,6 +1258,7 @@ export class EditorApp {
 
   /** End of a node drag in a structured layout. */
   private dropOrder(d: Extract<Drag, { kind: 'order' }>): void {
+    if (d.reason) return this.flash(`${d.node} not inserted: ${d.reason}`, true);
     const e = d.over ? this.doc.edge(d.over) : null;
     let text: string;
     if (e) {
@@ -1282,6 +1293,7 @@ export class EditorApp {
     const over = d.over;
     const e = over ? this.doc.edge(over) : null;
     let msg: { text: string; error: boolean } | null = null;
+    const refused = d.reason && `${id} not inserted: ${d.reason}`;
     if (over && e) {
       try {
         this.doc.transact(`move:${id}`, () => {
@@ -1307,11 +1319,13 @@ export class EditorApp {
     if (d.moved && !msg && this.doc.text() === d.before) {
       this.doc.abandonMove(id);
       this.rebuild();
+      if (refused) this.flash(refused, true);
       return;
     }
     this.doc.seal();
     if (d.moved || msg) this.changed();
     if (msg) this.flash(msg.text, msg.error);
+    else if (refused) this.flash(refused, true);
   }
 
   /** Inside a transaction, after `id` went into a line: shift boxes so it covers none (viewport.makeRoom). */
@@ -1791,7 +1805,7 @@ export class EditorApp {
       items.push({ label: `Max traversals (${e.max_traversals ?? '?'})`, run: () => ask('Max traversals', String(e.max_traversals ?? DEFAULT_MAX_TRAVERSALS), (t) => this.doc.setEdgeField(eid, 'max_traversals', parseMaxTraversals(t))) });
       items.push({ label: `When exhausted (${e.on_exhausted ?? 'blocked'})`, run: () => ask('When exhausted: "blocked" or a node id', e.on_exhausted ?? 'blocked', (t) => this.doc.setEdgeField(eid, 'on_exhausted', t || undefined)) });
     }
-    items.push({ label: `Label (${e.label ?? 'none'})`, run: () => ask('Edge label', e.label ?? '', (t) => this.doc.setEdgeField(eid, 'label', t || undefined)) });
+    items.push({ label: `Label (${e.label ?? 'none'})`, run: () => ask('Edge label', typeof e.label === 'string' ? e.label : '', (t) => this.doc.setEdgeField(eid, 'label', t || undefined)) });
     this.mode = { kind: 'menu', title: `Edge ${eid}`, items };
   }
 

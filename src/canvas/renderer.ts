@@ -121,9 +121,9 @@ export function routeTone(g: Pick<GraphViewModel, 'selection'>, scene: Pick<Scen
   return scene.main?.has(r.edge.id) ? { color: p.wire, weight: 2, selected: false } : { color: p.dim, weight: 1, selected: false };
 }
 
-/** The routes a label names: its own, and those that leave the same output and carry no label themselves. */
-export function labelledRoutes(scene: Scene, r: Route): Route[] {
-  return [r, ...scene.routes.filter((o) => o !== r && !o.label && o.edge.from === r.edge.from && o.edge.port === r.edge.port && o.edge.loop === r.edge.loop)];
+/** The routes the label of `r` names, as the router grouped them. */
+export function labelledRoutes(scene: Pick<Scene, 'routes'>, r: Route): Route[] {
+  return scene.routes.filter((o) => r.label?.edges.includes(o.edge.id));
 }
 
 /** The route whose label is on scene cell (x, y). */

@@ -20,7 +20,7 @@ function handScene(): Scene {
     style: 'solid',
     points: [[15, 6], [18, 6], [18, 12], [29, 12]],
     head: { x: 29, y: 12, ch: '▶' },
-    label: { x: 16, y: 13, text: 'a-long-label-that-pokes-out' },
+    label: { x: 16, y: 13, text: 'a-long-label-that-pokes-out', edges: ['a.out->b'] },
   };
   return { boxes: new Map([['a', box('a', 5, 4, 10, 4)], ['b', box('b', 30, 10, 12, 4)]]), routes: [route], width: 60, height: 20 };
 }

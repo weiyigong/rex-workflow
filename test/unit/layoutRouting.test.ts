@@ -219,7 +219,7 @@ describe('router', () => {
     const boxes = new Map([box('a', 60, 5), box('b', 5, 5), box('c', 5, 30)].map((b) => [b.id, b]));
     const long = 'x'.repeat(40);
     const [r] = routeEdges([edge('a', 'b', long, false, long), edge('a', 'c', 'no')], boxes);
-    expect(r!.label).toEqual({ x: 75, y: 6, text: long });
+    expect(r!.label).toMatchObject({ x: 75, y: 6, text: long });
     expect(r!.points.slice(0, 2)).toEqual([[74, 6], [114, 6]]); // the line runs under the whole label (75..114)
   });
 

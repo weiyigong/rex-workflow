@@ -412,7 +412,10 @@ function expectedWay(nodes: LNode[], fwd: LEdge[], rank: Map<string, number>): W
   return way;
 }
 
-/** Parallel branches that neither split nor join on the way: evenly spaced rows around the spine's. False when they do. */
+/**
+ * Parallel branches that neither split nor join on the way: evenly spaced rows around the spine's. False when they
+ * do, or when a rank's order (one the user gave it, say) differs from that of the branches: straight rows would undo it.
+ */
 function balance(region: Item[], links: Link[]): boolean {
   const inside = new Set(region);
   const next = new Map<Item, Item>();
@@ -429,6 +432,8 @@ function balance(region: Item[], links: Link[]): boolean {
     return track;
   });
   if (tracks.some((t) => t[0]!.rank !== tracks[0]![0]!.rank)) return false;
+  const trackOf = new Map(tracks.flatMap((t, i) => t.map((it) => [it, i] as const)));
+  for (const col of Map.groupBy(region, (it) => it.rank).values()) if (col.some((it, i) => i > 0 && trackOf.get(it)! < trackOf.get(col[i - 1]!)!)) return false;
   let pitch = Math.max(...region.map((it) => it.h - it.mid + it.below)) + Math.max(...region.map((it) => it.mid));
   if (tracks.length % 2 === 0 && pitch % 2) pitch++; // the spine's row is a whole one
   tracks.forEach((t, i) => t.forEach((it) => (it.y = (pitch * (2 * i - tracks.length + 1)) / 2 - it.mid)));
