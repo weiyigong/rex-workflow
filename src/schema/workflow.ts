@@ -217,9 +217,9 @@ export function nodePorts(node: WorkflowNode): { main: string[]; optional: strin
     case 'start':
       return { main: ['out'], optional: [] };
     case 'agent':
-      return { main: Object.keys(agentVerdicts(node)), optional: ['error'] };
+      return { main: Object.keys(agentVerdicts(node)), optional: [FAILURE_PORT.agent!] };
     case 'shell':
-      return { main: ['ok'], optional: ['fail'] };
+      return { main: ['ok'], optional: [FAILURE_PORT.shell!] };
     case 'join':
       return { main: ['out'], optional: [] };
     case 'gate':
@@ -229,6 +229,17 @@ export function nodePorts(node: WorkflowNode): { main: string[]; optional: strin
     case 'end':
       return { main: [], optional: [] };
   }
+}
+
+/** The port a node type leaves on when it fails, for the types that have one. */
+export const FAILURE_PORT: Partial<Record<NodeType, string>> = { agent: 'error', shell: 'fail' };
+
+/** Place of `port` among the ports `node` declares: the first is the expected way on. Undefined when it is not one of them. */
+export function portPriority(node: WorkflowNode | undefined, port: string): number | undefined {
+  if (!node) return undefined;
+  const { main, optional } = nodePorts(node);
+  const i = [...main, ...optional].indexOf(port);
+  return i < 0 ? undefined : i;
 }
 
 export function parseEdgeFrom(from: string): { node: string; port: string } {

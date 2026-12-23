@@ -15,7 +15,7 @@ import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, formatTicket } from '../schema/io.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type ShellRunVar, isNoopTestCmd, parseTemplate, renderParamsOnly } from '../schema/template.ts';
-import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, parseSession } from '../schema/workflow.ts';
+import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, parseSession, portPriority } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
 import { ROUTING_HOLDS, RunCore } from './core.ts';
@@ -2456,6 +2456,7 @@ export class RunHost {
           : {}),
         usage: lastUsage,
         ui: (def.ui as { x?: number; y?: number } | undefined) ?? null,
+        ...(def.type === 'end' ? { outcome: def.outcome } : {}),
         ...this.artifactsOf(def.id),
       };
     });
@@ -2470,7 +2471,18 @@ export class RunHost {
       started_at: s.startedAt,
       workflow_changed: this.workflowChanged,
       nodes,
-      edges: this.core.graph.edges.map((e) => ({ id: e.id, from: e.from, port: e.port, to: e.to, loop: e.loop, max: e.maxTraversals ?? null, traversals: s.traversals.get(e.id) ?? 0, on_exhausted: e.onExhausted ?? null })),
+      edges: this.core.graph.edges.map((e) => ({
+        id: e.id,
+        from: e.from,
+        port: e.port,
+        to: e.to,
+        loop: e.loop,
+        max: e.maxTraversals ?? null,
+        traversals: s.traversals.get(e.id) ?? 0,
+        on_exhausted: e.onExhausted ?? null,
+        priority: portPriority(this.core.graph.nodes.get(e.from), e.port),
+        ...(e.raw.label ? { label: e.raw.label } : {}),
+      })),
       holds: [...s.holds.values()].map((h) => ({ id: h.id, seq: h.seq, node: h.node, reason: h.reason, detail: h.detail })),
       warnings: [...this.warnings],
       paused: s.paused,

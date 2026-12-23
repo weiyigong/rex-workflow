@@ -105,7 +105,9 @@ export type NodeView = {
   slot?: string | null;
   choices?: { id: string; label: string; key?: string; note: string; landing: boolean }[];
   usage?: { input: number; cache_read: number; cache_write: number; output: number } | null;
-  ui?: { x?: number; y?: number } | null;
+  ui?: { x?: number; y?: number; order?: number } | null;
+  /** End nodes: how the run ends there (absent from older daemons). */
+  outcome?: 'completed' | 'stopped' | 'failed';
   /** Main artifact path of the latest iteration (output.md / shell.log / report.md / feedback.md). */
   artifact?: string | null;
   /** Extra artifacts (diff.patch, gate.md) for the viewer. */
@@ -123,7 +125,20 @@ export interface RunSnapshot {
   started_at: string | null;
   workflow_changed: boolean;
   nodes: NodeView[];
-  edges: { id: string; from: string; port: string; to: string; loop: boolean; max: number | null; traversals: number; on_exhausted: string | null }[];
+  edges: {
+    id: string;
+    from: string;
+    port: string;
+    to: string;
+    loop: boolean;
+    max: number | null;
+    traversals: number;
+    on_exhausted: string | null;
+    /** The label set in the workflow (absent when there is none, and from older daemons). */
+    label?: string;
+    /** Place of `port` among the ports its node declares (absent from older daemons). */
+    priority?: number;
+  }[];
   holds: { id: string; seq?: number; node: string; reason: string; detail: string }[];
   overrides: string[];
   /** Setup warnings (e.g. a copy_untracked file that is not gitignored), once each. */
