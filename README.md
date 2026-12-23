@@ -293,16 +293,19 @@ key; `?` lists both.
 The editor lays the graph out for you after every change. Positions are worked out when the graph is
 drawn, to suit the width of the pane, and are not saved: opening or resizing never changes the file.
 
-- **Toolbar** (top row): `[ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]`. Each
-  button is its key (`u` `U` `L` `0` `V` `R` `?`). A button acts when you release on it.
+- **Toolbar** (top row): `[+ Add step] [ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]`.
+  Each button is its key (`a` `u` `U` `L` `0` `V` `R` `?`). A button acts when you release on it.
+- **Set up a step**: click it (or `e` / `Enter`). Its form opens, as a popup, or beside the graph from
+  145 columns. See [Setting up a step](#setting-up-a-step).
 - **Insert**: click a `+` on a line to put a step there, or the `+` under a box to add a branch
   beside it. Each change, with its connections, is one undo step.
-- **Name a line**: click its label for the line's settings: label, loop bound, what happens when the
-  loop runs out, delete (`x` lists every line of the selected node). A line without a label of its own
-  shows its output's name where there is a choice.
-- **Add nodes** (left toolbox): drag an item onto a line or a `+`, or click it to add it next to the
-  selection. `t` (or the `«` / `»` row) collapses and expands the toolbox; it starts collapsed in
-  narrow panes. The items are starting points for the same few node types:
+- **Name a line**: click its label for the line's form: where it goes, label, loop limit, what happens
+  when the loop runs out, delete (`x` lists every line of the selected node). A line without a label of
+  its own shows its output's name where there is a choice.
+- **Add a step**: `[+ Add step]` lists what there is. Click an item to put it into the line after the
+  selected step or to leave it unconnected (choose which at the top of the list), or drag it onto a
+  line or a `+`. `t` keeps the list open as a toolbox on the left. The items are starting points for
+  the same few node types:
 
   | Group | Items |
   |---|---|
@@ -312,25 +315,38 @@ drawn, to suit the width of the pane, and are not saved: opening or resizing nev
   | Output | **Report** · **End** |
 - **Connect**: drag a node's `├─●` handle onto another node. Each handle is one output port (`●`
   on the border when a line runs right next to it). A connection that closes a cycle becomes a loop
-  and asks for its bound.
+  and opens its form on the limit.
 - **Reorder**: drag a node up or down among its parallel siblings (`J` / `K`). Drag a node with no
   edges onto a line to insert it into that edge.
-- **Inspect**: double-click a node. In the inspector, click a field to select it and click it again
-  to edit it. An agent has a field each for provider, native agent or profile, model, effort,
-  instructions, prompt, workspace and session. Click empty canvas to close the inspector.
-- **Variables**: on a prompt, re-entry prompt, shell command, report template or gate confirm label,
-  `v` lists what you can insert there: results of the steps that run before it
-  (`{{nodes.coder.diff}}`), the run, its parameters, and in a command also `$WF_…`. Type to search,
-  `Enter` to pick, then move the cursor to the place (arrows or a click) and press `Enter`. One
-  insertion is one undo step, and the next one goes in right after it. The list only has what
-  `rex-wf validate` accepts at that step. Put quotes around shell variables that may hold spaces.
 - **Pan**: drag empty space, use the wheel, or drag with the middle button. `0` or `[ Fit ]` fits the
   graph in the pane (there is no zoom). Panning is never saved.
-- **Prompts and menus**: `[1]`, `[Enter] ok`, `[y] yes` and the other bracketed keys are
-  clickable. A click outside a menu closes it.
+- **Menus**: `[1]`, `[Enter] ok`, `[y] yes` and the other bracketed keys are clickable. A click outside
+  a menu closes it.
 - `Esc` while dragging cancels the drag.
 - **Older files** in which every node has saved coordinates keep them, and dragging moves a node
   freely. `L` (**Layout**) switches such a file to automatic layout in one undo step.
+
+### Setting up a step
+
+Everything about a step is in its one form. Nothing changes until **[ Apply ]** (`Ctrl-S`), which is one
+undo step. **[ Cancel ]** drops the changes. `Esc` or a click on empty canvas closes the form too, but
+asks once when there are changes. `Tab` goes from control to control, `←` `→` change a choice, and what is wrong is
+written under its control until it is put right.
+
+- **Agent**: a name from the agent list. Model, effort, permissions and role instructions show whether
+  they are *inherited* from that agent or *overridden* for this step; **[ Reset ]** goes back. Changing a step
+  never changes the shared agent: only **Edit for every step** does.
+- **Run in**: a new pane; an existing pane, picked from the agent panes that are open now (the file
+  keeps a slot name, not the pane, and you confirm the pane when you run it); or the pane of an earlier
+  step.
+- **Task**, and other long texts: type or paste several lines. **+ Insert variable** lists what you can
+  use there and puts it at the cursor: results of the steps that run before it
+  (`{{nodes.coder.diff}}`), the run, its parameters, and in a command also `$WF_…`. The list only has
+  what `rex-wf validate` accepts at that step. Put quotes around shell variables that may hold spaces.
+  **Preview** says what each variable stands for, and **Open in $EDITOR** opens a pane for longer work.
+- **Outputs & routing**: each outcome an agent can report, where it goes, and for a loop how often and
+  what then. A gate has the same for its choices, with their notes and keys; a command for success and
+  failure.
 
 ### Custom agents
 
@@ -339,8 +355,8 @@ search it. It holds the workflow's own agents, the project library in `.rex-wf/a
 provider's default and installed agents or profiles.
 
 **+ Create custom agent** asks for a name, provider, model, effort, permissions and role instructions
-and saves `.rex-wf/agents/<name>.json`, ready for any workflow in the repo. In the inspector, **save
-reusable** does the same with a node's current settings. Settings the form does not show, such as
+and saves `.rex-wf/agents/<name>.json`, ready for any workflow in the repo. In a step's form, **Save as
+reusable** does the same with the step's current settings. Settings the form does not show, such as
 `env` and `mcp_config`, are kept when you save an agent again.
 
 ### Shapes and pixels
