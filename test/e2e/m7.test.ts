@@ -27,6 +27,7 @@ const selected = (b: string) => {
   const rule = lines.findLastIndex((line) => /^─{20,}/.test(line));
   return lines[rule + 1]?.trim() ?? '';
 };
+const shows = (b: string, what: string) => waitFor(`"${what}" on screen`, () => capture(b).includes(what)).catch((err: Error) => { throw new Error(`${err.message}\n${capture(b)}`); });
 const lua = (s: string) => JSON.stringify(s);
 
 const workflow = {
@@ -124,11 +125,14 @@ load().setup({ bin = ${lua(BIN)}, node = ${lua(process.execPath)}, state_dir = $
 
     const jump = await go('workflow_gates');
     expect(jump).toMatchObject({ gate: 'second', iter: 1, run_id: 'm7-b', block_id: block, opened: false });
-    expect(selected(block)).toMatch(/^Second Gate .*iter 1/);
-    send(block, 'sa9');
+    await shows(block, 'Your decision · Second Gate · iter 1');
+    send(block, 'sa9'); // typed ahead: no key of it is used, and the card stays guarded
+    await shows(block, 'press one at a time');
     send(block, 'y');
-    await waitFor('first decision key swallowed', () => capture(block).includes('press y again'));
+    await shows(block, 'This card opened by itself; press y again');
     expect(events(e, 'm7-b').filter((ev) => ev.t === 'gate_decided')).toEqual([]);
+    key(block, 'esc');
+    await waitFor('card closed', () => selected(block).startsWith('Second Gate') && !capture(block).includes('Your decision'));
 
     send(block, 'L');
     const listRow = () => capture(block).split('\n').find((line) => line.includes('Approve scratch access'));
@@ -149,13 +153,16 @@ load().setup({ bin = ${lua(BIN)}, node = ${lua(process.execPath)}, state_dir = $
     cleanups.push(async () => { fs.writeFileSync(releasePick, ''); await pending.catch(() => undefined); });
     await waitFor('picker open on old snapshots', () => fs.existsSync(ready));
     send(block, 'n');
-    await waitFor('explicit reject note', () => capture(block).includes('Note for "rejected"'));
-    key(block, 'enter');
+    await shows(block, 'Press n again to pick');
+    await new Promise((r) => setTimeout(r, 700)); // pressed again, not held down
+    send(block, 'n');
+    await shows(block, 'Feedback for');
+    send(block, '\x13'); // Ctrl-S
     await waitFor('second gate no longer waiting', () => events(e, 'm7-b').some((ev) => ev.t === 'gate_decided' && ev.node === 'second'));
     fs.writeFileSync(releasePick, '');
     expect(await pending).toMatchObject({ node: 'first', iter: 1, run_id: 'm7-b', block_id: block, opened: false });
     expect(fs.existsSync(refresh)).toBe(true);
     expect(events(e, 'm7-b').filter((ev) => ev.t === 'gate_decided')).toHaveLength(1);
-    expect(selected(block)).toMatch(/^First Gate .*iter 1/);
+    await shows(block, 'Your decision · First Gate · iter 1');
   }, 110_000);
 });

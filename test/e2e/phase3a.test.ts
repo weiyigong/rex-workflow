@@ -158,7 +158,7 @@ describe.skipIf(!ok)('Phase 3a acceptance (isolated Rex)', () => {
     }
 
     for (let i = 0; i < 3; i++) await canvas.click('Verdict');
-    await waitFor('the decide bar', () => canvas.screen().join('\n').includes('Decide Verdict'));
+    await canvas.shows('Your decision · Verdict · iter 1');
     expect(events(e, run).filter((ev) => ev.t === 'gate_decided')).toEqual([]);
 
     // The canvas and the way back survive a daemon restart; so does the undecided gate.
@@ -286,7 +286,7 @@ describe.skipIf(!ok)('Phase 3a acceptance (isolated Rex)', () => {
     const decided = () => fs.readFileSync(path.join(e.env.REX_WF_STATE_DIR!, 'runs', run, 'engine', 'events.jsonl'), 'utf8').includes('"gate_decided"');
     const canvas = openCanvas(e, run);
     for (let i = 0; i < 3; i++) await canvas.click(' gate');
-    await canvas.shows('Decide gate');
+    await canvas.shows('Your decision · gate · iter 1');
     const old = daemonPid(e)!;
     process.kill(old, 'SIGTERM');
     await waitFor('the daemon to stop', () => daemonPid(e) !== old); // an open canvas may already have started the next one

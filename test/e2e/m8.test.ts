@@ -80,14 +80,17 @@ describe.skipIf(!ok)('M8 acceptance (isolated Rex)', () => {
     await record('gate/gate');
     await screen(/› ◆ your call/);
     await press('enter');
-    await screen(/Decide Review/);
+    await screen(/Your decision · Review diff · iter 1/);
     await send('y');
-    expect(await screen(/CONFIRM Approve: [0-9a-f]{10}/)).toContain('tests: passed');
+    await screen(/Confirm [0-9a-f]{10} · tests passed/);
     await send('n');
-    await screen(/cancelled/);
+    await screen(/Your decision · Review diff · iter 1/);
     await record('gate/gate');
+    const apart = () => new Promise((r) => setTimeout(r, 700)); // pressed again, not held down
+    await apart();
     await send('y');
-    await screen(/CONFIRM Approve/);
+    await screen(/Confirm [0-9a-f]{10} · tests passed/);
+    await apart();
     await send('y');
     await screen(/ended \(completed/);
     await send('q');

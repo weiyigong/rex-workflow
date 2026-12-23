@@ -199,7 +199,7 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     expect(JSON.parse(fs.readFileSync(lib, 'utf8'))).toEqual(want);
   }, 120_000);
 
-  it('3b.3 · a live run shows shapes and state badges; a click on a gate’s diamond opens its bar and decides nothing', async () => {
+  it('3b.3 · a live run shows shapes and state badges; a click on a gate’s diamond opens its card and decides nothing', async () => {
     const wf = {
       version: 1, name: 'wf', agents: { coder: { provider: 'claude' } },
       nodes: [{ id: 'start', type: 'start' }, { id: 'work', type: 'agent', agent: 'coder', prompt: '{{run.input}}' }, { id: 'sign', type: 'gate' }, { id: 'done', type: 'end', outcome: 'completed' }],
@@ -215,11 +215,11 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     const text = p.text();
     for (const s of ['│ ▶ ', '║ ■ ║', '╱╲  sign', '◉ work', '✓ done', 'claude']) expect(text).toContain(s);
     await p.click(p.find('╱╲'));
-    await p.shows('Decide sign');
+    await p.shows('Your decision · sign · iter 1');
     await sleep(500);
     expect(events(e, run).filter((x) => x.t === 'gate_decided')).toEqual([]);
     p.type('y');
-    await waitFor('approved by key', () => events(e, run).some((x) => x.t === 'gate_decided') || (p.text().includes('press y again') && p.type('y') && null), 15_000, 700);
+    await waitFor('approved by key', () => events(e, run).some((x) => x.t === 'gate_decided'), 15_000);
     await waitFor('run ended', () => events(e, run).some((x) => x.t === 'run_ended'), 30_000);
   }, 120_000);
 

@@ -37,6 +37,9 @@ async function start(e: Env, runId: string): Promise<{ session: string; canvas: 
   return { session: s.rex_session!, canvas: s.canvas_block! };
 }
 
+/** Longer than a card takes for one long press: the same key is then pressed again. */
+const apart = () => new Promise((r) => setTimeout(r, 700));
+
 const node = async (e: Env, runId: string, id: string) => (await status(e, runId)).nodes.find((n) => n.id === id)!;
 
 /** The canvas info line (first line under the ──── rule) names the selected node. */
@@ -83,10 +86,14 @@ describe.skipIf(!ok)('M1b acceptance (isolated Rex server)', () => {
     typeKeys(pager, 'q');
     await waitFor('pager closed', () => !blocks(session).some((b) => b.block_id === pager), 10_000);
 
-    // Decide the gate: `y` shows the confirm bar, nothing is decided yet; `y` again confirms.
+    // Decide the gate: `y` opens its card, `y` there asks to confirm, and only then `y` decides.
     await select(canvas, 'gate');
     typeKeys(canvas, 'y');
-    await waitFor('confirm bar', () => capture(canvas).includes('CONFIRM Publish the report?'), 10_000);
+    await waitFor('card', () => capture(canvas).includes('Press y again to pick Approve'), 10_000);
+    await apart();
+    typeKeys(canvas, 'y');
+    await waitFor('confirm', () => capture(canvas).includes('Publish the report?') && capture(canvas).includes('[ Confirm: Approve ]'), 10_000);
+    await apart();
     expect(events(e, runId).some((x) => x.t === 'gate_decided')).toBe(false);
     typeKeys(canvas, 'y');
     await waitFor('run ended', () => events(e, runId).some((x) => x.t === 'run_ended'), 20_000);
@@ -180,13 +187,15 @@ describe.skipIf(!ok)('M1b acceptance (isolated Rex server)', () => {
     expect(r.code).not.toBe(0);
     expect(r.stderr).toMatch(/gates cannot be completed manually/);
 
-    // M7 guards the first decision after auto-selection, even after the refused recovery.
+    // The key of a choice opens the card, even after the refused recovery, and rejects nothing yet.
     typeKeys(canvas, 'n');
-    await waitFor('guarded rejection', () => capture(canvas).includes('press n again'), 10_000);
-    // Reject (note optional, skipped with Enter) → summary lists the override.
+    await waitFor('card', () => capture(canvas).includes('Press n again to pick'), 10_000);
+    await apart();
+    expect(events(e, runId).some((x) => x.t === 'gate_decided')).toBe(false);
+    // Reject (feedback optional, sent empty with Ctrl-S) → summary lists the override.
     typeKeys(canvas, 'n');
-    await waitFor('note prompt', () => capture(canvas).includes('Note for "rejected"'), 15_000);
-    pressKey(canvas, 'enter');
+    await waitFor('feedback', () => /Feedback for \w+ \(optional\)/.test(capture(canvas)), 15_000);
+    typeKeys(canvas, '\x13');
     await waitFor('run ended', () => events(e, runId).some((x) => x.t === 'run_ended'), 15_000);
     const summary = fs.readFileSync(path.join(e.repo, '.rex-wf', 'runs', runId, 'engine', 'summary.md'), 'utf8');
     expect(summary).toMatch(/manual_complete slow/);
