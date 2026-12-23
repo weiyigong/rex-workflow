@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasApp } from '../../src/canvas/app.ts';
 import { DemoDriver } from '../../src/cli/demo.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
+import { later } from './helpers/decision.ts';
 
 const ref = { run_id: 'demo' };
 const approval = { ...ref, node: 'gate', iter: 1, choice: 'approved' };
@@ -98,10 +99,40 @@ describe('demo', () => {
     app.update(snap);
     for (const key of [{ kind: 'char', ch: 'v' }, { kind: 'key', name: 'enter' }]) {
       await app.onKey(key);
-      expect(app.mode.lines.join('\n')).toMatch(/FAIL title[\s\S]+diff\.patch/);
+      expect(app.mode.kind).toBe('file');
+      expect(app.scr.dump()).toMatch(/FAIL title[\s\S]+diff\.patch/);
       await app.onKey({ kind: 'key', name: 'esc' });
     }
     expect(app.rex.sessionOf).not.toHaveBeenCalled();
+  });
+
+  it.each([['retry', 'passed'], ['complete', 'FAILED']] as const)('lands from the card after %s: tests %s, and only the commit shown', async (action, tests) => {
+    const app = new CanvasApp('demo') as any;
+    app.simulated = true;
+    app.term.write = vi.fn();
+    const call = vi.spyOn(driver, 'call');
+    app.ipc = driver;
+    await driver.subscribeCanvas('demo', 'canvas', (s) => { snap = s; app.update(s); });
+    vi.advanceTimersByTime(200);
+    await driver.call('recover', { ...ref, node: 'test', action, ...(action === 'complete' ? { port: 'ok' } : {}) });
+    vi.advanceTimersByTime(100);
+    call.mockClear();
+    expect(app.view.selected).toBe('gate');
+    const key = (k: object) => app.onKey({ ctrl: false, alt: false, ...k });
+    await key({ kind: 'key', name: 'enter' });
+    expect(app.scr.dump()).toContain('Your decision · Review diff · iter 1');
+    expect(app.scr.dump()).toContain('Test title: ok');
+    expect(call).not.toHaveBeenCalled();
+    await key({ kind: 'char', ch: 'y' });
+    expect(app.scr.dump()).toContain(`Confirm deca7ed123 · tests ${tests}`);
+    expect(app.scr.dump()).toContain('2 commits over main');
+    expect(app.scr.dump().includes('manual_complete test @ deca7ed123')).toBe(tests === 'FAILED');
+    expect(get('land').status).toBe('not reached');
+    later();
+    await key({ kind: 'char', ch: 'y' });
+    expect(app.mode.kind).toBe('normal');
+    expect(get('land').status).toBe('working');
+    expect(call.mock.calls.map(([, p]) => (p as { confirm_sha?: string }).confirm_sha)).toEqual([null, 'deca7ed123456789012345678901234567890abc']);
   });
 
   it('refuses non-TTY input outside Git with a readable hint, no escape sequences or files', () => {

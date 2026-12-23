@@ -93,17 +93,19 @@ describe.each([false, true])('a click on the canvas (List view: %s)', (list) => 
     expect(t.viewed).toEqual(['shell', 'report']);
   });
 
-  it('opens the decide bar of a gate and never decides, however often it is clicked', async () => {
+  it('opens the card of a gate and never decides, however often it is clicked', async () => {
     const t = open();
     await t.click('gate');
-    expect(t.a.mode).toMatchObject({ kind: 'gate', node: 'gate', iter: 1 });
+    const { card } = t.a.mode;
+    expect(card.model).toMatchObject({ node: 'gate', iter: 1 });
     for (let i = 0; i < 3; i++) await t.click('gate');
     for (let x = 0; x < 140; x += 5) {
       t.mouse(x, 39);
       t.mouse(x, 39, { release: true });
     }
     await settle();
-    expect(t.a.mode.kind).toBe('gate');
+    expect(t.a.mode.card).toBe(card);
+    expect(card.model.phase.kind).toBe('choosing');
     expect(t.calls).toEqual([]);
   });
 

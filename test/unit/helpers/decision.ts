@@ -1,6 +1,10 @@
 /** A run that waits at its land gate, and what the daemon answers when a choice needs a confirm. */
+import { vi } from 'vitest';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../../../src/schema/ipc.ts';
 import { landingText } from '../../../src/engine/render.ts';
+
+/** A second later on a fake clock: the same key is then pressed again, not held down. */
+export const later = () => void vi.setSystemTime(Date.now() + 1000);
 
 export const SHA = '1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d';
 export const RUN = '/repo/.rex-wf/runs/r1';

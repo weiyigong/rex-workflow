@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasApp } from '../../src/canvas/app.ts';
 import { connectDaemon } from '../../src/engine/ipcClient.ts';
 import { Screen, charWidth, clusterWidth, fit, fitTail, textWidth, wrap } from '../../src/canvas/buffer.ts';
+import { FileView } from '../../src/canvas/fileView.ts';
 import { SpriteLayer } from '../../src/canvas/sprites.ts';
 import { type Key, type Mouse, Term, cleanPaste, isPrintable } from '../../src/canvas/term.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { later, needs } from './helpers/decision.ts';
 
 vi.mock('../../src/engine/ipcClient.ts', async (orig) => ({ ...(await orig<typeof import('../../src/engine/ipcClient.ts')>()), connectDaemon: vi.fn() }));
 
@@ -306,6 +308,9 @@ const GATE_CHOICES = [
   { id: 'rejected', label: 'Reject', key: 'n', note: 'optional', landing: false },
 ];
 
+const gate = (over: Partial<NodeView> = {}): Partial<NodeView> => ({ id: 'g', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES, ...over });
+const shown = (a: any): string => a.scr.dump();
+
 function app(): { a: any; calls: Call[]; out: string[] } {
   const calls: Call[] = [];
   const out: string[] = [];
@@ -315,7 +320,6 @@ function app(): { a: any; calls: Call[]; out: string[] } {
   a.ipc = {
     call: async (method: string, params: Record<string, unknown>) => {
       calls.push({ method, params });
-      if (method === 'gate_decide') return { ok: true };
       return { ok: true };
     },
     close() {},
@@ -324,20 +328,12 @@ function app(): { a: any; calls: Call[]; out: string[] } {
   return { a, calls, out };
 }
 
-const ch = (c: string): Key => ({ kind: 'char', ch: c, ctrl: false, alt: false });
+const ch = (c: string, extra: { ctrl?: boolean } = {}): Key => ({ kind: 'char', ch: c, ctrl: false, alt: false, ...extra });
 const named = (name: 'enter' | 'esc' | 'tab', extra: Partial<Extract<Key, { kind: 'key' }>> = {}): Key => ({ kind: 'key', name, shift: false, ...extra });
 
 describe('CanvasApp', () => {
-  it('the decide bar names a digit key only where it picks that choice', () => {
-    const { a } = app();
-    const [yes, no] = GATE_CHOICES as [(typeof GATE_CHOICES)[0], (typeof GATE_CHOICES)[0]];
-    const choices = [{ ...yes, key: '2' }, { ...no, key: '2' }, { ...no, id: 'later', label: 'Later', key: 'l' }];
-    a.update(snap([{ id: 'g', type: 'gate', status: 'waiting on you', choices }]));
-    a.view.selected = 'g';
-    a.mode = { kind: 'gate', node: 'g', iter: 1 };
-    a.render();
-    expect(a.scr.dump()).toContain('[1] Approve   [2/2] Reject   [3/l] Later');
-  });
+  beforeEach(() => void vi.useFakeTimers({ toFake: ['Date'] })); // for later()
+  afterEach(() => vi.useRealTimers());
 
   it('offers Resume only for a dead / never-started agent with a session id; Restart fresh stays [2]', async () => {
     const { a } = app();
@@ -371,67 +367,96 @@ describe('CanvasApp', () => {
     expect(items({ type: 'agent', slot: 's', rerunnable: true })).toContain('Retry (run the same task again in the bound pane)');
   });
 
-  it('pins the gate iteration shown when the note prompt opened; a new iteration cancels it', async () => {
-    const { a, calls } = app();
-    a.update(snap([{ id: 'g', type: 'gate', status: 'waiting on you', iter: 1, choices: GATE_CHOICES }]));
-    a.view.selected = 'g';
-    await a.onKey(ch('n'));
-    expect(a.mode).toMatchObject({ kind: 'note', iter: 1, choice: 'rejected' });
-    a.update(snap([{ id: 'g', type: 'gate', status: 'waiting on you', iter: 2, choices: GATE_CHOICES }]));
-    expect(a.mode.kind).toBe('normal');
-    await a.onKey(named('enter'));
-    expect(calls.filter((c) => c.method === 'gate_decide')).toEqual([]);
-    // Opened on iter 2: the decision carries iter 2.
-    await a.onKey(ch('n'));
-    await a.onKey(named('enter'));
-    expect(calls.find((c) => c.method === 'gate_decide')!.params).toMatchObject({ node: 'g', iter: 2, choice: 'rejected', note: null });
+  it('opens the card by Enter or a choice key without deciding, and decides the iteration that it shows', async () => {
+    for (const key of [named('enter'), ch('y')]) {
+      const { a, calls } = app();
+      a.update(snap([gate()]));
+      await a.onKey(key);
+      expect(shown(a)).toContain('Your decision · g · iter 1');
+      await a.onKey(named('enter')); // the same key again, or held down
+      expect(calls).toEqual([]);
+      later();
+      await a.onKey(ch('y'));
+      expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: null } }]);
+      expect(a.mode.kind).toBe('normal');
+      expect(a.message.text).toBe('g: Approve');
+    }
   });
 
-  it('keeps pasted and Alt+Enter newlines in the note and filters control characters', async () => {
+  it('a card on an iteration that is over says so, keeps the text in sight, and never decides the next one', async () => {
     const { a, calls } = app();
-    a.update(snap([{ id: 'g', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES }]));
-    a.view.selected = 'g';
+    a.update(snap([gate()]));
+    await a.onKey(ch('n'));
+    later();
+    await a.onKey(ch('n'));
+    for (const c of 'mine') await a.onKey(ch(c));
+    a.update(snap([gate({ iter: 2 })]));
+    expect(shown(a)).toContain('STALE · this gate moved on to iter 2');
+    expect(shown(a)).toContain('mine');
+    for (const key of [ch('y'), ch('1'), named('enter'), ch('s', { ctrl: true })]) await a.onKey(key);
+    expect(calls).toEqual([]);
+    await a.onKey(named('esc'));
+    // Opened on iter 2: a new card, without that text, and the decision carries iter 2.
+    await a.onKey(named('enter'));
+    await a.onKey(ch('n'));
+    expect(shown(a)).not.toContain('mine');
+    await a.onKey(ch('s', { ctrl: true }));
+    expect(calls).toMatchObject([{ method: 'gate_decide', params: { node: 'g', iter: 2, choice: 'rejected', note: null } }]);
+  });
+
+  it('keeps pasted and typed newlines in the feedback, filters control characters, and keeps it while the card is closed', async () => {
+    const { a, calls } = app();
+    a.update(snap([gate()]));
+    await a.onKey(named('enter'));
     await a.onKey(ch('n'));
     a.onPaste('Please fix:\r\n1. tests\x1b');
-    await a.onKey(named('enter', { alt: true }));
+    await a.onKey(named('enter'));
     await a.onKey({ kind: 'char', ch: '\x7f', ctrl: false, alt: true });
     await a.onKey(ch('2'));
     await a.onKey(named('enter', { burst: true }));
-    expect(a.mode).toMatchObject({ kind: 'note', buf: 'Please fix:\n1. tests\n2\n' });
+    await a.onKey(named('esc'));
+    expect(a.mode.kind).toBe('normal');
+    a.update(snap([gate()]));
     await a.onKey(named('enter'));
-    expect(calls.find((c) => c.method === 'gate_decide')!.params.note).toBe('Please fix:\n1. tests\n2');
+    await a.onKey(ch('n'));
+    expect(shown(a)).toContain('1. tests');
+    await a.onKey(ch('s', { ctrl: true }));
+    expect(calls.map((c) => c.params.note)).toEqual(['Please fix:\n1. tests\n2']);
+    // Decided: nothing of it is left for another time.
+    a.update(snap([gate()]));
+    await a.onKey(named('enter'));
+    await a.onKey(ch('n'));
+    expect(shown(a)).not.toContain('1. tests');
   });
 
-  it('lets gate choice keys win in the decide bar, including over v', async () => {
+  it('leaves the canvas its own keys on a selected gate, and the card every choice key', async () => {
     const { a, calls } = app();
-    const choices = [{ id: 'view', label: 'Very good', key: 'v', note: 'none', landing: false }];
-    a.update(snap([{ id: 'g', type: 'gate', status: 'waiting on you', choices }]));
-    a.view.selected = 'g';
-    await a.onKey(named('enter'));
-    expect(a.mode.kind).toBe('gate');
+    a.update(snap([gate({ choices: [{ id: 'view', label: 'Very good', key: 'v', note: 'none', landing: false }] })]));
     await a.onKey(ch('v'));
-    await new Promise((r) => setImmediate(r));
-    expect(calls.find((c) => c.method === 'gate_decide')!.params).toMatchObject({ choice: 'view' });
+    expect(a.mode.kind).toBe('normal');
+    await a.onKey(named('enter'));
+    await a.onKey(ch('v'));
+    expect(calls).toMatchObject([{ method: 'gate_decide', params: { choice: 'view' } }]);
   });
 
-  it('moves the selection to a newly urgent node only when idle and swallows the first decision key after', async () => {
+  it('moves the selection to a newly urgent node only when idle, and only selects it', async () => {
     const { a, calls } = app();
-    const g = (status: string) => ({ id: 'g', type: 'gate', status, choices: GATE_CHOICES });
-    a.update(snap([{ id: 'w' }, g('not reached')]));
+    a.update(snap([{ id: 'w' }, gate({ status: 'not reached' })]));
     a.view.selected = 'w';
     a.lastInputAt = Date.now(); // the user just typed
-    a.update(snap([{ id: 'w' }, g('waiting on you')]));
+    a.update(snap([{ id: 'w' }, gate()]));
     expect(a.view.selected).toBe('w');
     expect(a.pendingUrgent).toBe('g');
     a.lastInputAt = Date.now() - 10_000; // idle now
     expect(a.maybeAutoSelect()).toBe(true);
     expect(a.view.selected).toBe('g');
+    expect(a.mode.kind).toBe('normal');
+    await a.onKey(ch('y')); // meant for something else, perhaps
+    expect(calls).toEqual([]);
+    expect(shown(a)).toContain('Press y again to pick Approve');
+    later();
     await a.onKey(ch('y'));
-    expect(calls.filter((c) => c.method === 'gate_decide')).toEqual([]);
-    expect(a.message.text).toMatch(/press y again/);
-    await a.onKey(ch('y'));
-    await new Promise((r) => setImmediate(r));
-    expect(calls.filter((c) => c.method === 'gate_decide')).toHaveLength(1);
+    expect(calls).toHaveLength(1);
   });
 
   it('does not move away from a selected urgent node', () => {
@@ -462,143 +487,147 @@ describe('CanvasApp', () => {
     expect(a.view.selected).toBe('worker');
   });
 
-  it('focuses the exact waiting iteration in List, clears a different prompt, and swallows a stray approval', async () => {
+  it('focus opens the card of the exact iteration in List, closes another one, and takes no stray approval', async () => {
     const { a, calls } = app();
-    const s = snap(['a', 'b'].map((id) => ({ id, type: 'gate', status: 'waiting on you', iter: 2, choices: GATE_CHOICES })));
+    const s = snap(['a', 'b'].map((id) => gate({ id, iter: 2 })));
     a.update(s);
     await a.onKey(ch('L'));
-    await a.onKey(ch('n'));
-    expect(a.mode.kind).toBe('note');
+    for (const key of 'nn!') {
+      await a.onKey(ch(key));
+      later();
+    }
     expect(a.focusTarget({ node_id: 'b', iter: 2 }, s)).toBe(true);
-    expect(a.mode.kind).toBe('normal');
-    expect(a.scr.dump()).toMatch(/› .* b /);
+    expect(a.view.selected).toBe('b');
+    expect(shown(a)).toContain('Your decision · b · iter 2');
     await a.onKey(ch('y'));
     expect(calls).toEqual([]);
-    expect(a.message.text).toContain('press y again');
+    expect(shown(a)).toContain('This card opened by itself; press y again');
+    const { card } = a.mode;
     expect(a.focusTarget({ node_id: 'a', iter: 1 }, s)).toBe(false);
+    expect(a.mode.card).toBe(card);
     expect(a.view.selected).toBe('b');
-    expect(a.message.text).toContain('Stale target: a');
-    expect(a.autoMoved).toBe(false);
+    expect(shown(a)).toContain('Stale target: a');
+    await a.onKey(ch('1')); // another key than the one that it asked for
+    expect(calls).toEqual([]);
+    later();
     await a.onKey(ch('1'));
     expect(calls).toMatchObject([{ method: 'gate_decide', params: { node: 'b', iter: 2 } }]);
+    // What was written on the card that focus closed is still there.
+    a.focusTarget({ node_id: 'a', iter: 2 }, s);
+    for (const key of 'nn') {
+      await a.onKey(ch(key));
+      later();
+    }
+    expect(shown(a)).toMatch(/│ ! /);
   });
 
-  it('keeps the jump guard armed through unbound keys and out-of-range choices', async () => {
+  it('keeps the guard of a focused card through keys that pick nothing', async () => {
     const { a, calls } = app();
-    const choices = [{ ...GATE_CHOICES[0]!, key: undefined }];
-    const s = snap([{ id: 'worker', status: 'working' }, { id: 'review', type: 'gate', status: 'waiting on you', choices }]);
+    const s = snap([{ id: 'worker', status: 'working' }, gate({ id: 'review', choices: [{ ...GATE_CHOICES[0]!, key: undefined }] })]);
     a.update(s);
     a.view.selected = 'worker';
     a.focusTarget({ node_id: 'review', iter: 1 }, s);
-    for (const key of ['s', 'a', 'y', '9', 'r']) {
-      await a.onKey(ch(key));
-      expect(a.autoMoved).toBe(true);
-    }
-    await a.onKey(ch('1'));
+    for (const key of ['s', 'a', 'y', '9', 'r', '1']) await a.onKey(ch(key));
     expect(calls).toEqual([]);
-    expect(a.message.text).toContain('press 1 again');
+    expect(shown(a)).toContain('press 1 again');
+    later();
     await a.onKey(ch('1'));
     expect(calls).toMatchObject([{ method: 'gate_decide', params: { node: 'review', iter: 1 } }]);
   });
 
-  it.each(['update', 'focus'])('replaces the retry warning and re-guards when the selected gate advances via %s', async (event) => {
+  it.each(['update', 'focus'])('takes no key for the next iteration when the gate advances via %s', async (event) => {
     const { a, calls } = app();
-    const review = { id: 'review', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES };
-    const first = snap([review]);
+    const first = snap([gate({ id: 'review' })]);
     a.update(first);
-    a.view.selected = null;
     a.focusTarget({ node_id: 'review', iter: 1 }, first);
     await a.onKey(ch('y'));
-    expect(a.message.text).toContain('press y again');
+    expect(shown(a)).toContain('press y again');
 
-    const next = snap([{ ...review, iter: 2 }]);
-    if (event === 'focus') a.focusTarget({ node_id: 'review', iter: 2 }, next);
-    else a.update(next);
-    expect(a.message.text).toBe('review moved to iter 2; nothing was decided');
+    const next = snap([gate({ id: 'review', iter: 2 })]);
+    if (event === 'focus') {
+      a.focusTarget({ node_id: 'review', iter: 2 }, next);
+      expect(shown(a)).toContain('Your decision · review · iter 2');
+    } else {
+      a.update(next);
+      expect(shown(a)).toContain('STALE · this gate moved on to iter 2');
+    }
+    later();
     await a.onKey(ch('y'));
     expect(calls).toEqual([]);
+    later();
     await a.onKey(ch('y'));
-    expect(calls).toMatchObject([{ method: 'gate_decide', params: { node: 'review', iter: 2 } }]);
+    expect(calls).toHaveLength(event === 'focus' ? 1 : 0);
+    if (event === 'focus') expect(calls).toMatchObject([{ params: { node: 'review', iter: 2 } }]);
   });
 
-  it.each([
-    { kind: 'note', node: 'review', iter: 1, choice: 'rejected', required: false, buf: 'keep this' },
-    { kind: 'confirm', node: 'review', iter: 1, choice: 'approved', info: { text: 'Land changes?', overrides: [] } },
-    { kind: 'menu', title: 'Recover', items: [] },
-  ])('preserves the $kind prompt when a different focus target is stale', (prompt) => {
+  it.each(['feedback', 'confirm', 'menu'])('leaves the %s as it is when another focus target is stale', async (what) => {
     const { a } = app();
-    const s = snap([{ id: 'review', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES }]);
+    a.ipc.call = async () => needs();
+    const s = snap([gate({ id: 'review' })]);
     a.update(s);
-    a.mode = prompt;
+    if (what === 'menu') a.mode = { kind: 'menu', title: 'Recover', items: [] };
+    else for (const key of what === 'confirm' ? 'yy' : 'nnkeep') {
+      await a.onKey(ch(key));
+      later();
+    }
+    const before = a.mode;
     expect(a.focusTarget({ node_id: 'other', iter: 2 }, { ...s })).toBe(false);
-    expect(a.mode).toBe(prompt);
-    expect(a.autoMoved).toBe(false);
-    expect(a.scr.dump()).toContain('Stale target: other');
+    expect(a.mode).toBe(before);
+    if (what !== 'menu') expect(shown(a)).toContain(what === 'confirm' ? 'Confirm 1a2b3c4d5e' : 'keep');
+    expect(shown(a)).toContain('Stale target: other');
   });
 
-  it('preserves note text and Enter semantics when the same iteration is refocused', async () => {
+  it('leaves the card as it is when the same iteration is focused again, also under a file', async () => {
     const { a, calls } = app();
-    const s = snap([{ id: 'review', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES }]);
+    const s = snap([gate({ id: 'review' })]);
     const target = { node_id: 'review', iter: 1 };
     a.update(s);
+    await a.onKey(named('enter'));
     await a.onKey(ch('n'));
-    a.focusTarget(target, { ...s });
-    expect(a.autoMoved).toBe(false);
     for (const key of '19ynA') {
-      a.focusTarget(target, s);
+      a.focusTarget(target, { ...s });
       await a.onKey(ch(key));
     }
     await a.onKey(named('enter', { alt: true }));
     a.focusTarget(target, s);
     await a.onKey(named('enter', { burst: true }));
-    expect(a.mode.buf).toBe('19ynA\n\n');
-    expect(calls).toEqual([]);
+    a.mode = { kind: 'file', view: new FileView('x', []), back: a.mode };
     a.focusTarget(target, s);
-    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('file');
+    await a.onKey(ch('q'));
+    expect(calls).toEqual([]);
+    await a.onKey(ch('s', { ctrl: true }));
     expect(calls).toMatchObject([{ method: 'gate_decide', params: { note: '19ynA', iter: 1 } }]);
   });
 
-  it('arms the guard when same-iteration focus dismisses a conflicting prompt (e.g. stop)', async () => {
+  it('guards the card that focus puts in place of another prompt (e.g. stop)', async () => {
     const { a, calls } = app();
-    const s = snap([{ id: 'review', label: 'Review', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES }]);
+    const s = snap([gate({ id: 'review', label: 'Review' })]);
     a.update(s);
     await a.onKey(ch('S'));
     expect(a.mode.kind).toBe('stop');
     expect(a.focusTarget({ node_id: 'review', iter: 1 }, s)).toBe(true);
-    expect(a.mode.kind).toBe('normal');
-    expect(a.autoMoved).toBe(true);
+    expect(shown(a)).toContain('Your decision · Review');
     await a.onKey(ch('y'));
     expect(calls).toEqual([]);
-    expect(a.message.text).toContain('Selection moved to Review; press y again');
+    expect(shown(a)).toContain('This card opened by itself; press y again');
   });
 
-  it('clears the retry warning once a gate choice opens a note or landing confirm prompt', async () => {
+  it('drops the advice to press again once the card goes on', async () => {
     const { a } = app();
-    const s = snap([
-      { id: 'g1', label: 'First', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES },
-      { id: 'g2', label: 'Review', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES },
-    ]);
-    a.ipc.call = async (method: string) =>
-      method === 'gate_decide' ? { ok: false, needs_confirm: { choice: 'approved', label: 'Approve', approved_sha: 'abc1234', commit_count: 1, tests: 'passed', overrides: [], text: 'Approve abc1234' } } : { ok: true };
+    a.ipc.call = async () => needs();
+    const s = snap([gate({ id: 'g1' }), gate({ id: 'g2' })]);
     a.update(s);
-    a.focusTarget({ node_id: 'g2', iter: 1 }, s);
-    await a.onKey(ch('y'));
-    expect(a.message.text).toContain('press y again');
-    await a.onKey(ch('n'));
-    expect(a.mode.kind).toBe('note');
-    expect(a.message).toBeNull();
-    expect(a.scr.dump()).not.toContain('press y again');
-
-    await a.onKey(named('esc'));
-    a.focusTarget({ node_id: 'g1', iter: 1 }, s);
-    a.focusTarget({ node_id: 'g2', iter: 1 }, s);
-    await a.onKey(ch('y'));
-    expect(a.message.text).toContain('press y again');
-    await a.onKey(ch('y'));
-    await Promise.resolve();
-    expect(a.mode.kind).toBe('confirm');
-    expect(a.message).toBeNull();
-    expect(a.scr.dump()).not.toContain('press y again');
+    for (const [key, step] of [['n', 'Feedback for Reject'], ['y', 'Confirm 1a2b3c4d5e']] as const) {
+      a.focusTarget({ node_id: 'g1', iter: 1 }, s);
+      a.focusTarget({ node_id: 'g2', iter: 1 }, s);
+      await a.onKey(ch(key));
+      expect(shown(a)).toContain(`press ${key} again`);
+      later();
+      await a.onKey(ch(key));
+      expect(shown(a)).toContain(step);
+      expect(shown(a)).not.toContain(`press ${key} again`);
+    }
   });
 
   it('honors initial exact focus, and leaves a stale initial choice unselected', async () => {
@@ -619,20 +648,73 @@ describe('CanvasApp', () => {
     expect(stale.a.message.text).toContain('Stale target');
   });
 
-  it('does not reopen an old landing confirmation when focus moves during its IPC request', async () => {
+  it('gives an answer only to the card that asked, whatever is shown by then', async () => {
     const { a } = app();
-    const s = snap(['a', 'b'].map((id) => ({ id, type: 'gate', status: 'waiting on you', choices: GATE_CHOICES })));
-    let reply!: (answer: unknown) => void;
-    a.ipc.call = () => new Promise((resolve) => { reply = resolve; });
+    const s = snap(['a', 'b'].map((id) => gate({ id })));
+    const replies: ((r: unknown) => void)[] = [];
+    a.ipc.call = () => new Promise((resolve) => replies.push(resolve));
+    const settle = () => new Promise((r) => setImmediate(r));
     a.update(s);
-    await a.onKey(ch('y'));
-    expect(a.deciding).toBe('a');
+    await a.onKey(named('enter'));
+    void a.onKey(ch('y'));
     expect(a.focusTarget({ node_id: 'b', iter: 1 }, s)).toBe(true);
-    reply({ ok: false, needs_confirm: { text: 'Confirm a' } });
-    await Promise.resolve();
+    replies[0]!(needs());
+    await settle();
+    expect(shown(a)).toContain('Your decision · b');
+    await a.onKey(ch('y')); // still guarded
+    expect(replies).toHaveLength(1);
+    // Closed while it was under way, and opened again: the same question, not a second one.
+    later();
+    void a.onKey(ch('y'));
+    await a.onKey(named('esc'));
+    await a.onKey(named('enter'));
+    later();
+    await a.onKey(ch('y'));
+    expect(shown(a)).toContain('Sending your decision');
+    expect(replies).toHaveLength(2);
+    replies[1]!({ ok: true });
+    await settle();
     expect(a.mode.kind).toBe('normal');
-    expect(a.view.selected).toBe('b');
-    expect(a.deciding).toBeNull();
+    expect(a.message.text).toBe('b: Approve');
+  });
+
+  it('a key held down from the graph on, or on the card, lands nothing; pressed once more, it confirms', async () => {
+    for (const [first, asked] of [[ch('y'), 0], [named('enter'), 1]] as const) {
+      const { a, calls } = app();
+      a.ipc.call = async (method: string, params: Record<string, unknown>) => (calls.push({ method, params }), needs());
+      a.update(snap([gate()]));
+      await a.onKey(first);
+      if (first.kind === 'key') await a.onKey(ch('y'));
+      const at = Date.now();
+      for (let ms = 500; ms <= 3500; ms += 30) {
+        vi.setSystemTime(at + ms);
+        await a.onKey(ch('y'));
+      }
+      expect(calls).toHaveLength(asked);
+      expect(shown(a)).toContain('Let go of y, then press it again');
+      if (!asked) {
+        later();
+        await a.onKey(ch('y'));
+      }
+      expect(shown(a)).toContain('Confirm 1a2b3c4d5e');
+      later();
+      await a.onKey(ch('y'));
+      expect(calls.map((c) => c.params.confirm_sha)).toEqual([null, needs().needs_confirm.approved_sha]);
+    }
+  });
+
+  it('says that a decision failed even when its card was closed', async () => {
+    const { a } = app();
+    a.update(snap([gate()]));
+    let fail!: (e: Error) => void;
+    a.ipc.call = () => new Promise((_, reject) => { fail = reject; });
+    await a.onKey(named('enter'));
+    void a.onKey(ch('y'));
+    await a.onKey(named('esc'));
+    fail(new Error('gate g iter 1 is not pending'));
+    await new Promise((r) => setImmediate(r));
+    expect(a.mode.kind).toBe('normal');
+    expect(a.message).toMatchObject({ text: 'g: gate g iter 1 is not pending', error: true });
   });
 
   it('toggles p between pause and resume while nodes are still running', async () => {
@@ -660,18 +742,14 @@ describe('CanvasApp', () => {
     expect(out).toEqual([]);
   });
 
-  it('keeps the [y] prompt visible when the confirm facts are long', () => {
+  it('keeps the facts and the way to confirm in sight when the overrides are long', async () => {
     const { a } = app();
     a.scr.resize(60, 20);
-    a.update(snap([{ id: 'g', type: 'gate', status: 'waiting on you', choices: GATE_CHOICES }]));
-    const text = 'Land it: 1a2b3c4d5e (3 commits over main); tests: fail; overrides: manual_complete test @ 1a2b3c4d5e: completed manually via port pass';
-    a.mode = { kind: 'confirm', node: 'g', iter: 1, choice: 'approved', note: null, info: { choice: 'approved', label: 'Land', approved_sha: '1a2b3c4d5e', commit_count: 3, tests: 'fail', overrides: [], text } };
-    a.render();
-    const lines = a.scr.dump().split('\n');
-    expect(lines.at(-1)).toMatch(/^ CONFIRM .*\[y\] confirm {3}\[n\/Esc\] cancel$/);
-    const screen = lines.join('\n');
-    expect(screen).toContain('overrides: manual_complete test @ 1a2b3c4d5e:');
-    expect(screen).toContain('completed manually via port pass');
+    a.ipc.call = async () => needs({ commit_count: 3, tests: 'failed', test_status: 'failed', overrides: ['manual_complete test @ 1a2b3c4d5e: completed manually via port pass'] });
+    a.update(snap([gate()]));
+    await a.onKey(named('enter'));
+    await a.onKey(ch('y'));
+    for (const s of ['Confirm 1a2b3c4d5e · tests FAILED', '3 commits over main', 'manual_complete test @ 1a2b3c4d5e: completed', 'manually via port pass', 'y confirms · n goes back', '[ Confirm: Approve ] [ Back ]']) expect(shown(a)).toContain(s);
   });
 });
 

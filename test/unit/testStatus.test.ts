@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasApp } from '../../src/canvas/app.ts';
 import { Term, type Key } from '../../src/canvas/term.ts';
 import { RunCore, mergeTestStatus } from '../../src/engine/core.ts';
@@ -19,6 +19,7 @@ import type { RunEvent } from '../../src/schema/events.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
 import { isNoopTestCmd, renderParamsOnly } from '../../src/schema/template.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
+import { later } from './helpers/decision.ts';
 
 let tmp = '';
 const savedState = process.env.REX_WF_STATE_DIR;
@@ -566,42 +567,45 @@ function canvas() {
 const ch = (c: string): Key => ({ kind: 'char', ch: c, ctrl: false, alt: false });
 const SHA = '1a2b3c4d5e6f';
 
-function confirm(a: any, info: Partial<ConfirmInfo>): void {
-  a.mode = {
-    kind: 'confirm',
-    node: 'g',
-    iter: 1,
-    choice: 'approved',
-    note: null,
-    info: { choice: 'approved', label: 'Approve', approved_sha: SHA, commit_count: 1, tests: 'passed', overrides: [], text: 'Approve: 1a2b3c4d5e (1 commits over main); tests: passed', ...info },
-  };
-  a.render();
+/** Opens the card and picks Approve; the daemon answers that it needs this confirm. */
+async function confirm(a: any, info: Partial<ConfirmInfo>): Promise<void> {
+  const call = a.ipc.call;
+  a.ipc.call = async () => ({ ok: false, needs_confirm: { choice: 'approved', label: 'Approve', approved_sha: SHA, commit_count: 1, tests: 'passed', overrides: [], text: 'Approve: 1a2b3c4d5e (1 commits over main); tests: passed', ...info } });
+  await a.onKey(ch('1'));
+  later();
+  await a.onKey(ch('1'));
+  a.ipc.call = call;
 }
 
-const bar = (a: any) => a.scr.dump().split('\n').at(-1) as string;
-
 describe('canvas confirm with skipped tests', () => {
-  it('ack_required: shows [A] land untested, refuses y, A sends ack_untested for the shown SHA', async () => {
+  beforeEach(() => void vi.useFakeTimers({ toFake: ['Date'] })); // for later()
+  afterEach(() => vi.useRealTimers());
+
+  it('ack_required: shows the tests SKIPPED, refuses y until A, and sends ack_untested for the shown SHA', async () => {
     const { a, calls } = canvas();
     const text = 'Approve: 1a2b3c4d5e (1 commits over main); tests: SKIPPED (no test command ran); press A to land untested code';
-    confirm(a, { tests: 'SKIPPED', test_status: 'skipped', ack_required: true, text });
-    expect(bar(a)).toBe(` CONFIRM ${text}   [A] land untested   [n/Esc] cancel`);
+    await confirm(a, { tests: 'SKIPPED', test_status: 'skipped', ack_required: true, text });
+    for (const s of ['Confirm 1a2b3c4d5e · tests SKIPPED', 'SKIPPED · no test command ran at this commit', '1 commit over main', '[ ] Land untested code at 1a2b3c4d5e']) expect(a.scr.dump()).toContain(s);
     await a.onKey(ch('y'));
     expect(calls).toEqual([]);
-    expect(a.mode.kind).toBe('confirm');
-    expect(bar(a)).toBe(' tests were skipped: press A to land untested code   [A] land untested   [n/Esc] cancel');
+    expect(a.scr.dump()).toContain('No tests ran at this commit: press A to accept that, then y');
     await a.onKey(ch('a')); // lowercase is not the acknowledgment
+    later();
+    await a.onKey(ch('y'));
     expect(calls).toEqual([]);
     await a.onKey(ch('A'));
+    expect(calls).toEqual([]);
+    later();
+    await a.onKey(ch('y'));
     expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: SHA, ack_untested: SHA } }]);
     expect(a.mode.kind).toBe('normal');
   });
 
-  it('non-ack confirm bar and y are byte-identical to before', async () => {
+  it('asks for no acknowledgment where none is needed, and A does nothing there', async () => {
     const { a, calls } = canvas();
-    const text = 'Approve: 1a2b3c4d5e (1 commits over main); tests: passed';
-    confirm(a, { text });
-    expect(bar(a)).toBe(` CONFIRM ${text}   [y] confirm   [n/Esc] cancel`);
+    await confirm(a, {});
+    expect(a.scr.dump()).toContain('Confirm 1a2b3c4d5e · tests passed');
+    expect(a.scr.dump()).not.toContain('untested');
     await a.onKey(ch('A'));
     expect(calls).toEqual([]);
     await a.onKey(ch('y'));
@@ -613,8 +617,6 @@ describe('canvas confirm with skipped tests', () => {
     a.mode = { kind: 'help' };
     a.render();
     const dump: string = a.scr.dump();
-    expect(dump).toContain('land untested code');
-    // Its own entry, after the 1-9/y/n entry's continuation lines (not wedged inside them).
-    expect(dump.indexOf('stay canvas keys')).toBeLessThan(dump.indexOf('land untested code'));
+    expect(dump).toContain('accept untested code (tests SKIPPED at that commit)');
   });
 });

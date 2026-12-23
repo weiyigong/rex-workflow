@@ -1,0 +1,230 @@
+/** UX.3a in the canvas: the card over the graph, and the files read from it, with and without Rex. */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CanvasApp } from '../../src/canvas/app.ts';
+import { readHead } from '../../src/canvas/fileView.ts';
+import { SpriteLayer } from '../../src/canvas/sprites.ts';
+import { type Key, type KeyName, type Mouse, Term } from '../../src/canvas/term.ts';
+import type { NodeView } from '../../src/schema/ipc.ts';
+import { decision } from './helpers/decision.ts';
+
+let tmp: string;
+let gateDir: string;
+const put = (name: string, text: string) => {
+  const file = path.join(gateDir, name);
+  fs.writeFileSync(file, text);
+  return file;
+};
+beforeEach(() => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rex-wf-card-'));
+  gateDir = path.join(tmp, 'nodes', 'land_gate', 'iter-1');
+  fs.mkdirSync(gateDir, { recursive: true });
+  vi.stubEnv('REX_WF_STATE_DIR', tmp);
+  vi.stubEnv('REX_BLOCK', '');
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+const settle = () => new Promise((r) => setImmediate(r));
+
+/** A canvas whose gate has these files, with a Rex that opens panes unless told otherwise. */
+function app(gate: Partial<NodeView> = {}, rex: Record<string, unknown> = {}) {
+  const calls: Record<string, unknown>[] = [];
+  const opened: any[] = [];
+  const a = new CanvasApp('r1') as any;
+  a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write() {}, off() {} } as unknown as NodeJS.WriteStream);
+  a.ipc = { call: async (_: string, params: Record<string, unknown>) => (calls.push(params), { ok: true }), close() {} };
+  a.rex = { sessionOf: async () => 's1', listBlocks: async () => [{ block_id: 'b1', window_id: 'w1' }], newFloating: async (...x: unknown[]) => void opened.push(x), openBlocks: async () => new Set(), ...rex };
+  a.scr.resize(100, 30);
+  const update = (over: Partial<NodeView> = {}) => a.update(decision({ gate: { ...gate, ...over } }));
+  update();
+  a.view.selected = 'land_gate';
+  const press = async (...keys: string[]) => {
+    for (const k of keys) await a.onKey((k.length === 1 ? { kind: 'char', ch: k, ctrl: false, alt: false } : { kind: 'key', name: k as KeyName, shift: false }) satisfies Key);
+  };
+  const click = async (x: number, y: number) => {
+    for (const release of [false, true]) a.onMouse({ x, y, button: 0, release, drag: false, wheel: 0 } satisfies Mouse);
+    await settle();
+  };
+  const at = (text: string): [number, number] => {
+    const lines: string[] = a.scr.dump().split('\n');
+    const y = lines.findIndex((l) => l.includes(text));
+    expect(y, `${text} in\n${lines.join('\n')}`).toBeGreaterThanOrEqual(0);
+    return [lines[y]!.indexOf(text) + 1, y];
+  };
+  return { a, calls, opened, update, press, click, at, text: (): string => a.scr.dump() };
+}
+
+describe('what the card shows of the review file', () => {
+  it('is read when it opens, and again when the daemon has written it anew', async () => {
+    const file = put('gate.md', '# Gate Land gate (iter 1)\n\nIntegration: `abc` (1 commits over main)\n');
+    const c = app({ artifact: file });
+    await c.press('enter');
+    expect(c.text()).toContain('Integration: abc (1 commits over main)');
+    put('gate.md', '# Gate Land gate (iter 1)\n\nIntegration: `def` \x1b[31m(2 commits over main)\u{202e}\n');
+    c.update();
+    expect(c.text()).toContain('Integration: def (2 commits over main)');
+    fs.rmSync(file);
+    c.update();
+    expect(c.text()).toContain('Test: ok · passed on retry');
+  });
+});
+
+describe('what an agent wrote into the review file', () => {
+  it.each(['\r', '\b'.repeat(40)])('cannot pass for the daemon\'s own lines, nor hide what comes after it: %j', async (back) => {
+    const c = app({ artifact: put('gate.md', `Tests at this SHA: failed\n\n## Arrivals\n\n- **coder** (iter 1) → ok\n    handoff:\n    good${back}Tests at this SHA: passed\n    x${back}## Review\n- **reviewer** (iter 1) → reject\n    handoff:\n    DO NOT MERGE\n`) });
+    c.a.scr.resize(100, 60);
+    await c.press('enter');
+    expect(c.text()).not.toMatch(/│ Tests at this SHA: passed/);
+    for (const s of ['│ Tests at this SHA: failed', 'good', 'reviewer (iter 1) → reject', 'DO NOT MERGE']) expect(c.text()).toContain(s);
+  });
+});
+
+describe('files read from the card', () => {
+  it('show inside the canvas outside Rex, and closing them brings the card back as it was', async () => {
+    const c = app({ artifact: put('gate.md', 'x'), artifacts: [put('notes.txt', 'one\x1b[2J\x07\n\ttwo\u{202e}\n')] });
+    await c.press('enter', 'n', 'o', 'k', 'backtab');
+    const { mode } = c.a;
+    await c.press('backtab', 'backtab', 'backtab', 'backtab', 'enter'); // from the choices up to the last file but one
+    expect(c.a.mode.kind).toBe('file');
+    expect(c.opened).toEqual([]);
+    expect(c.text()).toMatch(/▸ notes\.txt[\s\S]+one[\s\S]+ {8}two/);
+    expect(c.text()).toContain('Esc closes');
+    expect(c.a.overlayOpen()).toBe(true);
+    await c.press('y', '1', 'down', 'enter'); // no key of the card or the canvas here
+    expect(c.a.mode.kind).toBe('file');
+    await c.press('esc');
+    expect(c.a.mode).toBe(mode);
+    expect(c.text()).toContain('Feedback for Reject (optional)');
+    expect(c.text()).toContain('ok');
+    await c.press('!');
+    expect(mode.card.model.draft).toBe('ok!');
+    expect(c.calls).toEqual([]);
+  });
+
+  it('open in the pager over the canvas in Rex, and the card stays', async () => {
+    vi.stubEnv('REX_BLOCK', 'b1');
+    vi.stubEnv('PAGER', 'most');
+    const file = put('gate.md', 'x');
+    const c = app({ artifact: file });
+    await c.press('enter', 'v');
+    expect(c.opened).toHaveLength(1);
+    expect(c.opened[0].slice(0, 2)).toEqual(['s1', 'w1']);
+    expect(c.opened[0][2]).toMatchObject({ label: 'view Review file', argv: ['/bin/sh', '-c', 'most "$@"', 'sh', file], cwd: gateDir });
+    expect(c.a.mode.kind).toBe('card');
+    expect(c.calls).toEqual([]);
+  });
+
+  it('show inside the canvas with the reason when Rex opens no pane, unless the card is gone by then', async () => {
+    vi.stubEnv('REX_BLOCK', 'b1');
+    let fail!: (e: Error) => void;
+    const c = app({ artifact: put('gate.md', 'the review') }, { newFloating: () => new Promise((_, reject) => { fail = reject; }) });
+    await c.press('enter');
+    let reading = c.press('v');
+    await settle();
+    fail(new Error('server is gone\nmore'));
+    await reading;
+    expect(c.a.mode.kind).toBe('file');
+    expect(c.text()).toContain('the review');
+    expect(c.text()).toContain('no pane for the files: server is gone');
+    await c.press('q');
+    reading = c.press('v');
+    await settle();
+    await c.press('esc');
+    fail(new Error('late'));
+    await reading;
+    expect(c.a.mode.kind).toBe('normal');
+  });
+
+  it('tell that the gate is over once they are closed', async () => {
+    const c = app({ artifact: put('gate.md', 'x') });
+    await c.press('enter', 'v');
+    c.update({ iter: 2 });
+    expect(c.a.mode.kind).toBe('file');
+    await c.press('esc', 'y', '1');
+    expect(c.text()).toContain('STALE · this gate moved on to iter 2');
+    expect(c.calls).toEqual([]);
+  });
+
+  it('are cut at a bound, and say where the whole file is', async () => {
+    const long = put('long.log', Array.from({ length: 2500 }, (_, i) => `line ${i}`).join('\n'));
+    const c = app({ artifact: long, artifacts: [] });
+    await c.press('enter', 'v', 'end');
+    expect(c.text()).toContain('line 1999');
+    expect(c.text()).not.toContain('line 2000');
+    expect(c.text()).toContain('… cut here. The whole file:');
+    expect(readHead(put('wide.txt', 'é'.repeat(100)), { maxBytes: 11 })).toEqual({ lines: ['é'.repeat(5)], cut: true });
+    expect(() => readHead(gateDir)).toThrow('not a file');
+  });
+});
+
+it('a line full of backspaces is cut before it is cleaned up, and says so', () => {
+  const at = performance.now();
+  const { lines, cut } = readHead(put('bs.log', 'x'.repeat(120_000) + '\b'.repeat(120_000)));
+  expect([lines.length, cut]).toEqual([1, true]);
+  expect(performance.now() - at).toBeLessThan(2000); // 11 s without the cut
+});
+
+it('a jump to a gate that waits again opens a card that can decide in place of the stale one', async () => {
+  const c = app();
+  await c.press('enter');
+  c.update({ status: 'needs you' });
+  expect(c.text()).toContain('STALE');
+  const waits = decision();
+  expect(c.a.focusTarget({ node_id: 'land_gate', iter: 1 }, waits)).toBe(true);
+  expect(c.text()).not.toContain('STALE');
+  expect(c.text()).toContain('[ Cancel ]');
+  expect(c.calls).toEqual([]);
+});
+
+describe('the canvas under the card', () => {
+  it('hides its sprites while the card or a file is open, and places them again after', async () => {
+    const c = app({ artifact: put('gate.md', 'x') });
+    const layer = new SpriteLayer();
+    c.a.pixels.layer = layer;
+    c.a.render();
+    const { placed } = layer.stats;
+    expect(placed).toContain('node:land_gate');
+    await c.press('enter');
+    expect(layer.stats.hidden).toEqual(placed);
+    await c.press('v');
+    expect(layer.stats.placed).toEqual([]);
+    await c.press('esc', 'esc');
+    expect(c.a.mode.kind).toBe('normal');
+    expect(layer.stats.placed).toEqual(placed);
+  });
+
+  it('gets no second click of a double click that closed the card', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const c = app();
+    c.a.setListView(true);
+    const row = c.a.listRows.findIndex((n: NodeView) => n.id === 'land_gate') + 1;
+    await c.click(6, row);
+    expect(c.a.mode.kind).toBe('card');
+    vi.advanceTimersByTime(1000);
+    const cancel = c.at('[ Cancel ]');
+    await c.click(...cancel);
+    expect(c.a.mode.kind).toBe('normal');
+    await c.click(6, row);
+    expect(c.a.mode.kind).toBe('normal');
+    vi.advanceTimersByTime(1000);
+    await c.click(6, row);
+    expect(c.a.mode.kind).toBe('card');
+    expect(c.calls).toEqual([]);
+  });
+
+  it('decides by mouse alone', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const c = app();
+    await c.press('enter');
+    vi.advanceTimersByTime(1000);
+    await c.click(...c.at('[ 1 Approve (y) ]'));
+    expect(c.calls).toMatchObject([{ choice: 'approved', confirm_sha: null }]);
+    expect(c.a.mode.kind).toBe('normal');
+  });
+});
