@@ -16,7 +16,6 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
 
-const TOOLBOX = 19;
 const rex = (args: string[], input?: string) => execFileSync('rex', ['-S', SERVER, '--autostart=false', ...args], { encoding: 'utf8', input, timeout: 15_000 });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 type Cell = { x: number; y: number };
@@ -83,8 +82,8 @@ type Pane = ReturnType<typeof open>;
 
 /** The `+` nearest right of (or, `under`, below) a node's name. */
 function slot(p: Pane, node: string, under = false): Cell {
-  const t = p.find(node, TOOLBOX);
-  const all = p.screen().flatMap((l, y) => l.flatMap((ch, x) => (ch === '+' && x >= TOOLBOX ? [{ x, y }] : [])));
+  const t = p.find(node);
+  const all = p.screen().flatMap((l, y) => l.flatMap((ch, x) => (ch === '+' && y > 0 ? [{ x, y }] : [])));
   const near = under ? all.filter((c) => c.y > t.y + 1 && c.y <= t.y + 5 && c.x >= t.x - 1 && c.x < t.x + 14) : all.filter((c) => c.x > t.x + node.length - 1 && Math.abs(c.y - t.y) <= 2);
   near.sort((a, b) => (under ? a.y - b.y : a.x - b.x));
   if (!near[0]) throw new Error(`no + ${under ? 'under' : 'after'} ${node}:\n${p.text()}`);
@@ -119,6 +118,8 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     }
     expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
     expect(stat()).toEqual(before);
+    p.type('t'); // the toolbox, to drag out of
+    await p.shows('Add nodes «');
     p.type('0');
     await sleep(300);
 
@@ -141,11 +142,11 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     await undone();
 
     // panel_3 dragged above panel_1: an order, never a position.
-    const top = p.find('panel_1', TOOLBOX);
-    await p.drag(p.find('panel_3', TOOLBOX), { x: top.x, y: top.y - 2 });
+    const top = p.find('panel_1');
+    await p.drag(p.find('panel_3'), { x: top.x, y: top.y - 2 });
     await waitFor('reordered', () => saved().nodes.find((n) => n.id === 'panel_3')?.ui?.order === 0, 5000);
     expect(saved().nodes.some((n) => 'x' in (n.ui ?? {}))).toBe(false);
-    await waitFor('panel_3 drawn first', () => p.find('panel_3', TOOLBOX).y < p.find('panel_1', TOOLBOX).y, 5000);
+    await waitFor('panel_3 drawn first', () => p.find('panel_3').y < p.find('panel_1').y, 5000);
     await undone();
   }, 120_000);
 
@@ -181,19 +182,18 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
 
     p = open(e, ['canvas', '--edit', 'wf']);
     await p.shows('editing wf.json', 20_000);
-    await p.click(p.find('agent_1', TOOLBOX));
-    p.type('e');
-    await p.shows('Inspect agent_1');
-    for (const s of ['poet', 'opus', 'high', 'Answer in rhyme.']) expect(p.text()).toContain(s);
+    await p.click(p.find('agent_1'));
+    await p.shows('agent_1 · agent');
+    for (const s of ['poet', 'opus', 'high', 'Answer in rhyme.', 'from the project library', 'inherited']) expect(p.text()).toContain(s);
     // Another agent, far down the list, by typing.
     await sleep(600);
-    const row = p.screen().findIndex((l) => /│ agent +poet/.test(l.join('')));
-    const at = { x: p.screen()[row]!.join('').indexOf('│ agent') + 4, y: row };
-    await p.click(at);
-    if (!p.text().includes('type to search')) await p.click(at);
+    await p.click({ x: p.find('[ poet').x + 3, y: p.find('[ poet').y });
     await p.shows('type to search');
     p.type('helper_23');
     p.key('enter');
+    await p.shows('[ helper_23');
+    expect(agent()).toBe('poet');
+    await p.click({ x: p.find('[ Apply ]').x + 3, y: p.find('[ Apply ]').y });
     await waitFor('agent changed', () => agent() === 'helper_23', 5000);
     expect((await cli(e, ['validate', file])).code).toBe(0);
     expect(JSON.parse(fs.readFileSync(lib, 'utf8'))).toEqual(want);

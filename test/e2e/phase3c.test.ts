@@ -88,7 +88,7 @@ describe.skipIf(!ok)('Phase 3c acceptance (isolated Rex)', () => {
     expect(events(e, run).filter((ev) => ev.t === 'shell_started')).toHaveLength(2);
   }, 90_000);
 
-  it('3c.2 · a variable picked in the inspector is in the saved workflow, and has its value when it runs', async () => {
+  it('3c.2 · a variable picked in the form is in the saved workflow, and has its value when it runs', async () => {
     const e = makeEnv('vars', {
       version: 1, name: 'vars',
       nodes: [
@@ -103,26 +103,26 @@ describe.skipIf(!ok)('Phase 3c acceptance (isolated Rex)', () => {
     const ed = openPane(e, ['canvas', '--edit', 'wf']);
     await ed.shows('Validate');
     await ed.shows('say');
-    for (let i = 0; i < 6 && !ed.screen().includes('Inspect say'); i++) {
+    for (let i = 0; i < 6 && !ed.screen().includes('say · command'); i++) {
       ed.key('tab');
       ed.key('enter');
       await new Promise((r) => setTimeout(r, 400));
-      if (!ed.screen().includes('Inspect say')) ed.key('escape');
+      if (!ed.screen().includes('say · command')) ed.key('escape');
       await new Promise((r) => setTimeout(r, 400));
     }
-    await ed.shows('Inspect say');
-    for (let i = 0; i < 2; i++) ed.key('down');
-    await ed.shows('[v] insert a variable');
-    ed.type('v');
+    await ed.shows('say · command');
+    // The cursor stands at the end of the command: between the brackets, then the button after it.
+    ed.key('left');
+    ed.key('left');
+    ed.key('tab');
+    ed.key('enter');
     await ed.shows('Insert a variable into say.cmd');
     ed.type('WF_RUN_ID');
     await ed.shows(/1 of \d+/);
     ed.key('enter');
-    await ed.shows('Where in say.cmd?');
-    ed.key('left');
-    ed.key('left');
-    ed.key('enter');
-    await ed.shows('inserted $WF_RUN_ID into say.cmd');
+    await ed.shows('$WF_RUN_ID');
+    ed.type('\x13'); // Ctrl-S applies
+    await ed.shows('updated say (u undoes)');
     const file = path.join(e.repo, '.rex-wf', 'workflows', 'wf.json');
     const cmd = () => (JSON.parse(fs.readFileSync(file, 'utf8')) as { nodes: { id: string; cmd?: string }[] }).nodes.find((n) => n.id === 'say')!.cmd;
     await waitFor('the edit saved', () => cmd() === 'echo "id=<$WF_RUN_ID>"').catch(() => expect(cmd()).toBe('echo "id=<$WF_RUN_ID>"'));

@@ -1,9 +1,9 @@
 /**
  * M6 acceptance (DESIGN-M6 §8, test 77) on the isolated Rex server: author
  * start → agent → shell → gate → report → done in `rex-wf canvas --edit` with the mouse only
- * (block.event press / motion / release in cells), insert on an edge, pan and fit, double-click to
- * inspect, Undo / Redo / Layout from the toolbar, Validate and Run ▶. Every cell comes from
- * `rex capture`; the only typed text is the run's task.
+ * (block.event press / motion / release in cells), out of the toolbox that `t` keeps open; insert on an
+ * edge, pan and fit, click a step for its form, Undo / Redo / Layout from the toolbar, Validate and Run ▶. Every cell comes from
+ * `rex capture`; the only typed text is that `t` and the run's task.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -95,7 +95,7 @@ function emptyCell(b: string, o: { minX?: number; maxX?: number } = {}): Cell {
 }
 
 describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
-  it('M6 acceptance (isolated Rex server): authors start→agent→shell→gate→report→done by mouse, inserts on an edge, pans/fits, double-click inspects, Undo/Redo, Validate and Run ▶', async () => {
+  it('M6 acceptance (isolated Rex server): authors start→agent→shell→gate→report→done by mouse, inserts on an edge, pans/fits, opens a form, Undo/Redo, Validate and Run ▶', async () => {
     const e = makeEnv('m6', { version: 1, name: 'wf', nodes: [{ id: 'start', type: 'start' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'done' }] }, { agent_1: { delay: 0.3 } });
     const env = Object.fromEntries(Object.entries({ ...e.env, REX_WF_DOUBLE_CLICK_MS: '1500' }).filter(([k, v]) => v !== undefined && /^(REX_WF_|REX_SERVER|FAKE_|PATH|HOME|SHELL|TERM|USER|LANG)/.test(k))) as Record<string, string>;
     const open = (name: string, extra: Record<string, string> = {}) => {
@@ -151,7 +151,9 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
     // 1. Up, with the toolbar.
     await waitFor('editor up', () => capture(ed).includes('editing m6.json') && capture(ed).includes('[ Run ▶ ]'), 20_000);
     expect(fs.existsSync(file)).toBe(true);
-    expect(capture(ed)).toContain('Add nodes «');
+    expect(capture(ed)).not.toContain('Add nodes');
+    typeKeys(ed, 't');
+    await waitFor('toolbox', () => capture(ed).includes('Add nodes «'), 5000);
 
     // 2. Agent onto the start → done line.
     await drag(toolCell(ed, '◉  Agent'), lineAfter(ed, 'start'));
@@ -222,16 +224,12 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
     await waitFor('all six visible', () => ['start', 'agent_1', 'command_1', 'gate_1', 'report_1', 'done'].every((id) => visible(ed, id)), 5000);
     await sleep(1600);
 
-    // 7. Double-click gate_1 inspects it; a click on empty canvas closes the inspector.
-    const g1 = titleCell(ed, 'gate_1');
-    ev(session, ed, 'press', g1);
-    ev(session, ed, 'release', g1);
-    ev(session, ed, 'press', g1);
-    ev(session, ed, 'release', g1);
-    await waitFor('inspector', () => capture(ed).includes('Inspect gate_1 (gate)'), 5000);
+    // 7. A click on gate_1 opens its form; a click on empty canvas closes it.
+    await click(titleCell(ed, 'gate_1'));
+    await waitFor('form', () => capture(ed).includes('gate_1 · human gate'), 5000);
     await sleep(1600);
-    await click(emptyCell(ed, { minX: 20, maxX: 120 }));
-    await waitFor('inspector closed', () => !capture(ed).includes('Inspect gate_1'), 5000);
+    await click(emptyCell(ed, { minX: 20, maxX: 95 }));
+    await waitFor('form closed', () => !capture(ed).includes('gate_1 · human gate'), 5000);
     await sleep(1600);
 
     // 8. Undo takes the last edit back whole; Redo restores the exact file; Layout has nothing to move.
@@ -285,6 +283,8 @@ async function pixelCheck(
   const file = path.join(e.repo, '.rex-wf', 'workflows', 'm6p.json');
   await waitFor('pixel editor up', () => capture(ed).includes('editing m6p.json'), 20_000);
   await sleep(800);
+  typeKeys(ed, 't');
+  await sleep(300);
   // No Kitty graphics on this server: the editor stays in cells (decoupled tier); nothing to check.
   if (/[╭╮╰╯]/.test(capture(ed))) {
     console.warn('m6 pixel sub-check: pixel tier unavailable on this server (editor stayed in cells), skipped');

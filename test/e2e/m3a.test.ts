@@ -89,12 +89,12 @@ describe.skipIf(!ok)('M3a acceptance (isolated Rex server)', () => {
 
     // Replace start → done with: start → agent_1 → command_1 → gate_1 → done, plus two loops.
     await select(ed, 'start');
-    typeKeys(ed, 'x');
-    await sleep(200);
-    typeKeys(ed, '1'); // start.out->done
-    await sleep(200);
-    typeKeys(ed, '1'); // Delete edge
-    await sleep(200);
+    typeKeys(ed, 'x'); // its one line, start.out->done
+    await waitFor('form of the line', () => capture(ed).includes('[ Delete line ]'), 5000);
+    const del = titleCell(ed, '[ Delete line ]');
+    mouse(session, ed, 'press', del.x + 3, del.y);
+    mouse(session, ed, 'release', del.x + 3, del.y);
+    await waitFor('line deleted', () => capture(ed).includes('deleted start.out->done'), 5000);
     for (const k of ['1', '4', '7']) {
       typeKeys(ed, 'a');
       await sleep(200);
@@ -111,9 +111,10 @@ describe.skipIf(!ok)('M3a acceptance (isolated Rex server)', () => {
       }
       await target(ed, to);
       if (loop) {
-        await waitFor('loop bound prompt', () => capture(ed).includes('max traversals'), 5000);
-        press(ed, 'enter');
-        await sleep(250);
+        // The form of the new line, on its limit; 3 is fine.
+        await waitFor('loop form', () => /at most +3 +times, then/.test(capture(ed)), 5000);
+        press(ed, 'escape');
+        await waitFor('loop form closed', () => !capture(ed).includes('times, then'), 5000);
       }
     };
     await connect('start', null, 'agent_1');
