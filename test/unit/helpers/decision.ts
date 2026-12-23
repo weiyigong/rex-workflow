@@ -1,0 +1,46 @@
+/** A run that waits at its land gate, and what the daemon answers when a choice needs a confirm. */
+import type { ConfirmInfo, NodeView, RunSnapshot } from '../../../src/schema/ipc.ts';
+import { landingText } from '../../../src/engine/render.ts';
+
+export const SHA = '1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d';
+export const RUN = '/repo/.rex-wf/runs/r1';
+
+export const node = (id: string, over: Partial<NodeView> = {}): NodeView =>
+  ({ id, type: 'agent', label: id, status: 'done', iter: 1, finished_at: '2026-01-01T00:00:00Z', ...over });
+
+export const edge = (from: string, port: string, to: string, over: Partial<RunSnapshot['edges'][number]> = {}): RunSnapshot['edges'][number] =>
+  ({ id: `${from}.${port}->${to}`, from, port, to, loop: false, max: null, traversals: 0, on_exhausted: null, ...over });
+
+export const GATE = node('land_gate', {
+  type: 'gate', label: 'Land gate', status: 'waiting on you', finished_at: null,
+  artifact: `${RUN}/nodes/land_gate/iter-1/gate.md`,
+  artifacts: [`${RUN}/nodes/land_gate/iter-1/gate.md`, `${RUN}/integration.diff`, `${RUN}/nodes/coder/iter-2/output.md`],
+  choices: [
+    { id: 'approved', label: 'Approve', key: 'y', note: 'none', landing: true },
+    { id: 'rejected', label: 'Reject', key: 'n', note: 'optional', landing: false },
+    { id: 'retry', label: 'Run the tests again', key: 't', note: 'required', landing: false },
+  ],
+});
+
+export function decision(o: { gate?: Partial<NodeView>; nodes?: NodeView[]; edges?: RunSnapshot['edges'] } = {}): RunSnapshot {
+  const nodes = [
+    node('coder', { label: 'Coder', iter: 2 }),
+    node('test', { type: 'shell', label: 'Test', status: 'ok', detail: 'passed on retry\nmore', artifact: `${RUN}/nodes/test/iter-1/shell.log` }),
+    node('land', { type: 'shell', label: 'Land on main', status: 'not reached', iter: 0, finished_at: null }),
+    node('end', { type: 'end', label: 'End', status: 'not reached', iter: 0, finished_at: null }),
+  ];
+  return {
+    run_id: 'r1', repo: '/repo', workflow: 'wf', state: 'paused', detail: 'gate', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false,
+    nodes: [...(o.nodes ?? nodes), { ...GATE, ...o.gate }],
+    edges: o.edges ?? [
+      edge('coder', 'done', 'test'), edge('test', 'ok', 'land_gate'), edge('land_gate', 'approved', 'land'),
+      edge('land_gate', 'rejected', 'coder', { loop: true, max: 3, traversals: 1 }), edge('land_gate', 'retry', 'test', { loop: true, max: 2 }), edge('land', 'ok', 'end'),
+    ],
+    holds: [], overrides: [], generation: 1,
+  };
+}
+
+export function needs(over: Partial<ConfirmInfo> = {}): { ok: false; needs_confirm: ConfirmInfo } {
+  const info = { choice: 'approved', label: 'Approve', approved_sha: SHA, commit_count: 3, tests: 'passed', test_status: 'passed' as const, overrides: [], ...over };
+  return { ok: false, needs_confirm: { ...info, text: over.text ?? landingText('Land changes onto main?', info.approved_sha, info.commit_count, 'main', info.tests, info.overrides, !!info.ack_required) } };
+}

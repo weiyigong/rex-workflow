@@ -1,0 +1,275 @@
+/**
+ * One pending gate as the person who decides it sees it: the choices, what to read first, what landing
+ * would do, and how far the decision has come. No terminal, file system or Rex in here, so it runs in
+ * any host. It decides nothing itself: it only makes the params of `gate_decide`, and always for the one
+ * (node, iter) it was opened on.
+ */
+import { attentionNode } from '../schema/attention.ts';
+import type { ConfirmInfo, FocusTarget, IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
+
+type GateDecide = IpcMethods['gate_decide'];
+type RawChoice = NonNullable<NodeView['choices']>[number];
+
+export interface ChoiceRow {
+  id: string;
+  label: string;
+  keys: string[];
+  feedback: 'none' | 'optional' | 'required';
+  landing: boolean;
+  leads: string | null;
+}
+
+export interface Evidence {
+  label: string;
+  file: string;
+}
+
+/** What the daemon wants confirmed. `token` goes back as `confirm_sha`: the commit shown, or 'none'. */
+export interface LandingAudit {
+  question: string;
+  sha: string | null;
+  commits: string | null;
+  tests: string;
+  overrides: string[];
+  ackRequired: boolean;
+  token: string;
+}
+
+type Choosing = { kind: 'choosing' };
+type Writing = { kind: 'writing'; choice: ChoiceRow };
+type Confirming = { kind: 'confirming'; choice: ChoiceRow; audit: LandingAudit; acked: boolean };
+/** Every step is a new object, so a view can tell that the step changed. */
+export type Phase =
+  | Choosing
+  | Writing
+  | Confirming
+  | { kind: 'sending'; choice: ChoiceRow; from: Choosing | Writing | Confirming; goneWhy: string | null }
+  | { kind: 'stale'; why: string }
+  | { kind: 'decided'; choice: ChoiceRow };
+
+/** Space uses the control in use, so it is no choice's key. */
+export function choiceFor<T extends Pick<RawChoice, 'key'>>(choices: readonly T[], key: string): T | undefined {
+  return (/^[1-9]$/.test(key) ? choices[Number(key) - 1] : undefined) ?? (key === ' ' ? undefined : choices.find((c) => c.key === key));
+}
+
+export const shortSha = (sha: string) => sha.slice(0, 10);
+const usedUp = (e: RunSnapshot['edges'][number]) => e.loop && e.traversals >= (e.max ?? 1);
+const baseName = (file: string) => file.slice(file.lastIndexOf('/') + 1);
+
+export class DecisionModel {
+  readonly runId: string;
+  readonly node: string;
+  readonly iter: number;
+  phase: Phase = { kind: 'choosing' };
+  draft: string;
+  notice: { text: string; error: boolean } | null = null;
+  review: string | null = null;
+  private lastWaiting: RunSnapshot;
+
+  constructor(snap: RunSnapshot, target: Pick<FocusTarget, 'node_id' | 'iter'>, draft = '') {
+    this.runId = snap.run_id;
+    this.node = target.node_id;
+    this.iter = target.iter;
+    this.draft = draft;
+    this.lastWaiting = snap;
+    this.observe(snap);
+  }
+
+  private get gate(): NodeView | undefined {
+    return this.lastWaiting.nodes.find((n) => n.id === this.node);
+  }
+
+  private labelOf(id: string): string {
+    return this.lastWaiting.nodes.find((n) => n.id === id)?.label ?? id;
+  }
+
+  get label(): string {
+    return this.labelOf(this.node);
+  }
+
+  get choices(): ChoiceRow[] {
+    const all = this.gate?.choices ?? [];
+    return all.map((c, i) => ({
+      id: c.id,
+      label: c.label,
+      keys: [...new Set([String(i + 1), c.key ?? ''])].filter((k) => k && choiceFor(all, k) === c),
+      feedback: c.note === 'optional' || c.note === 'required' ? c.note : 'none',
+      landing: c.landing,
+      leads: this.leads(c.id),
+    }));
+  }
+
+  choiceFor(key: string): ChoiceRow | undefined {
+    const c = choiceFor(this.gate?.choices ?? [], key);
+    return c && this.choices.find((r) => r.id === c.id);
+  }
+
+  private leads(port: string): string | null {
+    const out = this.lastWaiting.edges.filter((e) => e.from === this.node && e.port === port);
+    // The engine takes the loops of one choice together: once one is used up, none of them is taken.
+    const over = out.some(usedUp);
+    const ways = out.filter((e) => !e.loop || !over || usedUp(e)).map((e) => {
+      if (!e.loop) return `→ ${this.labelOf(e.to)}`;
+      const used = `↺ ${this.labelOf(e.to)} · ${e.traversals}/${e.max ?? 1} used`;
+      if (!over) return used;
+      return e.on_exhausted && e.on_exhausted !== 'blocked' ? `→ ${this.labelOf(e.on_exhausted)} (${used})` : `${used}: the run stops here`;
+    });
+    return ways.length ? ways.join(', ') : null;
+  }
+
+  private before(id = this.node, seen = new Set([this.node])): NodeView[] {
+    return this.lastWaiting.edges.filter((e) => e.to === id || (e.on_exhausted === id && usedUp(e))).flatMap((e) => {
+      if (seen.has(e.from)) return [];
+      seen.add(e.from);
+      const n = this.lastWaiting.nodes.find((x) => x.id === e.from);
+      if (n?.type === 'join') return this.before(n.id, seen);
+      return n?.finished_at && n.type !== 'start' ? [n] : [];
+    });
+  }
+
+  get evidence(): Evidence[] {
+    const g = this.gate;
+    const files = [g?.artifact, ...(g?.artifacts ?? []), ...this.before().map((n) => n.artifact)];
+    return [...new Set(files)].flatMap((file) => (file && baseName(file) !== 'prompt.md' ? [{ label: this.nameOf(file), file }] : []));
+  }
+
+  private nameOf(file: string): string {
+    const base = baseName(file);
+    if (base === 'gate.md') return 'Review file';
+    if (base === 'integration.diff') return 'Integration diff';
+    const at = /\/nodes\/([^/]+)\/iter-(\d+)\/[^/]+$/.exec(file);
+    const what = { 'output.md': 'output', 'diff.patch': 'diff', 'shell.log': 'log', 'report.md': 'report', 'feedback.md': 'feedback' }[base] ?? base;
+    return at ? `${this.labelOf(at[1]!)} ${what}${at[2] === '1' ? '' : ` · iter ${at[2]}`}` : base;
+  }
+
+  get summary(): string[] {
+    const detail = this.gate?.detail?.trim();
+    const told = this.review === null
+      ? this.before().map((n) => `${n.label}: ${[n.status, n.detail?.split('\n')[0]].filter(Boolean).join(' · ')}`)
+      : excerpt(this.review);
+    return detail && !this.review?.includes(detail.replace(/^discussion: /, '')) ? [detail, ...told] : told;
+  }
+
+  observe(snap: RunSnapshot): void {
+    const p = this.phase;
+    if (p.kind === 'stale' || p.kind === 'decided') return;
+    const waits = attentionNode(snap, { node_id: this.node, iter: this.iter, pending_gate: true });
+    if (waits) this.lastWaiting = snap;
+    const why = waits ? null : this.whyGone(snap);
+    if (p.kind === 'sending') p.goneWhy = why; // the answer settles it
+    else if (why) this.phase = { kind: 'stale', why };
+  }
+
+  private whyGone(snap: RunSnapshot): string {
+    if (snap.state === 'ended') return `the run has ended${snap.detail ? ` (${snap.detail})` : ''}`;
+    const n = snap.nodes.find((x) => x.id === this.node);
+    if (!n) return 'this gate is no longer in the run';
+    return n.iter === this.iter ? `this gate no longer waits (${n.status})` : `this gate moved on to iter ${n.iter}`;
+  }
+
+  pick(id: string): GateDecide['params'] | null {
+    const p = this.phase;
+    const choice = this.choices.find((c) => c.id === id);
+    if (!choice || (p.kind !== 'choosing' && p.kind !== 'writing')) return null;
+    this.notice = null;
+    if (choice.feedback === 'none') return this.send(choice, p);
+    this.phase = { kind: 'writing', choice };
+    return null;
+  }
+
+  write(text: string): void {
+    if (this.phase.kind !== 'writing') return;
+    this.draft = text;
+    this.notice = null;
+  }
+
+  submit(): GateDecide['params'] | null {
+    const p = this.phase;
+    if (p.kind !== 'writing' && p.kind !== 'confirming') return null;
+    if (p.kind === 'writing' && p.choice.feedback === 'required' && !this.draft.trim()) return this.refuse(`"${p.choice.label}" needs feedback: write it first`);
+    if (p.kind === 'confirming' && p.audit.ackRequired && !p.acked) return this.refuse('No tests ran at this commit: press A to accept that, then y');
+    return this.send(p.choice, p);
+  }
+
+  private refuse(text: string): null {
+    this.notice = { text, error: true };
+    return null;
+  }
+
+  noteFor(choice: ChoiceRow): string | null {
+    return choice.feedback === 'none' ? null : this.draft.trim() || null;
+  }
+
+  private send(choice: ChoiceRow, from: Choosing | Writing | Confirming): GateDecide['params'] {
+    this.notice = null;
+    this.phase = { kind: 'sending', choice, from, goneWhy: null };
+    // The first step never claims a commit: only the daemon says what needs a confirm, and for which one.
+    const audit = from.kind === 'confirming' ? from.audit : null;
+    return {
+      run_id: this.runId, node: this.node, iter: this.iter, choice: choice.id, note: this.noteFor(choice),
+      confirm_sha: audit?.token ?? null, ...(audit?.ackRequired ? { ack_untested: audit.token } : {}),
+    };
+  }
+
+  acknowledge(on: boolean): void {
+    if (this.phase.kind !== 'confirming' || !this.phase.audit.ackRequired) return;
+    this.phase.acked = on;
+    this.notice = null;
+  }
+
+  back(): boolean {
+    if (this.phase.kind !== 'confirming') return false;
+    this.notice = null;
+    this.phase = firstStep(this.phase.choice);
+    return true;
+  }
+
+  answered(r: GateDecide['result']): void {
+    const p = this.phase;
+    if (p.kind !== 'sending') return;
+    if (r.ok) this.phase = { kind: 'decided', choice: p.choice };
+    else if (p.goneWhy) this.phase = { kind: 'stale', why: p.goneWhy };
+    else {
+      this.phase = { kind: 'confirming', choice: p.choice, audit: auditOf(r.needs_confirm), acked: false };
+      if (p.from.kind === 'confirming') this.notice = { text: 'What you confirm has changed: read it again', error: true };
+    }
+  }
+
+  /** The request failed. It may still have arrived, so nothing here says that nothing was decided. */
+  failed(message: string): void {
+    const p = this.phase;
+    if (p.kind !== 'sending') return;
+    this.notice = { text: message, error: true };
+    // Back to the first step even from the confirm: its commit may be an old one now.
+    this.phase = p.goneWhy ? { kind: 'stale', why: p.goneWhy } : firstStep(p.choice);
+  }
+}
+
+const firstStep = (choice: ChoiceRow): Choosing | Writing => (choice.feedback === 'none' ? { kind: 'choosing' } : { kind: 'writing', choice });
+
+function auditOf(info: ConfirmInfo): LandingAudit {
+  // The daemon's text: "<question>: <sha> (<n> commits over <branch>); tests: …", or "<question>? overrides: …".
+  const m = /^([\s\S]*?): (?:[0-9a-f]+ \(([^)]*)\)|no integration branch); tests: /.exec(info.text) ?? /^([\s\S]*?\?)(?: overrides: |$)/.exec(info.text);
+  return {
+    question: m?.[1] ?? info.text,
+    sha: info.approved_sha,
+    commits: m?.[2]?.replace(/^1 commits /, '1 commit ') ?? null,
+    tests: (info.test_status ?? info.tests).toLowerCase(),
+    overrides: info.overrides,
+    ackRequired: !!info.ack_required,
+    token: info.approved_sha ?? 'none',
+  };
+}
+
+function excerpt(review: string): string[] {
+  const out: string[] = [];
+  let skip = false;
+  for (const line of review.split('\n')) {
+    if (line.startsWith('## ')) skip = /^## (Review|Choices)\b/.test(line);
+    if (skip || /^#{1,2} /.test(line) || /^ +- (output|diff|log|human note): \//.test(line) || line.trim() === 'handoff:') continue;
+    const text = line.replace(/\*\*|`/g, '').trimEnd();
+    if (text || out.at(-1)) out.push(text);
+  }
+  while (out.at(-1) === '') out.pop();
+  return out;
+}
