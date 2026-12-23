@@ -328,6 +328,17 @@ const ch = (c: string): Key => ({ kind: 'char', ch: c, ctrl: false, alt: false }
 const named = (name: 'enter' | 'esc' | 'tab', extra: Partial<Extract<Key, { kind: 'key' }>> = {}): Key => ({ kind: 'key', name, shift: false, ...extra });
 
 describe('CanvasApp', () => {
+  it('the decide bar names a digit key only where it picks that choice', () => {
+    const { a } = app();
+    const [yes, no] = GATE_CHOICES as [(typeof GATE_CHOICES)[0], (typeof GATE_CHOICES)[0]];
+    const choices = [{ ...yes, key: '2' }, { ...no, key: '2' }, { ...no, id: 'later', label: 'Later', key: 'l' }];
+    a.update(snap([{ id: 'g', type: 'gate', status: 'waiting on you', choices }]));
+    a.view.selected = 'g';
+    a.mode = { kind: 'gate', node: 'g', iter: 1 };
+    a.render();
+    expect(a.scr.dump()).toContain('[1] Approve   [2/2] Reject   [3/l] Later');
+  });
+
   it('offers Resume only for a dead / never-started agent with a session id; Restart fresh stays [2]', async () => {
     const { a } = app();
     const items = (n: Partial<NodeView>) => {

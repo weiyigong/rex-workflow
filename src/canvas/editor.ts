@@ -28,6 +28,14 @@ export type RawWorkflow = { version: 1; name: string; nodes: RawNode[]; edges: R
 
 export const DEFAULT_MAX_TRAVERSALS = 3;
 
+type AgentRole = { instructions?: string; instructions_file?: string };
+
+/** The role instructions of an agent; {} when it has none (empty ones are none). */
+export function roleOf(def: AgentRole | undefined): AgentRole {
+  if (def?.instructions_file) return { instructions_file: def.instructions_file };
+  return def?.instructions ? { instructions: def.instructions } : {};
+}
+
 /** Node fields that hold `{{…}}` templates (a rename rewrites their `{{nodes.<id>.…}}` refs). */
 const TEMPLATE_FIELDS = Object.values(TEMPLATED_FIELDS).flat();
 
@@ -65,6 +73,18 @@ const canonical = (wf: RawWorkflow): string => JSON.stringify(wf, null, 2) + '\n
 const filled = (n: RawNode): RawNode => ({ ...n, ...Object.fromEntries((TEMPLATED_FIELDS[n.type] ?? []).filter((f) => n[f] === '').map((f) => [f, ' '])) });
 
 /**
+ * The lines of `wf` that stand where line `e` of `base` was: the one in its place among the lines of that
+ * output (`route` keeps it), or, where they no longer match one to one, every new line of the output.
+ */
+function redirected(base: RawWorkflow, wf: RawWorkflow, e: RawEdge): string[] {
+  const of = (x: RawWorkflow) => x.edges.filter((o) => o.from === e.from).map(edgeId);
+  const [was, now] = [of(base), of(wf)];
+  if (now.includes(edgeId(e))) return [];
+  const same = now[was.indexOf(edgeId(e))]!;
+  return now.length === was.length && !was.includes(same) ? [same] : now.filter((id) => !was.includes(id));
+}
+
+/**
  * What `mine` and `theirs` each changed in `base`, together: node by node, line by line, agent by agent.
  * `clashes`: what both changed, each its own way (`mine` stands).
  */
@@ -85,6 +105,14 @@ export function mergeWorkflow(base: RawWorkflow, mine: RawWorkflow, theirs: RawW
   const agents = byKey((wf) => new Map(Object.entries((wf.agents ?? {}) as Record<string, unknown>)));
   const nodes = byKey((wf) => new Map(wf.nodes.map((n) => [n.id, n])));
   const edges = byKey((wf) => new Map(wf.edges.map((e) => [edgeId(e), e])));
+  // A line sent to two different steps is one line changed twice, not two lines.
+  for (const e of base.edges) {
+    const [m, t] = [redirected(base, mine, e), redirected(base, theirs, e)];
+    const extra = t.filter((id) => !m.includes(id));
+    if (!m.length || !extra.length) continue;
+    clashes.push(edgeId(e));
+    for (const id of extra) if (!mine.edges.some((x) => edgeId(x) === id)) edges.delete(id);
+  }
   const wf = { ...Object.fromEntries(top), ...(mine.agents || theirs.agents ? { agents: Object.fromEntries(agents) } : {}), nodes: [...nodes.values()], edges: [...edges.values()] } as unknown as RawWorkflow;
   // As `mine` orders its keys, so taking the result over shows no change where there is none.
   return { wf: Object.fromEntries([...new Set([...Object.keys(mine), ...Object.keys(wf)])].filter((k) => k in wf).map((k) => [k, wf[k]])) as RawWorkflow, clashes };
@@ -497,7 +525,7 @@ export class WorkflowDoc {
     if (bad) throw new Error(bad);
     this.transact(null, () => {
       this.useProvider(id, provider);
-      this.keepInstructions(id, was);
+      if (was) this.setRole(id, was);
       // An attach node cannot set it: the permissions are those of the agent already running.
       if (was?.mode === 'manual' && n.target !== 'attach') this.setAgentSetting(id, 'mode', 'manual');
     });
@@ -552,7 +580,8 @@ export class WorkflowDoc {
 
   /**
    * Work on in the pane of the earlier step `from`. A run takes that only with the same launch settings and
-   * workspace, so where they differ this step gets `from`'s agent and workspace; its role instructions stay.
+   * workspace, so where they differ this step gets `from`'s agent and workspace; its role instructions, or
+   * that it has none, stay.
    */
   reuseStep(id: string, from: string): void {
     this.need(id);
@@ -569,7 +598,7 @@ export class WorkflowDoc {
           delete ref.instructions_file;
         }
         n.agent = typeof ref === 'object' && Object.keys(ref).length === 1 ? ref.use : ref;
-        this.keepInstructions(id, was);
+        if (was) this.setRole(id, was);
       }
       for (const k of ['at', 'refresh']) delete n[k];
       if (t.workspace === undefined) delete n.workspace;
@@ -584,10 +613,15 @@ export class WorkflowDoc {
     return def.success ? launchSignature(def.data) : null;
   }
 
-  /** Node `id` got another agent: it keeps the role instructions (text or file) it had. */
-  private keepInstructions(id: string, was: { instructions?: string; instructions_file?: string } | undefined): void {
-    if (was?.instructions !== undefined) this.setAgentSetting(id, 'instructions', was.instructions);
-    else if (was?.instructions_file !== undefined) this.setAgentSetting(id, 'instructions_file', was.instructions_file);
+  /** Give node `id` these role instructions (text or file), whatever its agent brings; none stays none. */
+  setRole(id: string, role: AgentRole): void {
+    if (isDeepStrictEqual(roleOf(this.agentOf(id)), roleOf(role))) return;
+    this.change(null, () => {
+      this.setAgentSetting(id, 'instructions', undefined);
+      this.setAgentSetting(id, 'instructions_file', undefined);
+      if (role.instructions_file) this.setAgentSetting(id, 'instructions_file', role.instructions_file);
+      else if (role.instructions || !isDeepStrictEqual(roleOf(this.agentOf(id)), {})) this.setAgentSetting(id, 'instructions', role.instructions ?? '');
+    });
   }
 
   /**
@@ -1080,9 +1114,9 @@ export class WorkflowDoc {
     }
   }
 
-  /** Is `to` reachable from `from` over forward (non-loop) edges? */
+  /** Is `to` reachable from `from` going forward: over lines that are no loop, and where a used-up loop goes on to? */
   private reaches(from: string, to: string): boolean {
-    return reachable(from, (id) => this.wf.edges.filter((e) => !e.loop && parseEdgeFrom(e.from).node === id).map((e) => e.to)).has(to);
+    return reachable(from, (id) => this.wf.edges.filter((e) => parseEdgeFrom(e.from).node === id).flatMap((e) => (e.loop ? (exhaustTarget(e) ?? []) : e.to))).has(to);
   }
 }
 

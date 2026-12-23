@@ -255,6 +255,17 @@ describe('long text in the form', () => {
     expect(undoDepth(h)).toBe(1);
   });
 
+  it('a variable goes in after the space typed before it, also in an optional text', async () => {
+    const h = open();
+    h.a.openForm('ok');
+    await h.use('sec:more');
+    await h.fill('confirm_label', 'Ship ');
+    await h.use('var:confirm_label');
+    for (const x of 'run.id') await h.key(ch(x));
+    await h.key(named('enter'));
+    expect(h.value('confirm_label')).toBe('Ship {{run.id}}');
+  });
+
   it('a text longer than its box scrolls to the cursor and with the wheel', async () => {
     const h = open();
     h.a.openForm('code');
@@ -365,6 +376,20 @@ describe('open panes in the form', () => {
     expect(h.a.doc.agentOf('plan').provider).toBe('codex');
     expect(h.a.message.text).toBe('run with --bind codex=b-cx');
     expect(h.a.doc.text()).not.toMatch(/b-cx|b-cl/);
+  });
+
+  it('Apply names no pane to bind once the step runs another provider than the picked one', async () => {
+    process.env.REX_BLOCK = 'b-editor';
+    const { h } = launchSetup(WF);
+    apps.push(h);
+    h.a.openForm('plan');
+    h.click(h.textCell('○ Existing pane'));
+    await until(() => h.a.form.view.model.panes);
+    await h.use('pane:b-cx');
+    h.click(h.textCell('○ Claude'));
+    await h.use('apply');
+    expect(h.a.doc.agentOf('plan').provider).toBe('claude');
+    expect(h.a.message.text).not.toContain('--bind');
   });
 
   it('outside Rex it says there are none, and the slot can still be named', async () => {

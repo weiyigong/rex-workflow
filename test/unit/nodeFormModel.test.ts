@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { WorkflowDoc } from '../../src/canvas/editor.ts';
+import { type RawWorkflow, WorkflowDoc, mergeWorkflow } from '../../src/canvas/editor.ts';
 import { EdgeFormModel, type FormModel, type FormRow, type Item, NodeFormModel, type NodeFormOptions } from '../../src/canvas/nodeFormModel.ts';
 import type { PaneInfo } from '../../src/engine/panes.ts';
 import { opts, savedFile, tmpFile } from './helpers/editorHarness.ts';
@@ -455,5 +455,207 @@ describe('the form of a line', () => {
     m.set('to', 'code');
     expect(m.draft.edge(m.edge)).toMatchObject({ loop: true, max_traversals: 3 });
     expect(m.press('delete')).toEqual({ kind: 'delete' });
+  });
+});
+
+describe('what the review of the forms found', () => {
+  const PANES = [pane('b-cl', 'Claude', 'claude'), pane('b-cx', 'Codex', 'codex')];
+  /** WF with other fields in step `id`, and other agents besides its own. */
+  const withNode = (id: string, fields: object, agents: object = {}) => ({ ...WF, agents: { ...WF.agents, ...agents }, nodes: WF.nodes.map((n) => (n.id === id ? { ...n, ...fields } : n)) });
+  const MANUAL = { use: 'lead', mode: 'manual', model: 'haiku' };
+
+  it('a role written while the step was elsewhere comes along; the launch settings it left still come back', () => {
+    for (const away of [['pane'], ['reuse'], ['reuse', 'pane']]) {
+      const m = form(load(withNode('code', { agent: MANUAL })), 'code');
+      for (const to of away) {
+        m.set('run_in', to);
+        if (to !== away.at(-1) || away.length === 1) m.type('instructions', 'Only code.');
+      }
+      m.set('run_in', 'new');
+      expect(m.draft.node('code')!.agent, away.join()).toEqual({ ...MANUAL, instructions: 'Only code.' });
+    }
+    // The role taken back to the shared one goes too.
+    const m = form(load(withNode('code', { agent: { ...MANUAL, instructions: 'Mine.' } })), 'code');
+    m.set('run_in', 'pane');
+    m.press('reset:instructions');
+    m.set('run_in', 'new');
+    expect(m.draft.node('code')!.agent).toEqual(MANUAL);
+  });
+
+  it('another provider or a copy of the agent chosen on an existing pane still asks for permission in a new one', () => {
+    const m = form(load(withNode('code', { agent: MANUAL })), 'code');
+    m.set('run_in', 'pane');
+    m.set('provider', 'codex');
+    m.set('run_in', 'new');
+    expect(m.draft.agentOf('code')).toMatchObject({ provider: 'codex', mode: 'manual' });
+    // An agent picked from the list is taken as it is.
+    const as = form(load(withNode('code', { agent: MANUAL })), 'code');
+    as.set('run_in', 'pane');
+    as.useAgent('cx');
+    as.set('run_in', 'new');
+    expect(as.draft.node('code')!.agent).toBe('cx');
+    // Also when it is the same one again, and with a role written after that.
+    const again = form(load(withNode('code', { agent: MANUAL })), 'code');
+    again.set('run_in', 'pane');
+    again.useAgent('lead');
+    again.type('instructions', 'Only code.');
+    again.set('run_in', 'new');
+    expect(again.draft.node('code')!.agent).toEqual({ use: 'lead', instructions: 'Only code.' });
+  });
+
+  it('a picked pane replaces only a default agent: one that was chosen keeps its tool limits and role', () => {
+    const first = withNode('code', { agent: 'limited' });
+    const m = form(load(first), 'code', { fresh: true });
+    m.panes = PANES;
+    m.set('run_in', 'pane');
+    m.useAgent('limited'); // the same one, but now on purpose
+    m.press('pane:b-cx');
+    expect(rowOf(m, 'pane:b-cx').problem).toMatchObject({ level: 'error', text: 'codex cannot enforce its tools: only claude can' });
+    expect(m.draft.node('code')!.agent).toBe('limited');
+    expect(m.picked).toBeNull();
+    const lead = form(load(), 'plan', { fresh: true });
+    lead.panes = PANES;
+    lead.useAgent('lead');
+    lead.set('run_in', 'pane');
+    lead.press('pane:b-cx');
+    expect(lead.draft.agentOf('plan')).toMatchObject({ provider: 'codex', instructions: 'Lead.' });
+    // Untouched, it is only a default, also from one pane to the next, and comes back with a new pane.
+    const plain = form(load(first), 'code', { fresh: true });
+    plain.panes = PANES;
+    plain.set('run_in', 'pane');
+    plain.press('pane:b-cx');
+    expect(plain.draft.agentOf('code')).toEqual({ provider: 'codex' });
+    plain.press('pane:b-cl');
+    expect(plain.draft.agentOf('code')!.provider).toBe('claude');
+    plain.set('run_in', 'new');
+    expect(plain.draft.node('code')!.agent).toBe('limited');
+  });
+
+  it('a digit is no key for a gate choice: it picks the choice in that place', () => {
+    const doc = load();
+    const m = form(doc, 'ok');
+    for (const k of ['1', '2', '9']) {
+      m.type('key:approved', k);
+      expect(rowOf(m, 'key:approved').problem).toMatchObject({ level: 'error', text: expect.stringMatching(/by its place/) });
+      expect(m.apply(doc)).toBe('fix what is marked first');
+    }
+    m.type('key:approved', 'a');
+    expect(m.apply(doc)).toBeNull();
+    expect((doc.node('ok')!.choices as object[])[0]).toMatchObject({ id: 'approved', key: 'a' });
+  });
+
+  it('one line sent to two different steps, here and in the file, is asked about, never made two lines', () => {
+    const doc = load();
+    const m = form(doc, 'plan');
+    m.set('to:plan.done->code', 'test');
+    doc.route('plan.done->code', 'plan', 'done', 'ok');
+    expect(m.apply(doc)).toMatch(/^plan\.done->code changed in the file too: Apply again/);
+    expect(edges(doc)).toContain('plan.done->ok');
+    expect(m.apply(doc)).toBeNull();
+    expect(edges(doc).filter((e) => e.startsWith('plan.done'))).toEqual(['plan.done->test']);
+
+    const wf = (...to: string[]) => ({ ...structuredClone(WF), edges: to.map((x) => ({ from: 'plan.done', to: x })) }) as unknown as RawWorkflow;
+    const merged = (base: RawWorkflow, mine: RawWorkflow, theirs: RawWorkflow) => {
+      const r = mergeWorkflow(base, mine, theirs);
+      return [r.wf.edges.map((e) => e.to).sort(), r.clashes];
+    };
+    // To the same step, or two lines of one output each sent elsewhere: nothing to ask.
+    expect(merged(wf('code'), wf('test'), wf('test'))).toEqual([['test'], []]);
+    expect(merged(wf('code', 'test'), wf('ok', 'test'), wf('code', 'done'))).toEqual([['done', 'ok'], []]);
+    // Only the line both moved is in question.
+    expect(merged(wf('code', 'test'), wf('ok', 'test'), wf('plan', 'done'))).toEqual([['done', 'ok'], ['plan.done->code']]);
+    // A second line added beside it is no answer to which one moved.
+    expect(merged(wf('code'), wf('test'), wf('ok', 'done'))).toEqual([['test'], ['plan.done->code']]);
+  });
+
+  it('a line back over the way out of a used-up loop is a loop too', () => {
+    const wf = structuredClone(WF) as { edges: Record<string, unknown>[] };
+    // test is reached from code only when the loop to plan is used up.
+    wf.edges = wf.edges.filter((e) => e.from !== 'code.done' && e.from !== 'ok.rejected');
+    wf.edges.push({ from: 'code.done', to: 'done' }, { from: 'ok.rejected', to: 'done' });
+    wf.edges.find((e) => e.from === 'code.changes')!.on_exhausted = 'test';
+    const doc = load(wf);
+    expect(errors(doc)).toEqual([]);
+    const m = form(doc, 'ok');
+    expect(m.choices('to:ok.rejected->done')!.list.find((c) => c.value === 'code')!.detail).toMatch(/a loop/);
+    m.set('to:ok.rejected->done', 'code');
+    expect(m.apply(doc)).toBeNull();
+    expect(doc.edge('ok.rejected->code')).toMatchObject({ loop: true, max_traversals: 3 });
+    expect(errors(doc)).toEqual([]);
+  });
+
+  it('a step without a role has none after it reuses a step or changes provider, whatever that agent has', () => {
+    const agents = { bare: { provider: 'claude' }, codex: { provider: 'codex', instructions: 'Review.' } };
+    const reuse = form(load(withNode('code', { agent: 'bare' }, agents)), 'code');
+    reuse.set('run_in', 'reuse');
+    expect(reuse.draft.node('code')!.agent).toEqual({ use: 'lead', instructions: '' });
+    const other = form(load(withNode('code', { agent: 'bare' }, agents)), 'code');
+    other.set('provider', 'codex');
+    expect(other.draft.node('code')!.agent).toEqual({ use: 'codex', instructions: '' });
+    // Nothing is written where there is nothing to keep out, and a file stays the file.
+    const plain = form(load({ ...withNode('code', { agent: 'bare' }, agents), agents: { ...agents, lead: { provider: 'claude', effort: 'high' } } }), 'code');
+    plain.set('run_in', 'reuse');
+    expect(plain.draft.node('code')!.agent).toBe('lead');
+    const file = form(load(withNode('code', { agent: { use: 'bare', instructions_file: 'role.md' } }, agents)), 'code');
+    file.set('run_in', 'reuse');
+    expect(file.draft.node('code')!.agent).toEqual({ use: 'lead', instructions_file: 'role.md' });
+  });
+
+  it('a picked pane is let go when the step no longer runs what is open in it', () => {
+    const pick = () => {
+      const m = form(load(), 'code');
+      m.panes = PANES;
+      m.set('run_in', 'pane');
+      m.press('pane:b-cl');
+      expect(m.picked).toEqual({ block: 'b-cl', slot: 'claude' });
+      return m;
+    };
+    const pill = pick();
+    pill.set('provider', 'codex');
+    expect(pill.picked).toBeNull();
+    expect(item(pill, 'pane:b-cl').value).toBe(false);
+    const agent = pick();
+    agent.useAgent('cx');
+    expect(agent.picked).toBeNull();
+    const same = pick();
+    same.useAgent('limited');
+    expect(same.picked).toEqual({ block: 'b-cl', slot: 'claude' });
+  });
+
+  it('an agent or a gate with no outcomes yet opens, and gets its first one', () => {
+    for (const [id, fields] of [['plan', { verdicts: {} }], ['plan', { verdicts: [] }], ['ok', { choices: [] }]] as const) {
+      const m = form(load(withNode(id, fields)), id);
+      if (id === 'plan') m.press('sec:outs');
+      expect(keys(m)).toContain('add:out');
+      m.press('add:out');
+      expect(keys(m)).toContain(id === 'plan' ? 'name:outcome_1' : 'name:choice_1');
+    }
+  });
+
+  it('a space or line break at the end of an optional text stays until the text is emptied', () => {
+    for (const [id, key, text] of [['code', 'reentry_prompt', 'Again: \n'], ['ok', 'confirm_label', 'Ship ']] as const) {
+      const m = form(load(), id);
+      m.press('sec:more');
+      m.type(key, text);
+      m.press(`var:${key}`); // settles what was typed
+      expect(m.textOf(key)).toBe(text);
+      m.type(key, '');
+      m.settle();
+      expect(m.draft.node(id)).not.toHaveProperty(key);
+    }
+  });
+
+  it('a copy of a library agent made for another provider drops the settings of the old one', () => {
+    const repoAgents: Record<string, unknown> = { writer: { provider: 'claude', model: 'opus' } };
+    const own = { native: 'n', model: 'haiku', effort: 'max', mode: 'manual', instructions: 'Mine.' };
+    const doc = WorkflowDoc.load(savedFile(withNode('code', { agent: { use: 'writer', ...own } })), { ...opts, repoAgents } as never);
+    const copy = (def: object) => {
+      const m = form(doc, 'code');
+      repoAgents.writer_copy = def; // the agent form saved it
+      m.useSavedAgent('writer_copy', { keep: true });
+      return m.draft.node('code')!.agent;
+    };
+    expect(copy({ provider: 'codex' })).toEqual({ use: 'writer_copy', mode: 'manual', instructions: 'Mine.' });
+    expect(copy({ provider: 'claude', model: 'opus' })).toEqual({ use: 'writer_copy', ...own });
   });
 });

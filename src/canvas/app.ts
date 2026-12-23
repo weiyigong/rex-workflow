@@ -61,6 +61,7 @@ const VIEW_TOGGLE = '[ Graph | List ]';
 const DOUBLE_CLICK_MS = 400;
 const CLOSED = Symbol('canvas closed');
 
+/** The choice `key` picks: by its place first, then by its own key. */
 function gateChoice(n: NodeView | null | undefined, key: string): Choice | undefined {
   const choices = n?.choices ?? [];
   const byNumber = /^[1-9]$/.test(key) ? choices[Number(key) - 1] : undefined;
@@ -543,7 +544,7 @@ export class CanvasApp {
     } else if (m.kind === 'gate') {
       const n = this.node(m.node);
       const choices = n?.choices ?? [];
-      const list = choices.map((c, i) => `[${i + 1}${c.key ? `/${c.key}` : ''}] ${c.label}${c.landing ? ' (lands)' : ''}`).join('   ');
+      const list = choices.map((c, i) => `[${i + 1}${c.key && gateChoice(n, c.key) === c ? `/${c.key}` : ''}] ${c.label}${c.landing ? ' (lands)' : ''}`).join('   ');
       text = `Decide ${n?.label}: ${list}${choices.some((c) => c.key === 'v') ? '' : '   [v] view'}   [Esc] cancel`;
       style = { ...bar, fg: p.gate, bold: true };
     } else if (m.kind === 'input') {

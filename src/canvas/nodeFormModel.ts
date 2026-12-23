@@ -8,13 +8,13 @@
  */
 import { isDeepStrictEqual } from 'node:util';
 import { type PaneInfo, paneAgent } from '../engine/panes.ts';
-import { type AgentDefinition, type AgentDefinitionInput, type AgentRef, type Provider, agentRefName, effortsOf } from '../schema/agents.ts';
+import { type AgentDefinition, type AgentDefinitionInput, type AgentOverride, type AgentRef, type Provider, agentRefName, effortsOf, resolveAgent } from '../schema/agents.ts';
 import type { Reference } from '../schema/references.ts';
 import { parseTemplate } from '../schema/template.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 import { DEFAULT_GATE_CHOICES, type GateChoice, type GateShow, NODE_ID_RE, type VerdictSpec, WorkflowNodeSchema, edgeId, parseEdgeFrom, parseSession } from '../schema/workflow.ts';
 import { type NativeAgents, PERMISSIONS, nativeWord } from './agentLibrary.ts';
-import { DEFAULT_MAX_TRAVERSALS, type RawEdge, type RawNode, type RawWorkflow, type WorkflowDoc, mergeWorkflow } from './editor.ts';
+import { DEFAULT_MAX_TRAVERSALS, type RawEdge, type RawNode, type RawWorkflow, type WorkflowDoc, mergeWorkflow, roleOf } from './editor.ts';
 
 export interface Option {
   value: string;
@@ -382,13 +382,20 @@ const PLACES = opts(['worktree', 'Own worktree'], ['scratch', 'Scratch copy'], [
 
 const NOTE = opts(['none', 'No note'], ['optional', 'Note optional'], ['required', 'Note required']);
 
+/** An agent reference without the role instructions a step adds to it. */
+function roleless(ref: unknown): unknown {
+  if (typeof ref !== 'object' || ref === null) return ref;
+  const { instructions: _i, instructions_file: _f, ...rest } = ref as AgentOverride;
+  return Object.keys(rest).length > 1 ? rest : rest.use;
+}
+
 export class NodeFormModel extends FormModel {
   /** The step's id as the draft has it now. */
   node: string;
   /** Open agent panes: null while they are being listed. */
   panes: readonly PaneInfo[] | null = null;
-  /** The pane picked in this form, to say how to bind it. Only its slot's name is ever saved. */
-  picked: { block: string; slot: string } | null = null;
+  /** The last pane picked, with the provider running in it (null: not known). */
+  private pick: { block: string; slot: string; provider: Provider | null } | null = null;
   private readonly o: NodeFormOptions;
   private readonly open = new Set<string>();
   /** The template shown with its variables explained. */
@@ -397,13 +404,28 @@ export class NodeFormModel extends FormModel {
   private readonly left = new Map<RunIn, RawNode>();
   /** The agent it had with each provider, likewise. */
   private readonly had = new Map<string, unknown>();
-  /** The agent the last move or picked pane left it with: another one now was chosen since, and stays. */
+  /** The agent the last move or pick of a pane or step left it with: another one now was chosen since, and stays. */
   private given: unknown;
+  /** The role it had after the last move, and the one written since, which goes along to every place. */
+  private movedRole: ReturnType<typeof roleOf> = {};
+  private newRole: ReturnType<typeof roleOf> | null = null;
+  /** An agent was chosen since the last move, to be used with its own settings. */
+  private asIs = false;
+  /** The agent while it is only a default, which a picked pane replaces; null once one was chosen. */
+  private unset: { agent: unknown } | null;
 
   constructor(doc: WorkflowDoc, id: string, o: NodeFormOptions) {
     super(doc);
     this.node = id;
     this.o = o;
+    this.unset = o.fresh ? { agent: structuredClone(this.n?.agent) } : null;
+  }
+
+  /** The pane picked in this form, to say how to bind it, while the step can run in it. Only its slot's name is ever saved. */
+  get picked(): { block: string; slot: string } | null {
+    const p = this.pick;
+    if (!p || this.runIn !== 'pane' || (p.provider && p.provider !== this.agent?.provider)) return null;
+    return { block: p.block, slot: p.slot };
   }
 
   get title(): string {
@@ -653,8 +675,13 @@ export class NodeFormModel extends FormModel {
         ...(needs.length ? [row('', info(`with ${needs.join(', ')}`))] : []),
       ];
     });
-    rows[0] = { ...rows[0]!, about: [...(rows[0]!.about ?? []), 'outs', 'verdicts'] };
-    return [...rows, row('', button('add:out', '+ Add outcome')), ...this.port('If it fails', 'error')];
+    rows.push(row('', button('add:out', '+ Add outcome')));
+    return [...this.also(rows, 'outs', 'verdicts'), ...this.port('If it fails', 'error')];
+  }
+
+  /** `rows`, with the problems of `keys` on the first of them. */
+  private also([first, ...rest]: FormRow[], ...keys: string[]): FormRow[] {
+    return [{ ...first!, about: [...(first!.about ?? []), ...keys] }, ...rest];
   }
 
   private gateChoices(n = this.n): GateChoice[] {
@@ -668,10 +695,9 @@ export class NodeFormModel extends FormModel {
       ...this.port(`Choice ${i + 1}`, c.id, [text(`label:${c.id}`, c.label, { width: 18 })], cs.length > 1 ? [button(`drop:${c.id}`, '✕')] : []),
       row('', pills(`note:${c.id}`, c.note ?? 'none', NOTE), info('key'), text(`key:${c.id}`, c.key, { width: 3 }), info('port'), text(`name:${c.id}`, c.id, { width: 14 }), { kind: 'check', key: `confirm:${c.id}`, value: c.confirm === true, label: 'ask twice' }),
     ]);
-    rows[0] = { ...rows[0]!, about: [...(rows[0]!.about ?? []), 'outs', 'choices'] };
+    rows.push(row('', button('add:out', '+ Add choice')));
     return [
-      ...rows,
-      row('', button('add:out', '+ Add choice')),
+      ...this.also(rows, 'outs', 'choices'),
       { ...row('Shows', { kind: 'check', key: 'diff', value: show.includes('integration_diff'), label: 'the merged changes' }), about: ['show'] },
       ...show.flatMap((s, i) => (typeof s === 'object' ? [row('', { kind: 'pick', key: `shown:${i}`, value: s.node }, pills(`part:${i}`, s.artifact ?? 'output', opts(['output', 'Output'], ['diff', 'Changes'], ['log', 'Log'])), button(`unshow:${i}`, '✕'))] : [])),
       row('', { kind: 'pick', key: 'shown:', value: '', placeholder: "+ Show a step's result" }),
@@ -773,7 +799,10 @@ export class NodeFormModel extends FormModel {
       case 'run_in':
         return this.moveTo(d, value as RunIn);
       case 'session':
-        return this.runIn === 'reuse' ? d.reuseStep(id, value) : d.setNodeField(id, 'session', `fork:${value}`);
+        if (this.runIn !== 'reuse') return d.setNodeField(id, 'session', `fork:${value}`);
+        d.reuseStep(id, value);
+        this.given = structuredClone(d.node(id)!.agent);
+        return;
       case 'talk':
         return this.talk(d, value);
       case 'slot': {
@@ -787,6 +816,9 @@ export class NodeFormModel extends FormModel {
       }
       case 'add:out':
         return;
+      case 'reentry_prompt':
+      case 'confirm_label':
+        return field(key, value); // as typed: a variable may go in after a space at its end
       default:
         return field(key, value.trim());
     }
@@ -794,28 +826,43 @@ export class NodeFormModel extends FormModel {
 
   protected override settled(key: string, value: string): void {
     if (key === 'id') this.node = value.trim();
-    if (key !== 'slot') return;
-    this.picked = null;
+    if (key === 'slot') this.pick = null;
   }
 
   /** Another agent, chosen by the host's picker (`def`: added to the workflow where the name is new). */
   useAgent(name: string, def?: AgentDefinitionInput): void {
     this.fromHost(() => this.draft.useAgent(this.node, name, def));
+    this.taken();
   }
 
-  /** The library agent `name` as it is, or (`keep`) with the settings this step has of its own. */
+  /**
+   * The library agent `name` as it is, or (`keep`) with the settings this step has of its own, less those
+   * that belong to a provider it no longer runs on.
+   */
   useSavedAgent(name: string, o: { keep?: boolean } = {}): void {
     this.fromHost(() => {
       const ref = this.n!.agent as AgentRef;
+      const was = this.agent?.provider;
       this.draft.useSavedAgent(this.node, name);
-      if (o.keep && typeof ref === 'object') this.draft.setNodeField(this.node, 'agent', { ...structuredClone(ref), use: name });
+      if (!o.keep || typeof ref !== 'object') return;
+      const { native: _n, model: _m, effort: _e, ...rest } = ref;
+      const own = this.agent?.provider === was ? ref : rest;
+      if (Object.keys(own).length > 1) this.draft.setNodeField(this.node, 'agent', { ...structuredClone(own), use: name });
     });
+    if (!o.keep) this.taken();
+  }
+
+  /** The step has an agent as that one is: its own role is not one written here. */
+  private taken(): void {
+    this.asIs = true;
+    this.movedRole = roleOf(this.agent);
   }
 
   private fromHost(f: () => void): void {
     this.settle();
     this.had.clear();
     this.draft.transact(null, f);
+    this.unset = null;
   }
 
   /** The text of `key` as the draft has it; null when there is no such step. */
@@ -842,18 +889,22 @@ export class NodeFormModel extends FormModel {
       d.setNodeField(id, 'agent', before);
       const then = d.agentOf(id)!;
       if (now.mode === 'manual' && then.mode !== 'manual') d.setAgentSetting(id, 'mode', 'manual');
-      if (now.instructions !== then.instructions) d.setAgentSetting(id, 'instructions', now.instructions);
-      if (now.instructions_file !== then.instructions_file) d.setAgentSetting(id, 'instructions_file', now.instructions_file);
+      d.setRole(id, now);
     }
     if (was) this.had.set(was, ref);
+    this.unset = null;
   }
 
-  /** Where the step runs. What the place it leaves cannot keep comes back with it. */
+  /**
+   * Where the step runs. What the place it leaves cannot keep comes back with it: its agent too, unless
+   * another was chosen since, and never without asking for permission or without the role written since.
+   */
   private moveTo(d: WorkflowDoc, to: RunIn): void {
     const from = this.runIn;
     if (from === to) return;
     const id = this.node;
     const was = structuredClone(d.node(id)!);
+    const role = roleOf(d.agentOf(id));
     if (to === 'reuse') {
       const all = d.reuseChoices(id);
       const first = all.find((c) => !c.problem);
@@ -864,12 +915,20 @@ export class NodeFormModel extends FormModel {
       d.setNodeField(id, 'target', to === 'pane' ? 'attach' : undefined);
     }
     const back = to === 'reuse' ? undefined : this.left.get(to);
-    const chosen = this.given !== undefined && !isDeepStrictEqual(was.agent, this.given);
-    if (back) for (const k of ['workspace', 'at', 'refresh', 'session', 'slot', ...(chosen ? [] : ['agent'])]) d.setNodeField(id, k, structuredClone(back[k]));
+    if (this.left.size && !isDeepStrictEqual(role, this.movedRole)) this.newRole = role;
+    if (back) {
+      const chosen = this.asIs || !isDeepStrictEqual(roleless(was.agent), roleless(this.given));
+      for (const k of ['workspace', 'at', 'refresh', 'session', 'slot', ...(chosen ? [] : ['agent'])]) d.setNodeField(id, k, structuredClone(back[k]));
+      const manual = back.agent ? resolveAgent(back.agent as AgentRef, d.agents())?.mode === 'manual' : false;
+      if (chosen && !this.asIs && manual && to === 'new') d.setAgentSetting(id, 'mode', 'manual');
+      if (!chosen && this.newRole) d.setRole(id, this.newRole);
+    }
     this.left.set(from, was);
     this.given = structuredClone(d.node(id)!.agent);
+    this.movedRole = roleOf(d.agentOf(id));
+    this.asIs = false;
     this.had.clear();
-    this.picked = null;
+    this.pick = null;
   }
 
   /** An open pane was picked: the step is named after it and runs on its provider. Its block id stays here. */
@@ -877,12 +936,17 @@ export class NodeFormModel extends FormModel {
     const p = this.panes?.find((x) => x.block_id === block);
     if (!p) return;
     const id = this.node;
-    if (p.provider && this.o.fresh) d.useProvider(id, p.provider);
-    else if (p.provider) d.setAgentProvider(id, p.provider);
+    const swaps = !!p.provider && p.provider !== d.agentOf(id)?.provider;
+    if (p.provider && this.unset && isDeepStrictEqual(d.node(id)!.agent, this.unset.agent)) {
+      d.useProvider(id, p.provider);
+      this.unset = { agent: structuredClone(d.node(id)!.agent) };
+      this.movedRole = roleOf(d.agentOf(id));
+    } else if (p.provider) d.setAgentProvider(id, p.provider);
     const name = p.label.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '') || id;
     const slot = d.freeSlot(id, name, p.provider ?? undefined);
     d.setNodeField(id, 'slot', slot);
-    this.picked = { block, slot };
+    this.pick = { block, slot, provider: p.provider };
+    if (swaps) this.asIs = false;
     this.given = structuredClone(d.node(id)!.agent);
   }
 
@@ -943,6 +1007,8 @@ export class NodeFormModel extends FormModel {
     };
     if (kind === 'label' && !value.trim()) throw new Error('a choice needs a name');
     if (kind === 'key' && [...value.trim()].length > 1) throw new Error('one character');
+    // The canvas takes a digit for the choice in that place, whatever key another one has.
+    if (kind === 'key' && /^[1-9]$/.test(value.trim())) throw new Error('1 to 9 already pick a choice by its place: use a letter');
     if (kind === 'key' && value.trim() && all.some((c) => c.id !== port && c.key === value.trim())) throw new Error(`"${value.trim()}" is another choice's key`);
     d.setNodeField(this.node, 'choices', structuredClone(all).map((c) => (c.id === port ? set(c) : c)));
     // A choice added here takes its port's name from what it is called, until that is set.
