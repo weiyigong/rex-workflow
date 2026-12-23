@@ -45,6 +45,6 @@ export interface ProviderAdapter {
   readonly processNames: readonly string[];
   /** Per-session token usage, or null when unavailable (M0-S9). */
   usage(sessionId: string, cwd: string, sinceIso?: string | null): Promise<Usage | null>;
-  /** Discover installed native agent / profile names (validation + inspector picker); null = cannot tell. */
+  /** Discover installed native agent / profile names (validation + the editor's lists); null = cannot tell. */
   nativeAgents(repo: string): string[] | null;
 }

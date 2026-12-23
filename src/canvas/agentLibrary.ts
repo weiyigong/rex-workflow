@@ -44,6 +44,25 @@ export function defaultDef(provider: Provider): AgentDefinitionInput {
   return provider === 'codex' ? { provider } : { provider, effort: 'high' };
 }
 
+/**
+ * Another provider for `def`: native agent, model and effort belong to the old one and go; the rest stays
+ * (role, permissions, tool limits, which `toolProblem` then judges).
+ */
+export function switchProvider(def: AgentDefinitionInput, provider: Provider): AgentDefinitionInput {
+  if (def.provider === provider) return def;
+  const { native: _n, model: _m, effort: _e, ...rest } = def;
+  return { ...rest, ...defaultDef(provider) };
+}
+
+/** What a provider calls an agent installed for it: codex has profiles, which also set the effort. */
+export const nativeWord = (provider: string | undefined) => (provider === 'codex' ? 'profile' : 'native agent');
+
+/** Whether an agent may act without asking, as every form words it. */
+export const PERMISSIONS = [
+  { value: 'auto', label: 'Automatic' },
+  { value: 'manual', label: 'Manual' },
+] as const;
+
 export type NativeAgents = (provider: Provider) => string[];
 
 /** Installed native agents of a provider; [] when they cannot be listed. */

@@ -5,7 +5,7 @@
  */
 import { type AgentDefinitionInput, PROVIDERS, type Provider, effortsOf } from '../schema/agents.ts';
 import { type Screen, fit, fitTail } from './buffer.ts';
-import { type NativeAgents, agentProblem, defaultDef, toolProblem } from './agentLibrary.ts';
+import { type NativeAgents, PERMISSIONS, agentProblem, defaultDef, nativeWord, switchProvider, toolProblem } from './agentLibrary.ts';
 import type { Palette } from './renderer.ts';
 import { type Key, type Mouse, cleanPaste, isPrintable } from './term.ts';
 import { type Rect, drawBox, dropLast } from './widgets.ts';
@@ -65,8 +65,7 @@ export class AgentForm {
     if (k === 'name') this.name = v;
     else if (k === 'provider') {
       if (v === this.def.provider) return;
-      const { native: _n, model: _m, effort: _e, ...rest } = this.def;
-      this.def = { ...rest, ...defaultDef(v as Provider) };
+      this.def = switchProvider(this.def, v as Provider);
       this.error = toolProblem(this.def);
     } else if (k !== 'save') {
       const def: Record<string, unknown> = { ...this.def };
@@ -85,7 +84,7 @@ export class AgentForm {
   private options(k: FormKey): string[] {
     if (k === 'provider') return [...PROVIDERS];
     if (k === 'effort') return ['', ...effortsOf(this.def.provider)];
-    if (k === 'mode') return ['auto', 'manual'];
+    if (k === 'mode') return PERMISSIONS.map((m) => m.value);
     if (k === 'native') return ['', ...(this.installed.get(this.def.provider) ?? [])];
     return [];
   }
@@ -166,7 +165,7 @@ export class AgentForm {
   }
 
   private label(k: FormKey): string {
-    if (k === 'native') return this.def.provider === 'codex' ? 'profile' : 'native agent';
+    if (k === 'native') return nativeWord(this.def.provider);
     return { name: 'name', provider: 'provider', model: 'model', effort: 'effort', mode: 'permissions', instructions: 'role instructions', save: '' }[k];
   }
 

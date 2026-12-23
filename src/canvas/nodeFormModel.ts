@@ -1,0 +1,1042 @@
+/**
+ * What the form of a step or of a line shows and does, without drawing anything: rows of controls, what
+ * each click or typed text changes, and what is wrong with it. The terminal form (formView.ts) draws it;
+ * another renderer, such as a Rex block, can draw the same rows.
+ *
+ * A form edits a draft of the document through the document's own edits, so every rule there holds here
+ * too, and the shared agent library is never written. `apply` takes the draft over as one undo step.
+ */
+import { isDeepStrictEqual } from 'node:util';
+import { type PaneInfo, paneAgent } from '../engine/panes.ts';
+import { type AgentDefinition, type AgentDefinitionInput, type AgentRef, type Provider, agentRefName, effortsOf } from '../schema/agents.ts';
+import type { Reference } from '../schema/references.ts';
+import { parseTemplate } from '../schema/template.ts';
+import type { Diagnostic } from '../schema/validate.ts';
+import { DEFAULT_GATE_CHOICES, type GateChoice, type GateShow, NODE_ID_RE, type VerdictSpec, WorkflowNodeSchema, edgeId, parseEdgeFrom, parseSession } from '../schema/workflow.ts';
+import { type NativeAgents, PERMISSIONS, nativeWord } from './agentLibrary.ts';
+import { DEFAULT_MAX_TRAVERSALS, type RawEdge, type RawNode, type RawWorkflow, type WorkflowDoc, mergeWorkflow } from './editor.ts';
+
+export interface Option {
+  value: string;
+  label: string;
+}
+
+/** One control. `key` names it for `type`, `set`, `press` and `choices`. */
+export type Item =
+  /** One line of text, edited in place. */
+  | { kind: 'text'; key: string; value: string; placeholder?: string; width?: number }
+  /** Several lines of text, edited in place. */
+  | { kind: 'area'; key: string; value: string; placeholder?: string }
+  /** One of a few, all in view. */
+  | { kind: 'pills'; key: string; value: string | null; options: readonly Option[] }
+  /** One of many, from a list (`choices`; without them the host has its own picker). */
+  | { kind: 'pick'; key: string; value: string; placeholder?: string }
+  | { kind: 'check'; key: string; value: boolean; label: string }
+  /** One of a list of rows, all in view. */
+  | { kind: 'option'; key: string; value: boolean; label: string }
+  | { kind: 'button'; key: string; label: string }
+  /** Opens or closes the rows under it. */
+  | { kind: 'section'; key: string; label: string; open: boolean; summary: string }
+  | { kind: 'info'; text: string; tone?: 'dim' | 'accent' };
+
+export interface FormRow {
+  label: string;
+  items: Item[];
+  /** Diagnostics that belong here besides those of its items' keys. */
+  about?: readonly string[];
+  /** What is wrong here, shown under it for as long as it is. */
+  problem?: { text: string; level: 'error' | 'warning' };
+}
+
+export type Choice = Reference & { value: string };
+
+/** What only the host can do: pick from the agent library, open $EDITOR, list panes, delete. */
+export type Ask = { kind: 'agent' | 'saveAgent' | 'copyAgent' | 'editAgent' | 'panes' | 'delete' } | { kind: 'editor'; key: string } | null;
+
+/** Loop bound as typed: a whole number ≥ 1 (the schema's positive integer). */
+export function parseMaxTraversals(t: string): number {
+  const s = t.trim();
+  if (!/^\d+$/.test(s) || Number(s) < 1) throw new Error('a whole number ≥ 1');
+  return Number(s);
+}
+
+const text = (key: string, value: unknown, o: { placeholder?: string; width?: number } = {}): Item => ({ kind: 'text', key, value: value === undefined ? '' : String(value), ...o });
+const pills = (key: string, value: string | null, options: readonly Option[]): Item => ({ kind: 'pills', key, value, options });
+const button = (key: string, label: string): Item => ({ kind: 'button', key, label });
+const info = (t: string, tone: 'dim' | 'accent' = 'dim'): Item => ({ kind: 'info', text: t, tone });
+const row = (label: string, ...items: Item[]): FormRow => ({ label, items });
+const opts = (...xs: [string, string][]): Option[] => xs.map(([value, label]) => ({ value, label }));
+
+/** `kind:rest` of a control's key (the rest may be an edge id). */
+const split = (key: string): [string, string] => [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)];
+
+const nodeOf = (e: Pick<RawEdge, 'from'>) => parseEdgeFrom(e.from).node;
+/** The output an edge id (`a.port->b`) leaves on, and where it goes. */
+const portOf = (eid: string) => parseEdgeFrom(eid.split('->')[0]!).port;
+const targetOf = (eid: string) => eid.slice(eid.indexOf('->') + 2);
+
+/** The keys of a row: its controls', and what else is reported on it. */
+const keysOf = (r: FormRow): string[] => [...r.items.flatMap((i) => ('key' in i ? [i.key] : [])), ...(r.about ?? [])];
+
+export abstract class FormModel {
+  /** The copy being edited. */
+  readonly draft: WorkflowDoc;
+  /** What the document held when the draft was taken. */
+  private base: RawWorkflow;
+  /** Text typed but not taken over yet: it is when the cursor leaves it (`settle`), unless it is refused. */
+  private readonly typed = new Map<string, string>();
+  /** Why a control's last change was refused. */
+  private readonly refused = new Map<string, string>();
+  private checked: { text: string; diags: Diagnostic[] } | null = null;
+
+  constructor(doc: WorkflowDoc) {
+    this.draft = doc.draft();
+    this.base = doc.draft().json;
+  }
+
+  abstract get title(): string;
+  /** The control to start on. */
+  abstract get start(): string;
+  /** The button that deletes what is edited, if it can be. */
+  abstract get remove(): string | null;
+  protected abstract build(): FormRow[];
+  /** Take over `value` for `key` in `d`. Throws with the reason to refuse it. */
+  protected abstract write(d: WorkflowDoc, key: string, value: string): void;
+  /** The list behind a pick, or behind a button that inserts something. */
+  abstract choices(key: string): { title: string; noun: string; list: Choice[]; current?: string } | null;
+  /** The problems of the draft that belong in this form, each with the control it is about. */
+  protected abstract about(d: Diagnostic): string | null;
+
+  /** `text` stands in `key` now; whether it can stay is checked at once, on a copy. */
+  type(key: string, value: string): void {
+    this.typed.set(key, value);
+    try {
+      this.write(this.draft.draft(), key, value);
+      this.refused.delete(key);
+    } catch (e) {
+      this.refused.set(key, (e as Error).message);
+    }
+  }
+
+  /** Take over what was typed, but for what is refused. */
+  settle(): void {
+    for (const [key, value] of [...this.typed]) {
+      if (this.refused.has(key)) continue;
+      this.typed.delete(key);
+      this.draft.transact(null, () => this.write(this.draft, key, value));
+      this.settled(key, value);
+    }
+    // Refused text whose control is gone (its line went elsewhere) goes with it.
+    if (!this.typed.size) return;
+    const known = new Set(this.build().flatMap(keysOf));
+    for (const key of [...this.typed.keys()]) if (!known.has(key)) this.typed.delete(key);
+  }
+
+  protected settled(_key: string, _value: string): void {}
+
+  /** A pill, a pick or a check was changed. What was refused before stays refused only while it is still typed. */
+  set(key: string, value: string): void {
+    this.settle();
+    for (const k of [...this.refused.keys()]) if (!this.typed.has(k)) this.refused.delete(k);
+    this.typed.delete(key);
+    this.refused.delete(key);
+    try {
+      this.draft.transact(null, () => this.write(this.draft, key, value));
+    } catch (e) {
+      this.refused.set(key, (e as Error).message);
+    }
+  }
+
+  /** A button was pressed. Returns what the host has to do, if anything. */
+  press(key: string): Ask {
+    this.set(key, '');
+    return null;
+  }
+
+  get dirty(): boolean {
+    return this.typed.size > 0 || !isDeepStrictEqual(this.result(), this.base);
+  }
+
+  /** The draft, without agents that a change taken back added to the workflow and nothing uses. */
+  private result(): RawWorkflow {
+    const { agents } = this.draft.json;
+    if (!agents) return this.draft.json;
+    const used = new Set(this.draft.json.nodes.flatMap((n) => (n.agent ? [agentRefName(n.agent as AgentRef)] : [])));
+    const kept = Object.entries(agents).filter(([name]) => used.has(name) || (this.base.agents && Object.hasOwn(this.base.agents, name)));
+    if (kept.length === Object.keys(agents).length) return this.draft.json;
+    const all = Object.entries(this.draft.json).filter(([k]) => k !== 'agents' || kept.length || this.base.agents);
+    return Object.fromEntries(all.map(([k, v]) => [k, k === 'agents' ? Object.fromEntries(kept) : v])) as unknown as RawWorkflow;
+  }
+
+  /** The first control whose text keeps the form from being applied. */
+  get stuck(): string | null {
+    return this.typed.keys().next().value ?? null;
+  }
+
+  /** Every row, with what is typed so far and what is wrong. */
+  rows(): FormRow[] {
+    const diags = this.diagnostics().flatMap((d) => {
+      const at = this.about(d);
+      return at === null ? [] : [{ at, d }];
+    });
+    const rows = this.build();
+    const known = new Set(rows.flatMap(keysOf));
+    for (const r of rows) {
+      const keys = keysOf(r);
+      r.items = r.items.map((i) => ((i.kind === 'text' || i.kind === 'area') && this.typed.has(i.key) ? { ...i, value: this.typed.get(i.key)! } : i));
+      const refused = keys.find((k) => this.refused.has(k));
+      const found = diags.filter((x) => keys.includes(x.at)).map((x) => x.d);
+      const d = found.find((x) => x.level === 'error') ?? found[0];
+      if (refused) r.problem = { text: this.refused.get(refused)!, level: 'error' };
+      else if (d) r.problem = { text: this.wording(d), level: d.level };
+    }
+    const rest = diags.filter((x) => !known.has(x.at)).map((x) => x.d);
+    const first = rest.find((d) => d.level === 'error') ?? rest[0];
+    if (first && rows[0] && !rows[0].problem) rows[0].problem = { text: this.wording(first), level: first.level };
+    return rows;
+  }
+
+  protected wording(d: Diagnostic): string {
+    return d.message;
+  }
+
+  private diagnostics(): Diagnostic[] {
+    const t = this.draft.text() + JSON.stringify(this.draft.agents()); // the library may change under it
+    if (this.checked?.text !== t) this.checked = { text: t, diags: this.draft.validate().diagnostics };
+    return this.checked.diags;
+  }
+
+  /**
+   * Make the draft the document's content, as one undo step. Null when done, else why not. When the
+   * document changed since the form opened (the file was edited), both changes are kept; where they are to
+   * the same thing nothing is written yet: the draft takes the rest over, and the next `apply` keeps it.
+   */
+  apply(doc: WorkflowDoc): string | null {
+    this.settle();
+    if (this.typed.size) return 'fix what is marked first';
+    if (!this.dirty) return null;
+    let next = this.result();
+    if (!isDeepStrictEqual(doc.json, this.base)) {
+      const m = mergeWorkflow(this.base, next, doc.json);
+      next = m.wf;
+      if (m.clashes.length) {
+        this.draft.adopt(next);
+        this.base = doc.draft().json;
+        return `${m.clashes.join(', ')} changed in the file too: Apply again to keep this version, Cancel to keep the file's`;
+      }
+    }
+    doc.transact(null, () => doc.adopt(next));
+    return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lines: where an output goes. The same controls in the form of a step and in that of a line.
+  // ---------------------------------------------------------------------------
+
+  /** The controls of loop `e` beyond where it goes: how often, and what then. */
+  protected loopItems(e: RawEdge): Item[] {
+    const id = edgeId(e);
+    return [info('↺ at most'), text(`max:${id}`, e.max_traversals, { width: 5 }), info('times, then'), { kind: 'pick', key: `ex:${id}`, value: !e.on_exhausted || e.on_exhausted === 'blocked' ? 'stop and ask you' : e.on_exhausted }];
+  }
+
+  /** Write a line's control; false when `key` is none. */
+  protected writeLine(d: WorkflowDoc, key: string, value: string): boolean {
+    const [kind, id] = split(key);
+    if (kind === 'max') d.setEdgeField(id, 'max_traversals', parseMaxTraversals(value));
+    else if (kind === 'ex') d.setEdgeField(id, 'on_exhausted', value || undefined);
+    else return false;
+    return true;
+  }
+
+  /** Where output `from.port` could go: any step but the start. */
+  protected targets(from: string, port: string): Choice[] {
+    return this.draft.json.nodes
+      .filter((n) => n.type !== 'start')
+      .map((n) => {
+        const c = this.draft.connectCheck(from, port, n.id);
+        const back = n.id === from ? 'this step again: a loop' : c.ok && c.loop ? 'an earlier step: a loop' : '';
+        return { value: n.id, text: n.id, group: 'Go to', detail: [n.label, KIND[n.type], back].filter(Boolean).join(' · ') };
+      });
+  }
+
+  protected exhausted(eid: string): { title: string; noun: string; list: Choice[]; current: string } {
+    const stop = { value: '', text: 'stop and ask you', group: 'When the loop is used up', detail: 'the run waits for your decision' };
+    const steps = this.draft.exhaustTargets(eid).map((id) => ({ value: id, text: id, group: 'Go on to', detail: KIND[this.draft.node(id)!.type] ?? '' }));
+    const cur = this.draft.edge(eid)?.on_exhausted;
+    return { title: `When ${eid} is used up`, noun: 'choices', list: [stop, ...steps], current: cur === 'blocked' ? '' : (cur ?? '') };
+  }
+}
+
+const KIND: Record<string, string> = { agent: 'agent', shell: 'command', gate: 'human gate', join: 'join', report: 'report', end: 'end', start: 'start' };
+
+// -----------------------------------------------------------------------------
+// The form of a line
+// -----------------------------------------------------------------------------
+
+export class EdgeFormModel extends FormModel {
+  edge: string;
+  readonly start: string;
+
+  constructor(doc: WorkflowDoc, eid: string, o: { start?: 'max' } = {}) {
+    super(doc);
+    this.edge = eid;
+    this.start = o.start === 'max' ? `max:${eid}` : 'label';
+  }
+
+  get title(): string {
+    return `Line ${this.edge.replace('->', ' → ')}`;
+  }
+
+  get remove(): string {
+    return 'Delete line';
+  }
+
+  protected build(): FormRow[] {
+    const e = this.draft.edge(this.edge);
+    if (!e) return [row('', info('this line is gone: it was deleted in the file'))];
+    const { node, port } = parseEdgeFrom(e.from);
+    return [
+      { ...row('From', info(`${node}, on ${port}`)), about: ['line'] },
+      row('Goes to', { kind: 'pick', key: 'to', value: e.to }),
+      row('Label', text('label', typeof e.label === 'string' ? e.label : undefined, { placeholder: `(${port})`, width: 34 })),
+      row('Kind', pills('loop', e.loop ? 'loop' : '', opts(['', 'Forward'], ['loop', 'Loop back']))),
+      ...(e.loop ? [row('Repeat', ...this.loopItems(e))] : []),
+    ];
+  }
+
+  protected write(d: WorkflowDoc, key: string, value: string): void {
+    if (this.writeLine(d, key, value)) return;
+    const e = d.edge(this.edge);
+    if (!e) throw new Error('this line is gone');
+    if (key === 'label') d.setEdgeField(this.edge, 'label', value.trim() || undefined);
+    else if (key === 'to') {
+      const { node, port } = parseEdgeFrom(e.from);
+      this.edge = d.route(this.edge, node, port, value)!;
+    } else if (key === 'loop') {
+      d.setEdgeField(this.edge, 'loop', value ? true : undefined);
+      d.setEdgeField(this.edge, 'max_traversals', value ? (e.max_traversals ?? DEFAULT_MAX_TRAVERSALS) : undefined);
+      if (!value) d.setEdgeField(this.edge, 'on_exhausted', undefined);
+    }
+  }
+
+  override press(key: string): Ask {
+    return key === 'delete' ? { kind: 'delete' } : null;
+  }
+
+  choices(key: string): { title: string; noun: string; list: Choice[]; current?: string } | null {
+    const e = this.draft.edge(this.edge);
+    if (!e) return null;
+    if (key === 'to') return { title: `Where ${e.from} goes`, noun: 'steps', list: this.targets(nodeOf(e), parseEdgeFrom(e.from).port), current: e.to };
+    return key.startsWith('ex:') ? this.exhausted(this.edge) : null;
+  }
+
+  protected about(d: Diagnostic): string | null {
+    const m = /^edges\.(\d+)(?:\.([a-z_]+))?/.exec(d.at ?? '');
+    if (d.at !== this.edge && (!m || this.draft.json.edges[Number(m[1])] !== this.draft.edge(this.edge))) return null;
+    if (d.code.startsWith('on_exhausted') || m?.[2] === 'on_exhausted') return `ex:${this.edge}`;
+    return m?.[2] === 'label' ? 'label' : m?.[2] === 'max_traversals' ? `max:${this.edge}` : 'line';
+  }
+}
+
+// -----------------------------------------------------------------------------
+// The form of a step
+// -----------------------------------------------------------------------------
+
+export type RunIn = 'new' | 'pane' | 'reuse';
+
+export interface NodeFormOptions {
+  /** Installed native agents of a provider (may run a command: asked only for the list). */
+  natives: NativeAgents;
+  /** There is a pane to open $EDITOR in. */
+  canEdit?: boolean;
+  /** Just added, so its agent is only a default: a picked pane brings its own instead of inheriting the role. */
+  fresh?: boolean;
+}
+
+/** Which control a problem of the step is about, by the validator's code. */
+const ABOUT: [RegExp, string][] = [
+  [/^(duplicate_node|reserved_id)$/, 'id'],
+  [/^(unknown_agent|agent_override|done_unreachable)$/, 'agent'],
+  [/^instructions_both$/, 'instructions'],
+  [/effort/, 'effort'],
+  [/^tools_unenforceable$/, 'provider'],
+  [/^native_not_found$/, 'native'],
+  [/^(attach_|slot_)/, 'run_in'],
+  [/^(at_|refresh_|shared_auto|reuse_workspace)/, 'workspace'],
+  [/^(session_|reuse_|shared_session_|fork_)/, 'session'],
+  [/^(reserved_verdict|requires_data_|data_ref_|duplicate_choice)/, 'outs'],
+  [/^show_/, 'show'],
+  [/^(land_|test_cwd)/, 'role'],
+  [/^dispatch/, 'dispatcher'],
+];
+
+/** Settings an existing pane cannot be given: its agent is already running. */
+const SPAWN_ONLY = ['native', 'model', 'effort', 'mode'] as const;
+
+/** Models each provider knows by a short name that always means its latest; any other can be typed. */
+const MODEL_ALIASES: Partial<Record<Provider, readonly string[]>> = { claude: ['opus', 'sonnet', 'haiku'] };
+
+const PROVIDER_PILLS = opts(['claude', 'Claude'], ['codex', 'Codex'], ['agy', 'Agy']);
+/** The checkout an agent works in. */
+const PLACES = opts(['worktree', 'Own worktree'], ['scratch', 'Scratch copy'], ['integration', 'Merged results'], ['shared', 'Your checkout']);
+
+const NOTE = opts(['none', 'No note'], ['optional', 'Note optional'], ['required', 'Note required']);
+
+export class NodeFormModel extends FormModel {
+  /** The step's id as the draft has it now. */
+  node: string;
+  /** Open agent panes: null while they are being listed. */
+  panes: readonly PaneInfo[] | null = null;
+  /** The pane picked in this form, to say how to bind it. Only its slot's name is ever saved. */
+  picked: { block: string; slot: string } | null = null;
+  private readonly o: NodeFormOptions;
+  private readonly open = new Set<string>();
+  /** The template shown with its variables explained. */
+  private preview: string | null = null;
+  /** The step as it was when each place to run in was left, to come back to. */
+  private readonly left = new Map<RunIn, RawNode>();
+  /** The agent it had with each provider, likewise. */
+  private readonly had = new Map<string, unknown>();
+  /** The agent the last move or picked pane left it with: another one now was chosen since, and stays. */
+  private given: unknown;
+
+  constructor(doc: WorkflowDoc, id: string, o: NodeFormOptions) {
+    super(doc);
+    this.node = id;
+    this.o = o;
+  }
+
+  get title(): string {
+    return `${this.node} · ${KIND[this.n?.type ?? 'start']}`;
+  }
+
+  get start(): string {
+    const t = this.n?.type;
+    if (t === 'agent') return { new: 'agent', pane: 'run_in', reuse: 'session' }[this.runIn];
+    if (t === 'gate') return `label:${this.gateChoices()[0]?.id}`;
+    return ({ shell: 'cmd', report: 'template', join: 'mode', end: 'outcome' } as Record<string, string>)[t ?? ''] ?? 'id';
+  }
+
+  get remove(): string | null {
+    return this.n?.type === 'start' ? null : 'Delete step';
+  }
+
+  private get n(): RawNode | undefined {
+    return this.draft.node(this.node);
+  }
+
+  private get agent(): AgentDefinition | undefined {
+    return this.draft.agentOf(this.node);
+  }
+
+  get runIn(): RunIn {
+    if (this.n?.target === 'attach') return 'pane';
+    return parseSession(this.n?.session as string | undefined).kind === 'reuse' ? 'reuse' : 'new';
+  }
+
+  // --- rows -------------------------------------------------------------------
+
+  protected build(): FormRow[] {
+    const n = this.n;
+    if (!n) return [row('', info('this step is gone: it was deleted in the file'))];
+    const rows = [row('Step name', text('id', n.id, { width: 34 }))];
+    switch (n.type) {
+      case 'agent':
+        rows.push(...this.agentRows(n));
+        break;
+      case 'shell':
+        rows.push(...this.area('Command', 'cmd', n.cmd), row('Use', pills('role', String(n.role ?? 'normal'), opts(['normal', 'Any command'], ['test', 'Test'], ['land', 'Land']))));
+        rows.push(
+          (n.role ?? 'normal') === 'normal'
+            ? row('Runs in', pills('cwd', String(n.cwd ?? 'repo'), opts(['repo', 'Repository'], ['integration', 'Merged results'])))
+            : { ...row('Runs in', info(n.role === 'test' ? 'the merged results: its exit code decides whether they can land' : 'your repository, once a gate approved it')), about: ['cwd'] },
+          ...this.port('If it works', 'ok'),
+          ...this.port('If it fails', 'fail'),
+          ...this.section('more', 'Advanced', '', [row('Time limit', text('timeout_sec', n.timeout_sec, { placeholder: '600', width: 8 }), info('seconds')), this.labelRow(n)]),
+        );
+        break;
+      case 'gate':
+        rows.push(...this.gateRows(n));
+        break;
+      case 'join': {
+        rows.push(row('Waits for', pills('mode', String(n.mode ?? 'all'), opts(['all', 'Every line in'], ['dispatched', 'Only the branches started']))));
+        if (n.mode === 'dispatched' || n.dispatcher !== undefined) rows.push(row('Started by', { kind: 'pick', key: 'dispatcher', value: String(n.dispatcher ?? ''), placeholder: '(pick the step that starts them)' }));
+        rows.push(...this.port('Then', 'out'), ...this.section('more', 'Advanced', '', [this.labelRow(n)]));
+        break;
+      }
+      case 'report':
+        rows.push(...this.area('Report', 'template', n.template), ...this.port('Then', 'out'), ...this.section('more', 'Advanced', '', [this.labelRow(n)]));
+        break;
+      case 'end':
+        rows.push(row('The run is', pills('outcome', String(n.outcome ?? 'completed'), opts(['completed', 'Completed'], ['stopped', 'Stopped'], ['failed', 'Failed']))), this.labelRow(n));
+        break;
+      case 'start':
+        rows.push(...this.port('Then', 'out'), this.labelRow(n));
+    }
+    return rows;
+  }
+
+  private labelRow(n: RawNode): FormRow {
+    return row('Title', text('label', n.label, { placeholder: `(${n.id})`, width: 34 }));
+  }
+
+  private section(key: string, label: string, summary: string, rows: FormRow[]): FormRow[] {
+    const open = this.open.has(key);
+    const head = row('', { kind: 'section', key: `sec:${key}`, label, open, summary: open ? '' : summary });
+    // A problem in a closed section shows on its heading.
+    return open ? [head, ...rows] : [{ ...head, about: rows.flatMap(keysOf) }];
+  }
+
+  /** Several lines of text with the buttons that go with them. */
+  private area(label: string, key: string, value: unknown, o: { plain?: boolean; placeholder?: string; extra?: Item[] } = {}): FormRow[] {
+    const buttons: Item[] = [
+      ...(o.plain ? [] : [button(`var:${key}`, '+ Insert variable'), button(`preview:${key}`, this.preview === key ? 'Hide preview' : 'Preview')]),
+      ...(this.o.canEdit ? [button(`editor:${key}`, 'Open in $EDITOR')] : []),
+      ...(o.extra ?? []),
+    ];
+    const rows: FormRow[] = [row(label, { kind: 'area', key, value: value === undefined ? '' : String(value), ...(o.placeholder ? { placeholder: o.placeholder } : {}) })];
+    if (buttons.length) rows.push(row('', ...buttons));
+    if (this.preview === key) rows.push(row('', info(this.explained(String(value ?? '')))));
+    return rows;
+  }
+
+  /** The template as the step will read it, each variable replaced by what it stands for. */
+  private explained(t: string): string {
+    let refs: Reference[];
+    try {
+      refs = this.draft.references(this.node);
+    } catch (e) {
+      return (e as Error).message;
+    }
+    let out = '';
+    let at = 0;
+    for (const s of parseTemplate(t)) {
+      const raw = t.slice(s.start, s.end);
+      const ref = s.ok ? refs.find((r) => r.text === `{{${s.raw}}}`) : undefined;
+      out += t.slice(at, s.start) + (ref ? `‹${ref.detail}›` : `‹✗ ${raw} is nothing this step can use›`);
+      at = s.end;
+    }
+    return (out + t.slice(at)).trim() || '(empty)';
+  }
+
+  /** Whether the step itself sets this setting of its agent. */
+  private own(k: string): boolean {
+    const ref = this.n?.agent;
+    return typeof ref === 'object' && ref !== null && (ref as Record<string, unknown>)[k] !== undefined;
+  }
+
+  /** Where a setting comes from, and the way back to the shared one. */
+  private origin(k: 'native' | 'model' | 'effort' | 'mode' | 'instructions'): Item[] {
+    if (!this.agent) return [];
+    if (this.own(k) || (k === 'instructions' && this.own('instructions_file'))) return [info('overridden', 'accent'), button(`reset:${k}`, 'Reset')];
+    return [info('inherited')];
+  }
+
+  private agentRows(n: RawNode): FormRow[] {
+    const def = this.agent;
+    const where = this.runIn;
+    const rows = [row('Run in', pills('run_in', where, opts(['new', 'New pane'], ['pane', 'Existing pane'], ['reuse', 'Reuse earlier step'])))];
+    if (where === 'reuse') {
+      const from = parseSession(n.session as string).kind === 'reuse' ? String(n.session).slice('reuse:'.length) : '';
+      rows.push(row('Earlier step', { kind: 'pick', key: 'session', value: from, placeholder: '(pick a step)' }));
+      rows.push({ ...row('', info(`it works on in the pane and checkout of ${from}, with its agent${def ? ` (${this.settings(def)})` : ''}`)), about: ['workspace', 'agent', 'provider', 'native', 'model', 'effort', 'mode'] });
+    } else {
+      if (where === 'pane') rows.push(...this.paneRows(n));
+      rows.push(...this.whoRows(n, def, where === 'pane'));
+    }
+    rows.push(...this.area('Task', 'prompt', n.prompt));
+    const role = def?.instructions ?? '';
+    const file = def?.instructions_file;
+    rows.push(
+      ...this.section('role', 'Role instructions', file ? `from ${file}` : (role.split('\n')[0] || 'none'), [
+        ...this.area('Role', 'instructions', role, { plain: true, placeholder: file ? `(from ${file}; write here to replace it)` : '(none)', extra: this.origin('instructions') }),
+      ]),
+      ...this.section('outs', 'Outputs & routing', this.routes(), this.outcomeRows(n)),
+    );
+    if (where === 'new') rows.push(...this.section('place', 'Workspace & conversation', `${PLACES.find((o) => o.value === (n.workspace ?? 'worktree'))?.label ?? n.workspace} · ${n.session && n.session !== 'new' ? n.session : 'new conversation'}`, this.placeRows(n)));
+    rows.push(...this.section('more', 'Re-entry & advanced', '', this.moreRows(n)));
+    return rows;
+  }
+
+  private settings(def: AgentDefinition): string {
+    return [def.provider, def.native, def.model, def.effort].filter(Boolean).join(' · ');
+  }
+
+  private whoRows(n: RawNode, def: AgentDefinition | undefined, attach: boolean): FormRow[] {
+    const name = n.agent ? agentRefName(n.agent as AgentRef) : '';
+    const source = this.draft.agentSource(name);
+    const rows = [row('Agent', { kind: 'pick', key: 'agent', value: name, placeholder: '(pick one)' }, ...(source ? [info(source === 'library' ? 'from the project library' : "this workflow's")] : []))];
+    if (def) rows.push(row('', button('saveAgent', 'Save as reusable'), ...(source === 'library' ? [button('copyAgent', 'Duplicate'), button('editAgent', 'Edit for every step')] : [])));
+    rows.push(row('Provider', pills('provider', def?.provider ?? null, PROVIDER_PILLS)));
+    // A setting that cannot stand on an attached step shows only while it is there, to be reset.
+    const show = (k: (typeof SPAWN_ONLY)[number]) => !!def && (!attach || this.own(k));
+    if (show('native')) rows.push(row(nativeWord(def!.provider).replace(/^./, (c) => c.toUpperCase()), text('native', def!.native, { placeholder: '(none)', width: 20 }), { kind: 'pick', key: 'pick:native', value: '' }, ...this.origin('native')));
+    if (show('model')) rows.push(row('Model', text('model', def!.model, { placeholder: '(provider default)', width: 20 }), { kind: 'pick', key: 'pick:model', value: '' }, ...this.origin('model')));
+    const efforts = effortsOf(def?.provider);
+    if (show('effort')) {
+      const plain = this.draft.agents()[name]?.effort === undefined;
+      const known = [...(plain ? [{ value: '', label: 'default' }] : []), ...efforts.map((e) => ({ value: e, label: e }))];
+      rows.push(efforts.length ? row('Effort', pills('effort', def!.effort ?? '', known), ...this.origin('effort')) : { ...row('Effort', info(`set in the ${def!.provider} ${nativeWord(def!.provider)}`), ...(this.own('effort') ? this.origin('effort') : [])), about: ['effort'] });
+    }
+    if (show('mode')) rows.push(row('Permissions', pills('mode', def!.mode ?? 'auto', PERMISSIONS), ...this.origin('mode')));
+    return rows;
+  }
+
+  private paneRows(n: RawNode): FormRow[] {
+    const rows: FormRow[] = [];
+    if (this.panes === null) rows.push(row('Open panes', info('looking for agent panes…')));
+    else if (!this.panes.length) rows.push(row('Open panes', info('none: start an agent (claude, codex, agy) in a Rex pane, or name the slot now and choose a pane when you run it'), button('panes', 'Refresh')));
+    else {
+      this.panes.forEach((p, i) => rows.push(row(i ? '' : 'Open panes', { kind: 'option', key: `pane:${p.block_id}`, value: this.picked?.block === p.block_id, label: [p.session_label ?? p.session_id, p.label, paneAgent(p), p.state].join(' · ') })));
+      rows.push(row('', button('panes', 'Refresh')));
+    }
+    rows.push(row('Slot name', text('slot', n.slot, { placeholder: n.id, width: 34 }), info('you choose its pane when you run it')));
+    return rows;
+  }
+
+  private placeRows(n: RawNode): FormRow[] {
+    const s = parseSession(n.session as string | undefined);
+    return [
+      row('Works in', pills('workspace', String(n.workspace ?? 'worktree'), PLACES)),
+      row('Conversation', pills('talk', s.kind === 'fork' ? 'fork' : 'new', opts(['new', 'New'], ['fork', 'Copy of an earlier step'])), ...(s.kind === 'fork' ? [{ kind: 'pick' as const, key: 'session', value: s.target }] : [])),
+      ...(s.kind === 'fork' ? [] : [{ label: '', items: [], about: ['session'] }]),
+    ];
+  }
+
+  private moreRows(n: RawNode): FormRow[] {
+    return [
+      row('On a next pass', pills('on_reentry', String(n.on_reentry ?? 'continue'), opts(['continue', 'Continue the conversation'], ['fresh', 'Start afresh']))),
+      ...this.area('Task then', 'reentry_prompt', n.reentry_prompt, { placeholder: '(the same task)' }),
+      row('Also writes', { kind: 'check', key: 'writes_brief', value: n.writes_brief === true, label: 'a brief for the later steps' }, { kind: 'check', key: 'notes', value: n.notes === true, label: 'notes.md' }),
+      row('Must deliver', text('requires_files', Array.isArray(n.requires_files) ? n.requires_files.join(', ') : '', { placeholder: '(no extra files)', width: 34 }), info('files, with commas')),
+      row('Quiet after', text('quiet_after_sec', n.quiet_after_sec, { placeholder: '600', width: 8 }), info('seconds without output')),
+      this.labelRow(n),
+    ];
+  }
+
+  /** `done → review · error → fix`, for the closed section. */
+  private routes(): string {
+    return this.draft.json.edges.filter((e) => nodeOf(e) === this.node).map((e) => `${parseEdgeFrom(e.from).port} → ${e.to}`).join(' · ');
+  }
+
+  /** Where output `port` goes: a line per destination, and what a loop does. `head` stands before the first. */
+  private port(label: string, port: string, head: Item[] = [], tail: Item[] = []): FormRow[] {
+    const edges = this.draft.json.edges.filter((e) => e.from === `${this.node}.${port}`);
+    const main = this.draft.ports(this.node)[0] === port;
+    const none = main || head.length ? '(pick a step)' : '(nothing: it waits for you)';
+    const more = edges.length ? [button(`also:${port}`, '+')] : [];
+    const rows: FormRow[] = [];
+    if (!edges.length) rows.push({ ...row(label, ...head, info('→'), { kind: 'pick', key: `new:${port}`, value: '', placeholder: none }, ...tail), about: [`out:${port}`] });
+    edges.forEach((e, i) => {
+      const id = edgeId(e);
+      const to: Item[] = [info('→'), { kind: 'pick', key: `to:${id}`, value: e.to }];
+      const one = row(i ? '' : label, ...(i ? [info('and')] : head), ...to, ...(i === edges.length - 1 ? more : []), ...(i ? [] : tail));
+      rows.push({ ...one, about: i ? [`line:${id}`] : [`line:${id}`, `out:${port}`] });
+      if (e.loop) rows.push(row('', ...this.loopItems(e)));
+    });
+    return rows;
+  }
+
+  private verdicts(): Record<string, Partial<VerdictSpec>> {
+    const v = this.n?.verdicts ?? ['done'];
+    return Array.isArray(v) ? Object.fromEntries(v.map((k) => [k, {}])) : (v as Record<string, Partial<VerdictSpec>>);
+  }
+
+  private outcomeRows(n: RawNode): FormRow[] {
+    const v = Object.entries(this.verdicts());
+    const rows = v.flatMap(([name, spec], i) => {
+      const needs = [...(spec.requires_files ?? []), ...(spec.requires_data ?? [])];
+      return [
+        ...this.port(i ? '' : 'It can say', name, [text(`name:${name}`, name, { width: 14 })], [
+          ...(v.length > 1 ? [{ kind: 'check' as const, key: `only:${name}`, value: spec.exclusive === true, label: 'exclusive' }, button(`drop:${name}`, '✕')] : []),
+        ]),
+        ...(needs.length ? [row('', info(`with ${needs.join(', ')}`))] : []),
+      ];
+    });
+    rows[0] = { ...rows[0]!, about: [...(rows[0]!.about ?? []), 'outs', 'verdicts'] };
+    return [...rows, row('', button('add:out', '+ Add outcome')), ...this.port('If it fails', 'error')];
+  }
+
+  private gateChoices(n = this.n): GateChoice[] {
+    return Array.isArray(n?.choices) ? (n.choices as GateChoice[]) : DEFAULT_GATE_CHOICES;
+  }
+
+  private gateRows(n: RawNode): FormRow[] {
+    const cs = this.gateChoices();
+    const show = (Array.isArray(n.show) ? n.show : []) as GateShow[];
+    const rows = cs.flatMap((c, i) => [
+      ...this.port(`Choice ${i + 1}`, c.id, [text(`label:${c.id}`, c.label, { width: 18 })], cs.length > 1 ? [button(`drop:${c.id}`, '✕')] : []),
+      row('', pills(`note:${c.id}`, c.note ?? 'none', NOTE), info('key'), text(`key:${c.id}`, c.key, { width: 3 }), info('port'), text(`name:${c.id}`, c.id, { width: 14 }), { kind: 'check', key: `confirm:${c.id}`, value: c.confirm === true, label: 'ask twice' }),
+    ]);
+    rows[0] = { ...rows[0]!, about: [...(rows[0]!.about ?? []), 'outs', 'choices'] };
+    return [
+      ...rows,
+      row('', button('add:out', '+ Add choice')),
+      { ...row('Shows', { kind: 'check', key: 'diff', value: show.includes('integration_diff'), label: 'the merged changes' }), about: ['show'] },
+      ...show.flatMap((s, i) => (typeof s === 'object' ? [row('', { kind: 'pick', key: `shown:${i}`, value: s.node }, pills(`part:${i}`, s.artifact ?? 'output', opts(['output', 'Output'], ['diff', 'Changes'], ['log', 'Log'])), button(`unshow:${i}`, '✕'))] : [])),
+      row('', { kind: 'pick', key: 'shown:', value: '', placeholder: "+ Show a step's result" }),
+      ...this.section('more', 'Advanced', '', [row('Confirm text', text('confirm_label', n.confirm_label, { placeholder: "(the choice's own)", width: 34 }), button('var:confirm_label', '+ Insert variable')), this.labelRow(n)]),
+    ];
+  }
+
+  // --- edits ------------------------------------------------------------------
+
+  protected write(d: WorkflowDoc, key: string, value: string): void {
+    if (this.writeLine(d, key, value)) return;
+    const id = this.node;
+    const n = d.node(id);
+    if (!n) throw new Error('this step is gone');
+    /** A field of the step; what says the default goes. */
+    const field = (k: string, v: unknown, dflt?: unknown) => {
+      d.setNodeField(id, k, v === dflt || v === '' ? undefined : v);
+      const bad = WorkflowNodeSchema.safeParse(d.node(id)).error?.issues.find((i) => i.path[0] === k);
+      if (bad) throw new Error(bad.message);
+    };
+    const count = (k: string, min: number) => {
+      const t = value.trim();
+      if (t && (!/^\d+$/.test(t) || Number(t) < min)) throw new Error(`a whole number${min ? ` ≥ ${min}` : ''}, or empty`);
+      field(k, t ? Number(t) : undefined);
+    };
+    const [kind, rest] = key.includes(':') ? split(key) : ['', ''];
+    switch (kind) {
+      case 'to':
+        return void d.route(rest, id, portOf(rest), value || null);
+      case 'new':
+      case 'also':
+        return void (value && d.route(null, id, rest, value));
+      case 'name':
+        return d.renamePort(id, rest, value.trim());
+      case 'reset':
+        d.setAgentSetting(id, rest as 'model', undefined);
+        if (rest === 'instructions') d.setAgentSetting(id, 'instructions_file', undefined);
+        return;
+      case 'pick':
+        return d.setAgentSetting(id, rest as 'model', value || undefined);
+      case 'only':
+      case 'drop':
+      case 'label':
+      case 'note':
+      case 'key':
+      case 'confirm':
+        return this.writeOutcome(d, kind, rest, value);
+      case 'shown':
+      case 'part':
+      case 'unshow':
+        return this.writeShow(d, kind, rest, value);
+      case 'pane':
+        return this.usePane(d, rest);
+    }
+    switch (key) {
+      case 'id':
+        if (!NODE_ID_RE.test(value.trim())) throw new Error('lower-case letters, digits and _, starting with a letter');
+        return d.renameNode(id, value.trim());
+      case 'prompt':
+      case 'cmd':
+      case 'template':
+        return d.setNodeField(id, key, value); // empty is a problem to show, not a field to drop
+      case 'timeout_sec':
+        return count(key, 1);
+      case 'quiet_after_sec':
+        return count(key, 0);
+      case 'requires_files': {
+        const files = value.split(/[,\s]+/).filter(Boolean);
+        return field(key, files.length ? files : undefined);
+      }
+      case 'writes_brief':
+      case 'notes':
+        return field(key, value ? true : undefined);
+      case 'workspace':
+        if (value !== 'scratch') d.setNodeField(id, 'at', undefined);
+        if (value !== 'worktree') d.setNodeField(id, 'refresh', undefined);
+        return field(key, value, 'worktree');
+      case 'role':
+        return field(key, value, 'normal');
+      case 'cwd':
+        return field(key, value, 'repo');
+      case 'on_reentry':
+        return field(key, value, 'continue');
+      case 'outcome':
+        return field(key, value, 'completed');
+      case 'mode':
+        if (n.type === 'agent') return d.setAgentSetting(id, 'mode', value);
+        if (value === 'all') d.setNodeField(id, 'dispatcher', undefined);
+        return field(key, value, 'all');
+      case 'native':
+      case 'model':
+      case 'effort':
+        return d.setAgentSetting(id, key, value.trim() || undefined);
+      case 'instructions':
+        // Emptied on purpose, the shared ones must not come back.
+        return d.setAgentSetting(id, key, value || (this.inheritsRole(d) ? '' : undefined));
+      case 'provider':
+        return this.useProvider(d, value as Provider);
+      case 'run_in':
+        return this.moveTo(d, value as RunIn);
+      case 'session':
+        return this.runIn === 'reuse' ? d.reuseStep(id, value) : d.setNodeField(id, 'session', `fork:${value}`);
+      case 'talk':
+        return this.talk(d, value);
+      case 'slot': {
+        const bad = d.slotConflict(id, value.trim() || id);
+        if (bad) throw new Error(`${bad}: choose another name`);
+        return field(key, value.trim());
+      }
+      case 'diff': {
+        const show = ((n.show as GateShow[] | undefined) ?? []).filter((s) => s !== 'integration_diff');
+        return this.setShow(d, value ? ['integration_diff', ...show] : show);
+      }
+      case 'add:out':
+        return;
+      default:
+        return field(key, value.trim());
+    }
+  }
+
+  protected override settled(key: string, value: string): void {
+    if (key === 'id') this.node = value.trim();
+    if (key !== 'slot') return;
+    this.picked = null;
+  }
+
+  /** Another agent, chosen by the host's picker (`def`: added to the workflow where the name is new). */
+  useAgent(name: string, def?: AgentDefinitionInput): void {
+    this.fromHost(() => this.draft.useAgent(this.node, name, def));
+  }
+
+  /** The library agent `name` as it is, or (`keep`) with the settings this step has of its own. */
+  useSavedAgent(name: string, o: { keep?: boolean } = {}): void {
+    this.fromHost(() => {
+      const ref = this.n!.agent as AgentRef;
+      this.draft.useSavedAgent(this.node, name);
+      if (o.keep && typeof ref === 'object') this.draft.setNodeField(this.node, 'agent', { ...structuredClone(ref), use: name });
+    });
+  }
+
+  private fromHost(f: () => void): void {
+    this.settle();
+    this.had.clear();
+    this.draft.transact(null, f);
+  }
+
+  /** The text of `key` as the draft has it; null when there is no such step. */
+  textOf(key: string): string | null {
+    if (!this.n) return null;
+    return key === 'instructions' ? (this.agent?.instructions ?? '') : String(this.n[key] ?? '');
+  }
+
+  private inheritsRole(d: WorkflowDoc): boolean {
+    const shared = d.agents()[agentRefName((d.node(this.node)!.agent as AgentRef | undefined) ?? '')];
+    return !!shared?.instructions || !!shared?.instructions_file;
+  }
+
+  /** Another provider, and back: what the step had with that one returns, but never looser permissions or an older role. */
+  private useProvider(d: WorkflowDoc, provider: Provider): void {
+    const id = this.node;
+    const was = d.agentOf(id)?.provider;
+    if (was === provider) return;
+    const ref = structuredClone(d.node(id)!.agent);
+    d.setAgentProvider(id, provider);
+    const before = this.had.get(provider);
+    if (before) {
+      const now = d.agentOf(id)!;
+      d.setNodeField(id, 'agent', before);
+      const then = d.agentOf(id)!;
+      if (now.mode === 'manual' && then.mode !== 'manual') d.setAgentSetting(id, 'mode', 'manual');
+      if (now.instructions !== then.instructions) d.setAgentSetting(id, 'instructions', now.instructions);
+      if (now.instructions_file !== then.instructions_file) d.setAgentSetting(id, 'instructions_file', now.instructions_file);
+    }
+    if (was) this.had.set(was, ref);
+  }
+
+  /** Where the step runs. What the place it leaves cannot keep comes back with it. */
+  private moveTo(d: WorkflowDoc, to: RunIn): void {
+    const from = this.runIn;
+    if (from === to) return;
+    const id = this.node;
+    const was = structuredClone(d.node(id)!);
+    if (to === 'reuse') {
+      const all = d.reuseChoices(id);
+      const first = all.find((c) => !c.problem);
+      if (!first) throw new Error(all[0] ? `no earlier step can be reused: ${all[0].problem}` : 'no earlier agent step runs before this one on every way to it');
+      d.reuseStep(id, first.node);
+    } else {
+      if (from === 'reuse') d.setNodeField(id, 'session', undefined);
+      d.setNodeField(id, 'target', to === 'pane' ? 'attach' : undefined);
+    }
+    const back = to === 'reuse' ? undefined : this.left.get(to);
+    const chosen = this.given !== undefined && !isDeepStrictEqual(was.agent, this.given);
+    if (back) for (const k of ['workspace', 'at', 'refresh', 'session', 'slot', ...(chosen ? [] : ['agent'])]) d.setNodeField(id, k, structuredClone(back[k]));
+    this.left.set(from, was);
+    this.given = structuredClone(d.node(id)!.agent);
+    this.had.clear();
+    this.picked = null;
+  }
+
+  /** An open pane was picked: the step is named after it and runs on its provider. Its block id stays here. */
+  private usePane(d: WorkflowDoc, block: string): void {
+    const p = this.panes?.find((x) => x.block_id === block);
+    if (!p) return;
+    const id = this.node;
+    if (p.provider && this.o.fresh) d.useProvider(id, p.provider);
+    else if (p.provider) d.setAgentProvider(id, p.provider);
+    const name = p.label.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '') || id;
+    const slot = d.freeSlot(id, name, p.provider ?? undefined);
+    d.setNodeField(id, 'slot', slot);
+    this.picked = { block, slot };
+    this.given = structuredClone(d.node(id)!.agent);
+  }
+
+  private talk(d: WorkflowDoc, value: string): void {
+    if (value === 'new') return d.setNodeField(this.node, 'session', undefined);
+    const all = this.forks(d);
+    const first = all.find((c) => !c.problem) ?? all[0];
+    if (!first) throw new Error('no earlier agent step runs before this one on every way to it');
+    if (first.problem) throw new Error(first.problem);
+    d.setNodeField(this.node, 'session', `fork:${first.node}`);
+  }
+
+  private forks(d: WorkflowDoc): { node: string; problem: string | null }[] {
+    const errors = (x: WorkflowDoc) => x.validate().diagnostics.filter((g) => g.level === 'error').map((g) => g.message);
+    const known = errors(d);
+    return d.reuseChoices(this.node).map(({ node }) => {
+      const t = d.draft();
+      t.setNodeField(this.node, 'session', `fork:${node}`);
+      return { node, problem: errors(t).find((e) => !known.includes(e)) ?? null };
+    });
+  }
+
+  private setShow(d: WorkflowDoc, show: GateShow[]): void {
+    d.setNodeField(this.node, 'show', show.length ? show : undefined);
+  }
+
+  private writeShow(d: WorkflowDoc, kind: string, at: string, value: string): void {
+    const show = structuredClone((d.node(this.node)!.show as GateShow[] | undefined) ?? []);
+    const i = Number(at);
+    if (kind === 'unshow') show.splice(i, 1);
+    else if (at === '') show.push({ node: value } as GateShow);
+    else if (kind === 'shown') show[i] = { ...(show[i] as object), node: value } as GateShow;
+    else {
+      const { artifact: _a, ...s } = show[i] as { node: string; artifact?: string };
+      show[i] = (value === 'output' ? s : { ...s, artifact: value }) as GateShow;
+    }
+    this.setShow(d, show);
+  }
+
+  /** The settings of one verdict or gate choice. */
+  private writeOutcome(d: WorkflowDoc, kind: string, port: string, value: string): void {
+    const n = d.node(this.node)!;
+    if (kind === 'drop') {
+      for (const e of d.json.edges.filter((x) => x.from === `${this.node}.${port}`)) d.deleteEdge(edgeId(e));
+      if (n.type === 'gate') return d.setNodeField(this.node, 'choices', this.gateChoices(n).filter((c) => c.id !== port));
+      const v = n.verdicts ?? ['done'];
+      return d.setNodeField(this.node, 'verdicts', Array.isArray(v) ? v.filter((x) => x !== port) : Object.fromEntries(Object.entries(v as object).filter(([k]) => k !== port)));
+    }
+    if (kind === 'only') {
+      const v = Object.fromEntries(Object.entries(this.verdicts()).map(([k, s]) => [k, k === port ? { ...s, exclusive: !!value } : s]));
+      return d.setNodeField(this.node, 'verdicts', v);
+    }
+    const all = this.gateChoices(n);
+    const set = (c: GateChoice): GateChoice => {
+      const { [kind as 'label']: _old, ...rest } = c;
+      const v = kind === 'confirm' ? !!value || undefined : kind === 'note' ? (value === 'none' ? undefined : value) : value.trim() || undefined;
+      return { ...rest, ...(v === undefined ? {} : { [kind]: v }) } as GateChoice;
+    };
+    if (kind === 'label' && !value.trim()) throw new Error('a choice needs a name');
+    if (kind === 'key' && [...value.trim()].length > 1) throw new Error('one character');
+    if (kind === 'key' && value.trim() && all.some((c) => c.id !== port && c.key === value.trim())) throw new Error(`"${value.trim()}" is another choice's key`);
+    d.setNodeField(this.node, 'choices', structuredClone(all).map((c) => (c.id === port ? set(c) : c)));
+    // A choice added here takes its port's name from what it is called, until that is set.
+    const auto = kind === 'label' && /^choice_\d+$/.test(port) ? value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^[^a-z]+|_+$/g, '').slice(0, 32) : '';
+    if (auto && !d.ports(this.node).includes(auto)) d.renamePort(this.node, port, auto);
+  }
+
+  private addOutcome(): void {
+    const n = this.n!;
+    const word = n.type === 'gate' ? 'choice' : 'outcome';
+    const ports = this.draft.ports(this.node);
+    let i = 1;
+    while (ports.includes(`${word}_${i}`)) i++;
+    const id = `${word}_${i}`;
+    this.draft.transact(null, () => {
+      if (n.type === 'gate') this.draft.setNodeField(this.node, 'choices', [...structuredClone(this.gateChoices()), { id, label: `Choice ${this.gateChoices().length + 1}` }]);
+      else this.draft.setNodeField(this.node, 'verdicts', n.verdicts && !Array.isArray(n.verdicts) ? { ...(n.verdicts as object), [id]: {} } : [...((n.verdicts as string[] | undefined) ?? ['done']), id]);
+    });
+  }
+
+  override press(key: string): Ask {
+    this.settle();
+    const [kind, rest] = split(key);
+    if (kind === 'sec') this.open.has(rest) ? this.open.delete(rest) : this.open.add(rest);
+    else if (kind === 'preview') this.preview = this.preview === rest ? null : rest;
+    else if (kind === 'editor') return { kind: 'editor', key: rest };
+    else if (key === 'add:out') this.addOutcome();
+    else if (['saveAgent', 'copyAgent', 'editAgent', 'panes', 'delete'].includes(key)) return { kind: key as 'panes' };
+    else return super.press(key);
+    return null;
+  }
+
+  // --- lists ------------------------------------------------------------------
+
+  choices(key: string): { title: string; noun: string; list: Choice[]; current?: string } | null {
+    const [kind, rest] = key.includes(':') ? split(key) : ['', ''];
+    const id = this.node;
+    const none = { value: '', text: '(not connected)', group: 'Or', detail: 'take this line away' };
+    if (kind === 'to') return { title: `Where ${portOf(rest)} goes`, noun: 'steps', list: [...this.targets(id, portOf(rest)), none], current: targetOf(rest) };
+    if (kind === 'new' || kind === 'also') return { title: `Where ${rest} goes`, noun: 'steps', list: this.targets(id, rest) };
+    if (kind === 'ex') return this.exhausted(rest);
+    if (kind === 'var') return { title: `Insert a variable into ${id}.${rest}`, noun: 'variables', list: this.draft.references(id).map((r) => ({ ...r, value: r.text })) };
+    if (key === 'pick:native') {
+      const provider = this.agent!.provider;
+      const list = this.o.natives(provider).map((x) => ({ value: x, text: x, group: `Installed for ${provider}`, detail: nativeWord(provider) }));
+      return { title: `${provider} ${nativeWord(provider)} for ${id}`, noun: 'installed', list: [{ value: '', text: '(none)', group: 'Default', detail: `plain ${provider}` }, ...list], current: this.agent!.native ?? '' };
+    }
+    if (key === 'pick:model') {
+      const provider = this.agent!.provider;
+      const alias = MODEL_ALIASES[provider] ?? [];
+      const used = Object.values(this.draft.agents()).filter((a) => a.provider === provider);
+      const mine = this.draft.json.nodes.filter((x) => this.draft.agentOf(x.id)?.provider === provider).map((x) => this.draft.agentOf(x.id)!);
+      const more = [...new Set([...used, ...mine].flatMap((a) => a.model ?? []))].filter((m) => !alias.includes(m)).sort();
+      const list = [...alias.map((m) => ({ value: m, text: m, group: provider, detail: 'its latest' })), ...more.map((m) => ({ value: m, text: m, group: 'Used in this project', detail: '' }))];
+      return { title: `Model for ${id} (any other can be typed)`, noun: 'models', list: [{ value: '', text: '(default)', group: 'Default', detail: "the agent's or the provider's own" }, ...list], current: this.agent!.model ?? '' };
+    }
+    if (key === 'session') {
+      const fork = this.runIn !== 'reuse';
+      const list = fork ? this.forks(this.draft).map((c) => ({ ...c, adopts: false })) : this.draft.reuseChoices(id);
+      const fits = list.filter((c) => !c.problem);
+      return {
+        title: fork ? `Whose conversation ${id} starts from` : `Whose pane ${id} works on in`,
+        noun: 'steps',
+        list: fits.map((c) => ({ value: c.node, text: c.node, group: 'Earlier steps', detail: `${this.settings(this.draft.agentOf(c.node)!)}${c.adopts ? `: ${id} gets this agent too` : ''}` })),
+        current: parseSession(this.n?.session as string | undefined).kind === 'new' ? undefined : String(this.n!.session).split(':')[1],
+      };
+    }
+    if (key === 'dispatcher') return { title: `Which step starts the branches ${id} waits for`, noun: 'steps', list: this.steps((x) => x.id !== id && this.draft.ports(x.id).length > 1), current: String(this.n?.dispatcher ?? '') };
+    if (kind === 'shown') return { title: `Which result ${id} shows`, noun: 'steps', list: this.steps((x) => ['agent', 'shell', 'report'].includes(x.type)) };
+    return null;
+  }
+
+  private steps(which: (n: RawNode) => boolean): Choice[] {
+    return this.draft.json.nodes.filter(which).map((n) => ({ value: n.id, text: n.id, group: 'Steps', detail: [n.label, KIND[n.type]].filter(Boolean).join(' · ') }));
+  }
+
+  // --- what is wrong ----------------------------------------------------------
+
+  protected about(d: Diagnostic): string | null {
+    const id = this.node;
+    const at = d.at ?? '';
+    if (at.includes('->')) return parseEdgeFrom(at).node === id ? (d.code.startsWith('on_exhausted') ? `ex:${at}` : `line:${at}`) : null;
+    const m = /^nodes\.(\d+)(?:\.([a-z_]+))?/.exec(at);
+    if (m) {
+      if (this.draft.json.nodes[Number(m[1])]?.id !== id) return null;
+      return m[2] ?? 'id';
+    }
+    if (at.startsWith(`${id}.`)) return at.slice(id.length + 1); // a templated field
+    if (at !== id) return null;
+    if (d.code === 'unconnected_port') return `out:${/"[^"]*\.([a-z0-9_]+)"/.exec(d.message)?.[1]}`;
+    return ABOUT.find(([re]) => re.test(d.code))?.[1] ?? 'id';
+  }
+
+  protected override wording(d: Diagnostic): string {
+    return this.n?.[/^nodes\.\d+\.([a-z_]+)$/.exec(d.at ?? '')?.[1] ?? ''] === '' ? 'write something here' : d.message;
+  }
+}

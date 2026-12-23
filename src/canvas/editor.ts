@@ -6,14 +6,16 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { writeFileAtomic } from '../engine/fsutil.ts';
 import { CLI_NODE_ARG_RE, type Diagnostic, cliNodeArgIsLocal, SHELL_ENV_RE, TEMPLATED_FIELDS, type ValidateOptions, validateWorkflow } from '../schema/validate.ts';
 
 /** Dangling shell references are part of workflow validation (`rex-wf validate` / `run` see them too). */
 export { shellRefDiagnostics } from '../schema/validate.ts';
-import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, type AgentDefinitionInput, type AgentOverride, type AgentRef, type Provider, agentRefName, resolveAgent } from '../schema/agents.ts';
+import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, type AgentDefinitionInput, AgentDefinitionSchema, type AgentOverride, type AgentRef, type Provider, agentRefName, launchSignature, resolveAgent } from '../schema/agents.ts';
+import { Graph } from '../schema/graph.ts';
 import { type Reference, referencesFor } from '../schema/references.ts';
-import { NODE_ID_RE, type NodeType, WorkflowNodeSchema, WorkflowSchema, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
+import { DEFAULT_GATE_CHOICES, FAILURE_PORT, NODE_ID_RE, type NodeType, PORT_ID_RE, type Workflow, WorkflowNodeSchema, WorkflowSchema, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
 import { toolProblem } from './agentLibrary.ts';
 import { isManualLayout } from './autoLayout.ts';
 import { History } from './history.ts';
@@ -59,6 +61,35 @@ function parseWorkflow(text: string): RawWorkflow | null {
 
 const canonical = (wf: RawWorkflow): string => JSON.stringify(wf, null, 2) + '\n';
 
+/** `n` with a space in each empty templated field: "nothing written yet" is no reason to not read the rest. */
+const filled = (n: RawNode): RawNode => ({ ...n, ...Object.fromEntries((TEMPLATED_FIELDS[n.type] ?? []).filter((f) => n[f] === '').map((f) => [f, ' '])) });
+
+/**
+ * What `mine` and `theirs` each changed in `base`, together: node by node, line by line, agent by agent.
+ * `clashes`: what both changed, each its own way (`mine` stands).
+ */
+export function mergeWorkflow(base: RawWorkflow, mine: RawWorkflow, theirs: RawWorkflow): { wf: RawWorkflow; clashes: string[] } {
+  const clashes: string[] = [];
+  const byKey = <T>(of: (wf: RawWorkflow) => Map<string, T>): Map<string, T> => {
+    const [b, m, t] = [of(base), of(mine), of(theirs)];
+    const out = new Map<string, T>();
+    for (const k of new Set([...m.keys(), ...t.keys(), ...b.keys()])) {
+      const theirsCounts = isDeepStrictEqual(m.get(k), b.get(k));
+      if (!theirsCounts && !isDeepStrictEqual(t.get(k), b.get(k)) && !isDeepStrictEqual(t.get(k), m.get(k))) clashes.push(k);
+      const v = theirsCounts ? t.get(k) : m.get(k);
+      if (v !== undefined) out.set(k, v);
+    }
+    return out;
+  };
+  const top = byKey((wf) => new Map(Object.entries(wf).filter(([k]) => !['nodes', 'edges', 'agents'].includes(k))));
+  const agents = byKey((wf) => new Map(Object.entries((wf.agents ?? {}) as Record<string, unknown>)));
+  const nodes = byKey((wf) => new Map(wf.nodes.map((n) => [n.id, n])));
+  const edges = byKey((wf) => new Map(wf.edges.map((e) => [edgeId(e), e])));
+  const wf = { ...Object.fromEntries(top), ...(mine.agents || theirs.agents ? { agents: Object.fromEntries(agents) } : {}), nodes: [...nodes.values()], edges: [...edges.values()] } as unknown as RawWorkflow;
+  // As `mine` orders its keys, so taking the result over shows no change where there is none.
+  return { wf: Object.fromEntries([...new Set([...Object.keys(mine), ...Object.keys(wf)])].filter((k) => k in wf).map((k) => [k, wf[k]])) as RawWorkflow, clashes };
+}
+
 /** Rewrite `{{nodes.<id>.…}}` references in a template (whitespace inside the braces kept). */
 export function renameTemplateRefs(tpl: string, id: string, to: string): string {
   return tpl.replace(/\{\{(\s*)([^{}]*?)(\s*)\}\}/g, (whole, a: string, ref: string, b: string) => {
@@ -99,7 +130,7 @@ export function renameShellRefs(text: string, id: string, to: string, keys: read
 /** What saveIfUnchanged did: wrote the file, or refused because the file changed on disk. */
 export type SaveResult = 'saved' | 'conflict';
 
-/** Defaults for a node added with `a` (valid on their own, ready to edit in the inspector). */
+/** Defaults for a node added with `a` (valid on their own, ready to set up in its form). */
 export function newNodeTemplate(type: NodeType, id: string): RawNode {
   switch (type) {
     case 'agent':
@@ -186,11 +217,24 @@ export class WorkflowDoc {
     return this.wf.edges.find((e) => edgeId(e) === id);
   }
 
+  /**
+   * A copy to edit on the side, as a form does: the same edits and checks, and nothing reaches this
+   * document or the file until `adopt` takes it over.
+   */
+  draft(): WorkflowDoc {
+    return new WorkflowDoc('', structuredClone(this.wf), this.vopts);
+  }
+
+  /** Take over the content of a draft (one undo step; none when nothing changed). */
+  adopt(wf: RawWorkflow): void {
+    this.change(null, () => (this.wf = structuredClone(wf)));
+  }
+
   /** Output ports of a node (main + optional), from its parsed form; [] when it does not parse yet. */
   ports(id: string): string[] {
     const n = this.node(id);
     if (!n) return [];
-    const p = WorkflowNodeSchema.safeParse(n);
+    const p = WorkflowNodeSchema.safeParse(filled(n));
     if (!p.success) return n.type === 'end' ? [] : ['out'];
     const { main, optional } = nodePorts(p.data);
     return [...main, ...optional];
@@ -385,7 +429,7 @@ export class WorkflowDoc {
   }
 
   /**
-   * Point an agent node at a provider/native agent (the inspector's picker): defines a workflow
+   * Point an agent node at a provider/native agent (the agent list, a picked pane): defines a workflow
    * agent named `name` when it does not exist yet.
    */
   useAgent(id: string, name: string, def?: AgentDefinitionInput): void {
@@ -400,6 +444,12 @@ export class WorkflowDoc {
   /** Agent definitions a node can name: the project library, shadowed by the workflow's own. */
   agents(): Record<string, AgentDefinition> {
     return { ...this.vopts.repoAgents, ...(this.wf.agents as Record<string, AgentDefinition> | undefined) };
+  }
+
+  /** Where the definition `name` is written: this workflow (it shadows the library's) or the project library. */
+  agentSource(name: string): 'workflow' | 'library' | null {
+    if (Object.hasOwn((this.wf.agents as object | undefined) ?? {}, name)) return 'workflow';
+    return Object.hasOwn(this.vopts.repoAgents ?? {}, name) ? 'library' : null;
   }
 
   /** The settings an agent node runs with (its definition plus the node's own overrides). */
@@ -447,8 +497,7 @@ export class WorkflowDoc {
     if (bad) throw new Error(bad);
     this.transact(null, () => {
       this.useProvider(id, provider);
-      if (was?.instructions !== undefined) this.setAgentSetting(id, 'instructions', was.instructions);
-      else if (was?.instructions_file !== undefined) this.setAgentSetting(id, 'instructions_file', was.instructions_file);
+      this.keepInstructions(id, was);
       // An attach node cannot set it: the permissions are those of the agent already running.
       if (was?.mode === 'manual' && n.target !== 'attach') this.setAgentSetting(id, 'mode', 'manual');
     });
@@ -499,6 +548,69 @@ export class WorkflowDoc {
     if (!Object.hasOwn((this.wf.agents as object | undefined) ?? {}, name)) return null;
     const used = this.wf.nodes.filter((n) => n.id !== id && n.type === 'agent' && n.agent && agentRefName(n.agent as AgentRef) === name).map((n) => n.id);
     return used.length ? `this workflow has its own "${name}", used by ${used.join(', ')}; choose another name` : null;
+  }
+
+  /**
+   * Work on in the pane of the earlier step `from`. A run takes that only with the same launch settings and
+   * workspace, so where they differ this step gets `from`'s agent and workspace; its role instructions stay.
+   */
+  reuseStep(id: string, from: string): void {
+    this.need(id);
+    if (this.need(from).type !== 'agent') throw new Error(`${from} is not an agent step`);
+    this.transact(null, () => {
+      const n = this.need(id);
+      const t = this.need(from);
+      if (n.target === 'attach') this.setNodeField(id, 'target', undefined);
+      const was = this.agentOf(id);
+      if (this.launch(id) !== this.launch(from)) {
+        const ref = structuredClone(t.agent) as AgentRef;
+        if (typeof ref === 'object') {
+          delete ref.instructions;
+          delete ref.instructions_file;
+        }
+        n.agent = typeof ref === 'object' && Object.keys(ref).length === 1 ? ref.use : ref;
+        this.keepInstructions(id, was);
+      }
+      for (const k of ['at', 'refresh']) delete n[k];
+      if (t.workspace === undefined) delete n.workspace;
+      else n.workspace = t.workspace;
+      n.session = `reuse:${from}`;
+    });
+  }
+
+  /** What a pane must have been launched with to be reused by a node (null: no known agent). */
+  private launch(id: string): string | null {
+    const def = AgentDefinitionSchema.safeParse(this.agentOf(id));
+    return def.success ? launchSignature(def.data) : null;
+  }
+
+  /** Node `id` got another agent: it keeps the role instructions (text or file) it had. */
+  private keepInstructions(id: string, was: { instructions?: string; instructions_file?: string } | undefined): void {
+    if (was?.instructions !== undefined) this.setAgentSetting(id, 'instructions', was.instructions);
+    else if (was?.instructions_file !== undefined) this.setAgentSetting(id, 'instructions_file', was.instructions_file);
+  }
+
+  /**
+   * The earlier agent steps whose pane node `id` could work on in, the nearest first: those every way to it
+   * passes, less the ones that would bring a new error (`problem`). `adopts`: it would get that step's agent.
+   */
+  reuseChoices(id: string): { node: string; problem: string | null; adopts: boolean }[] {
+    const blank = this.draft();
+    blank.wf.nodes = blank.wf.nodes.map(filled);
+    const dom = new Graph(blank.wf as unknown as Workflow).dominators();
+    const known = new Set(blank.errors());
+    const steps = [...(dom.get(id) ?? [])].filter((x) => x !== id && this.node(x)?.type === 'agent' && this.node(x)?.target !== 'attach');
+    return steps
+      .sort((a, b) => dom.get(b)!.size - dom.get(a)!.size)
+      .map((node) => {
+        const d = blank.draft();
+        d.reuseStep(id, node);
+        return { node, problem: d.errors().find((e) => !known.has(e)) ?? null, adopts: this.launch(id) !== this.launch(node) };
+      });
+  }
+
+  private errors(): string[] {
+    return this.validate().diagnostics.filter((d) => d.level === 'error').map((d) => d.message);
   }
 
   /** Delete a node with its edges and every reference to it (on_exhausted, session, at, dispatcher). */
@@ -591,6 +703,55 @@ export class WorkflowDoc {
       this.wf.edges.push(loop ? { ...e, loop: true, max_traversals: DEFAULT_MAX_TRAVERSALS } : e);
     });
     return { edge: id, loop };
+  }
+
+  /**
+   * `from.port` goes to `to` instead of where edge `eid` leads (null: there too), or, with `to` null, no
+   * longer there. The edge keeps its place and label, and its loop settings while it still closes a cycle.
+   * Returns the edge's new id.
+   */
+  route(eid: string | null, from: string, port: string, to: string | null): string | null {
+    const i = eid === null ? -1 : this.wf.edges.findIndex((e) => edgeId(e) === eid);
+    const old = this.wf.edges[i];
+    if (eid !== null && !old) throw new Error(`no edge ${eid}`);
+    if (old && old.to === to) return eid;
+    return this.transact(null, () => {
+      if (old) this.deleteEdge(eid!);
+      if (to === null) return null;
+      const { edge, loop } = this.connect(from, port, to);
+      if (!old) return edge;
+      const { from: _f, to: _t, ui: _u, loop: _l, max_traversals, on_exhausted, ...rest } = old;
+      const kept = loop && old.loop ? { ...(max_traversals === undefined ? {} : { max_traversals }), ...(on_exhausted === undefined ? {} : { on_exhausted }) } : {};
+      this.wf.edges.splice(i, 0, { ...this.wf.edges.pop()!, ...kept, ...rest });
+      if (kept.on_exhausted && !this.exhaustTargets(edge).includes(kept.on_exhausted)) this.setEdgeField(edge, 'on_exhausted', undefined);
+      return edge;
+    });
+  }
+
+  /** The nodes loop `eid` can go to once it is exhausted: none that leads back to it, and no join. */
+  exhaustTargets(eid: string): string[] {
+    const e = this.edge(eid);
+    if (!e) return [];
+    const from = parseEdgeFrom(e.from).node;
+    const rest = this.wf.edges.filter((x) => x !== e);
+    const next = (id: string) => rest.filter((x) => parseEdgeFrom(x.from).node === id).flatMap((x) => (x.loop ? [exhaustTarget(x) ?? ''] : [x.to]));
+    return this.wf.nodes.filter((n) => n.type !== 'start' && n.type !== 'join' && !reachable(n.id, next).has(from)).map((n) => n.id);
+  }
+
+  /** Rename an output of an agent or a gate, with the edges that leave on it. */
+  renamePort(id: string, port: string, to: string): void {
+    const n = this.need(id);
+    if (port === to) return;
+    if (!PORT_ID_RE.test(to)) throw new Error('lower-case letters, digits and _, starting with a letter');
+    if (this.ports(id).includes(to)) throw new Error(to === FAILURE_PORT[n.type] ? `"${to}" is taken: it is where a failed step goes` : `"${to}" is there already`);
+    this.change(null, () => {
+      if (n.type === 'gate') n.choices = structuredClone((n.choices as { id: string }[] | undefined) ?? DEFAULT_GATE_CHOICES).map((c) => (c.id === port ? { ...c, id: to } : c));
+      else {
+        const v = n.verdicts ?? [port];
+        n.verdicts = Array.isArray(v) ? v.map((x) => (x === port ? to : x)) : Object.fromEntries(Object.entries(v as object).map(([k, spec]) => [k === port ? to : k, spec]));
+      }
+      for (const e of this.wf.edges) if (e.from === `${id}.${port}`) e.from = `${id}.${to}`;
+    });
   }
 
   setEdgeField(id: string, key: string, value: unknown): void {
@@ -769,8 +930,7 @@ export class WorkflowDoc {
    * offer nothing (that is when it is wanted most); any other schema error is, and is thrown.
    */
   references(id: string): Reference[] {
-    const nodes = this.wf.nodes.map((n) => ({ ...n, ...Object.fromEntries((TEMPLATED_FIELDS[n.type as NodeType] ?? []).filter((f) => n[f] === '').map((f) => [f, ' '])) }));
-    const r = WorkflowSchema.safeParse({ ...this.wf, nodes });
+    const r = WorkflowSchema.safeParse({ ...this.wf, nodes: this.wf.nodes.map(filled) });
     if (!r.success) throw new Error(`fix this first: ${r.error.issues[0]!.path.join('.')}: ${r.error.issues[0]!.message}`);
     return referencesFor(r.data, id);
   }
@@ -922,15 +1082,19 @@ export class WorkflowDoc {
 
   /** Is `to` reachable from `from` over forward (non-loop) edges? */
   private reaches(from: string, to: string): boolean {
-    const seen = new Set<string>();
-    const stack = [from];
-    while (stack.length) {
-      const id = stack.pop()!;
-      if (id === to) return true;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      for (const e of this.wf.edges) if (!e.loop && parseEdgeFrom(e.from).node === id) stack.push(e.to);
-    }
-    return false;
+    return reachable(from, (id) => this.wf.edges.filter((e) => !e.loop && parseEdgeFrom(e.from).node === id).map((e) => e.to)).has(to);
   }
+}
+
+/** `from` and everything `next` leads to from it. */
+function reachable(from: string, next: (id: string) => string[]): Set<string> {
+  const seen = new Set<string>();
+  const stack = [from];
+  while (stack.length) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    stack.push(...next(id));
+  }
+  return seen;
 }
