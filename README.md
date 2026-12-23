@@ -58,9 +58,10 @@ run history untouched.
    next file and `q` to close the pager. Outside Rex, press `Esc` to close the inline view.
 3. Press `r`, then `1` to retry. To practice an override instead, choose `2` to complete
    manually. The confirmation will still show the failed test and the override.
-4. At **Review diff**, press `Enter`, then `y` to see the sample commit and test result.
-   Press `y` again to confirm or `n` to cancel. After simulated landing, the run reads
-   **ended**. Press `q` to quit and discard the temporary files.
+4. At **Review diff**, press `Enter` to open the decision card. Its buttons open the diff and the
+   log. Press `y` to see the sample commit and its test result. Press `y` again to confirm, or `n`
+   to go back. After simulated landing, the run reads **ended**. Press `q` to quit and discard the
+   temporary files.
 
 `rex-wf demo --fast` shortens the automatic steps. The failed check and approval still wait for you.
 
@@ -227,9 +228,8 @@ for the cheat sheet:
 |---|---|
 | arrows, `hjkl`, `Tab` / `Shift-Tab` | select a node |
 | `L` or click **Graph** / **List** | switch monitor view |
-| `Enter` or click | agent: go to its pane (`↗` marks an open one) · shell: open its log, [live](#live-logs) while it runs · report: open it · gate: open the decide bar (a click never decides) |
-| `1`–`9`, `y` / `n` | decide a pending gate (landing choices ask you to confirm) |
-| `v` | view the output, log, report or diff in a floating pager |
+| `Enter` or click | agent: go to its pane (`↗` marks an open one) · shell: open its log, [live](#live-logs) while it runs · report: open it · gate: open its [decision card](#decide-a-gate) (opening it never decides) |
+| `v` | view the output, log, report or diff: in a floating pager in Rex, else in the canvas |
 | `r` | [recovery menu](#recovery) |
 | `p` / `S` | pause or resume scheduling / stop the run |
 | `q` | quit the canvas (the run keeps going) |
@@ -248,8 +248,24 @@ status, elapsed time and live blocking reason. Use the wheel, arrow keys or `j` 
 
 Open a **Needs you** row in Home to jump to the exact node iteration, or use
 `rex-wf canvas --run <id> --node <id> --iter <n>`. A stale target shows a notice. After an exact
-jump or an automatic selection change, the canvas swallows the first decision key. Pending gates
-and holds also appear in Rex’s Activity sidebar through OSC 7501.
+jump to a gate its decision card is open. That card opened by itself, so it asks you to press the
+first choice key again. Pending gates and holds also appear in Rex’s Activity sidebar through OSC 7501.
+
+### Decide a gate
+
+A pending gate opens a card with a summary of the review, buttons for the files behind it, and the
+choices with where each one leads.
+
+- Pick a choice with `1`–`9`, with its letter, with the arrow keys and `Enter`, or with the mouse.
+- Some choices take feedback. Write it on the card, on as many lines as you need, and press `Ctrl-S`
+  to send it. Closing the card keeps your text until the gate is decided or moves on.
+- Landing choices show the commit, its tests and every override. Press `y` to confirm. When no tests
+  ran at that commit, press `A` to accept that first.
+- `v` opens the review file. `Esc` goes back from the confirm step, and closes the card from the
+  choices. Neither decides anything.
+
+If the gate moves on while its card is open, the card says **STALE** and decides nothing more. In a
+pane smaller than 24 × 8 the card does not decide either.
 
 ### Notifications
 
@@ -558,10 +574,10 @@ rex-wf never lands unless you approve the exact commit:
 
 1. Coder snapshots are merged onto `wf/<run>/integration`, and the tests run there.
 2. The land gate shows the **actual integrated diff**, pinned to the integration commit's SHA.
-3. Any choice that can reach `land` without passing another gate opens a **2-step confirm bar**.
-   It shows the commit count, the short SHA, the test status and every override, such as
-   "Tests: FAILED, overridden by you at 14:02". Press `y` to confirm, or `n` / `Esc` to cancel.
-   Templates cannot turn this off.
+3. Any choice that can reach `land` without passing another gate asks you to **confirm in a second
+   step** on the [decision card](#decide-a-gate). It shows the commit, the number of commits, the test
+   status and every override. Press `y` to confirm, or `n` / `Esc` to go back. Templates cannot turn
+   this off.
 4. The approval is pinned to that SHA (`WF_APPROVED_SHA`). If the integration branch moved after
    the gate opened, the decision is refused, and gate.md and the diff are regenerated for you to
    review again.
@@ -570,11 +586,11 @@ rex-wf never lands unless you approve the exact commit:
    stops it.
 
 **Overrides.** When you choose an override path at a test gate, or complete a node by hand, the
-run records it per SHA, and the confirm bar shows it.
+run records it per SHA, and the confirm step shows it.
 
-There is **no** `approve` or `reject` CLI command. Gates are decided only by a keypress in the
-canvas, so agents cannot approve their own work. This guards against mistakes. It is not an OS
-security boundary.
+There is **no** `approve` or `reject` CLI command. Gates are decided only by a key or a click
+on the card in the canvas, so agents cannot approve their own work. This guards against mistakes. It
+is not an OS security boundary.
 
 ## Recovery
 
