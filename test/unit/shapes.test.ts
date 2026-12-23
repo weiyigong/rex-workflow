@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest';
 import { Screen } from '../../src/canvas/buffer.ts';
 import { type Scene, accentOf, buildScene, drawGraph, hitTest, palette, statusStyle } from '../../src/canvas/renderer.ts';
 import { type Box, type ShapeBox, anchorPx, bottomSpan, boxSize, exitLead, figureSpan, hits, midRow, outlineGlyphs, outlinePx, portRows, sdOutline, shapeOf, textSpots } from '../../src/canvas/shapes.ts';
-import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { type GraphViewModel, graphOfRun } from '../../src/canvas/graphModel.ts';
+import type { NodeView } from '../../src/schema/ipc.ts';
 
 const TYPES = ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report'];
 const CELLS = [{ w: 8, h: 16 }, { w: 16, h: 32 }, { w: 9, h: 21 }, { w: 14, h: 28 }];
@@ -18,10 +19,10 @@ const NODES = [
   node('meet', 'join', 'queued'), node('write', 'report', 'not reached'), node('done', 'end', 'not reached'),
 ];
 const EDGES = [edge('start', 'out', 'plan'), edge('plan', 'done', 'check'), edge('check', 'ok', 'sign'), edge('sign', 'approved', 'meet'), edge('sign', 'rejected', 'plan', true), edge('meet', 'out', 'write'), edge('write', 'out', 'done')];
-const snapOf = (nodes = NODES) => ({ run_id: 'r', nodes, edges: EDGES, holds: [] }) as unknown as RunSnapshot;
-const draw = (snap: RunSnapshot, scene: Scene, dark = true, pixels = false) => {
+const graphFrom = (nodes = NODES) => graphOfRun({ nodes, edges: EDGES });
+const draw = (graph: GraphViewModel, scene: Scene, dark = true, pixels = false) => {
   const scr = new Screen(200, 16);
-  drawGraph(scr, snap, scene, { ox: 0, oy: 0, selected: null }, palette(dark), 16, { pixels });
+  drawGraph(scr, graph, scene, { ox: 0, oy: 0 }, palette(dark), 16, { pixels });
   return scr;
 };
 
@@ -106,12 +107,12 @@ describe('shape geometry', () => {
 });
 
 describe('cells renderer', () => {
-  const snap = snapOf();
-  const scene = buildScene(snap, { cols: 200 });
+  const graph = graphFrom();
+  const scene = buildScene(graph, { cols: 200 });
   const boxOf = (id: string): Box => scene.boxes.get(id)!;
 
   it('draws each shape, with lines meeting it', () => {
-    const lines = draw(snap, scene).dump().split('\n').map((l) => l.trimEnd());
+    const lines = draw(graph, scene).dump().split('\n').map((l) => l.trimEnd());
     const at = (id: string) => {
       const b = boxOf(id);
       return lines.slice(b.y, b.y + b.h).map((l) => [...l.padEnd(200)].slice(b.x, b.x + b.w).join('').trimEnd());
@@ -121,36 +122,37 @@ describe('cells renderer', () => {
     expect(at('check')).toEqual(['╱────────────╲', '│ >_ check   │', '│ ✗ fail     │', '╲────────────╱']);
     expect(at('sign')).toEqual([' ╱╲  sign', '╱  ╲', '╲  ╱────────────', ' ╲╱  ◆ your call']);
     expect(at('meet')).toEqual([' ╭──────╮', '< … meet >', ' ╰──────╯']);
-    expect(at('write')).toEqual(['┌───────────┬╲', '│ ≡ write   └┤', '│ · not reac…│', '└────────────┘']);
+    expect(at('write')).toEqual(['┌───────────┬╲', '│ ≡ write   └┤', '│ · not yet  │', '└────────────┘']);
   });
 
   it('a node keeps its colour whatever it is doing; its badge names the state in words or an icon', () => {
     for (const dark of [true, false]) {
       const p = palette(dark);
       const statuses = ['not reached', 'queued', 'working', 'needs you', 'waiting on you', 'quiet', 'done', 'fail', 'error', 'cancelled'];
-      for (const n of NODES) expect(new Set(statuses.map((status) => accentOf({ ...n, status } as NodeView, p))).size).toBe(1);
+      for (const n of NODES) expect(new Set(statuses.map((status) => accentOf(graphFrom([{ ...n, status }]).nodes[0]!, p))).size).toBe(1);
       const badges = statuses.map((status) => statusStyle({ ...NODES[1]!, status }, p).badge);
       expect(new Set(badges).size).toBe(statuses.length);
       expect(new Set(badges.map((b) => b.split(' ')[0])).size).toBeGreaterThanOrEqual(8);
       // Every type and provider is told apart by colour as well as by shape.
       expect(new Set([...Object.values(p.type), ...Object.values(p.provider)]).size).toBe(Object.keys(p.type).length + 3);
     }
-    expect(accentOf({ type: 'agent', provider: 'claude' }, palette(true))).toBe('38;2;217;119;87');
-    expect(accentOf({ type: 'agent', provider: 'codex' }, palette(true))).toBe('38;2;86;139;216');
-    expect(accentOf({ type: 'agent', provider: 'agy' }, palette(true))).toBe('38;2;152;115;216');
+    expect(accentOf({ kind: 'agent', provider: 'claude' }, palette(true))).toBe('38;2;217;119;87');
+    expect(accentOf({ kind: 'agent', provider: 'codex' }, palette(true))).toBe('38;2;86;139;216');
+    expect(accentOf({ kind: 'agent', provider: 'agy' }, palette(true))).toBe('38;2;152;115;216');
   });
 
   it('circles and joins show their state as an icon beside their name', () => {
-    const done = snapOf(NODES.map((n) => ({ ...n, status: 'done' })));
+    const done = graphFrom(NODES.map((n) => ({ ...n, status: 'done' })));
     const text = draw(done, scene).dump();
     expect(text).toContain('✓ done');
     expect(text).toContain('< ✓ meet >');
-    expect(draw(snapOf(NODES.map((n) => ({ ...n, status: '@x' }))), scene).dump()).toContain('< ⊕ meet >');
-    expect(draw(snapOf(NODES.map((n) => (n.id === 'start' ? { ...n, status: '!bad' } : n))), scene).dump()).toContain('✗ st');
+    expect(draw({ ...graph, nodes: graph.nodes.map((n) => ({ ...n, badge: null })) }, scene).dump()).toContain('< ⊕ meet >');
+    const bad = { diagnostics: [{ level: 'error' as const, message: 'bad' }], badge: { icon: '✗', text: 'bad', tone: 'error' as const } };
+    expect(draw({ ...graph, nodes: graph.nodes.map((n) => (n.id === 'start' ? { ...n, ...bad } : n)) }, scene).dump()).toContain('✗ st');
   });
 
   it('pixel mode leaves no outline or lead glyph, and all the text', () => {
-    const text = draw(snap, scene, true, true).dump();
+    const text = draw(graph, scene, true, true).dump();
     expect(text).not.toMatch(/[─│╭╮╰╯┌┐└┘╱╲═║┬┤]/);
     for (const s of ['▶', '■', '>_ check', 'sign', '◆ your call', 'meet', '≡ write', 'claude']) expect(text).toContain(s);
   });

@@ -14,32 +14,18 @@ import { type Box, type LEdge, boxSize, routeEdges } from '../../src/canvas/layo
 import { buildScene, palette } from '../../src/canvas/renderer.ts';
 import { sceneToSprites } from '../../src/canvas/sprites.ts';
 import { GATE_NAMES, TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
-import type { RunSnapshot } from '../../src/schema/ipc.ts';
-import { edgeId, parseEdgeFrom } from '../../src/schema/workflow.ts';
+import { type Raw, graphOf } from './helpers/graph.ts';
 
 /** The templates as they were saved with hand-placed coordinates: legacy files must keep drawing well. */
 const MANUAL = path.join(import.meta.dirname, '../fixtures/templates-manual');
 const FIXTURE = path.join(MANUAL, 'gated.json');
 const opts = { forkProviders: ['claude'] as const };
 
-type Raw = { nodes: { id: string; type: string; label?: string; ui?: { x: number; y: number } }[]; edges: { from: string; to: string; loop?: boolean; max_traversals?: number; on_exhausted?: string }[] };
-
 function docOf(wf: unknown): WorkflowDoc {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-lr-')), '.rex-wf', 'workflows', 'gated.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(wf, null, 2));
   return WorkflowDoc.load(file, opts);
-}
-
-/** The snapshot the canvas would draw for a workflow (statuses are irrelevant to geometry). */
-function snapOf(wf: Raw): RunSnapshot {
-  return {
-    nodes: wf.nodes.map((n) => ({ id: n.id, type: n.type, label: n.label ?? n.id, status: `@${n.type}`, ui: n.ui })),
-    edges: wf.edges.map((e) => {
-      const { node, port } = parseEdgeFrom(e.from);
-      return { id: edgeId(e), from: node, port, to: e.to, loop: !!e.loop, max: e.max_traversals ?? null, traversals: 0, on_exhausted: e.on_exhausted ?? null };
-    }),
-  } as unknown as RunSnapshot;
 }
 
 function overlaps(boxes: Box[]): string[] {
@@ -109,7 +95,7 @@ describe('editor follows on_exhausted routes', () => {
   });
 
   it('L leaves out an exhaustion route that closes a forward cycle (invalid document), so ranks stay bounded', () => {
-    const wide = (d: WorkflowDoc) => buildScene(snapOf(d.json as unknown as Raw)).width;
+    const wide = (d: WorkflowDoc) => buildScene(graphOf(d.json as unknown as Raw)).width;
     const valid = docOf(gated);
     valid.autoLayout();
     const cyclic = docOf(gated);
@@ -122,7 +108,7 @@ describe('editor follows on_exhausted routes', () => {
   it('L ranks review_gate after reviewer (not beside start) and lays gated.json out without overlaps', () => {
     const doc = docOf(gated);
     doc.autoLayout();
-    const { boxes, mode } = buildScene(snapOf(doc.json as unknown as Raw));
+    const { boxes, mode } = buildScene(graphOf(doc.json as unknown as Raw));
     expect(mode).not.toBe('manual');
     expect(boxes.get('review_gate')!.x).toBeGreaterThan(boxes.get('reviewer')!.x);
     expect(overlaps([...boxes.values()])).toEqual([]);
@@ -132,7 +118,7 @@ describe('editor follows on_exhausted routes', () => {
 describe('template layouts and edge routes', () => {
   for (const [name, wf] of variants()) {
     it(`${name}: no two boxes overlap, and no route runs through a box or across another bundle's label`, () => {
-      const scene = buildScene(snapOf(wf));
+      const scene = buildScene(graphOf(wf));
       const boxes = [...scene.boxes.values()];
       expect(overlaps(boxes), name).toEqual([]);
       const problems: string[] = [];
@@ -150,7 +136,7 @@ describe('template layouts and edge routes', () => {
     });
 
     it(`${name}: arrows are not knotted, every loop is labelled, every label touches its own line`, () => {
-      const scene = buildScene(snapOf(wf));
+      const scene = buildScene(graphOf(wf));
       const problems: string[] = [];
       const labels = scene.routes.flatMap((r) => (r.label ? [{ r, l: r.label }] : []));
       for (const r of scene.routes) {
@@ -163,7 +149,7 @@ describe('template layouts and edge routes', () => {
         for (const o of scene.routes)
           if (o.edge.to !== r.edge.to && cells.some(([x, y]) => x === o.head.x && y === o.head.y)) problems.push(`${r.edge.id} over the head of ${o.edge.id}`);
         if (r.edge.loop && !r.label) {
-          const text = r.edge.text ?? ` ${r.edge.port} ↺ `;
+          const text = r.edge.text;
           const under = labels.some(({ l }) => l.text === text && cells.some(([x, y]) => y === l.y && x >= l.x && x < l.x + l.text.length));
           if (!under) problems.push(`${r.edge.id} has no label`);
         }
@@ -178,9 +164,9 @@ describe('template layouts and edge routes', () => {
     });
 
     it(`${name}: in pixel mode every line is cut under every label it passes (bundled siblings too)`, () => {
-      const snap = snapOf(wf);
+      const snap = graphOf(wf);
       const scene = buildScene(snap);
-      const frame = sceneToSprites(snap, scene, { ox: 0, oy: 0, selected: null }, palette(true), { dark: true }, { cols: 400, rows: 80 });
+      const frame = sceneToSprites(snap, scene, { ox: 0, oy: 0 }, palette(true), { dark: true }, { cols: 400, rows: 80 });
       const labels = scene.routes.flatMap((r) => (r.label ? [r.label] : []));
       for (const e of frame.edges) {
         const cells = cellsOf(e.points);
@@ -195,11 +181,11 @@ describe('template layouts and edge routes', () => {
 
 describe('router', () => {
   const box = (id: string, x: number, y: number, label = id): Box => ({ id, x, y, ...boxSize({ id, type: 'agent', label }) });
-  const edge = (from: string, to: string, port = 'done', loop = false): LEdge => ({ id: `${from}.${port}->${to}`, from, port, to, loop });
+  const edge = (from: string, to: string, port = 'done', loop = false, text: string | null = null): LEdge => ({ id: `${from}.${port}->${to}`, from, port, to, loop, text });
 
   it('detours around a box that sits on the straight line (it used to draw through it)', () => {
     const boxes = new Map([box('A', 2, 2), box('B', 28, 2), box('C', 56, 2)].map((b) => [b.id, b]));
-    const [r] = routeEdges([edge('A', 'C')], boxes, new Set());
+    const [r] = routeEdges([edge('A', 'C')], boxes);
     const b = boxes.get('B')!;
     expect(cellsOf(r!.points).some(([x, y]) => x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h)).toBe(false);
     expect(r!.points[0]).toEqual([16, 4]);
@@ -209,36 +195,30 @@ describe('router', () => {
 
   it('keeps the old shapes when nothing is in the way: straight, one dog-leg, loop under both boxes', () => {
     const boxes = new Map([box('A', 2, 2), box('B', 28, 2), box('C', 28, 10)].map((b) => [b.id, b]));
-    const [ab, bc, back] = routeEdges([edge('A', 'B'), edge('B', 'C'), edge('B', 'A', 'again', true)], boxes, new Set());
+    const [ab, bc, back] = routeEdges([edge('A', 'B'), edge('B', 'C'), edge('B', 'A', 'again', true, ' ↺ Again ')], boxes);
     expect(ab!.points).toEqual([[16, 4], [27, 4]]);
-    expect(routeEdges([edge('A', 'C')], boxes, new Set())[0]!.points).toHaveLength(4); // right, down, right
+    expect(routeEdges([edge('A', 'C')], boxes)[0]!.points).toHaveLength(4); // right, down, right
     expect(bc!.points[0]).toEqual([42, 4]); // B's right side, below to C (its left is behind B's right edge)
     expect(back!.style).toBe('dashed');
     expect(back!.points[0]![1]).toBe(6); // leaves B's bottom
     expect(back!.points.at(-1)![1]).toBe(6); // enters A's bottom
     expect(back!.head.ch).toBe('▲');
-    expect(back!.label?.text).toBe(' again ↺ ');
+    expect(back!.label?.text).toBe(' ↺ Again ');
   });
 
   it('a port label that has no room before the next box moves onto the route, clear of boxes', () => {
     const boxes = new Map([box('A', 2, 2), box('B', 20, 2), box('C', 20, 12)].map((b) => [b.id, b]));
-    const routes = routeEdges([edge('A', 'B', 'ok'), edge('A', 'C', 'something_long')], boxes, new Set(['A']));
+    const routes = routeEdges([edge('A', 'B', 'ok', false, ' Ok '), edge('A', 'C', 'something_long', false, ' Something long ')], boxes);
     for (const r of routes) {
       const l = r.label!;
       for (const b of boxes.values()) expect(l.y >= b.y && l.y < b.y + b.h && l.x + l.text.length > b.x && l.x < b.x + b.w, `${l.text} in ${b.id}`).toBe(false);
     }
   });
 
-  it('edges sharing a source port share one label', () => {
-    const boxes = new Map([box('A', 2, 8), box('B', 28, 2), box('C', 28, 14)].map((b) => [b.id, b]));
-    const routes = routeEdges([edge('A', 'B', 'go'), edge('A', 'C', 'go'), edge('A', 'B', 'stop')], boxes, new Set(['A']));
-    expect(routes.filter((r) => r.label?.text === 'go')).toHaveLength(1);
-  });
-
   it('a port label of 32+ characters still rides its stub (the search window grows with it)', () => {
     const boxes = new Map([box('a', 60, 5), box('b', 5, 5), box('c', 5, 30)].map((b) => [b.id, b]));
     const long = 'x'.repeat(40);
-    const [r] = routeEdges([edge('a', 'b', long), edge('a', 'c', 'no')], boxes, new Set(['a']));
+    const [r] = routeEdges([edge('a', 'b', long, false, long), edge('a', 'c', 'no')], boxes);
     expect(r!.label).toEqual({ x: 75, y: 6, text: long });
     expect(r!.points.slice(0, 2)).toEqual([[74, 6], [114, 6]]); // the line runs under the whole label (75..114)
   });
@@ -246,7 +226,7 @@ describe('router', () => {
   it('stays fast when a node is dragged far away or the layout is spread out', () => {
     const gated = JSON.parse(fs.readFileSync(FIXTURE, 'utf8')) as Raw;
     const time = (wf: Raw) => {
-      const snap = snapOf(wf);
+      const snap = graphOf(wf);
       buildScene(snap);
       const t0 = performance.now();
       buildScene(snap);
@@ -255,13 +235,13 @@ describe('router', () => {
     const far = structuredClone(gated);
     far.nodes.find((n) => n.id === 'reviewer')!.ui = { x: 3608, y: 1600 };
     const spread = structuredClone(gated);
-    for (const n of spread.nodes) n.ui = { x: n.ui!.x * 10, y: n.ui!.y * 10 };
+    for (const n of spread.nodes) n.ui = { x: n.ui!.x! * 10, y: n.ui!.y! * 10 };
     expect(time(far)).toBeLessThan(150);
     expect(time(spread)).toBeLessThan(300);
   });
 
   it('routes the gated template quickly enough for interactive dragging', () => {
-    const snap = snapOf(generateWorkflow('gated', { coders: ['claude', 'agy', 'codex'] }) as unknown as Raw);
+    const snap = graphOf(generateWorkflow('gated', { coders: ['claude', 'agy', 'codex'] }) as unknown as Raw);
     buildScene(snap);
     const t0 = performance.now();
     for (let i = 0; i < 5; i++) buildScene(snap);

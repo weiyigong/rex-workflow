@@ -7,11 +7,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { graphOfRun } from '../../src/canvas/graphModel.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { discussionOf } from '../../src/engine/discussion.ts';
 import { RunHost, createRun } from '../../src/engine/reconciler.ts';
 import type { LayoutNode, RexClient } from '../../src/engine/rexClient.ts';
 import { parseWorkflowOrThrow, validateWorkflow } from '../../src/schema/validate.ts';
+import { type Raw as RawGraph, graphOf } from './helpers/graph.ts';
 import { happy, loadTemplate, simulate } from '../helpers.ts';
 
 let tmp = '';
@@ -260,5 +262,19 @@ describe('discussion termination', () => {
     expect(codes(wf)).not.toContain('template_discussion');
     wf.nodes.find((n: Raw) => n.id === 'report').template = '{{discussion.winner}}';
     expect(codes(wf)).toContain('template_unknown');
+  });
+});
+
+describe('the graph a canvas gets', () => {
+  it('names and orders its lines as the editor does: labels, declared order and outcomes are in the snapshot', async () => {
+    const wf = generateWorkflow('discuss', {}) as unknown as RawGraph;
+    const from = (port: string) => wf.edges.find((e) => e.from === port)!;
+    from('synthesize.done').label = 'ready';
+    from('agent_b.reply').label = 'not yet';
+    const { host } = await run(wf);
+    const live = graphOfRun(host.snapshot());
+    expect(live.edges).toEqual(graphOf(wf).edges);
+    expect(live.edges.map((e) => e.label)).toEqual(expect.arrayContaining(['ready', 'not yet']));
+    expect(live.nodes.filter((n) => n.kind === 'end').map((n) => [n.id, n.outcome])).toEqual([['done', 'completed'], ['aborted', 'stopped']]);
   });
 });

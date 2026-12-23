@@ -15,7 +15,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import type { Diagnostic, ValidateOptions } from '../schema/validate.ts';
 import { edgeId, parseEdgeFrom } from '../schema/workflow.ts';
 import { type AgentDefinition, type AgentDefinitionInput, type AgentRef, PROVIDERS, type Provider, agentRefName, resolveAgent } from '../schema/agents.ts';
@@ -36,6 +35,7 @@ import { AgentPicker, type AgentPick } from './agentPicker.ts';
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
 import { PRESETS, type Preset, presetOf } from './presets.ts';
 import { PX_PER_COL, PX_PER_ROW } from './autoLayout.ts';
+import { type EndOutcome, type GraphNode, type GraphViewModel, graphEdges } from './graphModel.ts';
 import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, fitScene, hitTest, neighbour, palette } from './renderer.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
@@ -138,7 +138,7 @@ export class EditorApp {
   private readonly o: EditorOptions;
   private scene: Scene | null = null;
   private sceneCols = 0;
-  private snap: RunSnapshot | null = null;
+  private graph: GraphViewModel | null = null;
   private view: ViewState = { ox: 0, oy: 0, selected: null };
   private mode: Mode = { kind: 'normal' };
   /** Bumped by Esc on a busy `R` step: whatever that step was waiting for is then dropped. */
@@ -367,27 +367,56 @@ export class EditorApp {
   }
 
   private rebuild(): void {
+    const diags = [...this.doc.diagnosticsByTarget().values()].flat();
+    this.valid = diags.some((d) => d.level === 'error') ? 'error' : diags.length ? 'warn' : 'ok';
+    this.graph = this.graphOfDoc();
+    this.sceneCols = this.graphCols(this.layout());
+    this.scene = buildScene(this.graph, { cols: this.sceneCols });
+    if (this.view.selected && !this.doc.node(this.view.selected)) this.view.selected = this.doc.json.nodes[0]?.id ?? null;
+  }
+
+  /** The document as a graph: what each step runs, and what is wrong with it. */
+  private graphOfDoc(): GraphViewModel {
     const wf = this.doc.json;
     const diags = this.doc.diagnosticsByTarget();
     const orphans = this.doc.orphans();
-    const nodes: NodeView[] = wf.nodes.map((n) => {
-      const errs = (diags.get(n.id) ?? []).filter((d) => d.level === 'error');
-      const status = errs.length ? `!${errs[0]!.message}` : orphans.has(n.id) && n.type !== 'start' ? 'not reached' : `@${this.badge(n)}`;
-      return { id: n.id, type: n.type, status, iter: 0, label: n.label ?? n.id, provider: n.type === 'agent' ? this.providerOf(n) : null, ui: (n.ui as { x?: number; y?: number }) ?? null };
-    });
-    const edges = wf.edges.map((e) => {
-      const f = parseEdgeFrom(e.from);
-      return { id: edgeId(e), from: f.node, port: f.port, to: e.to, loop: !!e.loop, max: e.max_traversals ?? null, traversals: 0, on_exhausted: e.on_exhausted ?? null };
-    });
-    const all = [...diags.values()].flat();
-    this.valid = all.some((d) => d.level === 'error') ? 'error' : all.length ? 'warn' : 'ok';
-    this.snap = { run_id: '', repo: this.o.repo, workflow: wf.name, state: 'editing', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false, nodes, edges, holds: [], overrides: [], generation: 0 };
-    this.sceneCols = this.graphCols(this.layout());
-    this.scene = buildScene(this.snap, { cols: this.sceneCols });
-    if (this.view.selected && !this.doc.node(this.view.selected)) this.view.selected = wf.nodes[0]?.id ?? null;
+    const types = new Map(wf.nodes.map((n) => [n.id, n.type]));
+    return {
+      nodes: wf.nodes.map((n) => {
+        const diagnostics = (diags.get(n.id) ?? []).filter((d) => d.level === 'error');
+        const lost = !diagnostics.length && orphans.has(n.id) && n.type !== 'start';
+        return {
+          id: n.id,
+          kind: n.type,
+          title: n.label ?? n.id,
+          subtitle: this.subtitle(n),
+          provider: n.type === 'agent' ? this.providerOf(n) : null,
+          badge: diagnostics[0] ? { icon: '✗', text: diagnostics[0].message, tone: 'error' } : lost ? { icon: '·', text: 'not reached', short: 'no path', tone: 'dim' } : null,
+          muted: lost,
+          diagnostics,
+          outcome: n.type === 'end' ? ((n.outcome as EndOutcome | undefined) ?? 'completed') : null,
+          block: null,
+          ui: (n.ui as GraphNode['ui'] | undefined) ?? null,
+        };
+      }),
+      edges: graphEdges(
+        wf.edges.map((e) => {
+          const { node, port } = parseEdgeFrom(e.from);
+          const priority = this.doc.ports(node).indexOf(port);
+          return { id: edgeId(e), from: node, port, to: e.to, loop: !!e.loop, max: e.max_traversals ?? null, count: 0, on_exhausted: e.on_exhausted ?? null, label: e.label ?? null, ...(priority < 0 ? {} : { priority }) };
+        }),
+        (id) => types.get(id),
+      ),
+      selection: null,
+    };
   }
 
-  private badge(n: RawNode): string {
+  /** The graph with the current selection. */
+  private graphNow(): GraphViewModel | null {
+    return this.graph && { ...this.graph, selection: this.view.selected };
+  }
+
+  private subtitle(n: RawNode): string {
     switch (n.type) {
       case 'agent':
         return `${n.agent ? agentRefName(n.agent as AgentRef) : 'no agent'}${n.target === 'attach' ? ' (attach)' : ''}`;
@@ -443,10 +472,11 @@ export class EditorApp {
     const g = L.graph;
     const live = this.live();
     const d = this.drag;
-    if (this.snap && this.scene) {
+    const graph = this.graphNow();
+    if (graph && this.scene) {
       const cols = this.graphCols(L);
       if (this.sceneCols !== cols && !d) {
-        this.scene = fitScene(this.snap, this.scene, cols);
+        this.scene = fitScene(graph, this.scene, cols);
         this.sceneCols = cols;
       }
       const scene = this.scene;
@@ -461,7 +491,7 @@ export class EditorApp {
       // The graph rect starts at (g.x, g.y): drawing with a shifted view puts it there; the chrome
       // painted afterwards covers any spill.
       const sv = screenView(this.view, g);
-      drawGraph(scr, this.snap, scene, sv, p, g.y + g.h, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(scene) });
+      drawGraph(scr, graph, scene, sv, p, g.y + g.h, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(scene) });
       if (live && (!d || d.kind === 'create' || (d.kind === 'order' && d.iso))) drawSlots(scr, p, this.slotsNow(), sv, g, (s) => this.slotTouches(s, this.view.selected));
       if (live) drawHandles(scr, p, this.handlesNow(), sv, g, { pixels: this.pixels.on, selected: this.view.selected, scene });
       if (d?.kind === 'link') {
@@ -491,7 +521,7 @@ export class EditorApp {
       activeTool: d?.kind === 'create' ? d.preset.id : pt?.kind === 'tool' ? pt.preset : null,
       headColor: this.conflict ? p.needs : p.accent,
     });
-    if (this.snap && this.scene) this.drawInfo(L.ruleRow);
+    if (graph && this.scene) this.drawInfo(L.ruleRow);
     this.drawRuleHead(L);
     if (this.mode.kind === 'inspect' && L.inspector) this.drawInspector(this.mode, L.inspector);
     this.drawBar(L.barRow);
@@ -523,15 +553,11 @@ export class EditorApp {
     this.overlayRect = over;
     this.hotspots = [...(over ? scanHotspots(scr, keysIn ?? over, { menuRows: this.mode.kind === 'menu' }) : []), ...(this.barKeys ? scanHotspots(scr, this.barKeys) : [])];
     // Sprites are cropped to the graph rect: never under the toolbar, toolbox or inspector panel.
-    const spr = this.pixels.frame(this.pixelSnap(), this.scene, this.view, p, { cols: g.w, rows: g.h, left: g.x, top: g.y }, this.overlayOpen());
+    const spr = this.pixels.frame(graph, this.scene, this.view, p, { cols: g.w, rows: g.h, left: g.x, top: g.y }, this.overlayOpen());
     const out = scr.flush();
     // Sprites and text in one synchronized update (flush() already closes it with ?2026l).
     if (spr) this.term.write('\x1b[?2026h' + spr + (out || '\x1b[?2026l'));
     else if (out) this.term.write(out);
-  }
-
-  private pixelSnap(): RunSnapshot | null {
-    return this.snap;
   }
 
   private overlayOpen(): boolean {

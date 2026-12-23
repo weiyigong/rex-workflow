@@ -7,21 +7,9 @@ import { PAN_KEEP_COLS, PAN_KEEP_ROWS, type Rect } from '../../src/canvas/intera
 import { type Box, type Route, boxSize, layoutBoxes, routeCells } from '../../src/canvas/layout.ts';
 import { type Scene, type ViewState, buildScene, hitTest } from '../../src/canvas/renderer.ts';
 import { INSERT_GAP, cellToPx, clampPan, contentBounds, doubleClickMs, dropCell, fitView, inRect, makeRoom, screenView, toScene, toScreen } from '../../src/canvas/viewport.ts';
-import type { RunSnapshot } from '../../src/schema/ipc.ts';
+import { type RawEdge, type RawNode, graphOf } from './helpers/graph.ts';
 
-type RawNode = { id: string; type: string; ui?: { x: number; y: number } };
-type RawEdge = { from: string; to: string; loop?: boolean; max_traversals?: number; on_exhausted?: string };
-
-function sceneOf(nodes: RawNode[], edges: RawEdge[]): Scene {
-  const snap = {
-    nodes: nodes.map((n) => ({ id: n.id, type: n.type, label: n.id, status: `@${n.type}`, iter: 0, ui: n.ui ?? null })),
-    edges: edges.map((e) => {
-      const [node, port] = e.from.split('.') as [string, string];
-      return { id: `${e.from}->${e.to}`, from: node, port, to: e.to, loop: !!e.loop, max: e.max_traversals ?? null, traversals: 0, on_exhausted: e.on_exhausted ?? null };
-    }),
-  } as unknown as RunSnapshot;
-  return buildScene(snap);
-}
+const sceneOf = (nodes: RawNode[], edges: RawEdge[]): Scene => buildScene(graphOf({ nodes, edges }));
 
 const box = (id: string, x: number, y: number, w: number, h: number): Box => ({ id, x, y, w, h });
 

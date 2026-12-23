@@ -6,7 +6,7 @@ import { PixelTier } from '../../src/canvas/pixels.ts';
 import { PRESETS } from '../../src/canvas/presets.ts';
 import { buildScene, palette } from '../../src/canvas/renderer.ts';
 import type { SpriteFrame } from '../../src/canvas/sprites.ts';
-import type { RunSnapshot } from '../../src/schema/ipc.ts';
+import { graphOf } from './helpers/graph.ts';
 
 const p = palette(true);
 const HEAD = ' mine · editing mine.json · saved ';
@@ -307,22 +307,14 @@ describe('M6 chrome', () => {
   });
 
   it('PixelTier.frame forwards left/top to sceneToSprites (and rows 0 under overlay)', () => {
-    const snap: RunSnapshot = {
-      run_id: 'r1', repo: '/x', workflow: 'wf', state: 'running', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false,
-      nodes: [
-        { id: 'start', type: 'start', status: 'done', iter: 1, label: 'start' },
-        { id: 'done', type: 'end', status: 'not reached', iter: 0, label: 'done' },
-      ],
-      edges: [{ id: 'e1', from: 'start', port: 'out', to: 'done', loop: false, max: null, traversals: 0, on_exhausted: null }],
-      holds: [], overrides: [], paused: false, generation: 1,
-    };
+    const graph = graphOf({ nodes: [{ id: 'start', type: 'start' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'done' }] });
     const px = new PixelTier();
     const frames: SpriteFrame[] = [];
     (px as unknown as { layer: unknown }).layer = { enabled: true, frame: (f: SpriteFrame) => (frames.push(f), '') };
     const view = { ox: 4, oy: 2, selected: null };
-    px.frame(snap, buildScene(snap), view, p, { cols: 167, rows: 41, left: 13, top: 1 }, false);
-    px.frame(snap, buildScene(snap), view, p, { cols: 167, rows: 41, left: 13, top: 1 }, true);
-    px.frame(snap, buildScene(snap), view, p, { cols: 80, rows: 21 }, false); // app.ts: unchanged call
+    px.frame(graph, buildScene(graph), view, p, { cols: 167, rows: 41, left: 13, top: 1 }, false);
+    px.frame(graph, buildScene(graph), view, p, { cols: 167, rows: 41, left: 13, top: 1 }, true);
+    px.frame(graph, buildScene(graph), view, p, { cols: 80, rows: 21 }, false); // app.ts: unchanged call
     expect(frames.map((f) => f.view)).toEqual([
       { ox: 4, oy: 2, cols: 167, rows: 41, left: 13, top: 1 },
       { ox: 4, oy: 2, cols: 167, rows: 0, left: 13, top: 1 },

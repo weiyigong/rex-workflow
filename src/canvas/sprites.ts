@@ -7,11 +7,11 @@
  * wipes images: CSI 2J, alt-screen re-entry, reconnect, resize); the next frame re-transmits
  * from cached payloads without re-rasterizing.
  */
-import type { RunSnapshot } from '../schema/ipc.ts';
 import { textWidth } from './buffer.ts';
 import { deleteImage, deletePlacement, encodePayload, place, transmitPayload } from './kitty.ts';
+import type { GraphViewModel } from './graphModel.ts';
 import { type LineStyle, routeCells } from './layout.ts';
-import { type Palette, type Scene, type ViewState, accentOf } from './renderer.ts';
+import { type Palette, type Pan, type Scene, accentOf, agentTag } from './renderer.ts';
 import { type EdgeSpriteSpec, type Pt, type RectPx, type Rgb, type Rgba, pixelScale, rasterEdge, rasterNode, smoothRoute, strokeWidth } from './sdf.ts';
 import { anchorPx, outlineGlyphs } from './shapes.ts';
 
@@ -198,22 +198,18 @@ export interface SpriteTheme {
 }
 
 /** Build a sprite frame from the same inputs the cells renderer's drawGraph uses (`openPanes` included). */
-export function sceneToSprites(snap: RunSnapshot, scene: Scene, view: ViewState, p: Palette, theme: SpriteTheme, area: { cols: number; rows: number; top?: number; left?: number }, openPanes?: ReadonlySet<string>): SpriteFrame {
+export function sceneToSprites(g: GraphViewModel, scene: Scene, view: Pan, p: Palette, theme: SpriteTheme, area: { cols: number; rows: number; top?: number; left?: number }, openPanes?: ReadonlySet<string>): SpriteFrame {
   const fg = theme.fg ?? defaultFg(theme.dark);
   const nodes: SpriteNode[] = [];
-  for (const n of snap.nodes) {
+  for (const n of g.nodes) {
     const b = scene.boxes.get(n.id);
     if (!b) continue;
-    const sel = view.selected === n.id;
+    const sel = g.selection === n.id;
     const col = sgrToRgb(accentOf(n, p), fg);
-    const idle = n.status === 'not reached' && !sel;
-    let notch: [number, number] | null = null;
-    const open = n.block_id && openPanes?.has(n.block_id) ? '↗' : '';
-    if (n.type === 'agent' && (n.provider || open) && b.h >= 4) {
-      const len = textWidth(` ${[n.provider, open].filter(Boolean).join(' ')} `);
-      notch = [Math.max(1, b.w - 1 - len), b.w - 1];
-    }
-    nodes.push({ id: n.id, type: n.type, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(col, idle ? 0.55 : 1), fill: softFill(col, theme, idle ? 'idle' : sel ? 'selected' : 'normal'), bold: sel, notch });
+    const idle = n.muted && !sel;
+    const tag = agentTag(n, b, openPanes);
+    const notch: [number, number] | null = tag === null ? null : [Math.max(1, b.w - 1 - textWidth(tag)), b.w - 1];
+    nodes.push({ id: n.id, type: n.kind, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(col, idle ? 0.55 : 1), fill: softFill(col, theme, idle ? 'idle' : sel ? 'selected' : 'normal'), bold: sel, notch });
   }
   const accent = sgrToRgb(p.accent, fg);
   const dim = sgrToRgb(p.dim, fg);
@@ -224,7 +220,7 @@ export function sceneToSprites(snap: RunSnapshot, scene: Scene, view: ViewState,
     return labels.filter((g) => cells.some(([x, y]) => y === g.y && x >= g.x && x < g.x + g.w));
   };
   const edges: SpriteEdge[] = scene.routes.map((r) => {
-    const sel = view.selected != null && (r.edge.from === view.selected || r.edge.to === view.selected);
+    const sel = g.selection !== null && (r.edge.from === g.selection || r.edge.to === g.selection);
     return {
       id: r.edge.id,
       from: r.edge.from,

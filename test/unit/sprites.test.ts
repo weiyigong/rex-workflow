@@ -10,6 +10,7 @@ import { buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
 import { Canvas, type Raster, type RectPx, type ShapeStyle, drawShape, pixelScale, rasterEdge, rasterNode, smoothRoute } from '../../src/canvas/sdf.ts';
 import { boxSize, outlinePx, sdOutline, sdRoundRect } from '../../src/canvas/shapes.ts';
 import { MAX_SPRITE_PX, type SpriteEdge, type SpriteFrame, type SpriteNode, SpriteLayer, contrast, coveredCells, findCellSizeReports, oversizedEdges, parseCellSizeReport, parseCsiT, sceneToSprites, sgrToRgb, softFill, xterm256 } from '../../src/canvas/sprites.ts';
+import { graphOfRun } from '../../src/canvas/graphModel.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
 
 const WHITE = { r: 255, g: 255, b: 255, a: 1 };
@@ -304,7 +305,7 @@ const STROKES: Record<string, SpriteNode['stroke']> = { A: { r: 255, g: 0, b: 0,
 function graph(boxes: Box[], edgeList: [string, string][], ox = 0, oy = 0): SpriteFrame {
   const map = new Map(boxes.map((b) => [b.id, b]));
   const edges: LEdge[] = edgeList.map(([from, to]) => ({ id: `${from}>${to}`, from, to, port: 'next', loop: false }));
-  const routes = routeEdges(edges, map, new Set());
+  const routes = routeEdges(edges, map);
   const nodes: SpriteNode[] = boxes.map((b) => ({ id: b.id, type: 'agent', x: b.x, y: b.y, w: b.w, h: b.h, stroke: STROKES[b.id] ?? STROKES.A!, fill: null, bold: false, notch: null }));
   const sEdges: SpriteEdge[] = routes.map((r) => ({ id: r.edge.id, from: r.edge.from, to: r.edge.to, points: r.points, style: r.style, color: { r: 128, g: 128, b: 128, a: 1 }, bold: false, gaps: [] }));
   return { nodes, edges: sEdges, view: { ox, oy, cols: 200, rows: 60 } };
@@ -476,7 +477,7 @@ describe('SpriteLayer', () => {
 });
 
 describe('scene integration helpers', () => {
-  const snap: RunSnapshot = {
+  const graph = graphOfRun({
     run_id: 'r1', repo: '/x', workflow: 'wf', state: 'running', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false,
     nodes: [
       { id: 'start', type: 'start', status: 'done', iter: 1, label: 'start' },
@@ -488,13 +489,12 @@ describe('scene integration helpers', () => {
       { id: 'e2', from: 'impl', port: 'done', to: 'review', loop: false, max: null, traversals: 0, on_exhausted: null },
       { id: 'e3', from: 'review', port: 'redo', to: 'impl', loop: true, max: 3, traversals: 1, on_exhausted: 'review' },
     ],
-    holds: [], overrides: [], paused: false, generation: 1,
-  };
+  } as Pick<RunSnapshot, 'nodes' | 'edges'>);
 
   it('sceneToSprites mirrors drawGraph colours, selection and labels', () => {
-    const scene = buildScene(snap);
+    const scene = buildScene(graph);
     const p = palette(true);
-    const f = sceneToSprites(snap, scene, { ox: 0, oy: 0, selected: 'impl' }, p, { dark: true }, { cols: 120, rows: 30 });
+    const f = sceneToSprites({ ...graph, selection: 'impl' }, scene, { ox: 0, oy: 0 }, p, { dark: true }, { cols: 120, rows: 30 });
     const impl = f.nodes.find((n) => n.id === 'impl')!;
     expect(impl.stroke).toMatchObject(sgrToRgb(p.provider.claude, { r: 0, g: 0, b: 0 }));
     expect(impl.bold).toBe(true);
@@ -503,8 +503,8 @@ describe('scene integration helpers', () => {
     expect(f.nodes.find((n) => n.id === 'review')!.stroke.a).toBeLessThan(1); // not reached yet: fainter
     expect(f.edges.filter((e) => e.bold).map((e) => e.id).sort()).toEqual(['e1', 'e2', 'e3']);
     expect(f.edges.find((e) => e.id === 'e3')!.style).toBe('dashed');
-    const plain = { ...snap, edges: snap.edges.map((e) => ({ ...e, on_exhausted: null })) }; // room for the label on its lane
-    expect(sceneToSprites(plain, buildScene(plain), { ox: 0, oy: 0, selected: null }, p, { dark: true }, { cols: 120, rows: 30 }).edges.find((e) => e.id === 'e3')!.gaps).toHaveLength(1);
+    const plain = { ...graph, edges: graph.edges.filter((e) => e.kind !== 'exhausted') }; // room for the label on its lane
+    expect(sceneToSprites(plain, buildScene(plain), { ox: 0, oy: 0 }, p, { dark: true }, { cols: 120, rows: 30 }).edges.find((e) => e.id === 'e3')!.gaps).toHaveLength(1);
     expect(f.edges.find((e) => e.id === 'e3~exhausted')!.style).toBe('dotted');
     const L = new SpriteLayer({ cell: { w: 8, h: 16 } });
     const out = L.frame(f);
@@ -513,7 +513,7 @@ describe('scene integration helpers', () => {
   });
 
   it('coveredCells lists outline, line and arrow-head cells but not node interiors', () => {
-    const scene = buildScene(snap);
+    const scene = buildScene(graph);
     const cov = coveredCells(scene);
     const b = scene.boxes.get('impl')!;
     expect(cov.has(`${b.x},${b.y}`)).toBe(true);
@@ -595,9 +595,9 @@ describe('shapes and lines in pixels (3b.4)', () => {
   });
 
   it('a new terminal background redraws the fills; an agent whose pane is open keeps room for its ↗', () => {
-    const snap = { nodes: [{ id: 'a', type: 'agent', label: 'a', status: 'working', iter: 1, provider: 'claude', block_id: 'b1' }], edges: [], holds: [] } as unknown as RunSnapshot;
-    const scene = buildScene(snap);
-    const f = (bg: { r: number; g: number; b: number }, open?: Set<string>) => sceneToSprites(snap, scene, { ox: 0, oy: 0, selected: null }, palette(true), { dark: true, bg }, { cols: 80, rows: 20 }, open);
+    const graph = graphOfRun({ nodes: [{ id: 'a', type: 'agent', label: 'a', status: 'working', iter: 1, provider: 'claude', block_id: 'b1' }], edges: [] });
+    const scene = buildScene(graph);
+    const f = (bg: { r: number; g: number; b: number }, open?: Set<string>) => sceneToSprites(graph, scene, { ox: 0, oy: 0 }, palette(true), { dark: true, bg }, { cols: 80, rows: 20 }, open);
     const L = new SpriteLayer({ cell: { w: 8, h: 16 } });
     L.frame(f({ r: 0, g: 0, b: 0 }));
     L.frame(f({ r: 0, g: 43, b: 54 }));
@@ -620,7 +620,7 @@ describe('pixel tier review fixes', () => {
   });
 
   /** start → far: the forward edge spans ~600 scene columns. */
-  const far: RunSnapshot = {
+  const far = graphOfRun({
     run_id: 'r1', repo: '/x', workflow: 'wf', state: 'running', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false,
     nodes: [
       { id: 'a', type: 'agent', status: 'working', iter: 1, label: 'a', ui: { x: 16, y: 40 } },
@@ -632,7 +632,7 @@ describe('pixel tier review fixes', () => {
       { id: 'short', from: 'b', port: 'done', to: 'c', loop: false, max: null, traversals: 0, on_exhausted: null },
     ],
     holds: [], overrides: [], paused: false, generation: 1,
-  } as RunSnapshot;
+  } as RunSnapshot);
 
   it('an edge wider than MAX_SPRITE_PX is never sent as a sprite; it stays cell glyphs', () => {
     const cell = { w: 20, h: 40 };
@@ -641,7 +641,7 @@ describe('pixel tier review fixes', () => {
     expect(oversizedEdges(scene, cell)).toEqual(new Set(['long']));
     expect(oversizedEdges(scene, { w: 4, h: 8 })).toEqual(new Set()); // small enough at a small cell
     const L = new SpriteLayer({ cell });
-    const f = sceneToSprites(far, scene, { ox: 0, oy: 0, selected: null }, p, { dark: true }, { cols: 1000, rows: 40 });
+    const f = sceneToSprites(far, scene, { ox: 0, oy: 0 }, p, { dark: true }, { cols: 1000, rows: 40 });
     const out = L.frame(f);
     expect(L.stats.rasterEdges).toEqual(['short']);
     for (const c of [...actions(out, 't'), ...actions(out, 'T')]) expect(Number(c.keys.get('s'))).toBeLessThanOrEqual(MAX_SPRITE_PX);
@@ -653,7 +653,7 @@ describe('pixel tier review fixes', () => {
     // ...and drawGraph draws its glyphs (and arrow head) in pixel mode, but not the sprite-drawn ones.
     const draw = (glyphEdges?: Set<string>) => {
       const scr = new Screen(700, 20);
-      drawGraph(scr, far, scene, { ox: 0, oy: 0, selected: null }, p, 20, { pixels: true, glyphEdges });
+      drawGraph(scr, far, scene, { ox: 0, oy: 0 }, p, 20, { pixels: true, glyphEdges });
       return scr.dump().split('\n');
     };
     const row = (lines: string[]) => lines[y0]!;
@@ -680,7 +680,7 @@ describe('pixel tier review fixes', () => {
       await settle();
       expect(renders).toBe(1);
       term.emit('cellsize', { w: 24, h: 48 }); // mode 2048: the resize handler renders right away
-      px.frame(null, null, { ox: 0, oy: 0, selected: null }, palette(true), { cols: 80, rows: 24 }, false);
+      px.frame(null, null, { ox: 0, oy: 0 }, palette(true), { cols: 80, rows: 24 }, false);
       await settle();
       expect(renders).toBe(1);
     } finally {

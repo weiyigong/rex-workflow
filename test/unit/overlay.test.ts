@@ -14,24 +14,10 @@ import { NO_INSERT, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, d
 import { type Scene, type ViewState, buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
 import { screenView, toScreen } from '../../src/canvas/viewport.ts';
 import { GATE_NAMES, TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
-import type { RunSnapshot } from '../../src/schema/ipc.ts';
-import { WorkflowNodeSchema, edgeId, nodePorts, parseEdgeFrom } from '../../src/schema/workflow.ts';
-
-type RawNode = { id: string; type: string; label?: string; ui?: { x: number; y: number }; [k: string]: unknown };
-type RawEdge = { from: string; to: string; loop?: boolean; max_traversals?: number; on_exhausted?: string };
-type Raw = { nodes: RawNode[]; edges: RawEdge[] };
+import { WorkflowNodeSchema, edgeId, nodePorts } from '../../src/schema/workflow.ts';
+import { type Raw, graphOf } from './helpers/graph.ts';
 
 const p = palette(true);
-
-function snapOf(wf: Raw): RunSnapshot {
-  return {
-    nodes: wf.nodes.map((n) => ({ id: n.id, type: n.type, label: n.label ?? n.id, status: `@${n.type}`, iter: 0, provider: null, ui: n.ui ?? null })),
-    edges: wf.edges.map((e) => {
-      const { node, port } = parseEdgeFrom(e.from);
-      return { id: edgeId(e), from: node, port, to: e.to, loop: !!e.loop, max: e.max_traversals ?? null, traversals: 0, on_exhausted: e.on_exhausted ?? null };
-    }),
-  } as unknown as RunSnapshot;
-}
 
 /** WorkflowDoc.ports, from the schema: main + optional ports; [] for end; ['out'] when a node does not parse. */
 function portsOf(wf: Raw): (id: string) => string[] {
@@ -110,11 +96,11 @@ function variants(): [string, Raw][] {
 
 /** Draw the graph into a screen the way the editor does: shifted view, graph rect g. */
 function paint(wf: Raw, g: Rect, v: ViewState, pixels: boolean, cols = 120, rows = 30): { scr: Screen; scene: Scene; sv: ViewState; hs: Handle[] } {
-  const snap = snapOf(wf);
-  const scene = buildScene(snap);
+  const graph = graphOf(wf);
+  const scene = buildScene(graph);
   const scr = new Screen(cols, rows);
   const sv = screenView(v, g);
-  drawGraph(scr, snap, scene, sv, p, g.y + g.h, { pixels, glyphEdges: new Set() });
+  drawGraph(scr, graph, scene, sv, p, g.y + g.h, { pixels, glyphEdges: new Set() });
   return { scr, scene, sv, hs: handlesOf(scene, portsOf(wf)) };
 }
 
@@ -123,7 +109,7 @@ const at = (scr: Screen, x: number, y: number) => scr.get(x, y);
 
 describe('handlesOf', () => {
   it('handlesOf: start→done gives start.out connected on midY; agent/shell/gate unconnected main port on midY, optional port on the other inner row; end has none', () => {
-    const scene = buildScene(snapOf(BASIC));
+    const scene = buildScene(graphOf(BASIC));
     const hs = handlesOf(scene, portsOf(BASIC));
     const s = box(scene, 'start');
     expect(hs.find((h) => h.node === 'start')).toEqual({ node: 'start', port: 'out', x: s.x + s.w - 1, y: mid(s), connected: true });
@@ -139,7 +125,7 @@ describe('handlesOf', () => {
     expect(by(hs, 'done')).toEqual([]);
     // Once the main port is connected, its route exits on the same row: the handle does not jump.
     const wired: Raw = { ...BASIC, edges: [...BASIC.edges, { from: 'agent_1.done', to: 'done' }, { from: 'shell_1.ok', to: 'done' }, { from: 'gate_1.approved', to: 'done' }] };
-    const s2 = buildScene(snapOf(wired));
+    const s2 = buildScene(graphOf(wired));
     const hs2 = handlesOf(s2, portsOf(wired));
     for (const [id, main] of [['agent_1', 'done'], ['shell_1', 'ok'], ['gate_1', 'approved']] as const) {
       const h = hs2.find((x) => x.node === id && x.port === main)!;
@@ -151,7 +137,7 @@ describe('handlesOf', () => {
   it("handlesOf: connected rows equal routes' first point for every route in the layoutRouting fixtures (routes unchanged)", () => {
     let checked = 0;
     for (const [name, wf] of variants()) {
-      const scene = buildScene(snapOf(wf));
+      const scene = buildScene(graphOf(wf));
       const before = JSON.stringify(scene.routes);
       const hs = handlesOf(scene, portsOf(wf));
       expect(JSON.stringify(scene.routes), name).toBe(before);
@@ -177,7 +163,7 @@ describe('handlesOf', () => {
   });
 
   it('handlesOf: m3b hub (verdicts a,b + error, both connected) → error gets no handle; ~exhausted rows are occupied, never handles', () => {
-    const scene = buildScene(snapOf(HUB));
+    const scene = buildScene(graphOf(HUB));
     expect(portsOf(HUB)('hub')).toEqual(['a', 'b', 'error']);
     const hs = handlesOf(scene, portsOf(HUB));
     const hub = box(scene, 'hub');
@@ -188,7 +174,7 @@ describe('handlesOf', () => {
     expect(by(hs, 'left')).toEqual([]);
     expect(by(hs, 'right')).toEqual([]);
 
-    const ls = buildScene(snapOf(LOOPED));
+    const ls = buildScene(graphOf(LOOPED));
     const lh = handlesOf(ls, portsOf(LOOPED));
     const ex = ls.routes.find((r) => r.edge.id.includes('~exhausted'))!;
     expect(ex.edge.from).toBe('rev');
@@ -207,7 +193,7 @@ describe('handlesOf', () => {
 
 describe('handleAt', () => {
   it('handleAt: connected hit cells x..x+1, unconnected x..x+2', () => {
-    const scene = buildScene(snapOf(BASIC));
+    const scene = buildScene(graphOf(BASIC));
     const hs = handlesOf(scene, portsOf(BASIC));
     const c = hs.find((h) => h.node === 'start')!;
     expect(handleAt(hs, c.x - 1, c.y)).toBeNull();
@@ -226,7 +212,7 @@ describe('handleAt', () => {
   it('handlesOf/handleAt: a free port whose ─● cells hold a box or a line is blocked and hit on its border only', () => {
     // b sits flush right of a's middle row: a.ok (mid row) has no room for ─●.
     const tight: Raw = { nodes: [{ id: 'a', type: 'shell', cmd: 'true', ui: { x: 80, y: 80 } }, { id: 'b', type: 'end', ui: { x: 192, y: 120 } }], edges: [] };
-    const scene = buildScene(snapOf(tight));
+    const scene = buildScene(graphOf(tight));
     const hs = handlesOf(scene, portsOf(tight));
     const ok = hs.find((h) => h.port === 'ok')!;
     const fail = hs.find((h) => h.port === 'fail')!;
@@ -349,7 +335,7 @@ describe('drawHandles', () => {
 
 describe('edge index', () => {
   it('edgeIndex/edgeAt: exact route cell, head cell, neighbour tolerance, ~exhausted skipped, exclude honoured', () => {
-    const scene = buildScene(snapOf(BASIC));
+    const scene = buildScene(graphOf(BASIC));
     const idx = edgeIndex(scene);
     const r = scene.routes.find((x) => x.edge.id === 'start.out->done')!;
     for (const [x, y] of routeCells(r.points)) expect(idx.get(`${x},${y}`)).toBe('start.out->done');
@@ -362,7 +348,7 @@ describe('edge index', () => {
     expect(edgeAt(idx, mx, my, (e) => e === 'start.out->done')).toBeNull();
 
     // Loop and ~exhausted routes hold their cells as NO_INSERT; a shared cell names the forward edge.
-    const ls = buildScene(snapOf(LOOPED));
+    const ls = buildScene(graphOf(LOOPED));
     const li = edgeIndex(ls);
     expect([...li.values()].some((id) => id.includes('~'))).toBe(false);
     expect(new Set(li.values())).toEqual(new Set([...LOOPED.edges.filter((e) => !e.loop).map((e) => edgeId(e)), NO_INSERT]));

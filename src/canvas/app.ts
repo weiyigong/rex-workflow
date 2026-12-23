@@ -16,6 +16,7 @@ import { readNotifyPrefs } from '../engine/notify.ts';
 import { runInputInfos } from '../engine/runInputs.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
 import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
+import { type GraphViewModel, graphOfRun } from './graphModel.ts';
 import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, fitScene, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
 import { GestureTracker } from './gesture.ts';
 import { drawRunList } from './listView.ts';
@@ -76,6 +77,7 @@ export class CanvasApp {
   private rex = new RexClient();
   private readonly pixels = new PixelTier();
   private snap: RunSnapshot | null = null;
+  private graph: GraphViewModel | null = null;
   private scene: Scene | null = null;
   private sceneCols = 0;
   private view: ViewState = { ox: 0, oy: 0, selected: null };
@@ -286,7 +288,8 @@ export class CanvasApp {
     this.snap = s;
     if (this.live && s.nodes.some((n) => n.block_id && !this.openPanes.has(n.block_id) && prev.get(n.id) !== n.status)) void this.refreshPanes();
     this.listRows = s.nodes.map((n) => ({ ...n, selectable: true }));
-    this.scene = buildScene(s, { cols: this.scr.cols });
+    this.graph = graphOfRun(s);
+    this.scene = buildScene(this.graph, { cols: this.scr.cols });
     this.sceneCols = this.scr.cols;
     // A node that newly needs a human is queued for the selection; maybeAutoSelect decides when.
     const urgent = s.nodes.find((n) => URGENT.has(n.status) && prev.get(n.id) !== n.status);
@@ -447,7 +450,8 @@ export class CanvasApp {
     const s = this.snap;
     const footer = 3;
     const graphRows = Math.max(1, scr.rows - footer);
-    if (!s || !this.scene) {
+    const graph = this.graphNow();
+    if (!s || !graph || !this.scene) {
       scr.text(2, 1, `rex-wf canvas — connecting to run ${this.runId}…`, { fg: p.dim });
     } else {
       if (this.listView) {
@@ -458,11 +462,11 @@ export class CanvasApp {
         if (r.h) drawRunList(scr, p, r, this.list, this.listRows, Date.now(), this.openPanes);
       } else {
         if (this.sceneCols !== scr.cols) {
-          this.scene = fitScene(s, this.scene, scr.cols);
+          this.scene = fitScene(graph, this.scene, scr.cols);
           this.sceneCols = scr.cols;
         }
         clampView(this.view, this.scene, scr.cols, graphRows);
-        drawGraph(scr, s, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene), openPanes: this.openPanes });
+        drawGraph(scr, graph, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene), openPanes: this.openPanes });
       }
       // Header (top-right): run state
       const schedPaused = s.state === 'running' && this.isPaused();
@@ -484,15 +488,16 @@ export class CanvasApp {
     if (this.mode.kind === 'confirm') this.drawConfirm(this.mode.info);
     if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
     if (this.mode.kind === 'log') this.mode.view.draw(scr, p, { x: 0, y: 1, w: scr.cols, h: scr.rows - 2 });
-    const spr = this.pixels.frame(this.pixelSnap(), this.scene, this.view, p, { cols: scr.cols, rows: Math.max(1, scr.rows - 3) }, this.overlayOpen(), this.openPanes);
+    const spr = this.pixels.frame(this.listView ? null : graph, this.scene, this.view, p, { cols: scr.cols, rows: Math.max(1, scr.rows - 3) }, this.overlayOpen(), this.openPanes);
     const out = scr.flush();
     // Sprites and text in one synchronized update (flush() already closes it with ?2026l).
     if (spr) this.term.write('\x1b[?2026h' + spr + (out || '\x1b[?2026l'));
     else if (out) this.term.write(out);
   }
 
-  private pixelSnap(): RunSnapshot | null {
-    return this.listView ? null : this.snap;
+  /** The graph with the current selection. */
+  private graphNow(): GraphViewModel | null {
+    return this.graph && { ...this.graph, selection: this.view.selected };
   }
 
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */

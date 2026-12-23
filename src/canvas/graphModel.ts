@@ -1,0 +1,218 @@
+/**
+ * What the graph views draw: nodes, edges and the selection, without a run or a workflow document behind
+ * them. The live monitor builds it from a run snapshot, the editor from its document; layout, cells and
+ * sprites read nothing else. Everything that shapes the layout (titles, kinds, priorities, label widths)
+ * is fixed by the workflow: a status, a badge or a count never moves a box or a line.
+ */
+import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
+import type { Diagnostic } from '../schema/validate.ts';
+import { FAILURE_PORT, type NodeType } from '../schema/workflow.ts';
+import { fit, textWidth } from './buffer.ts';
+
+export type BadgeTone = 'working' | 'quiet' | 'needs' | 'gate' | 'queued' | 'dim' | 'ok' | 'error';
+
+/** How a node is doing. */
+export interface GraphBadge {
+  icon: string;
+  text: string;
+  tone: BadgeTone;
+  /** The same in at most seven columns, for a box too narrow for `text`. */
+  short?: string;
+  /** It waits for the user. */
+  calls?: boolean;
+  /** Iteration, from the second on. */
+  times?: number;
+}
+
+export type EndOutcome = 'completed' | 'stopped' | 'failed';
+
+export interface GraphNode {
+  id: string;
+  kind: NodeType;
+  title: string;
+  /** What it runs, shown while it has no badge. */
+  subtitle: string | null;
+  provider: string | null;
+  badge: GraphBadge | null;
+  /** Not part of the action (yet): drawn dimmed. */
+  muted: boolean;
+  diagnostics: Pick<Diagnostic, 'level' | 'message'>[];
+  /** End nodes: how the run ends there. */
+  outcome: EndOutcome | null;
+  /** The pane it runs in, if any. */
+  block: string | null;
+  /** `x`/`y`: legacy manual position. `order`: its place among the reordered nodes of its column. */
+  ui: { x?: number; y?: number; order?: number } | null;
+}
+
+/** `failure`: leaves on the port a node type fails with. `exhausted`: taken when a loop has run out. */
+export type GraphEdgeKind = 'forward' | 'failure' | 'exhausted' | 'loop';
+
+export interface GraphEdge {
+  id: string;
+  from: string;
+  port: string;
+  to: string;
+  kind: GraphEdgeKind;
+  /** Place of its port among the ports its node declares: the first is the expected way on. */
+  priority: number;
+  /** Shown on the line; null when it would say nothing. */
+  label: string | null;
+  /** The label names the only way forward (its alternatives are loops, which say so): the first to go when space is short. */
+  labelOptional: boolean;
+  counter: { count: number; max: number | null } | null;
+}
+
+export interface GraphViewModel {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  selection: string | null;
+}
+
+/** Suffix of the id of a loop's `on_exhausted` route, drawn as an edge of its own. */
+const EXHAUSTED = '~exhausted';
+
+/** The workflow edge a drawn edge stands for (a loop's exhaustion route belongs to the loop). */
+export const workflowEdgeId = (id: string): string => (id.endsWith(EXHAUSTED) ? id.slice(0, -EXHAUSTED.length) : id);
+
+export const MAX_EDGE_LABEL = 24;
+
+/** `another_round` → `Another round`. */
+export function humanize(port: string): string {
+  const s = port.replace(/_+/g, ' ').trim();
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+/** A workflow edge as both sources know it. */
+export interface EdgeSource {
+  id: string;
+  from: string;
+  port: string;
+  to: string;
+  loop: boolean;
+  max: number | null;
+  count: number;
+  on_exhausted: string | null;
+  label?: string | null;
+  /** See GraphEdge.priority; absent from a daemon that does not send it. */
+  priority?: number;
+}
+
+/** Loops of one node that give up after the same count, for the same node, leave it as one line. */
+const exhaustedPort = (e: EdgeSource) => `after ${e.max ?? '?'}>${e.on_exhausted}`;
+
+/** The drawn edges of a workflow: its own, then the `on_exhausted` routes of its loops. */
+export function graphEdges(edges: readonly EdgeSource[], kindOf: (node: string) => string | undefined): GraphEdge[] {
+  const ports = new Map<string, string[]>();
+  const forward = new Map<string, Set<string>>();
+  const exhausts = (e: EdgeSource) => e.loop && !!e.on_exhausted && e.on_exhausted !== 'blocked';
+  for (const e of edges) {
+    const list = ports.get(e.from) ?? [];
+    if (!list.includes(e.port)) list.push(e.port);
+    ports.set(e.from, list);
+    const ways = forward.get(e.from) ?? new Set();
+    if (!e.loop) ways.add(e.port);
+    if (exhausts(e)) ways.add(exhaustedPort(e));
+    forward.set(e.from, ways);
+  }
+  const named = new Set<string>();
+  const out: GraphEdge[] = [];
+  const exhausted: GraphEdge[] = [];
+  for (const e of edges) {
+    const own = e.label?.replace(/\s+/g, ' ').trim();
+    const source = `${e.from}.${e.port}`;
+    let label = own || null;
+    // Lines of one output say its name once; an output with no alternative needs none.
+    if (!label && (e.loop || (ports.get(e.from)!.length > 1 && !named.has(source)))) label = humanize(e.port);
+    if (!e.loop) named.add(source);
+    const priority = e.priority ?? ports.get(e.from)!.indexOf(e.port);
+    out.push({
+      id: e.id,
+      from: e.from,
+      port: e.port,
+      to: e.to,
+      kind: e.loop ? 'loop' : e.port === FAILURE_PORT[kindOf(e.from) as NodeType] ? 'failure' : 'forward',
+      priority,
+      label: label && fit(label, MAX_EDGE_LABEL),
+      labelOptional: !own && !e.loop && forward.get(e.from)!.size === 1,
+      counter: e.loop ? { count: e.count, max: e.max } : null,
+    });
+    if (exhausts(e)) {
+      const port = exhaustedPort(e);
+      const said = exhausted.some((x) => x.from === e.from && x.port === port);
+      exhausted.push({ id: e.id + EXHAUSTED, from: e.from, port, to: e.on_exhausted!, kind: 'exhausted', priority, label: said ? null : `After ${e.max ?? '?'}`, labelOptional: false, counter: null });
+    }
+  }
+  return [...out, ...exhausted];
+}
+
+/** The text of an edge's label, a space inside each end; a count keeps the width of its maximum. */
+export function edgeText(e: GraphEdge): string | null {
+  if (e.label === null) return null;
+  if (!e.counter) return ` ${e.label} `;
+  const { count, max } = e.counter;
+  return ` ↺ ${e.label} · ${String(count).padStart(String(max ?? '').length)}/${max ?? '∞'} `;
+}
+
+/** The longest wording of a badge that fits `w` columns, cut when none does. */
+export function badgeText(b: GraphBadge, w: number): string {
+  const times = b.times ? ` ×${b.times}` : '';
+  const full = `${b.icon} ${b.text}`;
+  const short = `${b.icon} ${b.short ?? b.text}`;
+  return [full + times, short + times, full].find((s) => textWidth(s) <= w) ?? fit(short, w);
+}
+
+/** The badge of a run's node. */
+export function runBadge(n: Pick<NodeView, 'status' | 'iter'>): GraphBadge {
+  const badge = statusBadge(n);
+  return n.iter > 1 ? { ...badge, times: n.iter } : badge;
+}
+
+function statusBadge(n: Pick<NodeView, 'status' | 'iter'>): GraphBadge {
+  const s = n.status;
+  switch (s) {
+    case 'needs you':
+      return { icon: '⚠', text: s, short: 'you', tone: 'needs', calls: true };
+    case 'waiting on you':
+      return { icon: '◆', text: 'your call', short: 'decide', tone: 'gate', calls: true };
+    case 'quiet':
+      return { icon: '◌', text: s, tone: 'quiet' };
+    case 'working':
+      return { icon: '●', text: s, tone: 'working' };
+    case 'queued':
+      return { icon: '…', text: s, tone: 'queued' };
+    case 'not reached':
+      return { icon: '·', text: s, short: 'not yet', tone: 'dim' };
+    case 'error':
+    case 'fail':
+      return { icon: '✗', text: s, tone: 'error' };
+    case 'cancelled':
+      return { icon: '⊘', text: s, short: 'cancel', tone: 'dim' };
+    case 'superseded':
+      return { icon: '↷', text: s, short: 'skipped', tone: 'dim' };
+  }
+  if (s === 'idle' && n.iter) return { icon: '○', text: s, tone: 'working' };
+  return { icon: '✓', text: s, tone: 'ok' }; // done, with its verdicts
+}
+
+/** The live monitor's graph. */
+export function graphOfRun(snap: Pick<RunSnapshot, 'nodes' | 'edges'>, selection: string | null = null): GraphViewModel {
+  const kinds = new Map(snap.nodes.map((n) => [n.id, n.type]));
+  return {
+    nodes: snap.nodes.map((n) => ({
+      id: n.id,
+      kind: n.type as NodeType,
+      title: n.label,
+      subtitle: null,
+      provider: n.provider ?? null,
+      badge: runBadge(n),
+      muted: n.status === 'not reached',
+      diagnostics: [],
+      outcome: n.outcome ?? null,
+      block: n.block_id ?? null,
+      ui: n.ui ?? null,
+    })),
+    edges: graphEdges(snap.edges.map((e) => ({ ...e, count: e.traversals })), (id) => kinds.get(id)),
+    selection,
+  };
+}

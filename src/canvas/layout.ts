@@ -64,7 +64,7 @@ function midX(b: Box): number {
  * `structured` (a structured layout): exit rows follow its port order, and each loop bundle gets a lane
  * of its own under the boxes it spans.
  */
-export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: Set<string>, structured?: { ports?: Map<string, string[]>; corridors?: Corridor[] }): Route[] {
+export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, structured?: { ports?: Map<string, string[]>; corridors?: Corridor[] }): Route[] {
   const grid = new RouteGrid(boxes, structured ? 2 : 3);
   const corridors = structured?.corridors ?? [];
   const live = edges.filter((e) => boxes.has(e.from) && boxes.has(e.to));
@@ -89,23 +89,22 @@ export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: S
     // Inner rows first; with more ports than inner rows, use the border rows too.
     return list.length <= a.h - 2 ? a.y + 1 + k : a.y + Math.min(a.h - 1, k);
   };
-  // Edges that share a source port share one label (on the first of them) and one exit stub.
-  const labelled = new Set<string>();
+  // Edges that share a source port share one exit stub.
   const stubs = new Map<string, number>();
-  // The nearest arrow head to the right of each group's exit: a stub ends at least one cell before it.
+  // The nearest arrow head to the right of each group's exit (and of the box's): a stub ends at least one cell before it.
   const nearestTx = new Map<string, number>();
   for (const e of live) if (!e.loop) {
     const a = boxes.get(e.from)!;
     const tx = boxes.get(e.to)!.x - 1;
     const group = `${e.from}.${e.port}`;
-    if (tx > a.x + a.w) nearestTx.set(group, Math.min(nearestTx.get(group) ?? Infinity, tx));
+    if (tx > a.x + a.w) for (const k of [group, e.from]) nearestTx.set(k, Math.min(nearestTx.get(k) ?? Infinity, tx));
   }
   const forward = live.filter((e) => !e.loop).map((e) => {
     const a = boxes.get(e.from)!;
     const group = `${e.from}.${e.port}`;
-    const text = multiPort.has(e.from) && !labelled.has(group) ? e.port : null;
-    if (text) labelled.add(group);
     const sx = a.x + a.w;
+    // A gap too narrow for a label with its padding may still hold its words (and leave the box's other lines room).
+    const text = e.text && textWidth(e.text) + 2 > (nearestTx.get(e.from) ?? Infinity) - sx ? e.text.trim() : (e.text ?? null);
     const sy = exitRow(e);
     // The label sits on the exit row, right of the box, when that row is clear (no box, label or arrow
     // approach under it); otherwise beside the route. The line runs straight under it, but stops a cell
@@ -164,7 +163,7 @@ export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: S
     const stub = stubs.get(f.group) ?? (grid.labelOf(f.sx + 1, f.sy) !== undefined ? 0 : 1);
     const pts = grid.route({ x: f.sx, y: f.sy, dir: R_, stub }, { x: tx, y: ty, dir: R_ }, f.group, f.e.to, false, corridorFor(f.e, boxes, corridors), fans.has(f.group)) ?? fallbackForward(f.sx, f.sy, boxes.get(f.e.from)!, b);
     grid.claim(pts, f.group, f.e.to, false);
-    out.set(f.e, { edge: f.e, style: f.e.on_exhausted ? 'dotted' : 'solid', points: pts, head: { x: tx, y: ty, ch: '▶' }, label: f.label });
+    out.set(f.e, { edge: f.e, style: f.e.kind === 'exhausted' ? 'dotted' : 'solid', points: pts, head: { x: tx, y: ty, ch: '▶' }, label: f.label });
   }
   // Port labels with no room on their stub go beside their line now, before loops are routed round them.
   for (const f of forward) if (f.text && !f.label) {
@@ -188,7 +187,8 @@ export function routeEdges(edges: LEdge[], boxes: Map<string, Box>, multiPort: S
   for (const e of loops) {
     const r = out.get(e)!;
     const group = `${e.from}.${e.port}`;
-    const text = e.text ?? ` ${e.port} ↺ `;
+    if (!e.text) continue;
+    const text = e.text;
     const cells = routeCells(r.points);
     if (placed.some((l) => l.text === text && cells.some(([x, y]) => y === l.y && x >= l.x && x < l.x + textWidth(l.text)))) continue;
     r.label = grid.placeLabel(r.points, text, group, e.to, true);

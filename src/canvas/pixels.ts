@@ -3,8 +3,8 @@
  * `REX_WF_PIXELS` says how a canvas starts: `1` in pixels (when the terminal has Kitty graphics), `0` in
  * cells, `auto` (the default) in pixels only when that is known to look right.
  */
-import type { RunSnapshot } from '../schema/ipc.ts';
-import type { Palette, Scene, ViewState } from './renderer.ts';
+import type { GraphViewModel } from './graphModel.ts';
+import type { Palette, Pan, Scene } from './renderer.ts';
 import { SpriteLayer, oversizedEdges, sceneToSprites } from './sprites.ts';
 import type { Rgb, Term } from './term.ts';
 
@@ -91,10 +91,10 @@ export class PixelTier {
    * `area` is the graph rect in screen cells: `left`/`top` place (and crop) the sprites there, so they
    * never reach the editor's toolbar or toolbox (M6).
    */
-  frame(snap: RunSnapshot | null, scene: Scene | null, view: ViewState, p: Palette, area: { cols: number; rows: number; left?: number; top?: number }, overlay: boolean, openPanes?: ReadonlySet<string>): string {
+  frame(g: GraphViewModel | null, scene: Scene | null, view: Pan, p: Palette, area: { cols: number; rows: number; left?: number; top?: number }, overlay: boolean, openPanes?: ReadonlySet<string>): string {
     if (!this.layer) return '';
     this.cellChanged = false;
-    const f = snap && scene ? sceneToSprites(snap, scene, view, p, this.theme, { cols: area.cols, rows: overlay ? 0 : area.rows, left: area.left, top: area.top }, openPanes) : EMPTY;
+    const f = g && scene ? sceneToSprites(g, scene, view, p, this.theme, { cols: area.cols, rows: overlay ? 0 : area.rows, left: area.left, top: area.top }, openPanes) : EMPTY;
     return this.layer.frame(f);
   }
 

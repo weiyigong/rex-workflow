@@ -5,27 +5,13 @@ import { describe, expect, it } from 'vitest';
 import { LAYOUT_MODES, layoutIn } from '../../src/canvas/autoLayout.ts';
 import { type Box, routeCells } from '../../src/canvas/layout.ts';
 import { midRow } from '../../src/canvas/shapes.ts';
-import { type Scene, buildScene, fitScene } from '../../src/canvas/renderer.ts';
+import { type Scene, buildScene, fitScene, layoutInput } from '../../src/canvas/renderer.ts';
 import { TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
-import type { RunSnapshot } from '../../src/schema/ipc.ts';
-import { edgeId, parseEdgeFrom } from '../../src/schema/workflow.ts';
-
-type RawEdge = { from: string; to: string; loop?: boolean; max_traversals?: number; on_exhausted?: string };
-type Raw = { nodes: { id: string; type: string; label?: string; ui?: Record<string, unknown> }[]; edges: RawEdge[] };
+import { type Raw, graphOf } from './helpers/graph.ts';
 
 const COLS = [80, 90, 100, 110, 120, 130, 140, 150, 160];
 const manual = (name: string) => JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '../fixtures/templates-manual', `${name}.json`), 'utf8')) as Raw;
 const template = (name: string, o = {}) => generateWorkflow(name, o) as unknown as Raw;
-
-function snapOf(wf: Raw, traversals = 0): RunSnapshot {
-  return {
-    nodes: wf.nodes.map((n) => ({ id: n.id, type: n.type, label: n.label ?? n.id, status: `@${n.type}`, ui: n.ui })),
-    edges: wf.edges.map((e) => {
-      const { node, port } = parseEdgeFrom(e.from);
-      return { id: edgeId(e), from: node, port, to: e.to, loop: !!e.loop, max: e.max_traversals ?? null, traversals, on_exhausted: e.on_exhausted ?? null };
-    }),
-  } as unknown as RunSnapshot;
-}
 
 const width = (s: Scene) => s.width - Math.min(...[...s.boxes.values()].map((b) => b.x));
 const hits = (a: Box, b: Box) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
@@ -59,33 +45,33 @@ const geometry = (s: Scene) => ({ boxes: [...s.boxes.values()], routes: s.routes
 describe('structured layout: built-in templates', () => {
   for (const name of TEMPLATE_NAMES) {
     it(`${name}: clean, deterministic and no wider than its hand-placed version at 80-160 columns`, () => {
-      expect(buildScene(snapOf(manual(name))).mode).toBe('manual'); // those files still open as they were
+      expect(buildScene(graphOf(manual(name))).mode).toBe('manual'); // those files still open as they were
       for (const cols of [...COLS, undefined]) {
-        const s = buildScene(snapOf(template(name)), { cols });
+        const s = buildScene(graphOf(template(name)), { cols });
         expect(s.mode).not.toBe('manual');
         expect(problems(s), `${name} @${cols}`).toEqual([]);
         expect(width(s), `${name} @${cols}`).toBeLessThanOrEqual(BEFORE[name]!);
-        expect(geometry(buildScene(snapOf(template(name)), { cols }))).toEqual(geometry(s));
+        expect(geometry(buildScene(graphOf(template(name)), { cols }))).toEqual(geometry(s));
       }
     });
 
     it(`${name}: every density mode is clean`, () => {
       const wf = template(name);
-      for (const cols of [1, 101, 1000]) expect(problems(buildScene(snapOf(wf), { cols })), `${name} @${cols}`).toEqual([]);
+      for (const cols of [1, 101, 1000]) expect(problems(buildScene(graphOf(wf), { cols })), `${name} @${cols}`).toEqual([]);
     });
   }
 
   it('stays clean with 1, 3 and 8 coders', () => {
     for (const name of ['panel', 'team', 'race', 'lead', 'gated'])
       for (const n of [1, 3, 8]) for (const cols of [80, 160]) {
-        const s = buildScene(snapOf(template(name, { coders: Array(n).fill('claude') })), { cols });
+        const s = buildScene(graphOf(template(name, { coders: Array(n).fill('claude') })), { cols });
         expect(problems(s), `${name} x${n} @${cols}`).toEqual([]);
       }
   });
 });
 
 describe('structured layout: rules', () => {
-  const scene = (name: string, cols?: number) => buildScene(snapOf(template(name)), { cols });
+  const scene = (name: string, cols?: number) => buildScene(graphOf(template(name)), { cols });
 
   it('centres a fan-out on what feeds it and what it feeds', () => {
     const b = scene('panel').boxes;
@@ -96,7 +82,7 @@ describe('structured layout: rules', () => {
   });
 
   it('a straight chain has no jogs', () => {
-    const s = buildScene(snapOf(template('panel')));
+    const s = buildScene(graphOf(template('panel')));
     for (const id of ['join_panel.out->synthesize', 'synthesize.done->report', 'report.out->done']) expect(s.routes.find((r) => r.edge.id === id)!.points).toHaveLength(2);
   });
 
@@ -142,21 +128,22 @@ describe('structured layout: rules', () => {
   it('a run counting up moves nothing, also past 9', () => {
     const wf = template('pair');
     for (const e of wf.edges) if (e.loop) e.max_traversals = 12;
-    const at = (n: number) => geometry(buildScene(snapOf(wf, n), { cols: 160 }));
+    const at = (n: number) => geometry(buildScene(graphOf(wf, n), { cols: 160 }));
     expect(at(9)).toEqual(at(0));
     expect(at(12)).toEqual(at(0));
-    expect(buildScene(snapOf(wf, 3)).routes.some((r) => r.label?.text.includes('↺  3/12'))).toBe(true);
+    expect(buildScene(graphOf(wf, 3)).routes.some((r) => r.label?.text.includes('·  3/12'))).toBe(true);
   });
 
   it('picks the roomiest density that fits, and changes it only when another one is due', () => {
-    const snap = snapOf(template('panel'));
-    const widths = LAYOUT_MODES.map((m) => Math.max(...[...layoutIn(m, snap.nodes, snap.edges).boxes.values()].map((b) => b.x + b.w)));
+    const snap = graphOf(template('panel'));
+    const input = layoutInput(snap);
+    const widths = LAYOUT_MODES.map((m) => Math.max(...[...layoutIn(m, input.nodes, input.edges).boxes.values()].map((b) => b.x + b.w)));
     expect(widths[0]).toBeGreaterThan(widths[1]!);
     expect(widths[1]).toBeGreaterThanOrEqual(widths[2]!);
     expect(buildScene(snap, { cols: widths[0]! + 1 }).mode).toBe('wide');
     expect(buildScene(snap, { cols: widths[1]! + 1 }).mode).toBe('compact');
     expect(buildScene(snap, { cols: 80 }).mode).toBe('narrow');
-    expect(buildScene(snapOf(template('gated')), { cols: 160 }).mode).toBe('compact'); // it scrolls anyway
+    expect(buildScene(graphOf(template('gated')), { cols: 160 }).mode).toBe('compact'); // it scrolls anyway
     const s = buildScene(snap, { cols: 160 });
     expect(fitScene(snap, s, 158)).toBe(s);
     expect(fitScene(snap, s, 80).mode).toBe('narrow');
@@ -164,7 +151,7 @@ describe('structured layout: rules', () => {
 
   it('editing one branch leaves the order of its siblings alone', () => {
     const wf = template('panel', { coders: ['claude', 'agy', 'codex', 'claude'] });
-    const order = (w: Raw) => [...buildScene(snapOf(w)).boxes.values()].filter((b) => b.id.startsWith('panel_')).sort((a, b) => a.y - b.y).map((b) => b.id);
+    const order = (w: Raw) => [...buildScene(graphOf(w)).boxes.values()].filter((b) => b.id.startsWith('panel_')).sort((a, b) => a.y - b.y).map((b) => b.id);
     const before = order(wf);
     expect(before).toEqual(['panel_1', 'panel_2', 'panel_3', 'panel_4']);
     const longer = structuredClone(wf);
@@ -178,23 +165,23 @@ describe('structured layout: rules', () => {
     const wf = template('panel');
     const want = ['panel_3', 'panel_1', 'panel_2'];
     for (const n of wf.nodes) if (want.includes(n.id)) n.ui = { order: want.indexOf(n.id) };
-    const b = buildScene(snapOf(wf)).boxes;
+    const b = buildScene(graphOf(wf)).boxes;
     expect([...want].sort((x, y) => b.get(x)!.y - b.get(y)!.y)).toEqual(want);
   });
 
   it('nodes not wired up yet sit below the graph, clear of it', () => {
     const wf = template('panel');
     wf.nodes.push({ id: 'loose', type: 'agent' });
-    const s = buildScene(snapOf(wf));
+    const s = buildScene(graphOf(wf));
     expect(problems(s)).toEqual([]);
     expect(s.boxes.get('loose')!.y).toBeGreaterThan(s.boxes.get('panel_3')!.y);
   });
 
   it('coordinates count only when every node has them', () => {
     const wf = manual('panel');
-    expect(buildScene(snapOf(wf)).mode).toBe('manual');
-    expect(buildScene(snapOf(wf)).boxes.get('panel_1')).toMatchObject({ x: 28, y: 2 });
+    expect(buildScene(graphOf(wf)).mode).toBe('manual');
+    expect(buildScene(graphOf(wf)).boxes.get('panel_1')).toMatchObject({ x: 28, y: 2 });
     delete wf.nodes[0]!.ui;
-    expect(buildScene(snapOf(wf)).mode).not.toBe('manual');
+    expect(buildScene(graphOf(wf)).mode).not.toBe('manual');
   });
 });

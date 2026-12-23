@@ -16,6 +16,8 @@ export interface LNode {
   label: string;
   /** `x`/`y`: legacy manual position. `order`: this node's place among the reordered nodes of its rank. */
   ui?: { x?: number; y?: number; order?: number } | null;
+  /** End nodes: how the run ends there. */
+  outcome?: 'completed' | 'stopped' | 'failed' | null;
 }
 
 export interface LEdge {
@@ -24,9 +26,14 @@ export interface LEdge {
   port: string;
   to: string;
   loop: boolean;
-  on_exhausted?: string | null;
-  /** A loop's label text when it differs from ` port ↺ ` (the router keeps that much room clear). */
-  text?: string;
+  /** What kind of way on it is (default: a plain forward one). `failure` and `exhausted` are never the expected way. */
+  kind?: 'forward' | 'failure' | 'exhausted' | 'loop';
+  /** Place of its port among its node's ports: the lowest is the expected way on. */
+  priority?: number;
+  /** Its label, spaces included. */
+  text?: string | null;
+  /** A dense layout may leave the label out. */
+  textOptional?: boolean;
 }
 
 /** Legacy manual coordinates: 8 px per column, 20 px per row. */
@@ -198,7 +205,6 @@ function layoutComponent(mode: LayoutMode, nodes: LNode[], edges: LEdge[]): Omit
     if (!list.includes(e.port)) list.push(e.port);
     ports.set(e.from, list);
   }
-  const labelled = new Set([...new Set(edges.map((e) => e.from))].filter((id) => new Set(edges.filter((e) => e.from === id).map((e) => e.port)).size > 1));
 
   // Rows a box keeps free below it: its loop lines and arrow heads attach to its bottom.
   const loopRows = (id: string) => {
@@ -268,7 +274,7 @@ function layoutComponent(mode: LayoutMode, nodes: LNode[], edges: LEdge[]): Omit
       const bx = x + Math.floor((w - it.w) / 2);
       boxes.set(it.id, { id: it.id, x: bx, y: it.y, w: it.w, h: it.h, type: it.type });
       // A port label rides its line just outside the box: the label, a turn, and the arrow approach.
-      if (labelled.has(it.id)) for (const p of ports.get(it.id) ?? []) gap = Math.max(gap, bx + it.w + textWidth(p) + 3 - (x + w));
+      for (const e of fwd) if (e.from === it.id && e.text) gap = Math.max(gap, bx + it.w + textWidth(e.text) + 1 - (x + w));
     }
     gap = Math.max(gap, turnColumns(links.filter((l) => l.from.rank === r)) + 2);
     x += w + gap;
@@ -295,7 +301,7 @@ function acyclic(fwd: LEdge[]): LEdge[] {
     return false;
   };
   const kept = new Set<LEdge>();
-  for (const e of [...fwd.filter((x) => !x.on_exhausted), ...fwd.filter((x) => x.on_exhausted)]) {
+  for (const e of [...fwd.filter((x) => x.kind !== 'exhausted'), ...fwd.filter((x) => x.kind === 'exhausted')]) {
     if (reaches(e.to, e.from)) continue;
     kept.add(e);
     succ.set(e.from, [...(succ.get(e.from) ?? []), e.to]);
