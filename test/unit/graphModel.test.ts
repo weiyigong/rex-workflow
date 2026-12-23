@@ -2,9 +2,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { type EdgeSource, badgeText, edgeText, graphEdges, graphOfRun, runBadge, workflowEdgeId } from '../../src/canvas/graphModel.ts';
 import { Screen } from '../../src/canvas/buffer.ts';
-import { buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
+import { buildScene, drawGraph, labelAt, palette } from '../../src/canvas/renderer.ts';
+import { toScreen } from '../../src/canvas/viewport.ts';
+import { generateWorkflow } from '../../src/cli/new.ts';
 import { type Harness, editorHarness, savedFile } from './helpers/editorHarness.ts';
-import { type Raw, runOf } from './helpers/graph.ts';
+import { type Raw, graphOf, runOf } from './helpers/graph.ts';
 
 const edge = (from: string, port: string, to: string, o: Partial<EdgeSource> = {}): EdgeSource => ({ id: `${from}.${port}->${to}`, from, port, to, loop: false, max: null, count: 0, on_exhausted: null, ...o });
 const loop = (from: string, port: string, to: string, o: Partial<EdgeSource> = {}) => edge(from, port, to, { loop: true, max: 3, ...o });
@@ -66,6 +68,10 @@ describe('labels end to end', () => {
   let h: Harness | null = null;
   afterEach(() => h?.close());
   const open = (wf: object, cols = 150) => (h = editorHarness(savedFile(wf), { cols, rows: 45 }));
+  const cellOf = (t: Harness, id: string) => {
+    const l = t.a.scene.routes.find((r: { edge: { id: string } }) => r.edge.id === id).label;
+    return toScreen(t.a.view, t.a.layout().graph, l.x + 2, l.y);
+  };
 
   it('the monitor and the editor draw the same graph with the same labels', () => {
     const run = graphOfRun(runOf(NAMED as unknown as Raw));
@@ -86,5 +92,88 @@ describe('labels end to end', () => {
     const old = { ...run, edges: run.edges.map(({ label: _l, priority: _p, ...e }) => e) };
     expect(graphOfRun(old).edges.map((e) => e.label)).toEqual([null, null, 'Approved', 'Rejected']);
     expect(buildScene(graphOfRun(old)).boxes.size).toBe(4);
+  });
+
+  it('a click on a label opens that edge; its new label shows at once', () => {
+    const t = open(NAMED);
+    t.click(cellOf(t, 'ask.approved->done'));
+    expect(t.a.mode).toMatchObject({ kind: 'menu', title: 'Edge ask.approved->done' });
+    t.a.mode = { kind: 'normal' };
+    t.click(cellOf(t, 'ask.rejected->work'));
+    expect(t.a.mode.title).toBe('Edge ask.rejected->work');
+    expect(t.a.mode.items.map((i: { label: string }) => i.label)).toContain('Max traversals (2)');
+    t.a.mode.items.find((i: { label: string }) => i.label.startsWith('Label')).run();
+    t.a.mode.submit('try harder');
+    t.a.render();
+    expect(t.dump()).toContain(' ↺ try harder · 0/2');
+  });
+
+  it('a label that names several lines asks which one; that of an exhausted loop opens the loop', () => {
+    const wf = generateWorkflow('gated', {}) as unknown as Raw;
+    const t = open(wf, 300);
+    const fan = t.a.scene.routes.find((r: any) => r.edge.from === 'plan_gate' && r.label && !r.edge.loop && r.edge.port === 'approve');
+    t.click(cellOf(t, fan.edge.id));
+    expect(t.a.mode.items).toHaveLength(2);
+    t.a.mode.items[1].run();
+    expect(t.a.mode.title).toMatch(/^Edge plan_gate\.approve->coder_/);
+    t.a.mode = { kind: 'normal' };
+    const d = open(generateWorkflow('discuss', {}), 200);
+    const gone = d.a.scene.routes.find((r: any) => r.edge.id.endsWith('~exhausted') && r.label);
+    d.click(cellOf(d, gone.edge.id));
+    expect(d.a.mode.title).toBe(`Edge ${gone.edge.id.replace('~exhausted', '')}`);
+  });
+
+  it('dragging from a label pans, and changes nothing in the file', () => {
+    const t = open(NAMED);
+    const before = t.a.doc.text();
+    const c = cellOf(t, 'start.out->work');
+    const { ox, oy } = t.a.view;
+    t.drag(c, { x: c.x + 6, y: c.y + 4 });
+    expect([t.a.view.ox, t.a.view.oy]).toEqual([ox - 6, oy - 4]);
+    expect(t.a.doc.text()).toBe(before);
+    expect(t.a.mode.kind).toBe('normal');
+  });
+});
+
+/** The colour codes of a cell. */
+const colourAt = (scr: Screen, x: number, y: number): string => (scr as unknown as { back: { sgr: string }[] }).back[y * scr.cols + x]!.sgr;
+
+describe('selection', () => {
+  it('lights the whole way in and out of the selected node, and only that', () => {
+    const p = palette(true);
+    const base = graphOf(generateWorkflow('discuss', {}) as unknown as Raw);
+    for (const selection of ['agent_a', 'agent_b', 'synthesize', 'gate']) {
+      const g = { ...base, selection };
+      const scene = buildScene(g, { cols: 120 });
+      const scr = new Screen(scene.width + 2, scene.height + 2);
+      drawGraph(scr, g, scene, { ox: 0, oy: 0 }, p, scene.height + 2);
+      const lit = new Set<string>();
+      for (const on of [true, false]) for (const r of scene.routes) {
+        if ((r.edge.from === selection || r.edge.to === selection) !== on) continue;
+        for (let i = 0; i + 1 < r.points.length; i++) for (const [x, y] of [r.points[i]!, r.points[i + 1]!]) {
+          const k = `${x},${y}`;
+          if (on) lit.add(k);
+          if (labelAt(scene, x, y)) continue;
+          const fg = colourAt(scr, x, y);
+          if (on) expect(fg, `${selection}: ${r.edge.id} at ${k}`).toContain(p.accent);
+          else if (!lit.has(k)) expect(fg, `${selection}: ${r.edge.id} at ${k}`).not.toContain(p.accent);
+        }
+      }
+    }
+  });
+
+  it('the expected way is drawn clearer than a branch, and a loop softer', () => {
+    const p = palette(true);
+    const g = graphOf(generateWorkflow('discuss', {}) as unknown as Raw);
+    const scene = buildScene(g, { cols: 120 });
+    const scr = new Screen(scene.width + 2, scene.height + 2);
+    drawGraph(scr, g, scene, { ox: 0, oy: 0 }, p, scene.height + 2);
+    const headOf = (id: string) => {
+      const { x, y } = scene.routes.find((r) => r.edge.id === id)!.head;
+      return colourAt(scr, x, y);
+    };
+    expect(headOf('synthesize.done->gate')).toContain(p.wire);
+    expect(headOf('gate.stop->aborted')).toContain(p.dim);
+    expect(headOf('agent_b.reply->agent_a')).toContain(p.softWire);
   });
 });

@@ -12,6 +12,12 @@ import { figureSpan, hits, outlineGlyphs, textSpots } from './shapes.ts';
 export interface Palette {
   fg: string | null;
   dim: string;
+  /** Lines of the expected way, and of loops and exhausted loops; the others are `dim`. */
+  wire: string;
+  softWire: string;
+  /** An edge's label. */
+  pillFg: string;
+  pillBg: string;
   accent: string;
   working: string;
   needs: string;
@@ -35,6 +41,10 @@ export function palette(dark: boolean): Palette {
     ? {
         fg: null,
         dim: '38;5;244',
+        wire: '38;5;251',
+        softWire: '38;5;240',
+        pillFg: '38;5;252',
+        pillBg: '48;5;237',
         accent: '38;5;75',
         working: '38;5;81',
         needs: '38;5;203',
@@ -51,6 +61,10 @@ export function palette(dark: boolean): Palette {
     : {
         fg: null,
         dim: '38;5;245',
+        wire: '38;5;238',
+        softWire: '38;5;250',
+        pillFg: '38;5;237',
+        pillBg: '48;5;254',
         accent: '38;5;25',
         working: '38;5;31',
         needs: '38;5;160',
@@ -75,6 +89,8 @@ export interface Scene {
   /** Structured layouts: each main-graph node's rank, and which nodes lie beside the expected way. */
   rank?: Map<string, number>;
   side?: ReadonlySet<string>;
+  /** Ids of the edges of the expected way. */
+  main?: ReadonlySet<string>;
 }
 
 /** What the layout needs of a graph: nothing that changes while a run goes on, except the digits of a count. */
@@ -89,10 +105,30 @@ export function layoutInput(g: GraphViewModel): { nodes: LNode[]; edges: LEdge[]
 export function buildScene(g: GraphViewModel, opts: { cols?: number } = {}): Scene {
   const { nodes, edges } = layoutInput(g);
   const placed = placeNodes(nodes, edges, opts.cols);
-  const { boxes, mode, rank, side } = placed;
+  const { boxes, mode, rank, side, main } = placed;
   const routes = routeEdges(edges, boxes, placed.mode === 'manual' ? undefined : placed);
   const { w, h } = extent(boxes, routes);
-  return { boxes, routes, width: w, height: h, mode, rank, side };
+  return { boxes, routes, width: w, height: h, mode, rank, side, main };
+}
+
+/**
+ * How each route is drawn. The routes of the selected node stand out over their whole way, shared stretches
+ * included; else the expected way is the clearest and loops the softest. Where routes share cells the heavier wins.
+ */
+export function routeTone(g: Pick<GraphViewModel, 'selection'>, scene: Pick<Scene, 'main'>, r: Route, p: Palette): { color: string; weight: number; selected: boolean } {
+  if (g.selection !== null && (r.edge.from === g.selection || r.edge.to === g.selection)) return { color: p.accent, weight: 3, selected: true };
+  if (r.style !== 'solid') return { color: p.softWire, weight: 0, selected: false };
+  return scene.main?.has(r.edge.id) ? { color: p.wire, weight: 2, selected: false } : { color: p.dim, weight: 1, selected: false };
+}
+
+/** The routes a label names: its own, and those that leave the same output and carry no label themselves. */
+export function labelledRoutes(scene: Scene, r: Route): Route[] {
+  return [r, ...scene.routes.filter((o) => o !== r && !o.label && o.edge.from === r.edge.from && o.edge.port === r.edge.port && o.edge.loop === r.edge.loop)];
+}
+
+/** The route whose label is on scene cell (x, y). */
+export function labelAt(scene: Scene, x: number, y: number): Route | null {
+  return scene.routes.find(({ label: l }) => l && y === l.y && x >= l.x && x < l.x + textWidth(l.text)) ?? null;
 }
 
 /** `scene`, or a new one when `cols` columns call for another density (a view change; nothing is written). */
@@ -152,14 +188,14 @@ export function drawGraph(scr: Screen, g: GraphViewModel, scene: Scene, view: Pa
   // Pixel tier (M3b): sprites draw borders, edge lines and arrow heads; cells keep every text.
   const px = !!opts.pixels;
   const glyph = (id: string) => !px || !!opts.glyphEdges?.has(id);
-  const selected = (r: Route) => g.selection !== null && (r.edge.from === g.selection || r.edge.to === g.selection);
+  const tones = new Map(scene.routes.map((r) => [r, routeTone(g, scene, r, p)]));
   const grid = new LineGrid();
-  scene.routes.forEach((r) => {
-    if (!glyph(r.edge.id)) return;
-    grid.add(r, r.edge.from);
+  for (const [r, t] of tones) {
+    if (!glyph(r.edge.id)) continue;
+    grid.add(r, t.color, t.weight);
     const points = exitRun(r, scene.boxes);
-    if (points.length) grid.add({ ...r, points }, r.edge.from);
-  });
+    if (points.length) grid.add({ points, style: r.style }, t.color, t.weight);
+  }
   const put = (x: number, y: number, ch: string, st: Style) => {
     const sx = x - view.ox;
     const sy = y - view.oy;
@@ -169,12 +205,16 @@ export function drawGraph(scr: Screen, g: GraphViewModel, scene: Scene, view: Pa
     const sy = y - view.oy;
     if (sy >= 0 && sy < maxRow) scr.text(x - view.ox, sy, s, st, max);
   };
-  for (const c of grid.cells()) put(c.x, c.y, c.ch, { fg: c.key === g.selection ? p.accent : p.dim });
-  for (const r of scene.routes) {
-    const sel = selected(r);
-    if (glyph(r.edge.id)) put(r.head.x, r.head.y, r.head.ch, { fg: sel ? p.accent : p.dim });
-    if (r.label) text(r.label.x, r.label.y, r.label.text, { fg: sel ? p.accent : p.dim, dim: !sel });
-  }
+  for (const c of grid.cells()) put(c.x, c.y, c.ch, { fg: c.key });
+  for (const [r, t] of [...tones].sort((a, b) => a[1].weight - b[1].weight)) if (glyph(r.edge.id)) put(r.head.x, r.head.y, r.head.ch, { fg: t.color });
+  // Labels go over the boxes: a gate's exits are named inside its box. A sprite draws its own pill.
+  const labels = () => {
+    for (const r of scene.routes) {
+      if (!r.label) continue;
+      const sel = labelledRoutes(scene, r).some((o) => tones.get(o)!.selected);
+      text(r.label.x, r.label.y, r.label.text, { fg: sel ? p.accent : p.pillFg, bold: sel, bg: glyph(r.edge.id) ? p.pillBg : null });
+    }
+  };
   for (const n of g.nodes) {
     const b = scene.boxes.get(n.id);
     if (!b) continue;
@@ -215,6 +255,7 @@ export function drawGraph(scr: Screen, g: GraphViewModel, scene: Scene, view: Pa
     const tag = agentTag(n, b, opts.openPanes);
     if (tag) text(b.x + b.w - 1 - textWidth(tag), b.y, tag, { ...outline, bold: sel || tag.includes('↗') });
   }
+  labels();
 }
 
 export function clampView(view: ViewState, scene: Scene, cols: number, rows: number): void {

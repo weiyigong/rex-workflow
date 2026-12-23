@@ -60,6 +60,7 @@ export type Target =
   | { kind: 'header' }                                    // CONFLICT header → 's'
   | { kind: 'toolboxToggle' }
   | { kind: 'tool'; preset: PresetId }
+  | { kind: 'edgeLabel'; edges: string[] }               // an edge's label: the workflow edges it names
   | { kind: 'slot'; slot: Slot }                          // a `+` on a line or under a branch
   | { kind: 'hotspot'; key: Key }                         // a "[k] …" token in a box or the bar
   | { kind: 'inspectorRow'; field: number }
@@ -79,6 +80,7 @@ export function targetKey(t: Target): string {
     case 'button': return `button:${t.action}`;
     case 'tool': return `tool:${t.preset}`;
     case 'slot': return `slot:${t.slot.kind === 'edge' ? t.slot.edge : t.slot.beside}`;
+    case 'edgeLabel': return `edgeLabel:${t.edges[0]}`;
     case 'hotspot': return `hotspot:${t.key.kind === 'char' ? t.key.ch : t.key.name}`;
     case 'inspectorRow': return `inspectorRow:${t.field}`;
     case 'handle': return t.port === null ? `handle:${t.node}` : `handle:${t.node}.${t.port}`;

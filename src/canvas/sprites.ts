@@ -10,8 +10,8 @@
 import { textWidth } from './buffer.ts';
 import { deleteImage, deletePlacement, encodePayload, place, transmitPayload } from './kitty.ts';
 import type { GraphViewModel } from './graphModel.ts';
-import { type LineStyle, routeCells } from './layout.ts';
-import { type Palette, type Pan, type Scene, accentOf, agentTag } from './renderer.ts';
+import { type LineStyle, exitRun, routeCells } from './layout.ts';
+import { type Palette, type Pan, type Scene, accentOf, agentTag, routeTone } from './renderer.ts';
 import { type EdgeSpriteSpec, type Pt, type RectPx, type Rgb, type Rgba, pixelScale, rasterEdge, rasterNode, smoothRoute, strokeWidth } from './sdf.ts';
 import { anchorPx, outlineGlyphs } from './shapes.ts';
 
@@ -169,8 +169,12 @@ export interface SpriteEdge {
   style: LineStyle;
   color: Rgba;
   bold: boolean;
+  /** Its place among the lines, 0 (under) to 3 (over): what shares an arrow head shows the heaviest. See routeTone. */
+  weight?: number;
   /** Cells where a label is drawn over the line (scene coords, one row high). */
   gaps: { x: number; y: number; w: number }[];
+  /** The plate behind its own label (scene cells, one row high). */
+  pill?: { x: number; y: number; w: number; color: Rgba } | null;
 }
 
 /** Scene-to-screen mapping: scene cell (x, y) shows at screen (x - ox + left, y - oy + top), clipped to cols x rows. */
@@ -211,8 +215,7 @@ export function sceneToSprites(g: GraphViewModel, scene: Scene, view: Pan, p: Pa
     const notch: [number, number] | null = tag === null ? null : [Math.max(1, b.w - 1 - textWidth(tag)), b.w - 1];
     nodes.push({ id: n.id, type: n.kind, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(col, idle ? 0.55 : 1), fill: softFill(col, theme, idle ? 'idle' : sel ? 'selected' : 'normal'), bold: sel, notch });
   }
-  const accent = sgrToRgb(p.accent, fg);
-  const dim = sgrToRgb(p.dim, fg);
+  const pill = rgba(sgrToRgb(p.pillBg, fg), 1);
   // A line is cut wherever any label sits on it (bundled lines run under their sibling's label too).
   const labels = scene.routes.flatMap((r) => (r.label ? [{ x: r.label.x, y: r.label.y, w: textWidth(r.label.text) }] : []));
   const gapsOf = (pts: [number, number][]) => {
@@ -220,16 +223,18 @@ export function sceneToSprites(g: GraphViewModel, scene: Scene, view: Pan, p: Pa
     return labels.filter((g) => cells.some(([x, y]) => y === g.y && x >= g.x && x < g.x + g.w));
   };
   const edges: SpriteEdge[] = scene.routes.map((r) => {
-    const sel = g.selection !== null && (r.edge.from === g.selection || r.edge.to === g.selection);
+    const tone = routeTone(g, scene, r, p);
     return {
       id: r.edge.id,
       from: r.edge.from,
       to: r.edge.to,
       points: r.points,
       style: r.style,
-      color: rgba(sel ? accent : dim, 1),
-      bold: sel,
-      gaps: gapsOf(r.points),
+      color: rgba(sgrToRgb(tone.color, fg), 1),
+      bold: tone.selected,
+      weight: tone.weight,
+      gaps: gapsOf([...exitRun(r, scene.boxes), ...r.points]),
+      pill: r.label && { x: r.label.x, y: r.label.y, w: textWidth(r.label.text), color: pill },
     };
   });
   return { nodes, edges, view: { ox: view.ox, oy: view.oy, cols: area.cols, rows: area.rows, top: area.top ?? 0, left: area.left ?? 0 } };
@@ -363,7 +368,7 @@ export interface SpriteLayerOptions {
   cacheSize?: number;
   /**
    * Draw below cells with a non-default background too (Kitty z < -1073741824), so menus and other
-   * filled overlays hide the sprites. Default false: z=-1 / -2, the values verified in M0-4.
+   * filled overlays hide the sprites. Default false: z=-1 for nodes and -2 to -5 for edges.
    */
   belowBackgrounds?: boolean;
 }
@@ -382,7 +387,7 @@ export class SpriteLayer {
   private nextPid = 1;
   private cacheSize: number;
   private nodeZ: number;
-  private edgeZ: number;
+  private edgeZ: (e: SpriteEdge) => number;
   private payloads = new Map<string, { width: number; height: number; payload: string }>();
   private nodeImages = new Map<string, NodeImage>();
   private nodeStates = new Map<string, NodeState>();
@@ -396,7 +401,7 @@ export class SpriteLayer {
     this.nextId = opts.idBase ?? 0x52570001;
     this.cacheSize = opts.cacheSize ?? 96;
     this.nodeZ = opts.belowBackgrounds ? BELOW_BG - 1 : -1;
-    this.edgeZ = this.nodeZ - 1;
+    this.edgeZ = (e) => this.nodeZ - 4 + (e.weight ?? 3); // under the nodes
   }
 
   get enabled(): boolean {
@@ -549,14 +554,14 @@ export class SpriteLayer {
       const want = this.placement(es.x, es.y, es.cols, es.rows, es.width, es.height, f.view);
       if (!es.loaded) {
         if (!want) continue; // transmit lazily, once it is on screen
-        out.push(this.cup(want) + transmitPayload(es.payload, { id: es.id, width: es.width, height: es.height, place: this.placementOf(EDGE_PID, want, this.edgeZ) }));
+        out.push(this.cup(want) + transmitPayload(es.payload, { id: es.id, width: es.width, height: es.height, place: this.placementOf(EDGE_PID, want, this.edgeZ(e)) }));
         es.loaded = true;
         es.placed = want;
         st.transmitted.push(`edge:${e.id}`);
         st.placed.push(`edge:${e.id}`);
       } else if (!samePlaced(want, es.placed)) {
         if (want) {
-          out.push(this.placeCmd(es.id, EDGE_PID, want, this.edgeZ));
+          out.push(this.placeCmd(es.id, EDGE_PID, want, this.edgeZ(e)));
           st.placed.push(`edge:${e.id}`);
         } else if (es.placed) {
           out.push(deletePlacement(es.id, EDGE_PID));
@@ -637,10 +642,10 @@ export class SpriteLayer {
       if (pn[0] === b.x - 1 && pn[1] >= b.y && pn[1] < b.y + b.h) last.x = b.x * cw + anchorPx(b, this.cell, s, 'left', pn[1] - b.y) - half;
       else if (pn[1] === b.y + b.h && pn[0] >= b.x && pn[0] < b.x + b.w) last.y = b.y * ch + anchorPx(b, this.cell, s, 'bottom', pn[0] - b.x) + half;
     }
-    const { x: ox, y: oy, cols, rows } = edgeBox([...e.points, ...[first, last].flatMap((p): [number, number][] => (p ? [[Math.floor(p.x / cw), Math.floor(p.y / ch)]] : []))]);
+    const { x: ox, y: oy, cols, rows } = edgeBox([...e.points, ...[first, last].flatMap((p): [number, number][] => (p ? [[Math.floor(p.x / cw), Math.floor(p.y / ch)]] : [])), ...(e.pill ? [[e.pill.x, e.pill.y], [e.pill.x + e.pill.w - 1, e.pill.y]] as [number, number][] : [])]);
     const path = px.map((p) => ({ x: p.x - ox * cw, y: p.y - oy * ch }));
     const gaps = e.gaps.map((g) => `${g.x - ox},${g.y - oy},${g.w}`).join(' ');
-    const key = `${path.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}|${e.style}|${colourKey(e.color)}|${e.bold ? 1 : 0}|${gaps}|${cw}x${ch}@${s}`;
+    const key = `${path.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}|${e.style}|${colourKey(e.color)}|${e.bold ? 1 : 0}|${e.weight ?? 3}|${gaps}|${e.pill ? `${e.pill.x - ox},${e.pill.y - oy},${e.pill.w},${colourKey(e.pill.color)}` : ''}|${cw}x${ch}@${s}`;
     const spec = (): EdgeSpriteSpec => {
       const dash: [number, number] | null = e.style === 'dashed' ? [5 * s, 3 * s] : e.style === 'dotted' ? [1.5 * s, 2.5 * s] : null;
       const gapRects: RectPx[] = e.gaps.map((g) => ({ x: (g.x - ox - 0.25) * cw, y: (g.y - oy) * ch, w: (g.w + 0.5) * cw, h: ch }));
@@ -653,6 +658,7 @@ export class SpriteLayer {
         dash,
         arrow: { length: 5 * s, halfWidth: 3 * s },
         gaps: gapRects,
+        pill: e.pill && { rect: { x: (e.pill.x - ox) * cw, y: (e.pill.y - oy + 0.06) * ch, w: e.pill.w * cw, h: 0.88 * ch }, color: e.pill.color },
       };
     };
     return { x: ox, y: oy, cols, rows, key, spec };

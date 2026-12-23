@@ -448,9 +448,12 @@ describe('SpriteLayer', () => {
     expect(actions(on, 'p')).toHaveLength(4);
   });
 
-  it('places nodes at z=-1 over edges at z=-2, or below cell backgrounds on request', () => {
+  it('places nodes at z=-1 over edges at z=-2, lighter edges under heavier ones, or below cell backgrounds on request', () => {
     const z = (out: string) => [...new Set(commands(out).filter((c) => c.keys.has('z')).map((c) => c.keys.get('z')))].sort();
     expect(z(new SpriteLayer({ cell }).frame(graph(BOXES, EDGES4)))).toEqual(['-1', '-2']);
+    const f = graph(BOXES, EDGES4);
+    f.edges.forEach((e, i) => (e.weight = i % 4));
+    expect(z(new SpriteLayer({ cell }).frame(f))).toEqual(['-1', '-2', '-3', '-4', '-5']);
     expect(z(new SpriteLayer({ cell, belowBackgrounds: true }).frame(graph(BOXES, EDGES4)))).toEqual(['-1073741825', '-1073741826']);
   });
 
@@ -510,6 +513,26 @@ describe('scene integration helpers', () => {
     const out = L.frame(f);
     expect(L.stats.rasterEdges).toHaveLength(f.edges.length);
     expect(out.length).toBeGreaterThan(0);
+  });
+
+  it('a label has a plate of its own, in the gap its line leaves for it', () => {
+    const p = palette(true);
+    const scene = buildScene(graph);
+    const f = sceneToSprites(graph, scene, { ox: 0, oy: 0 }, p, { dark: true }, { cols: 120, rows: 30 });
+    const named = scene.routes.filter((r) => r.label);
+    expect(named.length).toBeGreaterThan(0);
+    for (const e of f.edges) {
+      const l = scene.routes.find((r) => r.edge.id === e.id)!.label;
+      expect(e.pill ?? null).toEqual(l && { x: l.x, y: l.y, w: l.text.length, color: { ...sgrToRgb(p.pillBg, { r: 0, g: 0, b: 0 }), a: 1 } });
+      if (l) expect(e.gaps).toContainEqual({ x: l.x, y: l.y, w: l.text.length });
+    }
+    const plate = { r: 1, g: 2, b: 3, a: 1 };
+    const r = rasterEdge({ width: 160, height: 32, path: [{ x: 0, y: 16 }, { x: 160, y: 16 }], strokeWidth: 3, color: WHITE, gaps: [{ x: 40, y: 0, w: 80, h: 32 }], pill: { rect: { x: 44, y: 2, w: 72, h: 28 }, color: plate } });
+    const at = (x: number, y: number) => [...r.rgba.slice((y * r.width + x) * 4, (y * r.width + x) * 4 + 4)];
+    expect(at(80, 16)).toEqual([1, 2, 3, 255]);
+    expect(at(10, 16)).toEqual([255, 255, 255, 255]);
+    expect(at(41, 16)[3]).toBe(0); // the line stops short of the plate
+    expect(at(45, 3)[3]).toBe(0); // whose corners are round
   });
 
   it('coveredCells lists outline, line and arrow-head cells but not node interiors', () => {

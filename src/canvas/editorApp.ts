@@ -5,10 +5,10 @@
  *
  * Screen (M6): a toolbar on row 0 (buttons are key events), a toolbox on the left (drag a node type
  * onto the canvas), the graph, the inspector (inspect mode), then the rule, info line and key bar.
- * Mouse: click a `+` to insert there; drag a node up or down to reorder its branch (an unconnected one
- * onto a line inserts it; in a hand-placed layout a drag moves the box); drag a `├─●` handle onto a
- * node to connect; drag empty space to pan; double-click a node to inspect it; `[k]` tokens in
- * boxes and on the bar are clickable.
+ * Mouse: click a `+` to insert there, an edge's label for its settings; drag a node up or down to
+ * reorder its branch (an unconnected one onto a line inserts it; in a hand-placed layout a drag moves
+ * the box); drag a `├─●` handle onto a node to connect; drag empty space to pan; double-click a node
+ * to inspect it; `[k]` tokens in boxes and on the bar are clickable.
  * Keys: a add · i insert after · b branch · J/K reorder · d delete · e/Enter inspect · c connect · x edges · L auto-layout · 0 fit · t toolbox ·
  * u undo · U redo · V validate · R run · s save · q quit · ? help.
  */
@@ -35,8 +35,8 @@ import { AgentPicker, type AgentPick } from './agentPicker.ts';
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
 import { PRESETS, type Preset, presetOf } from './presets.ts';
 import { PX_PER_COL, PX_PER_ROW } from './autoLayout.ts';
-import { type EndOutcome, type GraphNode, type GraphViewModel, graphEdges } from './graphModel.ts';
-import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, fitScene, hitTest, neighbour, palette } from './renderer.ts';
+import { type EndOutcome, type GraphNode, type GraphViewModel, graphEdges, workflowEdgeId } from './graphModel.ts';
+import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, fitScene, hitTest, labelAt, labelledRoutes, neighbour, palette } from './renderer.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
@@ -905,6 +905,8 @@ export class EditorApp {
     const g = L.graph;
     if (!this.scene || !inRect(g, x, y)) return { kind: 'inert' };
     const s = toScene(this.view, g, x, y);
+    const named = labelAt(this.scene, s.x, s.y);
+    if (named) return { kind: 'edgeLabel', edges: [...new Set(labelledRoutes(this.scene, named).map((r) => workflowEdgeId(r.edge.id)))] };
     const slot = slotAt(this.slotsNow(), s.x, s.y);
     if (slot) return { kind: 'slot', slot };
     const h = handleAt(this.handlesNow(), s.x, s.y);
@@ -923,7 +925,7 @@ export class EditorApp {
   private onGesture(e: GestureEvent<Target>): void {
     if (e.kind === 'dragAbort') return this.endAbort();
     if (e.kind === 'dragCancel') return;
-    const graph = (t: Target) => t.kind === 'handle' || t.kind === 'node' || t.kind === 'canvas' || t.kind === 'slot';
+    const graph = (t: Target) => t.kind === 'handle' || t.kind === 'node' || t.kind === 'canvas' || t.kind === 'slot' || t.kind === 'edgeLabel';
     if (e.button === 2) return; // right button: ignored
     if (e.button === 1) {
       // Middle button: a drag on the graph pans, whatever is under it.
@@ -978,6 +980,12 @@ export class EditorApp {
     const scene = this.scene;
     if (!scene || !this.live()) return;
     const g = this.layout().graph;
+    if (t.kind === 'edgeLabel') {
+      // A label may lie over its line's handle.
+      const s = toScene(this.view, g, x0, y0);
+      const h = handleAt(this.handlesNow(), s.x, s.y);
+      if (h) t = { kind: 'handle', node: h.node, port: h.port };
+    }
     if (t.kind === 'tool') this.drag = { kind: 'create', preset: presetOf(t.preset), x: x0, y: y0, inGraph: false, over: null, beside: null, reason: null };
     else if (t.kind === 'handle') {
       const h = t.port === null ? null : this.handlesNow().find((q) => q.node === t.node && q.port === t.port);
@@ -992,7 +1000,7 @@ export class EditorApp {
       }
       const s = toScreen(this.view, g, b.x, b.y);
       this.drag = { kind: 'move', node: t.node, offX: x0 - s.x, offY: y0 - s.y, moved: false, iso: this.isolated(t.node), base: edgeIndex(scene), over: null, x: x0, y: y0, before: this.doc.text() };
-    } else if (t.kind === 'canvas' || t.kind === 'slot') this.startPan(x0, y0);
+    } else if (t.kind === 'canvas' || t.kind === 'slot' || t.kind === 'edgeLabel') this.startPan(x0, y0);
   }
 
   /** The nodes `id` can change places with, itself included, top to bottom: its column's, on its side of the expected way ([] for a node not wired in yet). */
@@ -1350,6 +1358,10 @@ export class EditorApp {
         if (m.kind === 'inspect') this.mode = { kind: 'normal' };
         this.hotClick = { x, y, at: this.now(), mode: this.mode };
         return this.slotMenu(t.slot);
+      case 'edgeLabel':
+        if (m.kind === 'inspect') this.mode = { kind: 'normal' };
+        this.hotClick = { x, y, at: this.now(), mode: this.mode };
+        return t.edges.length === 1 ? this.oneEdgeMenu(t.edges[0]!) : this.edgesMenu('Which line?', t.edges);
       case 'handle':
         if (count === 2 && this.live()) this.openInspector(t.node);
         return;
@@ -1733,11 +1745,16 @@ export class EditorApp {
   private edgeMenu(id: string): void {
     const edges = this.doc.json.edges.filter((e) => parseEdgeFrom(e.from).node === id || e.to === id);
     if (!edges.length) return this.flash(`${id} has no edges`, true);
+    this.edgesMenu(`Edges of ${id}`, edges.map(edgeId));
+  }
+
+  private edgesMenu(title: string, ids: string[]): void {
     this.mode = {
       kind: 'menu',
-      title: `Edges of ${id}`,
-      items: edges.map((e) => {
-        const eid = edgeId(e);
+      title,
+      items: ids.flatMap((eid) => {
+        const e = this.doc.edge(eid);
+        if (!e) return [];
         return { label: `${eid}${e.loop ? `  (loop, max ${e.max_traversals ?? '?'}${e.on_exhausted ? `, then ${e.on_exhausted}` : ''})` : ''}`, run: () => this.oneEdgeMenu(eid) };
       }),
     };
@@ -2399,7 +2416,7 @@ const HELP = [
   '         drag ├─● onto a node to connect · double-click a node: inspect',
   '         drag a node up/down to reorder it (unconnected: onto a line)',
   '         drag empty space or wheel: pan · double-click empty space: add',
-  '         buttons are their keys · Esc cancels a drag',
+  '         click a line\'s name: its settings · Esc cancels a drag',
   'arrows   select (hjkl too) · Tab cycles',
   'a        add · i insert after · b parallel branch · J/K reorder · d del',
   'e/Enter  inspector: ↑↓ field · Enter edits ($EDITOR) · v: add a variable',

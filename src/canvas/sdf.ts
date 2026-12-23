@@ -5,7 +5,7 @@
  * (box-filter anti-aliasing) and composited source-over in premultiplied alpha. Output is straight
  * (non-premultiplied) RGBA, which is what Kitty's `f=32` expects.
  */
-import { type Outline, type Pt, outlinePx, sdOutline } from './shapes.ts';
+import { type Outline, type Pt, outlinePx, sdOutline, sdRoundRect } from './shapes.ts';
 
 export type { Pt } from './shapes.ts';
 
@@ -333,9 +333,11 @@ export interface EdgeSpriteSpec {
   arrow?: { length: number; halfWidth: number } | null;
   /** Rectangles cut out of the stroke (cells where a label is drawn over the line). */
   gaps?: RectPx[];
+  /** The plate its label is written on, in the gap cut for it. */
+  pill?: { rect: RectPx; color: Rgba } | null;
 }
 
-/** Rasterize an edge: one colour, so line and arrow union by max coverage and need no blending. */
+/** Rasterize an edge: line and arrow are one colour and union by max coverage; its label's plate lies clear of them. */
 export function rasterEdge(spec: EdgeSpriteSpec): Raster {
   const { width: W, height: H, color } = spec;
   const mask = new Float32Array(W * H);
@@ -381,6 +383,14 @@ export function rasterEdge(spec: EdgeSpriteSpec): Raster {
     rgba[i + 1] = color.g;
     rgba[i + 2] = color.b;
     rgba[i + 3] = Math.round(m * color.a * 255);
+  }
+  if (spec.pill) {
+    const { rect: q, color: c } = spec.pill;
+    const [hw, hh] = [q.w / 2, q.h / 2];
+    for (let y = Math.max(0, Math.floor(q.y)); y < Math.min(H, Math.ceil(q.y + q.h)); y++) for (let x = Math.max(0, Math.floor(q.x)); x < Math.min(W, Math.ceil(q.x + q.w)); x++) {
+      const m = coverage(sdRoundRect(x + 0.5, y + 0.5, q.x + hw, q.y + hh, hw, hh, hh));
+      if (m > 0) rgba.set([c.r, c.g, c.b, Math.round(m * c.a * 255)], (y * W + x) * 4);
+    }
   }
   return { width: W, height: H, rgba };
 }

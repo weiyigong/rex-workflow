@@ -241,7 +241,9 @@ Remote Control. When that is off, or it is unclear which app you are using, noth
 canvas names the session, tab and pane to go to. Run **Workflow: Return to canvas** from the palette
 to come back to it as you left it.
 
-**Graph** shows the workflow topology. **List** shows a compact row per node with its provider,
+**Graph** shows the workflow topology: the way to a successful end runs straight from left to right,
+other ways leave it below, shortcuts pass above, and loops return underneath with their count. Select a
+node to light up every line in and out of it. **List** shows a compact row per node with its provider,
 status, elapsed time and live blocking reason. Use the wheel, arrow keys or `j` / `k` to navigate.
 
 Open a **Needs you** row in Home to jump to the exact node iteration, or use
@@ -295,6 +297,9 @@ drawn, to suit the width of the pane, and are not saved: opening or resizing nev
   button is its key (`u` `U` `L` `0` `V` `R` `?`). A button acts when you release on it.
 - **Insert**: click a `+` on a line to put a step there, or the `+` under a box to add a branch
   beside it. Each change, with its connections, is one undo step.
+- **Name a line**: click its label for the line's settings: label, loop bound, what happens when the
+  loop runs out, delete (`x` lists every line of the selected node). A line without a label of its own
+  shows its output's name where there is a choice.
 - **Add nodes** (left toolbox): drag an item onto a line or a `+`, or click it to add it next to the
   selection. `t` (or the `«` / `»` row) collapses and expands the toolbox; it starts collapsed in
   narrow panes. The items are starting points for the same few node types:
