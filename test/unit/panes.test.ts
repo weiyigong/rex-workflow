@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { attachablePanes } from '../../src/canvas/inspector.ts';
 import { type PaneRex, listPanes, paneAgent, providerOfProcess, recheckPane } from '../../src/engine/panes.ts';
 import { type ProgramRecord, RexError } from '../../src/engine/rexClient.ts';
 
@@ -153,20 +152,6 @@ describe('listPanes', () => {
     const orig = rex.listSessions.bind(rex);
     rex.listSessions = async () => [...(await orig()), { session_id: 'gone' }];
     expect((await listPanes(rex, { self: null })).map((p) => p.block_id)).toEqual(['a']);
-  });
-
-  it('inspector.attachablePanes keeps its shape on top of listPanes', async () => {
-    const rex = new FakeRex().session('s1', 'x', { block_id: 'a', label: 'vim', fg: { pid: 1, name: 'vim' } }, { block_id: 'b', fg: { pid: 2, name: 'claude' } }, { block_id: 'c', fg: { pid: 3, name: 'zsh' } });
-    const prev = process.env.REX_BLOCK;
-    delete process.env.REX_BLOCK;
-    try {
-      expect(await attachablePanes(rex as never, 's1')).toEqual([
-        { block_id: 'b', label: 'b', foreground: 'claude' },
-        { block_id: 'a', label: 'vim', foreground: 'vim' },
-      ]);
-    } finally {
-      if (prev !== undefined) process.env.REX_BLOCK = prev;
-    }
   });
 });
 

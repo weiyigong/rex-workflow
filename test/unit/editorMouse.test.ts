@@ -20,7 +20,7 @@ afterEach(() => {
   if (prevBlock === undefined) delete process.env.REX_BLOCK;
   else process.env.REX_BLOCK = prevBlock;
 });
-const open = (wf?: object, o: { cols?: number; rows?: number } = {}): Harness => {
+const open = (wf?: object, o: { cols?: number; rows?: number; toolbox?: boolean } = {}): Harness => {
   const h = editorHarness(savedFile(wf), o);
   apps.push(h);
   return h;
@@ -57,8 +57,8 @@ describe('M6 toolbox', () => {
   it('toolbox click on ◉ Agent adds agent_1 at the same ui as a+1 in a twin app', async () => {
     // Right of done, where nothing is in the way (in the way, the click takes the nearest free place:
     // editorCodex, "a toolbox click never stacks").
-    const h = open();
-    const twin = open();
+    const h = open(undefined, { toolbox: true });
+    const twin = open(undefined, { toolbox: true });
     for (const a of [h, twin]) {
       a.a.view.selected = 'done';
       a.a.render();
@@ -73,7 +73,7 @@ describe('M6 toolbox', () => {
   });
 
   it('toolbox drag of ◉ Agent onto empty canvas: ghost in mid-drag dump; agent_1.ui = cellToPx(dropCell); saved after autosave; one u removes it', async () => {
-    const h = open();
+    const h = open(undefined, { toolbox: true });
     h.drag(toolCell(h, 'agent'), EMPTY, { noRelease: true });
     const mid = h.dump();
     expect(mid).toMatch(/┌┄+┐/);
@@ -83,7 +83,7 @@ describe('M6 toolbox', () => {
     h.release(EMPTY.x, EMPTY.y);
     expect(h.a.doc.node('agent_1').ui).toEqual(cellToPx(dropCell(c, boxSize({ id: '', type: 'agent', label: 'agent' }), false)));
     expect(h.a.view.selected).toBe('agent_1');
-    expect(h.a.message.text).toBe('added agent_1 (double-click to edit, drag ● to connect)');
+    expect(h.a.message.text).toBe('added agent_1 (click it to edit, drag ● to connect)');
     expect(h.dump()).not.toContain('┄');
     await afterAutosave();
     expect(h.saved().nodes.map((n: { id: string }) => n.id)).toContain('agent_1');
@@ -92,7 +92,7 @@ describe('M6 toolbox', () => {
   });
 
   it('toolbox drag released on toolbox/toolbar: nothing added, flash names the reason', () => {
-    const h = open();
+    const h = open(undefined, { toolbox: true });
     const before = h.a.doc.text();
     h.drag(toolCell(h, 'agent'), toolCell(h, 'end'));
     expect(h.a.doc.text()).toBe(before);
@@ -104,7 +104,7 @@ describe('M6 toolbox', () => {
   });
 
   it('toolbox drag of >_ Command onto the start→done line inserts: start.out->command_1, command_1.ok->done; one u restores the exact text; U redoes', async () => {
-    const h = open();
+    const h = open(undefined, { toolbox: true });
     const before = h.a.doc.text();
     const at = h.edgeCell('start.out->done');
     h.drag(toolCell(h, 'command'), at, { noRelease: true });
@@ -121,7 +121,7 @@ describe('M6 toolbox', () => {
   });
 
   it('toolbox drag of ■ End onto a line creates without inserting and flashes the reason', () => {
-    const h = open();
+    const h = open(undefined, { toolbox: true });
     const at = h.edgeCell('start.out->done');
     h.drag(toolCell(h, 'end'), at, { noRelease: true });
     expect(h.dump()).toMatch(/┆.■.┆/); // the ghost's inside is not filled: the line shows through
@@ -132,23 +132,23 @@ describe('M6 toolbox', () => {
     expect(h.a.message).toMatchObject({ error: true, text: expect.stringContaining('an end node has no outputs') });
   });
 
-  it('toolbox toggle: « collapses (graph x 19→4), » expands, t key toggles; 60-col pane starts collapsed', async () => {
+  it('toolbox toggle: closed at first (graph x 0), t opens it (19), « closes it; no room under 40 cols', async () => {
     const h = open();
     const L = () => h.a.layout();
+    expect(L().graph).toMatchObject({ x: 0, w: 180 });
+    await h.key(ch('t'));
     expect(L().graph.x).toBe(19);
     expect(h.dump().split('\n')[1]).toContain('Add nodes «');
     h.click({ x: 5, y: L().toolbox.y });
-    expect(L().graph.x).toBe(4);
-    expect(h.dump().split('\n')[1]).toMatch(/^ »/);
-    h.click({ x: 1, y: L().toolbox.y });
-    expect(L().graph.x).toBe(19);
-    await h.key(ch('t'));
-    expect(L().graph.x).toBe(4);
+    expect(L().graph.x).toBe(0);
     await h.key(ch('t'));
     expect(L().graph.x).toBe(19);
-    const small = open(undefined, { cols: 60, rows: 24 });
-    expect(small.a.layout().toolbox.state).toBe('collapsed');
-    expect(small.a.layout().graph.x).toBe(4);
+    await h.key(ch('t'));
+    expect(L().graph.x).toBe(0);
+    const small = open(undefined, { cols: 39, rows: 24 });
+    await small.key(ch('t'));
+    expect(small.a.layout().graph.x).toBe(0);
+    expect(small.a.message).toMatchObject({ error: true, text: expect.stringContaining('no room') });
     expect(h.a.doc.canUndo).toBe(false); // toggling is not an edit
   });
 });
@@ -194,18 +194,16 @@ describe('M6 handles (connect by dragging)', () => {
     expect(h.a.mode.kind).toBe('normal');
   });
 
-  it('handle drag closing a cycle opens the Loop max traversals input; clicking [Enter] ok sets it', async () => {
+  it('handle drag closing a cycle opens the form of the loop at its limit; Apply sets it', () => {
     const h = open();
     add(h, 'agent', 120, 200);
     add(h, 'shell', 400, 200);
     h.a.doc.connect('agent_1', 'done', 'shell_1');
     h.a.rebuild();
     h.drag(h.handleCell('shell_1', 'fail'), h.cellOf('agent_1'));
-    expect(h.a.mode).toMatchObject({ kind: 'input', title: 'Loop shell_1.fail->agent_1: max traversals' });
-    await h.key(named('backspace'));
-    await h.key(ch('5'));
-    h.click(hotspot(h, (k) => isKey(k, 'enter')));
-    await tick();
+    expect(h.a.form.view.focus).toBe('max:shell_1.fail->agent_1');
+    h.feed('\x7f5');
+    h.click(h.textCell('[ Apply ]'));
     expect(h.a.mode.kind).toBe('normal');
     expect(h.a.doc.edge('shell_1.fail->agent_1')).toMatchObject({ loop: true, max_traversals: 5 });
   });
@@ -225,9 +223,9 @@ describe('M6 handles (connect by dragging)', () => {
   });
 });
 
-describe('M6 moving, inserting, inspecting', () => {
-  it('move drag: +6 cols = +48 px, one undo step, toolbox open and collapsed', async () => {
-    for (const pref of ['open', 'collapsed'] as const) {
+describe('M6 moving, inserting, opening forms', () => {
+  it('move drag: +6 cols = +48 px, one undo step, toolbox open and closed', async () => {
+    for (const pref of ['open', 'closed'] as const) {
       const h = open();
       h.a.toolboxPref = pref;
       const before = h.a.doc.text();
@@ -267,45 +265,42 @@ describe('M6 moving, inserting, inspecting', () => {
     expect(k.a.doc.node('shell_1').ui.y).not.toBe(300);
   });
 
-  it('double-click node opens the inspector (fake clock 200 ms); 401 ms does not; different nodes do not; press-drag-click does not', () => {
+  it('one click on a node opens its form, a double click opens it once, a press-drag does not', () => {
     const h = open();
-    h.dblclick(h.cellOf('done'), 200);
-    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'done', field: 0 });
-    h.a.mode = { kind: 'normal' };
-    h.dblclick(h.cellOf('done'), 401);
-    expect(h.a.mode.kind).toBe('normal');
-    h.click(h.cellOf('start'));
-    h.click(h.cellOf('done'), { dt: 200 });
-    expect(h.a.mode.kind).toBe('normal');
+    h.click(h.cellOf('done'));
+    expect(h.a.form.id).toBe('done');
+    h.a.dropForm();
+    // The second click falls on the form, which is over the node here: it must not press anything there.
+    h.a.scr.resize(60, 12);
+    const at = h.cellOf('done');
+    h.dblclick(at, 200);
+    expect(h.a.form.id).toBe('done');
+    expect(h.a.form.view.model.dirty).toBe(false);
+    h.a.dropForm();
+    h.a.scr.resize(180, 45);
     const c = h.cellOf('done');
-    h.click(c);
-    h.press(c.x, c.y, { dt: 50 });
+    h.press(c.x, c.y);
     h.move(c.x + 1, c.y);
     h.release(c.x + 1, c.y);
-    h.click(h.cellOf('done'), { dt: 50 });
     expect(h.a.mode.kind).toBe('normal');
     expect(h.a.doc.json.nodes.find((n: { id: string }) => n.id === 'done').ui.x).toBe(240 + 8);
   });
 
-  it('inspect mode: click another node retargets; click canvas closes; click a field row selects, click again edits', async () => {
+  it('beside an open form: a click on another node opens that one, one on empty canvas closes it, a drag of the canvas pans', async () => {
     const h = open();
     await h.key(named('enter'));
-    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'start' });
+    expect(h.a.form.id).toBe('start');
     h.click(h.cellOf('done'));
-    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'done', field: 0 });
-    expect(h.dump()).toContain('Inspect done (end)');
-    const ins = h.a.layout().inspector;
-    h.click({ x: ins.x + 4, y: ins.y + 2 + 1 });
-    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'done', field: 1 });
-    h.click({ x: ins.x + 4, y: ins.y + 2 + 1 });
-    await tick();
-    expect(['input', 'menu']).toContain(h.a.mode.kind);
-    await h.esc();
-    h.a.mode = { kind: 'normal' };
-    await h.key(named('enter'));
-    expect(h.a.mode.kind).toBe('inspect');
+    expect(h.a.form.id).toBe('done');
+    expect(h.a.view.selected).toBe('done');
+    expect(h.dump()).toContain('done · end');
+    const { ox } = h.a.view;
+    h.drag(EMPTY, { x: EMPTY.x + 10, y: EMPTY.y });
+    expect(h.a.view.ox).toBe(ox - 10);
+    expect(h.a.form.id).toBe('done');
     h.click(EMPTY);
     expect(h.a.mode.kind).toBe('normal');
+    expect(h.a.form).toBeNull();
   });
 });
 
@@ -326,6 +321,7 @@ describe('M6 pan and fit', () => {
     h.a.render();
     expect(h.a.view.selected).toBe('done');
     expect([h.a.view.ox, h.a.view.oy]).toEqual([ox - 10, oy - 2]);
+    await h.esc();
     await h.key(named('tab'));
     const fresh = open();
     await fresh.key(named('tab'));
@@ -601,8 +597,8 @@ describe('M6 gesture edges', () => {
   });
 
   it('mouse inert in confirm/busy except hotspots; launch wheel scroll unchanged (M5)', async () => {
-    const h = open();
-    h.click(h.cellOf('done'));
+    const h = open(undefined, { toolbox: true });
+    h.select('done');
     await h.key(ch('d'));
     expect(h.a.mode.kind).toBe('confirm');
     h.click(h.cellOf('start'));
@@ -647,7 +643,7 @@ describe('M6 gesture edges', () => {
   });
 
   it('pixel tier (stub pixels.on/frame): area {cols:g.w, rows:g.h, left:13, top:1}; dump above the rule has no ─ │ ╭╮╰╯ at idle; handles show ●; cases 39, 41, 44 pass', () => {
-    const h = open();
+    const h = open(undefined, { toolbox: true });
     const areas: any[] = [];
     h.a.pixels = { on: true, frame: (_s: unknown, _sc: unknown, _v: unknown, _p: unknown, area: unknown) => (areas.push(area), ''), glyphEdges: () => new Set(), invalidate() {}, clear: () => '', toggle: () => '' };
     add(h, 'agent', 120, 300);

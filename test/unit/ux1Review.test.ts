@@ -13,8 +13,8 @@ afterEach(() => {
   for (const h of apps) h.close();
   apps = [];
 });
-const open = (wf: object, cols = 150): Harness => {
-  const h = editorHarness(savedFile(wf), { cols, rows: 45 });
+const open = (wf: object, cols = 150, toolbox = false): Harness => {
+  const h = editorHarness(savedFile(wf), { cols, rows: 45, toolbox });
   apps.push(h);
   return h;
 };
@@ -47,9 +47,9 @@ describe('a drop on a label', () => {
   for (const [layout, wf] of [['structured', NAMES], ['hand-placed', PLACED]] as const) {
     for (const [name, to, other] of [['Alice', 'alice', 'bob'], ['Bob', 'bob', 'alice']] as const) {
       it(`${layout}: a new node dropped on "${name}" goes into the line of that name`, () => {
-        const n = cellsOf(open(wf), `start.out->${to}`).length;
+        const n = cellsOf(open(wf, 150, true), `start.out->${to}`).length;
         for (let i = 0; i < n; i++) {
-          const h = open(wf);
+          const h = open(wf, 150, true);
           h.drag(toolCell(h, 'command'), cellsOf(h, `start.out->${to}`)[i]!);
           expect(edges(h), `cell ${i}`).toContain(`command_1.ok->${to}`);
           expect(edges(h), `cell ${i}`).toContain(`start.out->${other}`);
@@ -66,7 +66,7 @@ describe('a drop on a label', () => {
 
     it(`${layout}: a name that several lines share takes nothing in, and says so`, () => {
       const one = { ...wf, edges: wf.edges.map(({ label: _, ...e }: { from: string; to: string; label?: string }) => (e.to === 'alice' ? { ...e, label: 'Both' } : e)) };
-      const h = open(one);
+      const h = open(one, 150, true);
       expect(routeOf(h.a.scene, 'start.out->alice').label!.edges).toEqual(['start.out->alice', 'start.out->bob']);
       const before = edges(h);
       h.drag(toolCell(h, 'command'), cellsOf(h, 'start.out->alice')[2]!);
@@ -81,7 +81,7 @@ describe('a drop on a label', () => {
   }
 
   it('the name of a loop takes nothing in either', () => {
-    const h = open(generateWorkflow('discuss', {}), 200);
+    const h = open(generateWorkflow('discuss', {}), 200, true);
     const before = edges(h);
     h.drag(toolCell(h, 'command'), cellsOf(h, 'agent_b.reply->agent_a')[3]!);
     expect(edges(h)).toEqual(before);
@@ -154,14 +154,14 @@ describe('what a label names', () => {
     }
   });
 
-  it('the menu lists, and a selection lights, only what the label names', () => {
+  it('the menu lists, and a selection lights, only what the label names', async () => {
     const h = open(wf, 200);
     const s: Scene = h.a.scene;
     const [one, two] = ['0/1', '0/2'].map((t) => loops(s).find((r) => r.label?.text.includes(t))!);
     const at = (r: Route) => toScreen(h.a.view, h.a.layout().graph, r.label!.x + 2, r.label!.y);
     h.click(at(one!));
-    expect(h.a.mode.title).toBe('Edge ask.retry->b');
-    h.a.mode = { kind: 'normal' };
+    expect(h.a.form.id).toBe('ask.retry->b');
+    await h.esc();
     h.click(at(two!));
     expect(h.a.mode.items.map((i: { label: string }) => i.label.split('  ')[0])).toEqual(['ask.retry->a', 'ask.retry->c']);
 
@@ -211,7 +211,7 @@ describe('scene size', () => {
 });
 
 describe('a label that is not text', () => {
-  it('opens with a diagnostic, and can be put right in the editor', () => {
+  it('opens with a diagnostic, and can be put right in the editor', async () => {
     for (const label of [3, true, null, { a: 1 }, ['x']]) {
       const wf = { version: 1, name: 'mine', nodes: [{ id: 'start', type: 'start' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'done', label }] };
       const h = open(wf);
@@ -220,11 +220,11 @@ describe('a label that is not text', () => {
       const v = h.a.doc.validate();
       expect(v.ok, JSON.stringify(label)).toBe(false);
       expect(v.diagnostics.some((d: { message: string; at?: string }) => /label|string/i.test(`${d.at} ${d.message}`)), JSON.stringify(v.diagnostics)).toBe(true);
-      h.a.oneEdgeMenu('start.out->done');
-      h.a.mode.items.find((i: { label: string }) => i.label.startsWith('Label')).run();
-      expect(h.a.mode.buf).toBe('');
-      h.a.render();
-      h.a.mode.submit('go');
+      h.a.openEdge('start.out->done');
+      const row = h.a.form.view.model.rows().find((r: any) => r.label === 'Label');
+      expect([row.items[0].value, row.problem?.level]).toEqual(['', 'error']);
+      await h.fill('label', 'go');
+      await h.use('apply');
       expect(h.a.scene.routes[0].label.text).toBe(' go ');
       expect(h.a.doc.validate().ok).toBe(true);
     }

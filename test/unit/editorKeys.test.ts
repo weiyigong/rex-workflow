@@ -1,11 +1,11 @@
 /**
  * M6 keyboard regression (DESIGN-M6 §8, tests 66–75): with the toolbar and toolbox on screen, every
- * key does what it did before M6. Each case runs with the toolbox open and collapsed.
+ * key does what it did before M6 (`e`, Enter and the lines of `x` open forms since UX.2). Each case runs
+ * with the toolbox open and closed.
  */
 import fs from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PX_PER_COL, PX_PER_ROW } from '../../src/canvas/autoLayout.ts';
-import { inspectorFields } from '../../src/canvas/inspector.ts';
 import { PRESETS } from '../../src/canvas/presets.ts';
 import { clampView, neighbour } from '../../src/canvas/renderer.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
@@ -39,7 +39,7 @@ const WF = {
 const edges = (h: Harness): string[] => h.a.doc.json.edges.map((e: { from: string; to: string }) => `${e.from}->${e.to}`);
 const ctrl = (c: string) => ({ kind: 'char' as const, ch: c, ctrl: true, alt: false });
 
-for (const pref of ['open', 'collapsed'] as const) {
+for (const pref of ['open', 'closed'] as const) {
   describe(`M6 keyboard regression (toolbox ${pref})`, () => {
     const open = (wf: object | undefined = WF, o: { cols?: number; rows?: number } = {}): Harness => {
       const h = editorHarness(savedFile(wf), o);
@@ -83,33 +83,32 @@ for (const pref of ['open', 'collapsed'] as const) {
       expect(h.a.doc.canUndo).toBe(false);
     });
 
-    it('Enter and e open the inspector; inspector ↑↓ Tab Enter Esc', async () => {
+    it('Enter and e open the form; ↑↓ Tab Enter Esc in it', async () => {
       const h = open();
+      const v = () => h.a.form.view;
+      const stops = () => v().stops().map((s: any) => s.item.key);
       await h.key(named('enter'));
-      expect(h.a.mode).toEqual({ kind: 'inspect', node: 'start', field: 0 });
+      expect(h.a.mode.kind).toBe('form');
+      expect(v().model.node).toBe('start');
       await h.key(named('esc'));
       expect(h.a.mode.kind).toBe('normal');
       await keys(h, named('tab'), ch('e'));
-      expect(h.a.mode).toEqual({ kind: 'inspect', node: 'a', field: 0 });
-      expect(h.dump()).toContain('Inspect a (shell)');
-      await h.key(named('down'));
-      expect(h.a.mode.field).toBe(1);
+      expect(v().model.node).toBe('a');
+      expect(h.dump()).toMatch(/a · command/);
+      expect(v().focus).toBe('cmd');
+      const i = stops().indexOf('cmd');
       await h.key(named('tab'));
-      expect(h.a.mode.field).toBe(2);
+      expect(v().focus).toBe(stops()[i + 1]);
+      await h.key(named('down')); // the next row
+      expect(v().focus).toBe('role');
       await h.key(named('up'));
-      expect(h.a.mode.field).toBe(1);
-      const count = inspectorFields(h.a.doc.node('a')).length;
-      await keys(h, ch('k'), ch('k'));
-      expect(h.a.mode.field).toBe(count - 1); // wraps
-      await keys(h, ch('j'));
-      expect(h.a.mode.field).toBe(0);
-      h.a.mode.field = 0; // id
-      await h.key(named('enter'));
-      expect(h.a.mode).toMatchObject({ kind: 'input', title: 'a.id', buf: 'a' });
+      expect(stops().indexOf(v().focus)).toBeLessThan(stops().indexOf('role'));
+      v().focus = stops()[i + 1];
+      await h.key(named('backtab'));
+      expect(v().focus).toBe('cmd');
       await h.key(named('esc'));
       expect(h.a.mode.kind).toBe('normal');
-      await keys(h, ch('e'), ch('q'));
-      expect(h.a.mode.kind).toBe('normal');
+      expect(h.a.doc.canUndo).toBe(false);
     });
 
     it('d, Delete and Backspace + y delete; n cancels', async () => {
@@ -167,26 +166,25 @@ for (const pref of ['open', 'collapsed'] as const) {
       await h.key(named('enter'));
       expect(edges(h)).toContain('a.ok->b');
       expect(h.a.message.text).toBe('connected a.ok->b');
-      // a.fail → start is refused; a.fail → a makes a loop and asks for its bound.
+      // a.fail → start is refused; a.fail → a makes a loop and opens its form on its bound.
       h.a.view.selected = 'a';
       await keys(h, ch('c'), ch('2'));
       for (let i = 0; i < 6 && h.a.mode.cursor !== 'a'; i++) await h.key(named('tab'));
       await h.key(named('enter'));
-      expect(h.a.mode).toMatchObject({ kind: 'input', title: 'Loop a.fail->a: max traversals', buf: '3' });
-      await h.key(named('enter'));
+      expect(h.a.mode.kind).toBe('form');
+      expect(h.a.form.view.focus).toBe('max:a.fail->a');
+      expect(h.value('max:a.fail->a')).toBe('3');
       expect(h.a.doc.edge('a.fail->a')).toMatchObject({ loop: true, max_traversals: 3 });
-      expect(h.a.message.text).toBe('loop a.fail->a (max 3)');
+      await h.key(named('esc'));
       await keys(h, ch('c'), ch('1'), named('esc'));
       expect(h.a.mode.kind).toBe('normal');
     });
 
-    it('x edge menu digits; L one undo step; u, U, Ctrl-R; V; s save; g toggles; ? help; q quits', async () => {
+    it('x opens the one line of a step; L one undo step; u, U, Ctrl-R; V; s save; g toggles; ? help; q quits', async () => {
       const h = open();
       await h.key(ch('x'));
-      expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Edges of start' });
-      await h.key(ch('1'));
-      expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Edge start.out->a' });
-      await h.key(ch('1'));
+      expect(h.a.form.id).toBe('start.out->a');
+      await h.use('delete');
       expect(edges(h)).toEqual(['a.ok->done']);
       await h.key(ch('u'));
       expect(edges(h)).toEqual(['start.out->a', 'a.ok->done']);
@@ -241,29 +239,38 @@ for (const pref of ['open', 'collapsed'] as const) {
       expect(out.h.a.message.text).toMatch(/^not in a Rex pane; run it yourself: rex-wf run /);
     });
 
-    it('menu digits/Esc, input Enter/Esc/backspace, confirm y/n, conflict w/r/Esc', async () => {
+    it('menu digits/Esc, form typing/Esc/Ctrl-S, confirm y/n, conflict w/r/Esc', async () => {
       const h = open();
       await h.key(ch('a'));
-      expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Add node' });
+      expect(h.a.mode).toMatchObject({ kind: 'add', place: 'canvas' });
       await h.key(ch('z'));
-      expect(h.a.mode.kind).toBe('menu');
+      expect(h.a.mode.kind).toBe('add');
       await h.key(named('esc'));
       expect(h.a.mode.kind).toBe('normal');
       expect(h.a.doc.canUndo).toBe(false);
-      // Edge label prompt: type, backspace, Enter.
-      await keys(h, ch('x'), ch('1'));
-      const items = h.a.mode.items.map((i: { label: string }) => i.label);
-      await h.key(ch(String(items.findIndex((l: string) => l.startsWith('Label')) + 1)));
-      expect(h.a.mode).toMatchObject({ kind: 'input', title: 'Edge label', buf: '' });
+      // The label of a line, in its form: type, backspace, Ctrl-S applies.
+      await h.key(ch('x'));
+      h.a.form.view.focus = 'label';
       await keys(h, ch('h'), ch('i'), ch('0'), named('backspace'), named('backspace'));
-      expect(h.a.mode.buf).toBe('h');
-      await h.key(named('enter'));
-      expect(h.a.doc.edge('start.out->a').label).toBe('h');
-      await keys(h, ch('x'), ch('1'));
-      await h.key(ch(String(h.a.mode.items.findIndex((i: { label: string }) => i.label.startsWith('Label')) + 1)));
-      await keys(h, ch('z'), named('esc'));
+      expect(h.value('label')).toBe('h');
+      await h.key(ctrl('s'));
       expect(h.a.mode.kind).toBe('normal');
       expect(h.a.doc.edge('start.out->a').label).toBe('h');
+      // Esc asks once before it drops what was typed.
+      await h.key(ch('x'));
+      h.a.form.view.focus = 'label';
+      await keys(h, ch('z'), named('esc'));
+      expect(h.a.mode.kind).toBe('form');
+      await h.key(named('esc'));
+      expect(h.a.mode.kind).toBe('normal');
+      expect(h.a.doc.edge('start.out->a').label).toBe('h');
+      // The lines of a step that has several, in a menu.
+      h.a.view.selected = 'a';
+      await h.key(ch('x'));
+      expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Lines of a' });
+      await h.key(ch('1'));
+      expect(h.a.form.id).toBe('start.out->a');
+      await h.key(named('esc'));
       // Confirm.
       h.a.view.selected = 'b';
       await keys(h, ch('d'), ch('x'));
@@ -288,22 +295,24 @@ for (const pref of ['open', 'collapsed'] as const) {
       expect(h.a.message.text).toBe('reloaded the file from disk (u brings your edits back)');
     });
 
-    it('0 is harmless in non-normal modes (a menu without a tenth item ignores it, input appends it)', async () => {
+    it('0 is harmless in non-normal modes (a menu without a tenth item ignores it, a text field takes it)', async () => {
       const h = open();
+      h.a.view.selected = 'a';
+      h.a.render();
       await h.key(ch('x'));
       const view = { ...h.a.view };
       await h.key(ch('0'));
-      expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Edges of start' });
+      expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Lines of a' });
       expect(h.a.panned).toBe(false);
-      await h.key(named('esc'));
-      await keys(h, ch('x'), ch('1'));
-      await h.key(ch(String(h.a.mode.items.findIndex((i: { label: string }) => i.label.startsWith('Label')) + 1)));
+      await keys(h, ch('1'));
+      h.a.form.view.focus = 'label';
       await h.key(ch('0'));
-      expect(h.a.mode.buf).toBe('0');
-      await h.key(named('esc'));
+      expect(h.value('label')).toBe('0');
+      await keys(h, named('esc'), named('esc'));
       await h.key(named('enter'));
+      h.a.form.view.focus = 'cancel';
       await h.key(ch('0'));
-      expect(h.a.mode.kind).toBe('inspect');
+      expect(h.a.mode.kind).toBe('form');
       expect(h.a.panned).toBe(false);
       await h.key(named('esc'));
       expect(h.a.view).toEqual(view);

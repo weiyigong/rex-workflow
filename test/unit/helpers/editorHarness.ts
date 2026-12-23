@@ -32,10 +32,10 @@ export const MANUAL = {
   edges: [{ from: 'start.out', to: 'done' }],
 };
 
-/** Screen cell of a toolbox item (its icon). */
+/** Screen cell of a toolbox item (its icon); the harness must have it open (`toolbox`). */
 export function toolCell(h: Harness, preset: PresetId): Cell {
   const T = h.a.layout().toolbox;
-  const i = toolboxRows(T.h, T.state === 'open').findIndex((r) => r.kind === 'item' && r.preset.id === preset);
+  const i = toolboxRows(T.h).findIndex((r) => r.kind === 'item' && r.preset.id === preset);
   return { x: T.x + 1, y: T.y + i };
 }
 
@@ -77,6 +77,18 @@ export interface Harness {
   /** A key through onKey (Esc this way: a lone ESC byte waits for a sequence). */
   key(k: Key): Promise<void>;
   esc(): Promise<void>;
+  /** The cell of `text` on screen, `after` another text when given: what to click. */
+  textCell(text: string, after?: string): Cell;
+  /** In the open form: put the cursor on control `key` and press Enter. */
+  use(key: string): Promise<void>;
+  /** In the open form: replace the (one-line) text of `key` by typing. */
+  fill(key: string, text: string): Promise<void>;
+  /** What the open form says, its lines joined (long ones wrap) and the borders and extra blanks left out. */
+  formText(): string;
+  /** What control `key` of the open form shows now. */
+  value(key: string): unknown;
+  /** Select a node as the keyboard does (a click opens its form). */
+  select(id: string): void;
   /** Screen cell of a node's title (its icon), after a render. */
   cellOf(id: string): Cell;
   /** Screen cell to press for a handle: the `●` of an unconnected one, the border of a connected one. */
@@ -90,7 +102,7 @@ export interface Harness {
   close(): void;
 }
 
-export function editorHarness(file: string, o: { cols?: number; rows?: number; repo?: string; bin?: string; detect?: () => ProviderProbe[]; name?: string } = {}): Harness {
+export function editorHarness(file: string, o: { cols?: number; rows?: number; repo?: string; bin?: string; detect?: () => ProviderProbe[]; name?: string; toolbox?: boolean } = {}): Harness {
   const log: string[] = [];
   const clock = { t: 1_000_000 };
   const a = new EditorApp({
@@ -107,6 +119,7 @@ export function editorHarness(file: string, o: { cols?: number; rows?: number; r
   a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write: (s: string) => log.push(s), off() {} } as unknown as NodeJS.WriteStream);
   a.term.active = true; // as if entered, so leave() writes the restore sequence
   a.scr.resize(o.cols ?? 180, o.rows ?? 45);
+  if (o.toolbox) a.toolboxPref = 'open';
   a.listen();
   a.rebuild();
   a.render();
@@ -146,6 +159,35 @@ export function editorHarness(file: string, o: { cols?: number; rows?: number; r
     },
     key: (k) => a.onKey(k),
     esc: () => a.onKey(named('esc')),
+    textCell(text, after) {
+      const lines = h.dump().split('\n');
+      const from = after === undefined ? 0 : lines.findIndex((l) => l.includes(after));
+      const y = lines.findIndex((l, i) => i >= from && l.includes(text, i === from && after !== undefined ? l.indexOf(after) + after.length : 0));
+      if (from < 0 || y < 0) throw new Error(`no ${JSON.stringify(text)} on screen:\n${lines.join('\n')}`);
+      const line = lines[y]!;
+      return { x: line.indexOf(text, y === from && after !== undefined ? line.indexOf(after) + after.length : 0) + 1, y };
+    },
+    async use(key) {
+      if (!a.form.view.stops().some((s: any) => s.item.key === key)) throw new Error(`no control ${key}:\n${h.dump()}`);
+      a.form.view.focus = key;
+      await a.onKey(named('enter'));
+    },
+    async fill(key, text) {
+      if (!a.form.view.stops().some((s: any) => s.item.key === key)) throw new Error(`no control ${key}:\n${h.dump()}`);
+      a.form.view.focus = key;
+      await a.onKey({ kind: 'char', ch: 'u', ctrl: true, alt: false });
+      for (const c of text) await a.onKey(ch(c));
+    },
+    formText() {
+      const lines = h.dump().split('\n');
+      const r = a.form.view.rect;
+      return lines.slice(r.y, r.y + r.h).map((l) => [...l].slice(r.x + 1, r.x + r.w - 1).join('')).join(' ').replace(/[ │]+/g, ' ');
+    },
+    value: (key) => a.form.view.stops().find((s: any) => s.item.key === key)?.item.value,
+    select(id) {
+      a.view.selected = id;
+      a.render();
+    },
     cellOf(id) {
       a.render();
       const b = a.scene.boxes.get(id);

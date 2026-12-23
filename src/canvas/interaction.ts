@@ -14,19 +14,17 @@ export type { Rect };
 export const TOOLBAR_ROWS = 1;              // screen row 0 (0 rows when scr.rows < 10)
 export const FOOTER_ROWS = 3;               // ─ rule, info line, key bar (unchanged)
 export const TOOLBOX_OPEN_W = 19;           // " ↗  Existing Agent " incl. a blank barBg gutter column
-export const TOOLBOX_CLOSED_W = 4;          // " ◉  " (icons are one or two cells)
-export const TOOLBOX_AUTO_OPEN_COLS = 70;   // auto: open at ≥ 70 cols, collapsed below
-export const TOOLBOX_HIDE_COLS = 40;        // < 40 cols: hidden (w = 0)
-export const MIN_GRAPH_W = 30;              // inspector open: collapse the toolbox to keep ≥ 30 graph cols
-export const INSPECTOR_W = 46;              // moved here from editorApp.ts:62
+export const TOOLBOX_MIN_COLS = 40;         // no room to open it below
+export const DRAWER_MIN_COLS = 145;         // a step's form is a drawer beside the graph from here on, a popup below
 export const PAN_KEEP_COLS = 6;             // a pan keeps ≥ 6 cols / 3 rows of content visible
 export const PAN_KEEP_ROWS = 3;
 export const WHEEL_ROWS = 2;                // as today
 export const DOUBLE_CLICK_MS = 400;         // env REX_WF_DOUBLE_CLICK_MS (clamped 100..3000) overrides
 
-export type ToolAction = 'undo' | 'redo' | 'layout' | 'fit' | 'validate' | 'run' | 'help';
-/** Every button sends exactly this key through EditorApp.onKey (buttons ARE key events). */
+export type ToolAction = 'add' | 'undo' | 'redo' | 'layout' | 'fit' | 'validate' | 'run' | 'help';
+/** The key of each button, which sends it through EditorApp.onKey; `add` also starts on the line after the selected step. */
 export const TOOL_KEYS: Readonly<Record<ToolAction, Key>> = {
+  add: { kind: 'char', ch: 'a', ctrl: false, alt: false },
   undo: { kind: 'char', ch: 'u', ctrl: false, alt: false },
   redo: { kind: 'char', ch: 'U', ctrl: false, alt: false },
   layout: { kind: 'char', ch: 'L', ctrl: false, alt: false },
@@ -36,19 +34,19 @@ export const TOOL_KEYS: Readonly<Record<ToolAction, Key>> = {
   help: { kind: 'char', ch: '?', ctrl: false, alt: false },
 };
 
-export type ToolboxState = 'open' | 'collapsed' | 'hidden';
+export type ToolboxState = 'open' | 'closed';
 
 export interface Button { action: ToolAction; label: string; x: number; w: number }
 
 export interface EditorLayout {
   cols: number;
   rows: number;
-  toolbar: Rect | null;                  // {x:0,y:0,w:cols-(inspector?INSPECTOR_W:0),h:1}; null when rows < 10
+  toolbar: Rect | null;                  // {x:0,y:0,w:cols,h:1}; null when rows < 10
   buttons: Button[];                     // laid out inside `toolbar`
   header: { x: number; text: string; conflict: boolean } | null;  // right-aligned in toolbar, never over a button; conflict: clickable (s)
-  toolbox: Rect & { state: ToolboxState };     // {x:0, y:graph.y, w, h:graph.h}
+  toolbox: Rect & { state: ToolboxState };     // {x:0, y:graph.y, w, h:graph.h}; w = 0 while closed
   graph: Rect;                           // canvas area in SCREEN cells
-  inspector: Rect | null;                // {x:cols-46, y:0, w:46, h:rows-3} in inspect mode
+  drawer: Rect | null;                   // right of the graph, while a step's form is open in a wide pane
   ruleRow: number;                       // rows-3
   infoRow: number;                       // rows-2
   barRow: number;                        // rows-1
@@ -59,21 +57,21 @@ export type Target =
   | { kind: 'button'; action: ToolAction }
   | { kind: 'header' }                                    // CONFLICT header → 's'
   | { kind: 'toolboxToggle' }
-  | { kind: 'tool'; preset: PresetId }
+  | { kind: 'tool'; preset: PresetId }                    // in the toolbox, or in the open Add step list
+  | { kind: 'addPlace'; place: 'line' | 'canvas' }        // that list's choice of where the step goes
   | { kind: 'edgeLabel'; edges: string[] }               // an edge's label: the workflow edges it names
   | { kind: 'slot'; slot: Slot }                          // a `+` on a line or under a branch
   | { kind: 'hotspot'; key: Key }                         // a "[k] …" token in a box or the bar
-  | { kind: 'inspectorRow'; field: number }
   | { kind: 'handle'; node: string; port: string | null } // port null = legacy right-border press
   | { kind: 'node'; node: string }
   | { kind: 'canvas' }                                    // empty graph space or edge cells
   | { kind: 'outside' }                                   // outside an open menu/help/conflict box
-  | { kind: 'inert' };                                    // rule, info, bar text, toolbox blank, inspector blank
+  | { kind: 'inert' };                                    // rule, info, bar text, toolbox blank
 
 /**
- * Identity of a target for double-click detection: kind plus node/port/action/type/field.
+ * Identity of a target for double-click detection: kind plus node/port/action/type.
  * E.g. `node:agent_1`, `handle:agent_1.done`, `handle:agent_1` (legacy border, port null),
- * `button:undo`, `tool:command`, `inspectorRow:3`, `hotspot:enter`, `canvas`.
+ * `button:undo`, `tool:command`, `hotspot:enter`, `canvas`.
  */
 export function targetKey(t: Target): string {
   switch (t.kind) {
@@ -82,7 +80,7 @@ export function targetKey(t: Target): string {
     case 'slot': return `slot:${t.slot.kind === 'edge' ? t.slot.edge : t.slot.beside}`;
     case 'edgeLabel': return `edgeLabel:${t.edges[0]}`;
     case 'hotspot': return `hotspot:${t.key.kind === 'char' ? t.key.ch : t.key.name}`;
-    case 'inspectorRow': return `inspectorRow:${t.field}`;
+    case 'addPlace': return `addPlace:${t.place}`;
     case 'handle': return t.port === null ? `handle:${t.node}` : `handle:${t.node}.${t.port}`;
     case 'node': return `node:${t.node}`;
     case 'header':

@@ -339,46 +339,47 @@ describe('11 · one $EDITOR per field', () => {
     };
     return s;
   }
-  const atPrompt = () => {
-    h.a.openInspector('w');
-    h.a.mode.field = h.a.fieldsOf(h.a.doc.node('w')).findIndex((f: { key: string }) => f.key === 'prompt');
+  /** Open the step's form and press the prompt's `Open in $EDITOR`. */
+  const edit = async () => {
+    if (!h.a.form) h.a.openForm('w');
+    await h.use('editor:prompt');
   };
 
   it('a second one is refused while the first opens and while it is open; a failure or closing it lets go', async () => {
     const s = setup();
-    atPrompt();
-    const first = h.key(named('enter'));
+    await edit();
     await until(() => s.splits === 1);
-    atPrompt();
-    const second = h.key(named('enter'));
+    await edit();
     await new Promise((r) => setTimeout(r, 20));
     expect(s.splits).toBe(1);
     expect(h.dump()).toContain('w.prompt is open in your editor');
-    atPrompt();
-    await h.key(ch('v'));
-    expect(h.a.mode.kind).toBe('inspect');
+    // Nothing else edits it meanwhile: not typing, not a variable, not the form opened again.
+    await h.esc();
+    h.a.openForm('w');
+    h.a.form.view.focus = 'prompt';
+    await h.key(ch('x'));
+    expect(h.a.form.view.model.dirty).toBe(false);
+    expect(h.dump()).toContain('open in your editor: save and close it there first');
     s.go(new Error('no room'));
-    await Promise.allSettled([first, second]);
+    await until(() => h.a.inEditor.size === 0);
 
-    atPrompt();
-    const third = h.key(named('enter'));
+    await edit();
     await until(() => s.splits === 2);
     s.go();
-    await third;
-    atPrompt();
-    await h.key(named('enter'));
+    await new Promise((r) => setTimeout(r, 20));
+    await edit();
     expect(s.splits).toBe(2);
     s.there = false;
     await vi.waitFor(() => expect(h.a.inEditor.size).toBe(0), 5000);
-    atPrompt();
-    void h.key(named('enter'));
+    await edit();
     await until(() => s.splits === 3);
     s.go();
   });
 
   it('nor do the role instructions of one agent form open twice', async () => {
     const s = setup();
-    h.a.saveReusable(h.a.doc.node('w'), () => undefined);
+    h.a.openForm('w');
+    await h.use('saveAgent');
     const m = h.a.mode;
     expect(m.kind).toBe('agentForm');
     h.a.onAgentForm(m, { kind: 'write', text: 'role' });

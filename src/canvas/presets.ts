@@ -42,11 +42,11 @@ export function presetOf(id: PresetId): Preset {
 export type ToolboxRow = { kind: 'toggle' } | { kind: 'group'; name: string } | { kind: 'item'; preset: Preset } | { kind: 'hint'; text: string };
 
 /** The toolbox's rows for a height: group headings and the hint go first when it is short, then the toggle. */
-export function toolboxRows(h: number, open = true): ToolboxRow[] {
+export function toolboxRows(h: number): ToolboxRow[] {
   const items = PRESETS.map((preset): ToolboxRow => ({ kind: 'item', preset }));
   const toggle: ToolboxRow[] = [{ kind: 'toggle' }];
   const groups = new Set(PRESETS.map((p) => p.group)).size;
-  if (open && h >= items.length + groups + 1) {
+  if (h >= items.length + groups + 1) {
     const rows = [...toggle];
     let last = '';
     for (const preset of PRESETS) {

@@ -9,7 +9,6 @@ import { AgentForm } from '../../src/canvas/agentForm.ts';
 import { agentProblem } from '../../src/canvas/agentLibrary.ts';
 import { Screen } from '../../src/canvas/buffer.ts';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
-import { inspectorFields } from '../../src/canvas/inspector.ts';
 import { exitRun, routeCells } from '../../src/canvas/layout.ts';
 import { edgeAt, edgeIndex } from '../../src/canvas/overlay.ts';
 import { PRESETS } from '../../src/canvas/presets.ts';
@@ -32,7 +31,7 @@ afterEach(() => {
   else process.env.REX_BLOCK = prevBlock;
   delete process.env.REX_BLOCK;
 });
-const open = (wf: object, o: { cols?: number; rows?: number } = {}): Harness => {
+const open = (wf: object, o: { cols?: number; rows?: number; toolbox?: boolean } = {}): Harness => {
   const h = editorHarness(savedFile(wf), { cols: 150, rows: 45, ...o });
   apps.push(h);
   return h;
@@ -111,22 +110,24 @@ describe('2 · a branch beside the target of an exhausted loop', () => {
 });
 
 describe('3 · Existing Agent', () => {
-  const drop = async (down: number) => {
+  const drop = async (block: string) => {
     process.env.REX_BLOCK = 'b-editor';
     const s = launchSetup(flow({ lead: { provider: 'claude', instructions: 'Lead.' } }, 'lead'));
     apps.push(s.h);
     const { h } = s;
     h.a.scr.resize(150, 45);
+    h.a.toolboxPref = 'open';
+    h.a.rebuild();
     h.drag(toolCell(h, 'existing'), h.edgeCell('w.done->done'));
-    await until(() => h.a.mode.kind === 'panes' && h.a.mode.picker.panes);
-    for (let i = 0; i < down; i++) await h.key(named('down'));
-    await h.key(named('enter'));
-    await until(() => h.a.mode.kind === 'normal');
+    await until(() => h.a.form?.view.model.panes);
+    await h.use(`pane:${block}`);
+    await h.use('apply');
+    expect(h.a.mode.kind).toBe('normal');
     return h;
   };
 
   it('runs on the provider of the pane picked for it, and saves no block id', async () => {
-    const h = await drop(1); // Claude, Codex
+    const h = await drop('b-cx');
     expect(h.a.doc.node('agent_1')).toMatchObject({ target: 'attach', slot: 'codex', agent: 'codex' });
     expect(h.a.doc.agentOf('agent_1')).toEqual({ provider: 'codex' }); // not the other agent's role
     expect(h.a.doc.validate().ok).toBe(true);
@@ -137,7 +138,7 @@ describe('3 · Existing Agent', () => {
   });
 
   it('keeps the agent it has when the pane runs the same provider', async () => {
-    const h = await drop(0);
+    const h = await drop('b-cl');
     expect(h.a.doc.node('agent_1')).toMatchObject({ slot: 'claude', agent: 'lead' });
   });
 });
@@ -215,27 +216,25 @@ it('6 · the form lists native agents once per provider, and never while drawing
   expect(asked).toEqual(['agy', 'claude']);
 });
 
-it('7 · a provider with a typo: the inspector and the form open, edit and close', async () => {
+it('7 · a provider with a typo: the form opens, edits and closes', async () => {
   for (const provider of ['cladue', 'constructor', undefined]) {
     const h = open(flow({ lead: { ...(provider ? { provider } : {}), effort: 'high' } }, 'lead'));
-    h.a.view.selected = 'w';
+    const stops = () => h.a.form.view.stops().map((s: any) => s.item.key);
+    h.select('w');
     await h.key(ch('e'));
-    expect(h.dump()).toContain('Inspect w');
-    const fields = inspectorFields(h.a.doc.node('w'), h.a.doc.agentOf('w')).map((f) => f.key);
-    expect(fields).not.toContain('agent.effort');
+    expect(h.dump()).toContain('w · agent');
+    expect(stops()).not.toContain('effort');
     await h.key(named('esc'));
     expect(h.a.mode.kind).toBe('normal');
     await h.key(ch('e'));
-    h.a.mode.field = fields.indexOf('agent.save');
-    await h.key(named('enter'));
+    await h.use('saveAgent');
     expect(h.a.mode.kind).toBe('agentForm');
     h.a.render();
     await h.key(named('esc'));
-    h.a.mode = { kind: 'inspect', node: 'w', field: fields.indexOf('agent.provider') };
-    await h.key(named('enter'));
-    await h.key(ch('1'));
+    expect(h.a.mode.kind).toBe('form');
+    h.click(h.textCell('○ Claude'));
+    await h.use('apply');
     expect(h.a.doc.agentOf('w')!.provider).toBe('claude');
-    await h.key(ch('q'));
     expect(h.a.mode.kind).toBe('normal');
   }
 });
@@ -250,12 +249,12 @@ describe('8 · the line out of a gate', () => {
 
   it('a drop anywhere on it, from the diamond on, inserts into that edge', () => {
     for (const id of ['review_gate.approved->done', 'review_gate.rejected->fix']) {
-      const { a } = open(GATED);
+      const { a } = open(GATED, { toolbox: true });
       const r = a.scene.routes.find((q: any) => q.edge.id === id);
       const cells = routeCells(exitRun(r, a.scene.boxes));
       expect(cells.length).toBeGreaterThan(4);
       for (const [i, [x, y]] of cells.entries()) {
-        const h = open(GATED);
+        const h = open(GATED, { toolbox: true });
         const at = toScreen(h.a.view, h.a.layout().graph, x, y);
         // The line, or the exit's name on it.
         const l = r.label;
@@ -302,7 +301,7 @@ it('9 · coming back to the editor after a theme change repaints text and sprite
 });
 
 describe('10 · menus of more than ten items', () => {
-  /** The edge menu of the busiest node of `lead` with eight helpers. */
+  /** The lines of the busiest node of `lead` with eight helpers. */
   const busy = async () => {
     const h = open(generateWorkflow('lead', { coders: Array.from({ length: 8 }, () => 'claude') }), { rows: 50 });
     const count = (id: string) => h.a.doc.json.edges.filter((e: any) => e.from.startsWith(`${id}.`) || e.to === id).length;
@@ -325,8 +324,8 @@ describe('10 · menus of more than ten items', () => {
         const digit = /\[(\d)\]/.exec(h.dump().split('\n')[row]!)![1]!;
         if (how === 'key') await h.key(ch(digit));
         else h.click({ x: 75, y: row });
-        await until(() => h.a.mode.title?.startsWith('Edge '));
-        expect(h.a.mode.title, how).toBe(`Edge ${label.split('  (')[0]}`);
+        await until(() => h.a.mode.kind === 'form');
+        expect(h.a.form.id, how).toBe(label.split('  (')[0]);
       }
   });
 
@@ -381,35 +380,30 @@ const withPanes = (wf: Record<string, unknown>): Harness => {
   const { h } = launchSetup(wf);
   apps.push(h);
   h.a.scr.resize(150, 45);
+  h.a.toolboxPref = 'open';
   h.a.rebuild();
   return h;
 };
-/** Pick pane `i` in the open pane picker. */
-const pickPane = async (h: Harness, i: number) => {
-  await until(() => h.a.mode.kind === 'panes' && h.a.mode.picker.panes);
-  for (let k = 0; k < i; k++) await h.key(named('down'));
-  await h.key(named('enter'));
-};
-const inspect = async (h: Harness, node: string, key: string) => {
-  h.a.view.selected = node;
-  h.a.mode = { kind: 'inspect', node, field: inspectorFields(h.a.doc.node(node), h.a.doc.agentOf(node)).findIndex((f) => f.key === key) };
-  await h.key(named('enter'));
+/** Open the form of `node` on the panes it can run in, and take pane `block`. */
+const takePane = async (h: Harness, node: string, block: string) => {
+  if (h.a.mode.kind !== 'form') h.a.openForm(node);
+  await until(() => h.a.form.view.model.panes);
+  await h.use(`pane:${block}`);
 };
 const LIMITED = { provider: 'claude', instructions: 'Read only.', tools: ['Read', 'Bash'], disallowed_tools: ['Write'] };
 
 describe('2.1 · switching a node whose agent limits its tools', () => {
-  it('is refused in the inspector with the reason, and changes nothing', async () => {
+  it('is refused in the form with the reason, and changes nothing', async () => {
     for (const ref of ['lead', { use: 'lead', model: 'opus' }]) {
       const h = open(flow({ lead: LIMITED }, ref));
       const before = h.a.doc.text();
-      await inspect(h, 'w', 'agent.provider');
-      await h.key(ch('3')); // codex
-      expect(h.a.doc.text()).toBe(before);
-      expect(h.a.doc.canUndo).toBe(false);
-      expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'w' });
-      expect(h.dump()).toContain('codex cannot enforce its tools/disallowed_tools: only claude can');
+      h.a.openForm('w');
+      h.click(h.textCell('○ Codex'));
+      expect(h.formText()).toContain('codex cannot enforce its tools/disallowed_tools: only claude can');
+      expect(h.a.form.view.model.draft.text()).toBe(before);
       expect(() => h.a.doc.setAgentProvider('w', 'agy')).toThrow('agy cannot enforce its tools/disallowed_tools: only claude can');
       expect(h.a.doc.text()).toBe(before);
+      expect(h.a.doc.canUndo).toBe(false);
     }
   });
 
@@ -423,15 +417,16 @@ describe('2.1 · switching a node whose agent limits its tools', () => {
   });
 });
 
-describe('2.2 · picking another pane for an attach slot in the inspector', () => {
+describe('2.2 · picking another pane for an attach slot in the form', () => {
   it('takes the provider of the pane too, keeps the role, and is one undo step', async () => {
     const h = withPanes(flow({ lead: { provider: 'claude', instructions: 'Lead.' } }, 'lead', { target: 'attach', slot: 'mine' }));
     const before = h.a.doc.text();
-    await inspect(h, 'w', 'slot');
-    await pickPane(h, 1);
-    await until(() => h.a.mode.kind === 'inspect');
+    await takePane(h, 'w', 'b-cx');
+    expect(h.a.doc.text()).toBe(before);
+    await h.use('apply');
     expect(h.a.doc.node('w').slot).toBe('codex');
     expect(h.a.doc.agentOf('w')).toMatchObject({ provider: 'codex', instructions: 'Lead.' });
+    expect(h.a.message.text).toBe('run with --bind codex=b-cx');
     expect(h.a.doc.validate().ok).toBe(true);
     expect(h.a.doc.text()).not.toContain('b-cx');
     h.a.doc.undo();
@@ -441,16 +436,13 @@ describe('2.2 · picking another pane for an attach slot in the inspector', () =
   it('is refused whole, slot included, when the new provider cannot enforce the tool limits', async () => {
     const h = withPanes(flow({ lead: LIMITED }, 'lead', { target: 'attach', slot: 'mine' }));
     const before = h.a.doc.text();
-    await inspect(h, 'w', 'slot');
-    await pickPane(h, 1);
-    await until(() => h.a.mode.kind === 'inspect');
-    expect(h.a.doc.text()).toBe(before);
-    expect(h.a.message).toMatchObject({ error: true, text: 'codex cannot enforce its tools/disallowed_tools: only claude can' });
+    await takePane(h, 'w', 'b-cx');
+    expect(h.formText()).toContain('codex cannot enforce its tools/disallowed_tools');
+    expect(h.a.form.view.model.draft.text()).toBe(before);
     // A pane of its own provider is fine.
-    await inspect(h, 'w', 'slot');
-    await pickPane(h, 0);
-    await until(() => h.a.doc.node('w').slot === 'claude');
-    expect(h.a.doc.node('w').agent).toBe('lead');
+    await takePane(h, 'w', 'b-cl');
+    await h.use('apply');
+    expect(h.a.doc.node('w')).toMatchObject({ slot: 'claude', agent: 'lead' });
   });
 });
 
@@ -461,7 +453,8 @@ describe('2.3 · a slot name another provider already uses', () => {
   it('is numbered when it comes from a pane label', async () => {
     const h = withPanes(taken({ slot: 'codex' }));
     drop(h);
-    await pickPane(h, 1);
+    await takePane(h, 'agent_1', 'b-cx');
+    await h.use('apply');
     await until(() => h.a.doc.node('agent_1').slot);
     expect(h.a.doc.node('agent_1')).toMatchObject({ slot: 'codex_2', agent: 'codex' });
     expect(h.a.doc.node('w')).toMatchObject({ slot: 'codex', agent: 'lead' });
@@ -472,7 +465,8 @@ describe('2.3 · a slot name another provider already uses', () => {
   it('is shared as before by nodes of the same provider', async () => {
     const h = withPanes(taken({ slot: 'claude' }));
     drop(h);
-    await pickPane(h, 0);
+    await takePane(h, 'agent_1', 'b-cl');
+    await h.use('apply');
     await until(() => h.a.doc.node('agent_1').slot);
     expect(h.a.doc.node('agent_1').slot).toBe('claude');
   });
@@ -488,21 +482,21 @@ describe('2.3 · a slot name another provider already uses', () => {
     expect(doc.freeSlot('new', long, 'codex')).toBe(`${'a'.repeat(30)}_2`);
   });
 
-  it('is asked again, with the reason, when typed', async () => {
+  it('is refused beside the field, with the reason, when typed', async () => {
     const h = open({ ...taken({ slot: 'review' }), agents: { lead: { provider: 'claude' }, codex: { provider: 'codex' } } });
     const id = h.a.doc.addPreset(PRESETS.find((p) => p.id === 'existing')!);
     h.a.doc.useAgent(id, 'codex');
     h.a.rebuild();
     const before = h.a.doc.text();
-    await inspect(h, id, 'slot');
-    h.a.mode.buf = 'review';
-    await h.key(named('enter'));
-    expect(h.a.mode).toMatchObject({ kind: 'input', buf: 'review' });
-    expect(h.dump()).toContain('slot "review" is w\'s (claude): choose another name');
+    h.a.openForm(id);
+    await h.fill('slot', 'review');
+    await h.use('apply');
+    expect(h.a.mode.kind).toBe('form');
+    expect(h.formText()).toContain('slot "review" is w\'s (claude): choose another name');
     expect(h.a.doc.text()).toBe(before);
-    h.a.mode.buf = 'review_b';
-    await h.key(named('enter'));
-    expect(h.a.mode.kind).toBe('inspect');
+    await h.fill('slot', 'review_b');
+    await h.use('apply');
+    expect(h.a.mode.kind).toBe('normal');
     expect(h.a.doc.node(id).slot).toBe('review_b');
   });
 });
@@ -523,7 +517,7 @@ describe('2.4 · next to the line out of a gate', () => {
     expect(portRows(b).length).toBeGreaterThan(1);
     for (let y = b.y; y < b.y + b.h; y++)
       for (const x of [x0, x0 + 3, b.x + b.w - 1]) {
-        const h = open(HALF);
+        const h = open(HALF, { toolbox: true });
         h.drag(toolCell(h, 'command'), toScreen(h.a.view, h.a.layout().graph, x, y));
         const inserted = edges(h).includes('review_gate.approved->command_1');
         expect(inserted, `${x},${y}`).toBe(y === line);

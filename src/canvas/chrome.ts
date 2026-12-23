@@ -8,37 +8,36 @@
 import { type Screen, type Style, textWidth } from './buffer.ts';
 import {
   type Button,
+  DRAWER_MIN_COLS,
   type EditorLayout,
   FOOTER_ROWS,
   type Hotspot,
-  INSPECTOR_W,
-  MIN_GRAPH_W,
   type Rect,
   TOOLBAR_ROWS,
-  TOOLBOX_AUTO_OPEN_COLS,
-  TOOLBOX_CLOSED_W,
-  TOOLBOX_HIDE_COLS,
+  TOOLBOX_MIN_COLS,
   TOOLBOX_OPEN_W,
   type Target,
   type ToolAction,
   type ToolboxState,
 } from './interaction.ts';
 import type { Key } from './term.ts';
-import { type PresetId, toolboxRows } from './presets.ts';
+import { type Preset, type PresetId, toolboxRows } from './presets.ts';
 import type { Palette } from './renderer.ts';
 
 /** Below this many screen rows there is no toolbar (the graph starts on row 0). */
 const MIN_TOOLBAR_SCREEN_ROWS = 10;
 /**
- * Full button labels only when all seven fit (66 cols); compact ones below, so a wider toolbar never
- * shows fewer buttons than a narrower one.
+ * Full button labels only when all eight fit (79 cols); compact ones below, so a wider toolbar never
+ * shows fewer buttons than a narrower one. `+ Add step` keeps its name as long as the others fit beside it.
  */
-const FULL_LABELS_W = 66;
+const FULL_LABELS_W = 79;
+const NAMED_ADD_W = 42;
 /** Minimum gap between the last button and the header. */
 const HEADER_GAP = 2;
 
-const ACTIONS: readonly ToolAction[] = ['undo', 'redo', 'layout', 'fit', 'validate', 'run', 'help'];
+const ACTIONS: readonly ToolAction[] = ['add', 'undo', 'redo', 'layout', 'fit', 'validate', 'run', 'help'];
 const FULL: Record<ToolAction, string> = {
+  add: '[+ Add step]',
   undo: '[ Undo ]',
   redo: '[ Redo ]',
   layout: '[ Layout ]',
@@ -48,6 +47,7 @@ const FULL: Record<ToolAction, string> = {
   help: '[ ? ]',
 };
 const COMPACT: Record<ToolAction, string> = {
+  add: '[+]',
   undo: '[u]',
   redo: '[U]',
   layout: '[L]',
@@ -57,14 +57,10 @@ const COMPACT: Record<ToolAction, string> = {
   help: '[?]',
 };
 /** Buttons that go first when the toolbar is too narrow (their keys still work); Run goes last. */
-const DROP_ORDER: readonly ToolAction[] = ['help', 'fit', 'layout', 'redo', 'validate', 'undo'];
+const DROP_ORDER: readonly ToolAction[] = ['help', 'fit', 'layout', 'redo', 'validate', 'undo', 'add'];
 
-function toolboxState(cols: number, pref: 'auto' | 'open' | 'collapsed', inspector: boolean): ToolboxState {
-  if (cols < TOOLBOX_HIDE_COLS) return 'hidden';
-  let s: ToolboxState = pref === 'auto' ? (cols >= TOOLBOX_AUTO_OPEN_COLS ? 'open' : 'collapsed') : pref;
-  if (s === 'open' && inspector && cols - INSPECTOR_W - TOOLBOX_OPEN_W < MIN_GRAPH_W) s = 'collapsed';
-  return s;
-}
+/** Columns of the drawer a step's form opens in; 0 in a pane too narrow for one. */
+const drawerW = (cols: number) => (cols < DRAWER_MIN_COLS ? 0 : Math.min(84, Math.max(66, Math.floor(cols * 0.42))));
 
 /** The document's save state, as the header shows it. */
 export type SaveStatus = 'saved' | 'saving' | 'conflict';
@@ -81,14 +77,14 @@ export function shortHead(status: SaveStatus): string {
  * the short form and whether the header is the clickable CONFLICT one. Never read from `head`: the
  * workflow and file names in it are the user's.
  */
-export function editorLayout(cols: number, rows: number, o: { toolbox: 'auto' | 'open' | 'collapsed'; inspector: boolean; head: string; status?: SaveStatus }): EditorLayout {
+export function editorLayout(cols: number, rows: number, o: { toolbox: ToolboxState; drawer?: boolean; head: string; status?: SaveStatus }): EditorLayout {
   const conflict = o.status === 'conflict';
-  const insW = o.inspector ? INSPECTOR_W : 0;
-  const toolbar: Rect | null = rows >= MIN_TOOLBAR_SCREEN_ROWS ? { x: 0, y: 0, w: Math.max(0, cols - insW), h: TOOLBAR_ROWS } : null;
-  const state = toolboxState(cols, o.toolbox, o.inspector);
-  const tbW = state === 'open' ? TOOLBOX_OPEN_W : state === 'collapsed' ? TOOLBOX_CLOSED_W : 0;
+  const dw = o.drawer ? drawerW(cols) : 0;
+  const toolbar: Rect | null = rows >= MIN_TOOLBAR_SCREEN_ROWS ? { x: 0, y: 0, w: cols, h: TOOLBAR_ROWS } : null;
+  const state = cols < TOOLBOX_MIN_COLS ? 'closed' : o.toolbox;
+  const tbW = state === 'open' ? TOOLBOX_OPEN_W : 0;
   const gy = toolbar ? toolbar.h : 0;
-  const graph: Rect = { x: tbW, y: gy, w: Math.max(10, cols - tbW - insW), h: Math.max(1, rows - FOOTER_ROWS - gy) };
+  const graph: Rect = { x: tbW, y: gy, w: Math.max(10, cols - tbW - dw), h: Math.max(1, rows - FOOTER_ROWS - gy) };
   let buttons = toolbar ? toolbarButtons(toolbar.w) : [];
   let header: EditorLayout['header'] = null;
   if (toolbar && o.head) {
@@ -120,7 +116,7 @@ export function editorLayout(cols: number, rows: number, o: { toolbox: 'auto' | 
     header,
     toolbox: { x: 0, y: graph.y, w: tbW, h: graph.h, state },
     graph,
-    inspector: o.inspector ? { x: Math.max(0, cols - INSPECTOR_W), y: 0, w: Math.min(INSPECTOR_W, cols), h: Math.max(0, rows - FOOTER_ROWS) } : null,
+    drawer: dw ? { x: cols - dw, y: gy, w: dw, h: graph.h } : null,
     ruleRow: rows - 3,
     infoRow: rows - 2,
     barRow: rows - 1,
@@ -128,11 +124,11 @@ export function editorLayout(cols: number, rows: number, o: { toolbox: 'auto' | 
 }
 
 /**
- * Buttons from x = 1, one space apart; full labels when all seven fit (≥ 66 cols), compact ones
- * below. Too narrow even for those: drops `?`, Fit, Layout, Redo, Validate, Undo in that order.
+ * Buttons from x = 1, one space apart; full labels when all eight fit (≥ 79 cols), compact ones
+ * below. Too narrow even for those: drops `?`, Fit, Layout, Redo, Validate, Undo, Add in that order.
  */
 export function toolbarButtons(width: number, o: { compact?: boolean } = {}): Button[] {
-  const labels = width >= FULL_LABELS_W && !o.compact ? FULL : COMPACT;
+  const labels = width >= FULL_LABELS_W && !o.compact ? FULL : { ...COMPACT, ...(width >= NAMED_ADD_W ? { add: FULL.add } : {}) };
   const place = (actions: readonly ToolAction[]): Button[] => {
     const out: Button[] = [];
     let x = 1;
@@ -156,7 +152,7 @@ export function toolbarButtons(width: number, o: { compact?: boolean } = {}): Bu
 }
 
 export function drawChrome(scr: Screen, p: Palette, L: EditorLayout, st: {
-  enabled: boolean;             // mode normal | inspect
+  enabled: boolean;             // mode normal, or a form beside the graph
   canUndo: boolean; canRedo: boolean;
   valid: 'ok' | 'warn' | 'error';
   pressed: ToolAction | null;   // drawn reversed while the mouse is held on it
@@ -170,7 +166,7 @@ export function drawChrome(scr: Screen, p: Palette, L: EditorLayout, st: {
     for (const b of L.buttons) {
       let style: Style = { ...bar, fg: p.fg };
       if (!st.enabled || (b.action === 'undo' && !st.canUndo) || (b.action === 'redo' && !st.canRedo)) style = { ...bar, fg: p.dim };
-      else if (b.action === 'run') style = { ...bar, fg: p.accent, bold: true };
+      else if (b.action === 'run' || b.action === 'add') style = { ...bar, fg: p.accent, bold: true };
       else if (b.action === 'validate') style = { ...bar, fg: st.valid === 'ok' ? p.ok : st.valid === 'warn' ? p.quiet : p.error };
       if (st.pressed === b.action) style = { ...style, bg: p.selBg, bold: true };
       scr.text(b.x, t.y, b.label, style, Math.max(0, t.w - b.x));
@@ -178,27 +174,26 @@ export function drawChrome(scr: Screen, p: Palette, L: EditorLayout, st: {
     if (L.header) scr.text(L.header.x, t.y, L.header.text, { ...bar, fg: st.headColor, bold: true }, Math.max(0, t.w - L.header.x));
   }
   const tb = L.toolbox;
-  if (tb.state === 'hidden' || tb.w <= 0 || tb.h <= 0) return;
+  if (tb.state === 'closed' || tb.h <= 0) return;
   scr.fill(tb.x, tb.y, tb.w, tb.h, ' ', bar);
-  const open = tb.state === 'open';
   const inner = tb.w - 1; // the last column is a blank gutter
-  toolboxRows(tb.h, open).forEach((r, i) => {
+  toolboxRows(tb.h).forEach((r, i) => {
     const y = tb.y + i;
-    if (r.kind === 'toggle') return void scr.text(tb.x, y, open ? ' Add nodes «' : ' »', { ...bar, fg: p.accent, bold: true }, inner);
+    if (r.kind === 'toggle') return void scr.text(tb.x, y, ' Add nodes «', { ...bar, fg: p.accent, bold: true }, inner);
     if (r.kind === 'group') return void scr.text(tb.x, y, ` ${r.name}`, { ...bar, fg: p.dim, bold: true }, inner);
     if (r.kind === 'hint') return void scr.text(tb.x, y, ` ${r.text}`, { ...bar, fg: p.dim }, inner);
     const active = st.activeTool === r.preset.id;
     const bg = active ? p.selBg : p.barBg;
     if (active) scr.fill(tb.x, y, inner, 1, ' ', { bg });
     scr.text(tb.x + 1, y, r.preset.icon, { bg, fg: p.accent, bold: true }, inner - 1);
-    if (open) scr.text(tb.x + 4, y, r.preset.label, { bg, fg: p.fg, bold: active }, Math.max(0, inner - 4));
+    scr.text(tb.x + 4, y, r.preset.label, { bg, fg: p.fg, bold: active }, Math.max(0, inner - 4));
   });
 }
 
 const inside = (r: Rect, x: number, y: number) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 
 /**
- * Toolbar and toolbox targets. null = not chrome (the graph, the inspector, the footer rows): the
+ * Toolbar and toolbox targets. null = not chrome (the graph, a form, the footer rows): the
  * caller resolves those. The header is a target only while it shows a CONFLICT (click = `s`).
  */
 export function hitChrome(L: EditorLayout, x: number, y: number): Target | null {
@@ -210,12 +205,69 @@ export function hitChrome(L: EditorLayout, x: number, y: number): Target | null 
     return { kind: 'inert' };
   }
   const tb = L.toolbox;
-  if (tb.state !== 'hidden' && tb.w > 0 && inside(tb, x, y)) {
-    const r = toolboxRows(tb.h, tb.state === 'open')[y - tb.y];
+  if (tb.w > 0 && inside(tb, x, y)) {
+    const r = toolboxRows(tb.h)[y - tb.y];
     if (r?.kind === 'toggle') return { kind: 'toolboxToggle' };
     return r?.kind === 'item' ? { kind: 'tool', preset: r.preset.id } : { kind: 'inert' };
   }
   return null;
+}
+
+/** The open Add step list: where the step goes (when there is a choice), then every preset, each with its digit. */
+export type AddRow = { kind: 'place'; place: 'line' | 'canvas'; text: string } | { kind: 'group'; name: string } | { kind: 'item'; preset: Preset; digit: string } | { kind: 'text'; text: string };
+export interface AddList {
+  /** The box, its frame included. */
+  rect: Rect;
+  rows: AddRow[];
+}
+
+/**
+ * The list hangs from the `+ Add step` button, or opens next to the cell `near`. `line`: the line the
+ * step can go into (null: only onto the canvas).
+ */
+export function addList(L: EditorLayout, line: string | null, near?: { x: number; y: number } | null): AddList {
+  const top = L.toolbar ? L.toolbar.h : 0;
+  const room = L.ruleRow - top - 2;
+  const places: AddRow[] = line ? [{ kind: 'place', place: 'line', text: `into ${line}` }, { kind: 'place', place: 'canvas', text: 'on the canvas, to connect' }] : [];
+  // As the toolbox: headings and the hint go first where rows are short.
+  let digit = 0;
+  const items = toolboxRows(room - places.length + 1)
+    .filter((r) => r.kind !== 'toggle' && r.kind !== 'hint')
+    .slice(0, Math.max(0, room - places.length)) // its digit adds what has no room
+    .map((r): AddRow => (r.kind === 'item' ? { ...r, digit: String(++digit % 10) } : (r as AddRow)));
+  const rows = [...places, ...items];
+  if (rows.length + 2 <= room) rows.push({ kind: 'text', text: '' }, { kind: 'text', text: line ? 'click or drag one · Tab where · Esc' : 'click one, or drag it onto a line' });
+  const w = Math.min(L.cols, 2 + Math.max(...rows.map((r) => (r.kind === 'place' ? textWidth(r.text) + 4 : 0)), 37));
+  const h = rows.length + 2;
+  const at = near ?? { x: L.buttons.find((b) => b.action === 'add')?.x ?? 0, y: top - 1 };
+  return { rect: { x: Math.max(0, Math.min(at.x, L.cols - w)), y: Math.max(top, Math.min(at.y + 1, L.ruleRow - h)), w, h }, rows };
+}
+
+export function drawAddList(scr: Screen, p: Palette, a: AddList, place: 'line' | 'canvas', active: PresetId | null): void {
+  const { x, y, w, h } = a.rect;
+  const bg: Style = { bg: p.barBg };
+  scr.fill(x, y, w, h, ' ', bg);
+  scr.text(x, y, '╭' + '─'.repeat(w - 2) + '╮', { ...bg, fg: p.accent });
+  scr.text(x, y + h - 1, '╰' + '─'.repeat(w - 2) + '╯', { ...bg, fg: p.accent });
+  a.rows.forEach((r, i) => {
+    const ry = y + 1 + i;
+    scr.put(x, ry, '│', { ...bg, fg: p.accent });
+    scr.put(x + w - 1, ry, '│', { ...bg, fg: p.accent });
+    if (r.kind === 'place') return void scr.text(x + 1, ry, ` ${r.place === place ? '●' : '○'} ${r.text}`, { ...bg, fg: r.place === place ? p.accent : p.fg, bold: r.place === place }, w - 2);
+    if (r.kind !== 'item') return void scr.text(x + 2, ry, r.kind === 'group' ? r.name : r.text, { ...bg, fg: p.dim, bold: r.kind === 'group' }, w - 4);
+    const st: Style = { bg: r.preset.id === active ? p.selBg : p.barBg, fg: p.fg };
+    scr.fill(x + 1, ry, w - 2, 1, ' ', st);
+    scr.text(x + 2, ry, `[${r.digit}]`, { ...st, fg: p.dim }, w - 3);
+    scr.text(x + 6, ry, r.preset.icon, { ...st, fg: p.accent, bold: true }, w - 7);
+    scr.text(x + 9, ry, r.preset.label, st, w - 10);
+  });
+}
+
+export function hitAddList(a: AddList, x: number, y: number): Target {
+  if (!inside(a.rect, x, y)) return { kind: 'outside' };
+  const r = a.rows[y - a.rect.y - 1];
+  if (r?.kind === 'item') return { kind: 'tool', preset: r.preset.id };
+  return r?.kind === 'place' ? { kind: 'addPlace', place: r.place } : { kind: 'inert' };
 }
 
 const TOKEN = /\[([^\]\s]{1,12})\]/g;

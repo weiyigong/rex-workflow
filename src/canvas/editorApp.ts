@@ -3,13 +3,14 @@
  * M6 mouse-discoverable). Edits `.rex-wf/workflows/<name>.json` live (autosaved, two-way synced);
  * never a run's frozen copy.
  *
- * Screen (M6): a toolbar on row 0 (buttons are key events), a toolbox on the left (drag a node type
- * onto the canvas), the graph, the inspector (inspect mode), then the rule, info line and key bar.
- * Mouse: click a `+` to insert there, an edge's label for its settings; drag a node up or down to
+ * Screen (M6, UX.2): a toolbar on row 0 (buttons are key events), the graph, then the rule, info line
+ * and key bar. `+ Add step` lists what can be added; `t` keeps that list open as a toolbox on the left.
+ * A click on a step opens its form: a popup, or a drawer beside the graph in a wide pane.
+ * Mouse: click a `+` to insert there, a line's label for its settings; drag a node up or down to
  * reorder its branch (an unconnected one onto a line inserts it; in a hand-placed layout a drag moves
- * the box); drag a `├─●` handle onto a node to connect; drag empty space to pan; double-click a node
- * to inspect it; `[k]` tokens in boxes and on the bar are clickable.
- * Keys: a add · i insert after · b branch · J/K reorder · d delete · e/Enter inspect · c connect · x edges · L auto-layout · 0 fit · t toolbox ·
+ * the box); drag a `├─●` handle onto a node to connect; drag empty space to pan; `[k]` tokens in
+ * boxes and on the bar are clickable.
+ * Keys: a add · i insert after · b branch · J/K reorder · d delete · e/Enter edit · c connect · x lines · L auto-layout · 0 fit · t toolbox ·
  * u undo · U redo · V validate · R run · s save · q quit · ? help.
  */
 import fs from 'node:fs';
@@ -17,20 +18,19 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Diagnostic, ValidateOptions } from '../schema/validate.ts';
 import { edgeId, parseEdgeFrom } from '../schema/workflow.ts';
-import { type AgentDefinition, type AgentDefinitionInput, type AgentRef, PROVIDERS, type Provider, agentRefName, resolveAgent } from '../schema/agents.ts';
+import { type AgentDefinition, type AgentDefinitionInput, type AgentRef, PROVIDERS, agentRefName, resolveAgent } from '../schema/agents.ts';
 import { RexClient } from '../engine/rexClient.ts';
-import { recheckPane } from '../engine/panes.ts';
+import { listPanes, recheckPane } from '../engine/panes.ts';
 import type { ProviderProbe } from '../engine/providers/detect.ts';
 import { launcherArgv, runEnv } from '../cli/launch.ts';
 import { type LaunchPreview, buildPreview, previewArgs } from '../cli/preview.ts';
 import { Screen, fit, fitTail, textWidth, wrap } from './buffer.ts';
 import { blockingErrors, diagnosticLine, firstError, previewLines, slotsToPick } from './launchBox.ts';
 import { type BoxScroll, boxScrollKey, boxScrollWheel, drawBox, newBoxScroll } from './widgets.ts';
-import { DEFAULT_MAX_TRAVERSALS, type RawNode, WorkflowDoc } from './editor.ts';
-import { isTemplated } from '../schema/references.ts';
-import { RefPicker, type RefPick, RefPlacer, insertRef } from './refPicker.ts';
-import { type Field, agentSetting, fieldValue, formatValue, inspectorFields, overrides, parseFieldInput } from './inspector.ts';
-import { type AgentEntry, agentEntries, installedAgents, projectAgents, readProjectAgent, saveProjectAgent } from './agentLibrary.ts';
+import { type RawNode, WorkflowDoc } from './editor.ts';
+import { type FormEvent, FormView } from './formView.ts';
+import { type Ask, EdgeFormModel, NodeFormModel } from './nodeFormModel.ts';
+import { agentEntries, installedAgents, projectAgents, readProjectAgent, saveProjectAgent } from './agentLibrary.ts';
 import { AgentPicker, type AgentPick } from './agentPicker.ts';
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
 import { PRESETS, type Preset, presetOf } from './presets.ts';
@@ -40,9 +40,9 @@ import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGr
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
-import { type SaveStatus, drawChrome, editorLayout, hitChrome, hotspotAt, scanHotspots, shortHead } from './chrome.ts';
+import { type AddList, type SaveStatus, addList, drawAddList, drawChrome, editorLayout, hitAddList, hitChrome, hotspotAt, scanHotspots, shortHead } from './chrome.ts';
 import { GestureTracker } from './gesture.ts';
-import { type ConnectCheck, type EditorLayout, type GestureEvent, type Handle, type Hotspot, type Rect, type Slot, TOOL_KEYS, type Target, type ToolAction, WHEEL_ROWS, targetKey } from './interaction.ts';
+import { type ConnectCheck, type EditorLayout, type GestureEvent, type Handle, type Hotspot, type Rect, type Slot, TOOL_KEYS, type Target, type ToolAction, type ToolboxState, WHEEL_ROWS, targetKey } from './interaction.ts';
 import { boxSize } from './layout.ts';
 import { type EdgeIndex, NO_INSERT, SHARED_LABEL, drawDropBar, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawSlots, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand, slotAt, slotsOf } from './overlay.ts';
 import { cellToPx, clampPan, doubleClickMs, dropOrigin, fitView, freeCell, inRect, makeRoom, screenView, toScene, toScreen } from './viewport.ts';
@@ -56,19 +56,43 @@ type Mode =
   | { kind: 'menu'; title: string; items: MenuItem[]; from?: number }
   | { kind: 'input'; title: string; buf: string; submit: (text: string) => Promise<void> | void }
   | { kind: 'confirm'; text: string; run: () => void }
-  | { kind: 'inspect'; node: string; field: number }
+  /** `this.form` takes the input. */
+  | { kind: 'form' }
+  /**
+   * The list of what can be added: into the line `line` or, unconnected, onto the canvas (`place`).
+   * `cell`: where on the canvas (see addNodeOf); `near`: the screen cell it opens at, not under the button.
+   */
+  | { kind: 'add'; line: string | null; place: 'line' | 'canvas'; cell?: { x: number; y: number }; near?: { x: number; y: number } }
   | { kind: 'target'; from: string; port: string; cursor: string | null }
   | { kind: 'conflict' }
   | { kind: 'panes'; picker: PanePicker; done: (r: PickResult) => Promise<void> | void }
   | { kind: 'agents'; picker: AgentPicker; done: (r: Exclude<AgentPick, null>) => void }
-  /** A variable for the field `f` of `node`: pick it, then place it (`placer`) in `text`, the field as it was. */
-  | { kind: 'refs'; picker: RefPicker; node: string; f: Field; text: string; placer: RefPlacer | null }
   /** `save` throws to keep the form open (its message shows there). */
-  | { kind: 'agentForm'; form: AgentForm; save: (name: string, def: AgentDefinitionInput) => void; back: () => void }
+  | { kind: 'agentForm'; form: AgentForm; save: (name: string, def: AgentDefinitionInput) => void }
   /** `scroll`: the confirmation's position when it does not fit (↑↓ PgUp PgDn, the wheel). */
   | { kind: 'launch'; l: Launch; scroll: BoxScroll }
   /** `R` waiting on a preview or pane check: keys do not reach the document; Esc cancels unless `locked`. */
   | { kind: 'busy'; text: string; locked?: boolean };
+
+/** The open form of a step or a line. It stays while a picker it opened is on top. */
+interface OpenForm {
+  view: FormView;
+  /** The step's or line's id in the document (the draft may have renamed it). */
+  id: string;
+  /** Opens next to this screen cell (a line's label), not in the middle. */
+  near: { x: number; y: number } | null;
+  /** The open panes are being listed. */
+  listing?: boolean;
+}
+
+/** The step an agent is chosen for: in the document, or in the draft of its open form. */
+interface AgentStep {
+  id: string;
+  doc: WorkflowDoc;
+  use(name: string, def?: AgentDefinitionInput): void;
+  /** A library agent; `keep`: with the step's own settings on top. */
+  saved(name: string, o?: { keep?: boolean }): void;
+}
 
 /** One `R` in progress: what the preview said, the panes picked for attach slots, the task. */
 interface Launch {
@@ -125,13 +149,6 @@ export interface EditorOptions {
   doubleClickMs?: number;
 }
 
-/** Loop bound typed into a prompt: a whole number ≥ 1 (the schema's positive integer). */
-export function parseMaxTraversals(t: string): number {
-  const s = t.trim();
-  if (!/^\d+$/.test(s) || Number(s) < 1) throw new Error('max traversals: a whole number ≥ 1');
-  return Number(s);
-}
-
 export class EditorApp {
   private readonly term = new Term();
   private readonly scr = new Screen(80, 24);
@@ -154,8 +171,8 @@ export class EditorApp {
   private readonly closedP = new Promise<void>((r) => (this.resolveClosed = r));
   private saveTimer: NodeJS.Timeout | null = null;
   private conflict = false;
-  /** Toolbox preference (`t`, the « / » row); the layout may still collapse or hide it. */
-  private toolboxPref: 'auto' | 'open' | 'collapsed' = 'auto';
+  /** Whether the toolbox is kept open (`t`, its « row); a very narrow pane has no room for it. */
+  private toolboxPref: ToolboxState = 'closed';
   /** The mouse moved the view: it stays put (clampPan) until the selection changes another way. */
   private panned = false;
   /** The selection the view last followed; a selection change made any other way re-follows it. */
@@ -167,8 +184,9 @@ export class EditorApp {
   private ruleHead: Rect | null = null;
   /** The scene's `+` slots, found once per scene. */
   private slotCache: { scene: Scene; slots: Slot[] } | null = null;
-  /** First inspector field shown (a long form scrolls in a short pane). */
-  private inspTop = 0;
+  private form: OpenForm | null = null;
+  /** The last press that opened or used a form: the second one of a double click there is for nothing it brought up. */
+  private opener: { x: number; y: number; at: number } | null = null;
   /** Where the key bar's own `[k]` hints are (never the text around them, which may be the user's). */
   private barKeys: Rect | null = null;
   /** The press being held (toolbar button drawn pressed, toolbox item highlighted). */
@@ -182,13 +200,6 @@ export class EditorApp {
   private press: { x: number; y: number; at: number } | null = null;
   /** Fields open in `$EDITOR` (`node.field`): what is saved there replaces the field, so nothing else edits it. */
   private readonly inEditor = new Set<unknown>();
-  /** The last variable inserted: the next one into the same text starts after it. */
-  private lastRef: { at: string; text: string; pos: number } | null = null;
-  /**
-   * A click on the selected inspector row just edited it: the second click of a double-click there
-   * must not edit again (it would toggle a bool back, or land on the menu the first click opened).
-   */
-  private rowEdit: { x: number; y: number; at: number } | null = null;
   /**
    * The last `[k]` hotspot click and the dialog it was made in. When that click replaced the dialog
    * (a menu row opening a submenu, Enter on the task prompt opening the launch box), the second click
@@ -290,7 +301,7 @@ export class EditorApp {
     this.saveTimer = null;
     // Open the dialog unless the user is in the middle of typing or picking something.
     const k = this.mode.kind;
-    if (k === 'normal' || k === 'help' || k === 'inspect') this.mode = { kind: 'conflict' };
+    if (k === 'normal' || k === 'help') this.mode = { kind: 'conflict' };
   }
 
   private leaveConflict(): void {
@@ -453,17 +464,17 @@ export class EditorApp {
 
   /** The screen partition for the current size, mode and toolbox preference (DESIGN-M6 §2.2). */
   private layout(): EditorLayout {
-    return editorLayout(this.scr.cols, this.scr.rows, { toolbox: this.toolboxPref, inspector: this.mode.kind === 'inspect', head: this.head(), status: this.saveStatus() });
+    return editorLayout(this.scr.cols, this.scr.rows, { toolbox: this.toolboxPref, drawer: !!this.form && !this.form.near, head: this.head(), status: this.saveStatus() });
   }
 
-  /** Columns that pick the layout density: the inspector does not count, so opening it moves nothing. */
+  /** Columns that pick the layout density: a form's drawer does not count, so opening it moves nothing. */
   private graphCols(L: EditorLayout): number {
-    return L.graph.w + (L.inspector?.w ?? 0);
+    return L.graph.w + (L.drawer?.w ?? 0);
   }
 
   /** Mouse graph targets (handles, nodes, the canvas, chrome) are live only in these modes. */
   private live(): boolean {
-    return this.mode.kind === 'normal' || this.mode.kind === 'inspect';
+    return this.mode.kind === 'normal' || this.mode.kind === 'form';
   }
 
   private render(): void {
@@ -526,15 +537,15 @@ export class EditorApp {
     });
     if (graph && this.scene) this.drawInfo(L.ruleRow);
     this.drawRuleHead(L);
-    if (this.mode.kind === 'inspect' && L.inspector) this.drawInspector(this.mode, L.inspector);
     this.drawBar(L.barRow);
     let over: Rect | null = null;
     /** The part of the open box whose `[k]` tokens are keys (the whole box unless set). */
     let keysIn: Rect | null = null;
+    this.form?.view.draw(scr, p, { drawer: L.drawer, near: this.form.near });
+    if (this.mode.kind === 'add') drawAddList(scr, p, this.addBox(this.mode), this.mode.place, pt?.kind === 'tool' ? pt.preset : null);
     if (this.mode.kind === 'help') over = this.box(HELP);
     if (this.mode.kind === 'menu') over = this.box([this.mode.title, '', ...this.menuRows(this.mode).map((r) => `[${r.digit}] ${r.item.label}`), '', 'Esc to cancel']);
     if (this.mode.kind === 'panes' || this.mode.kind === 'agents') this.mode.picker.draw(scr, p);
-    if (this.mode.kind === 'refs') (this.mode.placer ?? this.mode.picker).draw(scr, p);
     if (this.mode.kind === 'agentForm') this.mode.form.draw(scr, p);
     if (this.mode.kind === 'busy') over = drawBox(scr, p, [this.mode.text, '', this.mode.locked ? '' : 'Esc cancel'], { wrap: true })?.box ?? null;
     if (this.mode.kind === 'launch') {
@@ -555,7 +566,7 @@ export class EditorApp {
       ]);
     this.overlayRect = over;
     this.hotspots = [...(over ? scanHotspots(scr, keysIn ?? over, { menuRows: this.mode.kind === 'menu' }) : []), ...(this.barKeys ? scanHotspots(scr, this.barKeys) : [])];
-    // Sprites are cropped to the graph rect: never under the toolbar, toolbox or inspector panel.
+    // Sprites are cropped to the graph rect: never under the toolbar, toolbox or a form's drawer.
     const spr = this.pixels.frame(graph, this.scene, this.view, p, { cols: g.w, rows: g.h, left: g.x, top: g.y }, this.overlayOpen());
     const out = scr.flush();
     // Sprites and text in one synchronized update (flush() already closes it with ?2026l).
@@ -565,7 +576,8 @@ export class EditorApp {
 
   private overlayOpen(): boolean {
     const k = this.mode.kind;
-    return k === 'help' || k === 'menu' || k === 'conflict' || k === 'panes' || k === 'agents' || k === 'refs' || k === 'agentForm' || k === 'launch' || k === 'busy';
+    if (this.form && (!this.layout().drawer || this.form.view.picker)) return true;
+    return k === 'add' || k === 'help' || k === 'menu' || k === 'conflict' || k === 'panes' || k === 'agents' || k === 'agentForm' || k === 'launch' || k === 'busy';
   }
 
   /** Output handles of the current scene (scene cells). */
@@ -635,38 +647,6 @@ export class EditorApp {
     if (diags.length) scr.text(x + 2, row + 1, fit(`${diags[0]!.level}: ${diags[0]!.message}`, scr.cols - x - 3), { fg: diags[0]!.level === 'error' ? p.error : p.quiet });
   }
 
-  private drawInspector(m: { node: string; field: number }, r: Rect): void {
-    const scr = this.scr;
-    const p = this.p;
-    const n = this.doc.node(m.node);
-    if (!n) return;
-    const x0 = r.x;
-    const W = r.w;
-    const h = r.h;
-    scr.fill(x0, 0, W, h, ' ', { bg: p.barBg });
-    for (let y = 0; y < h; y++) scr.put(x0, y, '│', { fg: p.accent, bg: p.barBg });
-    scr.text(x0 + 2, 0, fit(`Inspect ${n.id} (${n.type})`, W - 3), { bold: true, fg: p.accent, bg: p.barBg });
-    const agent = this.doc.agentOf(n.id);
-    const fields = inspectorFields(n, agent);
-    const rows = Math.max(1, h - 2);
-    this.inspTop = Math.max(0, Math.min(fields.length - rows, m.field, Math.max(this.inspTop, m.field - rows + 1)));
-    fields.forEach((f, i) => {
-      const y = 2 + i - this.inspTop;
-      if (y < 2 || y >= h) return;
-      const sel = i === m.field;
-      const st = { bg: sel ? p.selBg : p.barBg, fg: p.fg };
-      scr.fill(x0 + 1, y, W - 1, 1, ' ', st);
-      scr.text(x0 + 2, y, fit(f.label, 15), { ...st, fg: p.dim });
-      const v = formatValue(n, f, agent);
-      const own = overrides(n, f);
-      scr.text(x0 + 18, y, fit(own ? `${v}  (this node)` : v, W - 19), { ...st, fg: fieldValue(n, f, agent) === undefined ? p.dim : own ? p.accent : p.fg, bold: sel });
-    });
-    if (this.inspTop > 0) scr.put(x0 + W - 1, 2, '↑', { bg: p.barBg, fg: p.dim });
-    if (this.inspTop + rows < fields.length) scr.put(x0 + W - 1, h - 1, '↓', { bg: p.barBg, fg: p.dim });
-    const tail = 2 + fields.length + 1;
-    if (tail < h) scr.text(x0 + 2, tail, fit('↑↓ field · Enter edit · v variable · Esc close', W - 3), { fg: p.dim, bg: p.barBg });
-  }
-
   private drawBar(y: number): void {
     const scr = this.scr;
     const p = this.p;
@@ -693,7 +673,7 @@ export class EditorApp {
     } else if (m.kind === 'target') {
       text = `Connect ${m.from}.${m.port} → ${m.cursor ?? '?'}   arrows/Tab pick target · Enter connect · Esc cancel`;
       style = { ...bar, fg: p.gate, bold: true };
-    } else if (m.kind === 'panes' || m.kind === 'agents' || m.kind === 'refs') {
+    } else if (m.kind === 'panes' || m.kind === 'agents') {
       text = m.picker.title;
       style = { ...bar, fg: p.accent, bold: true };
     } else if (m.kind === 'busy') {
@@ -706,10 +686,11 @@ export class EditorApp {
     } else if (this.message) {
       text = this.message.text;
       style = { ...bar, fg: this.message.error ? p.needs : p.ok, bold: true };
-    } else if (m.kind === 'inspect') {
-      const n = this.doc.node(m.node);
-      const f = n && this.fieldsOf(n)[m.field];
-      text = keys = `[Enter] edit${n && f && isTemplated(n.type, f.key) ? '  [v] insert a variable' : ''}  [Esc] close`;
+    } else if (m.kind === 'form' && !hint) {
+      const v = this.form!.view;
+      text = v.picker?.title ?? `${v.model.title}  ·  Ctrl-S apply · Esc close`;
+    } else if (m.kind === 'add') {
+      text = `Add step: its digit adds it${m.line ? ' · Tab where it goes' : ''} · Esc cancel`;
     } else if (hint) {
       text = hint.text;
       style = { ...bar, fg: hint.fg, bold: true };
@@ -808,7 +789,7 @@ export class EditorApp {
   private onPaste(text: string): void {
     if (this.mode.kind === 'agents') return this.mode.picker.paste(text), this.render();
     if (this.mode.kind === 'agentForm') return this.mode.form.paste(text), this.render();
-    if (this.mode.kind === 'refs' && !this.mode.placer) return this.mode.picker.paste(text), this.render();
+    if (this.mode.kind === 'form') return this.form!.view.paste(text), this.render();
     if (this.mode.kind !== 'input') return this.flash('paste ignored: only a text prompt takes pasted text', true);
     this.mode.buf += cleanPaste(text, false);
     this.render();
@@ -821,6 +802,12 @@ export class EditorApp {
   private onMouse(m: Mouse): void {
     // The right button does nothing, so it never holds a gesture (or the keyboard) either.
     if (m.button === 2 && !m.wheel) return;
+    const down = !m.release && !m.drag && !m.wheel;
+    const o = this.opener;
+    if (o && down) {
+      this.opener = null;
+      if (o.x === m.x && o.y === m.y && this.now() - o.at <= this.dblMs) return;
+    }
     if (this.mode.kind === 'panes') {
       // The picker takes the mouse from here: a press held since before it opened is over (its release
       // goes to the picker), or it would hold every key back.
@@ -832,14 +819,18 @@ export class EditorApp {
         .catch((e: Error) => this.flash(e.message, true));
       return;
     }
-    if (this.mode.kind === 'agents' || this.mode.kind === 'refs' || this.mode.kind === 'agentForm') {
+    if (this.mode.kind === 'agents' || this.mode.kind === 'agentForm') {
       if (this.tracker.active !== null || this.drag) this.abortGesture(false);
       if (this.mode.kind === 'agents') this.onAgentPick(this.mode, this.mode.picker.mouse(m));
-      else if (this.mode.kind === 'refs') {
-        if (this.mode.placer) this.mode.placer.mouse(m);
-        else this.onRefPick(this.mode, this.mode.picker.mouse(m));
-      } else this.onAgentForm(this.mode, this.mode.form.mouse(m));
+      else this.onAgentForm(this.mode, this.mode.form.mouse(m));
       return this.render();
+    }
+    if (this.mode.kind === 'form' && this.tracker.active === null && !this.drag) {
+      const v = this.form!.view;
+      if (v.picker || inRect(v.rect, m.x, m.y)) {
+        if (down) this.opener = { x: m.x, y: m.y, at: this.now() };
+        return this.onForm(v.mouse(m)), this.render();
+      }
     }
     if (m.wheel) {
       if (this.mode.kind === 'launch') {
@@ -880,14 +871,10 @@ export class EditorApp {
       case 'busy':
       case 'panes':
       case 'agents':
-      case 'refs':
       case 'agentForm':
         return { kind: 'inert' };
-      case 'inspect': {
-        const h = hot();
-        if (h) return h;
-        break;
-      }
+      case 'add':
+        return hitAddList(this.addBox(m), x, y);
       case 'target': {
         const L = this.layout();
         const id = this.scene && inRect(L.graph, x, y) ? hitTest(this.scene, screenView(this.view, L.graph), x, y) : null;
@@ -897,12 +884,6 @@ export class EditorApp {
         break;
     }
     const L = this.layout();
-    // The inspector panel is drawn over everything else: in a narrow pane it covers the toolbox.
-    if (m.kind === 'inspect' && L.inspector && inRect(L.inspector, x, y)) {
-      const n = this.doc.node(m.node);
-      const i = y - L.inspector.y - 2 + this.inspTop;
-      return n && y >= L.inspector.y + 2 && i < this.fieldsOf(n).length && y < L.inspector.y + L.inspector.h ? { kind: 'inspectorRow', field: i } : { kind: 'inert' };
-    }
     const c = hitChrome(L, x, y);
     if (c) return c;
     if (this.conflict && inRect(this.ruleHead, x, y)) return { kind: 'header' };
@@ -958,19 +939,18 @@ export class EditorApp {
 
   private onPress(t: Target): void {
     this.pressTarget = t;
-    if ((t.kind === 'node' || t.kind === 'handle') && this.live()) this.selectByMouse(t.node);
+    if ((t.kind === 'node' || t.kind === 'handle') && this.mode.kind === 'normal') this.selectByMouse(t.node);
   }
 
   /**
    * A selection made by the mouse: the view does not jump to it (it stays put, as after a pan, until
    * the selection changes another way), so a box pressed near the edge stays under the pointer while
-   * it is dragged. The inspector follows it.
+   * it is dragged.
    */
   private selectByMouse(id: string): void {
     this.view.selected = id;
     this.followed = id;
     this.panned = true;
-    if (this.mode.kind === 'inspect' && this.mode.node !== id) this.mode = { kind: 'inspect', node: id, field: 0 };
   }
 
   /** Unconnected, and not start/end: such a node may be dropped onto a line (DESIGN-M6 §5.2). */
@@ -982,6 +962,7 @@ export class EditorApp {
 
   private startDrag(t: Target, x0: number, y0: number): void {
     const scene = this.scene;
+    if (this.mode.kind === 'add' && t.kind === 'tool') this.mode = { kind: 'normal' }; // off the list, onto the graph
     if (!scene || !this.live()) return;
     const g = this.layout().graph;
     if (t.kind === 'edgeLabel') {
@@ -989,6 +970,11 @@ export class EditorApp {
       const s = toScene(this.view, g, x0, y0);
       const h = handleAt(this.handlesNow(), s.x, s.y);
       if (h) t = { kind: 'handle', node: h.node, port: h.port };
+    }
+    // Beside an open form the graph can be panned; an edit of it closes the form first.
+    if (this.mode.kind === 'form' && (t.kind === 'tool' || t.kind === 'handle' || t.kind === 'node')) {
+      if (!this.closeForm()) return;
+      if (t.kind !== 'tool') this.selectByMouse(t.node);
     }
     if (t.kind === 'tool') this.drag = { kind: 'create', preset: presetOf(t.preset), x: x0, y: y0, inGraph: false, over: null, beside: null, reason: null };
     else if (t.kind === 'handle') {
@@ -1079,7 +1065,7 @@ export class EditorApp {
       this.doc.moveNode(id, px.x, px.y);
       d.moved = true;
       this.rebuild();
-      // Only over the visible graph: a line hidden behind the toolbox or the inspector is no target.
+      // Only over the visible graph: a line hidden behind the toolbox is no target.
       const on = d.iso && inRect(g, x, y);
       d.over = on ? edgeAt(d.base, c.x, c.y, (e) => !!this.doc.insertCheck(e, { node: id })) : null;
       d.reason = on && d.base.get(`${c.x},${c.y}`) === SHARED_LABEL ? SHARED_REASON : null;
@@ -1186,7 +1172,6 @@ export class EditorApp {
   /** Select a node an edit just added; the view stays unless the node is out of it. */
   private added(id: string): void {
     this.view.selected = this.followed = id;
-    this.inspectNew(id);
     this.changed();
     this.reveal(id);
   }
@@ -1202,19 +1187,8 @@ export class EditorApp {
 
   /** What a preset still needs to know: which agent, or which open pane. */
   private ask(preset: Preset, id: string): void {
-    const n = this.doc.node(id);
-    if (!n || !preset.ask) return;
-    const was = this.mode;
-    const back = () => void (this.mode = was);
-    if (preset.ask === 'agent') return this.agentPicker(n, back);
-    void this.slotPicker(n, (v, provider) => {
-      this.doc.transact(null, () => {
-        this.doc.setNodeField(id, 'slot', v);
-        if (provider) this.doc.useProvider(id, provider); // else the run would refuse the very pane picked
-      });
-      this.changed();
-      back();
-    }).catch((e: Error) => this.flash(e.message, true));
+    if (preset.ask === 'agent') this.agentPicker(this.agentStep(id));
+    else if (preset.ask === 'slot') this.openForm(id, { fresh: true });
   }
 
   /** A `+` was clicked (or `i` / `b` pressed): pick what goes there. */
@@ -1232,16 +1206,18 @@ export class EditorApp {
     };
   }
 
+  /** The `+` on line `edge`, which leaves `id` (just right of it when the line shows none). */
+  private slotOn(id: string, edge: string): Slot {
+    const b = this.scene?.boxes.get(id);
+    return this.slotsNow().find((s) => s.kind === 'edge' && s.edge === edge) ?? { kind: 'edge', edge, x: (b?.x ?? 0) + (b?.w ?? 0) + 2, y: (b?.y ?? 0) + 1 };
+  }
+
   /** `i`: insert after the selected node (asking which line when it has several). */
   private insertAfter(id: string): void {
-    const slot = (edge: string): Slot => {
-      const b = this.scene?.boxes.get(id);
-      return this.slotsNow().find((s) => s.kind === 'edge' && s.edge === edge) ?? { kind: 'edge', edge, x: (b?.x ?? 0) + (b?.w ?? 0) + 2, y: (b?.y ?? 0) + 1 };
-    };
     const out = this.doc.json.edges.filter((e) => !e.loop && parseEdgeFrom(e.from).node === id);
     if (!out.length) return this.flash(`no line leaves ${id}: a adds a node, c connects it`, true);
-    if (out.length === 1) return this.slotMenu(slot(edgeId(out[0]!)));
-    this.mode = { kind: 'menu', title: `Insert after ${id}: on which line?`, items: out.map((e) => ({ label: `${e.from} → ${e.to}`, run: () => this.slotMenu(slot(edgeId(e))) })) };
+    if (out.length === 1) return this.slotMenu(this.slotOn(id, edgeId(out[0]!)));
+    this.mode = { kind: 'menu', title: `Insert after ${id}: on which line?`, items: out.map((e) => ({ label: `${e.from} → ${e.to}`, run: () => this.slotMenu(this.slotOn(id, edgeId(e))) })) };
   }
 
   /** `J` / `K`: the selected node one place down / up among its column. */
@@ -1340,26 +1316,34 @@ export class EditorApp {
 
   private onClick(t: Target, x: number, y: number, count: 1 | 2): void {
     this.pressTarget = null;
-    const re = this.rowEdit;
-    this.rowEdit = null;
     const hc = this.hotClick;
     this.hotClick = null;
     const pr = this.press;
     const again = (c: { x: number; y: number; at: number } | null) => !!c && !!pr && pr.x === c.x && pr.y === c.y && pr.at - c.at <= this.dblMs;
-    if (again(re)) return; // that double-click already edited
-    if (again(hc) && this.mode !== hc!.mode) return; // its first click changed the dialog
     const m = this.mode;
+    if (again(hc) && (m !== hc!.mode || m.kind === 'form')) return; // its first click changed the dialog, or was refused by the form
+    if (m.kind === 'form' && t.kind !== 'inert') {
+      // Outside the form: it closes, unless that would lose changes, and the click then does what it does.
+      this.hotClick = { x, y, at: this.now(), mode: m };
+      if (!this.closeForm()) return;
+    }
     switch (t.kind) {
       case 'button':
       case 'header':
         // As a hotspot: a double click on a control that opens a dialog must not close it again.
-        if (m.kind === 'inspect') this.mode = { kind: 'normal' };
         this.hotClick = { x, y, at: this.now(), mode: this.mode };
         return t.kind === 'button' ? this.pressButton(t.action) : this.pressKey(charKey('s'));
       case 'toolboxToggle':
         if (count === 1) this.toggleToolbox();
         return;
+      case 'addPlace':
+        if (m.kind === 'add') m.place = t.place;
+        return;
       case 'tool':
+        if (m.kind === 'add') {
+          this.hotClick = { x, y, at: this.now(), mode: m };
+          return this.addPick(m, presetOf(t.preset));
+        }
         // A click adds next to the selection as `a` + its digit, but never over another box (a double
         // click adds once).
         if (count === 1) {
@@ -1369,40 +1353,24 @@ export class EditorApp {
         }
         return;
       case 'slot':
-        if (m.kind === 'inspect') this.mode = { kind: 'normal' };
         this.hotClick = { x, y, at: this.now(), mode: this.mode };
         return this.slotMenu(t.slot);
       case 'edgeLabel':
-        if (m.kind === 'inspect') this.mode = { kind: 'normal' };
         this.hotClick = { x, y, at: this.now(), mode: this.mode };
-        return t.edges.length === 1 ? this.oneEdgeMenu(t.edges[0]!) : this.edgesMenu('Which line?', t.edges);
-      case 'handle':
-        if (count === 2 && this.live()) this.openInspector(t.node);
-        return;
+        return this.linesMenu('Which line?', t.edges, { x, y });
       case 'node':
         if (m.kind === 'target') {
           m.cursor = t.node;
           return this.pressKey(ENTER_KEY);
         }
-        if (count === 2 && this.live()) this.openInspector(t.node);
-        return;
-      case 'canvas': {
+        return this.clickStep(t.node, count);
+      case 'handle':
+        return this.clickStep(t.node, count);
+      case 'canvas':
         if (count === 2) {
           const cell = dropOrigin(toScene(this.view, this.layout().graph, x, y), { w: 14, h: 4 }, false);
-          if (m.kind === 'inspect') this.mode = { kind: 'normal' };
-          return this.addMenu(cell);
+          this.mode = { kind: 'add', line: null, place: 'canvas', cell, near: { x, y } };
         }
-        if (m.kind === 'inspect') this.mode = { kind: 'normal' };
-        return;
-      }
-      case 'inspectorRow':
-        if (m.kind !== 'inspect') return;
-        if (count === 2 || t.field === m.field) {
-          if (count === 1) this.rowEdit = { x, y, at: this.now() };
-          m.field = t.field;
-          return this.pressKey(ENTER_KEY);
-        }
-        m.field = t.field;
         return;
       case 'hotspot':
         this.hotClick = { x, y, at: this.now(), mode: m };
@@ -1414,9 +1382,16 @@ export class EditorApp {
     }
   }
 
-  /** A toolbar button: its key, through the same path as typing it (the inspector closes first). */
+  /** A click on a step, its border or a handle opens its form (a double click opens it once). */
+  private clickStep(id: string, count: 1 | 2): void {
+    if (count === 2 || this.mode.kind !== 'normal') return;
+    this.selectByMouse(id);
+    this.openForm(id);
+  }
+
+  /** A toolbar button: its key, through the same path as typing it. `+ Add step` starts on the line after the selected step. */
   private pressButton(a: ToolAction): void {
-    if (this.mode.kind === 'inspect') this.mode = { kind: 'normal' };
+    if (a === 'add') return this.openAdd(true);
     this.pressKey(TOOL_KEYS[a]);
   }
 
@@ -1461,15 +1436,11 @@ export class EditorApp {
     }
   }
 
-  /** A node added by the mouse while inspecting: the inspector shows it (it is the selection now). */
-  private inspectNew(id: string): void {
-    if (this.mode.kind === 'inspect') this.mode = { kind: 'inspect', node: id, field: 0 };
-  }
-
   private toggleToolbox(): void {
-    const L = this.layout();
-    this.toolboxPref = L.toolbox.state === 'open' ? 'collapsed' : 'open';
-    if (this.layout().toolbox.state === L.toolbox.state) this.flash(L.toolbox.state === 'hidden' ? 'no room for the toolbox in a pane this narrow (a adds a node)' : 'no room to open the toolbox while the inspector is open', true);
+    this.toolboxPref = this.toolboxPref === 'open' ? 'closed' : 'open';
+    if (this.layout().toolbox.state === this.toolboxPref) return;
+    this.toolboxPref = 'closed';
+    this.flash('no room for the toolbox in a pane this narrow (a adds a step)', true);
   }
 
   /** `0` / [ Fit ]: the whole graph in view when it fits (no zoom); the view then stays put. */
@@ -1481,8 +1452,136 @@ export class EditorApp {
     if (!r.fitsX || !r.fitsY) this.flash('the graph is larger than the pane: drag empty space (or use the wheel) to pan');
   }
 
-  private openInspector(id: string): void {
-    this.mode = { kind: 'inspect', node: id, field: 0 };
+  // -------------------------------------------------------------------------
+  // The form of a step or a line
+  // -------------------------------------------------------------------------
+
+  /** `fresh`: the step was just added (see NodeFormOptions). */
+  private openForm(id: string, o: { fresh?: boolean } = {}): void {
+    if (!this.doc.node(id)) return;
+    this.refreshLibrary();
+    const model = new NodeFormModel(this.doc, id, { natives: installedAgents(this.o.repo), canEdit: !!process.env.REX_BLOCK, ...o });
+    const locked = (key: string) => (this.inEditor.has(`${id}.${key}`) ? 'open in your editor: save and close it there first' : null);
+    this.showForm({ view: new FormView(model, { locked }), id, near: null });
+    // The drawer may have come over the step.
+    const b = this.scene?.boxes.get(id);
+    const g = this.layout().graph;
+    if (b && !inRect(g, toScreen(this.view, g, b.x + b.w - 1, b.y).x, g.y)) this.followed = null;
+  }
+
+  private openEdge(eid: string, o: { start?: 'max'; near?: { x: number; y: number } } = {}): void {
+    if (!this.doc.edge(eid)) return;
+    this.showForm({ view: new FormView(new EdgeFormModel(this.doc, eid, o)), id: eid, near: o.near ?? { x: Math.floor(this.scr.cols / 2) - 32, y: Math.floor(this.scr.rows / 3) } });
+  }
+
+  private showForm(f: OpenForm): void {
+    this.form = f;
+    this.mode = { kind: 'form' };
+    this.opener = this.press;
+    this.message = null;
+    this.needPanes(f);
+  }
+
+  /** Close the form unless that would lose changes (it then says so, and closes the next time). True when the graph has the input again. */
+  private closeForm(): boolean {
+    if (this.form && !this.form.view.leave()) return false;
+    this.dropForm();
+    return this.mode.kind === 'normal';
+  }
+
+  private dropForm(): void {
+    this.form = null;
+    this.mode = this.conflict ? { kind: 'conflict' } : { kind: 'normal' };
+  }
+
+  /** Where a dialog goes back to: the form it was opened from, else the graph. */
+  private home(): void {
+    this.mode = { kind: this.form ? 'form' : 'normal' };
+  }
+
+  private onForm(r: FormEvent): void {
+    const f = this.form!;
+    if (r?.kind === 'cancel') this.dropForm();
+    else if (r?.kind === 'apply') this.applyForm(f);
+    else if (r) this.formAsk(f, r.ask);
+    if (this.form === f) this.needPanes(f);
+  }
+
+  private applyForm(f: OpenForm): void {
+    const before = this.doc.text();
+    if (!f.view.apply(this.doc)) return;
+    this.dropForm();
+    if (this.doc.text() === before) return;
+    const m = f.view.model;
+    if (m instanceof NodeFormModel) this.view.selected = this.followed = m.node;
+    this.changed();
+    if (m instanceof NodeFormModel) this.reveal(m.node);
+    const bind = m instanceof NodeFormModel ? m.picked : null;
+    this.flash(bind ? `run with --bind ${bind.slot}=${bind.block}` : `updated ${m instanceof NodeFormModel ? m.node : (m as EdgeFormModel).edge} (u undoes)`);
+  }
+
+  /** What a form leaves to the editor. */
+  private formAsk(f: OpenForm, ask: NonNullable<Ask>): void {
+    const m = f.view.model;
+    if (ask.kind === 'delete') {
+      if (m instanceof NodeFormModel) this.doc.deleteNode(f.id);
+      else this.doc.deleteEdge(f.id);
+      this.dropForm();
+      this.changed();
+      return this.flash(`deleted ${f.id} (u undoes)`);
+    }
+    if (!(m instanceof NodeFormModel)) return;
+    if (ask.kind === 'editor') return this.formEditor(f, m, ask.key);
+    if (ask.kind === 'panes') return void (m.panes = null); // listed again
+    const step = this.agentStep(f.id);
+    if (ask.kind === 'agent') this.agentPicker(step);
+    else this.libraryForm(step, ask.kind);
+  }
+
+  /** The open panes a step could run in, once its form asks for them. */
+  private needPanes(f: OpenForm): void {
+    const m = f.view.model;
+    if (!(m instanceof NodeFormModel) || m.runIn !== 'pane' || m.panes !== null || f.listing) return;
+    f.listing = true;
+    // Outside Rex there are none.
+    void (process.env.REX_BLOCK ? listPanes(this.rex, {}) : Promise.resolve([]))
+      .then(
+        (panes) => void (m.panes = panes),
+        (e: Error) => {
+          m.panes = [];
+          f.view.notice = { text: `cannot list Rex panes: ${e.message.split('\n')[0]}`, error: true };
+        },
+      )
+      .finally(() => {
+        f.listing = false;
+        this.guard(() => this.render());
+      });
+  }
+
+  /** A long text of the form in `$EDITOR`. What is saved there goes to the form or, when it was closed, to the document. */
+  private formEditor(f: OpenForm, m: NodeFormModel, key: string): void {
+    const at = `${f.id}.${key}`;
+    const orig = m.textOf(key) ?? '';
+    const apply = (written: string): string | null => {
+      if (editorText(written) === editorText(orig)) return null;
+      const text = editorText(written) + (orig.endsWith('\n') ? '\n' : '');
+      const open = this.form?.id === f.id && this.form.view.model instanceof NodeFormModel ? this.form.view : null;
+      const to = (open?.model as NodeFormModel | undefined) ?? new NodeFormModel(this.doc, f.id, { natives: () => [] });
+      if (to.textOf(key) !== orig) throw new Error('the step or its text changed meanwhile');
+      if (open) return open.put(key, text), `${at} is in the form: Apply keeps it`;
+      to.type(key, text);
+      const why = to.apply(this.doc);
+      if (why) throw new Error(why);
+      this.changed();
+      return `${at} updated (u undoes)`;
+    };
+    void this.openEditor(at, at, `${at}.md`, orig, apply).then(
+      (ok) => {
+        if (!ok) f.view.notice = { text: 'no pane for $EDITOR here: type the text in the form', error: true };
+        this.render();
+      },
+      (e: Error) => this.flash(e.message, true),
+    );
   }
 
   private async onKey(k: Key): Promise<void> {
@@ -1550,10 +1649,10 @@ export class EditorApp {
     }
     if (m.kind === 'panes') return this.onPicked(m, await m.picker.key(k));
     if (m.kind === 'agents') return this.onAgentPick(m, m.picker.key(k)), this.render();
-    if (m.kind === 'refs') return this.onRefsKey(m, k), this.render();
     if (m.kind === 'agentForm') return this.onAgentForm(m, m.form.key(k)), this.render();
     if (m.kind === 'launch') return this.onLaunchKey(m, k);
-    if (m.kind === 'inspect') return this.onInspectKey(m, k);
+    if (m.kind === 'form') return this.onForm(this.form!.view.key(k)), this.render();
+    if (m.kind === 'add') return this.onAddKey(m, k), this.render();
     if (m.kind === 'target') return this.onTargetKey(m, k);
     return this.onNormalKey(k);
   }
@@ -1563,7 +1662,7 @@ export class EditorApp {
     if (k.kind === 'key') {
       if (['up', 'down', 'left', 'right'].includes(k.name) && this.scene) this.view.selected = neighbour(this.scene, sel, k.name as 'up') ?? sel;
       else if (k.name === 'tab' || k.name === 'backtab') this.cycle(k.name === 'tab' ? 1 : -1);
-      else if (k.name === 'enter' && sel) this.openInspector(sel);
+      else if (k.name === 'enter' && sel) this.openForm(sel);
       else if ((k.name === 'delete' || k.name === 'backspace') && sel) this.askDelete(sel);
       return this.render();
     }
@@ -1575,7 +1674,7 @@ export class EditorApp {
     if (dir && this.scene) this.view.selected = neighbour(this.scene, sel, dir) ?? sel;
     else if (k.ch === 'q') return this.quit();
     else if (k.ch === '?') this.mode = { kind: 'help' };
-    else if (k.ch === 'a') this.addMenu();
+    else if (k.ch === 'a') this.openAdd(false);
     else if (k.ch === 'i' && sel) this.insertAfter(sel);
     else if (k.ch === 'b' && sel) {
       if (this.doc.manualLayout) this.flash('a hand-placed layout: L switches to the automatic one, which can add branches', true);
@@ -1583,9 +1682,9 @@ export class EditorApp {
       else this.slotMenu({ kind: 'branch', beside: sel, x: 0, y: 0 });
     } else if ((k.ch === 'J' || k.ch === 'K') && sel) this.moveSibling(sel, k.ch === 'J' ? 1 : -1);
     else if (k.ch === 'd' && sel) this.askDelete(sel);
-    else if (k.ch === 'e' && sel) this.openInspector(sel);
+    else if (k.ch === 'e' && sel) this.openForm(sel);
     else if (k.ch === 'c' && sel) this.connectFrom(sel);
-    else if (k.ch === 'x' && sel) this.edgeMenu(sel);
+    else if (k.ch === 'x' && sel) this.linesOf(sel);
     else if (k.ch === 'g') this.flash(this.pixels.toggle());
     else if (k.ch === '0') this.fit();
     else if (k.ch === 't') this.toggleToolbox();
@@ -1635,25 +1734,50 @@ export class EditorApp {
   // Commands
   // -------------------------------------------------------------------------
 
-  /** Where `a` (and a toolbox click) adds (scene cell): right of the selection, else near the view's top-left. */
+  /** Where the mouse adds without a place of its own (scene cell): right of the selection, else near the view's top-left. */
   private defaultAddCell(): { x: number; y: number } {
     const sel = this.view.selected ? this.scene?.boxes.get(this.view.selected) : null;
     return sel ? { x: sel.x + sel.w + 6, y: sel.y } : { x: this.view.ox + 4, y: this.view.oy + 2 };
   }
 
-  /** `cell`: where the mouse asked for it (see addNodeOf). */
-  private addMenu(cell?: { x: number; y: number }): void {
-    this.mode = {
-      kind: 'menu',
-      title: 'Add node',
-      items: PRESETS.map((p) => ({
-        label: p.label,
-        run: () => {
-          const id = this.addNodeOf(p, cell);
-          this.ask(p, id);
-        },
-      })),
-    };
+  /**
+   * What can be added, into the line after the selected step when it has one (`line`: start on that, as
+   * the button does; the key `a` starts on the canvas).
+   */
+  private openAdd(line: boolean): void {
+    const sel = this.view.selected;
+    const ports = sel ? this.doc.ports(sel) : [];
+    const out = this.doc.json.edges.filter((e) => !e.loop && parseEdgeFrom(e.from).node === sel);
+    const first = out.sort((a, b) => ports.indexOf(parseEdgeFrom(a.from).port) - ports.indexOf(parseEdgeFrom(b.from).port))[0];
+    this.mode = { kind: 'add', line: first ? edgeId(first) : null, place: line && first ? 'line' : 'canvas', ...(line ? { cell: this.defaultAddCell() } : {}) };
+  }
+
+  private addBox(m: Extract<Mode, { kind: 'add' }>): AddList {
+    const e = m.line ? this.doc.edge(m.line) : null;
+    return addList(this.layout(), e ? `${e.from} → ${e.to}` : null, m.near);
+  }
+
+  private onAddKey(m: Extract<Mode, { kind: 'add' }>, k: Key): void {
+    if (k.kind === 'key') {
+      if (k.name === 'esc') this.mode = { kind: 'normal' };
+      else if (m.line && ['tab', 'backtab', 'up', 'down', 'left', 'right'].includes(k.name)) m.place = m.place === 'line' ? 'canvas' : 'line';
+    } else if (/^[0-9]$/.test(k.ch) && !k.ctrl) {
+      const preset = PRESETS[(Number(k.ch) + 9) % 10];
+      if (preset) this.addPick(m, preset);
+    }
+  }
+
+  private addPick(m: Extract<Mode, { kind: 'add' }>, preset: Preset): void {
+    this.mode = { kind: 'normal' };
+    const e = m.place === 'line' && m.line ? this.doc.edge(m.line) : null;
+    const no = e && this.doc.insertCheck(m.line!, { type: preset.type });
+    if (e && !no) {
+      const slot = this.slotOn(parseEdgeFrom(e.from).node, m.line!);
+      return this.insertPreset(preset, m.line!, dropOrigin(slot, boxSize({ id: '', type: preset.type, label: preset.base }), true));
+    }
+    const id = this.addNodeOf(preset, m.cell);
+    if (no) this.flash(`added ${id}, not inserted: ${no}`, true);
+    this.ask(preset, id);
   }
 
   /**
@@ -1737,76 +1861,34 @@ export class EditorApp {
       const r = this.doc.connect(from, port, to);
       this.changed();
       if (r.loop) {
-        // A cycle: it became a loop back-edge; ask for its bound right away.
-        this.mode = {
-          kind: 'input',
-          title: `Loop ${r.edge}: max traversals`,
-          buf: String(this.doc.edge(r.edge)!.max_traversals ?? 3),
-          submit: (t) => {
-            const max = parseMaxTraversals(t);
-            this.doc.setEdgeField(r.edge, 'max_traversals', max);
-            this.doc.seal();
-            this.changed();
-            this.flash(`loop ${r.edge} (max ${max})`);
-          },
-        };
+        // A cycle: it became a loop back-edge; its bound is asked for right away.
+        this.flash(`loop ${r.edge} (max ${this.doc.edge(r.edge)!.max_traversals})`);
+        this.openEdge(r.edge, { start: 'max' });
       } else this.flash(`connected ${r.edge}`);
     } catch (e) {
       this.flash((e as Error).message, true);
     }
   }
 
-  private edgeMenu(id: string): void {
+  private linesOf(id: string): void {
     const edges = this.doc.json.edges.filter((e) => parseEdgeFrom(e.from).node === id || e.to === id);
-    if (!edges.length) return this.flash(`${id} has no edges`, true);
-    this.edgesMenu(`Edges of ${id}`, edges.map(edgeId));
+    if (!edges.length) return this.flash(`${id} has no lines`, true);
+    this.linesMenu(`Lines of ${id}`, edges.map(edgeId));
   }
 
-  private edgesMenu(title: string, ids: string[]): void {
+  /** The form of a line, asking which when there are several. */
+  private linesMenu(title: string, ids: string[], near?: { x: number; y: number }): void {
+    const open = (eid: string) => this.openEdge(eid, near ? { near } : {});
+    if (ids.length === 1) return open(ids[0]!);
     this.mode = {
       kind: 'menu',
       title,
       items: ids.flatMap((eid) => {
         const e = this.doc.edge(eid);
         if (!e) return [];
-        return { label: `${eid}${e.loop ? `  (loop, max ${e.max_traversals ?? '?'}${e.on_exhausted ? `, then ${e.on_exhausted}` : ''})` : ''}`, run: () => this.oneEdgeMenu(eid) };
+        return { label: `${eid}${e.loop ? `  (loop, max ${e.max_traversals ?? '?'}${e.on_exhausted ? `, then ${e.on_exhausted}` : ''})` : ''}`, run: () => open(eid) };
       }),
     };
-  }
-
-  private oneEdgeMenu(eid: string): void {
-    const e = this.doc.edge(eid);
-    if (!e) return;
-    // Each submitted edge edit is its own undo step (never merged with a later edit of the same field).
-    const ask = (title: string, cur: string, apply: (t: string) => void) => {
-      this.mode = { kind: 'input', title, buf: cur, submit: (t) => (apply(t.trim()), this.doc.seal(), this.changed()) };
-    };
-    const items: MenuItem[] = [
-      {
-        label: 'Delete edge',
-        run: () => {
-          this.doc.deleteEdge(eid);
-          this.changed();
-          this.flash(`deleted ${eid}`);
-        },
-      },
-      {
-        label: e.loop ? 'Make it a forward edge' : 'Make it a loop back-edge',
-        run: () => {
-          this.doc.setEdgeField(eid, 'loop', e.loop ? undefined : true);
-          if (!e.loop) this.doc.setEdgeField(eid, 'max_traversals', undefined);
-          else if (!this.doc.edge(eid)!.max_traversals) this.doc.setEdgeField(eid, 'max_traversals', DEFAULT_MAX_TRAVERSALS);
-          this.doc.seal();
-          this.changed();
-        },
-      },
-    ];
-    if (e.loop) {
-      items.push({ label: `Max traversals (${e.max_traversals ?? '?'})`, run: () => ask('Max traversals', String(e.max_traversals ?? DEFAULT_MAX_TRAVERSALS), (t) => this.doc.setEdgeField(eid, 'max_traversals', parseMaxTraversals(t))) });
-      items.push({ label: `When exhausted (${e.on_exhausted ?? 'blocked'})`, run: () => ask('When exhausted: "blocked" or a node id', e.on_exhausted ?? 'blocked', (t) => this.doc.setEdgeField(eid, 'on_exhausted', t || undefined)) });
-    }
-    items.push({ label: `Label (${e.label ?? 'none'})`, run: () => ask('Edge label', typeof e.label === 'string' ? e.label : '', (t) => this.doc.setEdgeField(eid, 'label', t || undefined)) });
-    this.mode = { kind: 'menu', title: `Edge ${eid}`, items };
   }
 
   private validateMenu(): void {
@@ -2042,143 +2124,15 @@ export class EditorApp {
   }
 
   // -------------------------------------------------------------------------
-  // Inspector
+  // Agents
   // -------------------------------------------------------------------------
 
-  private async onInspectKey(m: Extract<Mode, { kind: 'inspect' }>, k: Key): Promise<void> {
-    const n = this.doc.node(m.node);
-    if (!n) {
-      this.mode = { kind: 'normal' };
-      return this.render();
-    }
-    const fields = this.fieldsOf(n);
-    if (k.kind === 'key') {
-      if (k.name === 'esc') this.mode = { kind: 'normal' };
-      else if (k.name === 'up') m.field = (m.field - 1 + fields.length) % fields.length;
-      else if (k.name === 'down' || k.name === 'tab') m.field = (m.field + 1) % fields.length;
-      else if (k.name === 'enter') await this.editField(n, fields[m.field]!);
-    } else if (k.ch === 'j') m.field = (m.field + 1) % fields.length;
-    else if (k.ch === 'k') m.field = (m.field - 1 + fields.length) % fields.length;
-    else if (k.ch === 'v') this.pickRef(n, fields[m.field]!);
-    else if (k.ch === 'q' || k.ch === 'e') this.mode = { kind: 'normal' };
-    this.render();
-  }
-
-  private async editField(n: RawNode, f: Field): Promise<void> {
-    const back = () => {
-      const id = f.key === 'id' ? (this.view.selected ?? n.id) : n.id;
-      this.mode = { kind: 'inspect', node: id, field: Math.max(0, this.fieldsOf(this.doc.node(id) ?? n).findIndex((x) => x.key === f.key)) };
-    };
-    /** Back in the inspector with the reason when the node cannot switch to `provider`. */
-    const refused = (provider: Provider): boolean => {
-      const bad = this.doc.providerProblem(n.id, provider);
-      if (!bad) return false;
-      back();
-      this.flash(bad, true);
-      return true;
-    };
-    const set = (v: unknown) => {
-      if (f.key === 'id') {
-        if (typeof v !== 'string' || !v.trim()) throw new Error('id is required');
-        this.doc.renameNode(n.id, v.trim());
-        this.view.selected = v.trim();
-      } else if (f.key === 'agent.provider') {
-        if (refused(v as Provider)) return;
-        this.doc.setAgentProvider(n.id, v as Provider);
-      }
-      else this.writeField(n.id, f, v);
-      this.doc.seal();
-      this.changed();
-      back();
-    };
-    if (f.kind === 'enum') {
-      const items: MenuItem[] = f.options!.map((o) => ({ label: o, run: () => set(o) }));
-      if (f.key !== 'agent.provider') items.push({ label: agentSetting(f) ? '(as the agent defines it)' : '(default)', run: () => set(undefined) });
-      this.mode = { kind: 'menu', title: `${n.id}.${f.key}`, items };
-      return;
-    }
-    if (f.kind === 'bool') return set(n[f.key] === true ? undefined : true);
-    if (f.kind === 'agent') return this.agentPicker(n, back);
-    if (f.kind === 'save') return this.saveReusable(n, back);
-    if (f.kind === 'native') {
-      const provider = this.doc.agentOf(n.id)?.provider;
-      return provider ? this.nativePicker(n, provider, set, back) : this.flash(`${n.id} names no known agent: pick one first`, true);
-    }
-    if (f.key === 'slot' && n.target === 'attach')
-      return this.slotPicker(n, (v, provider) => {
-        if (provider && refused(provider)) return false;
-        this.doc.transact(null, () => {
-          this.doc.setNodeField(n.id, 'slot', v);
-          if (provider) this.doc.setAgentProvider(n.id, provider);
-        });
-        this.changed();
-        back();
-      });
-    if (f.kind === 'multiline') return this.editInEditor(n, f, back);
-    const cur = fieldValue(n, f, this.doc.agentOf(n.id));
-    this.mode = {
-      kind: 'input',
-      title: `${n.id}.${f.key}`,
-      buf: cur === undefined ? '' : typeof cur === 'string' ? cur : Array.isArray(cur) && f.kind === 'list' ? cur.join(', ') : JSON.stringify(cur),
-      submit: (t) => set(parseFieldInput(f, t)),
-    };
-  }
-
-  /** `v`: a variable into a templated field, from the list of what the validator accepts at this node. */
-  private pickRef(n: RawNode, f: Field): void {
-    if (!isTemplated(n.type, f.key)) return this.flash(`${f.label} takes no variables`, true);
-    const at = `${n.id}.${f.key}`;
-    if (this.inEditor.has(at)) return this.flash(`${at} is open in your editor: save and close it there first`, true);
-    const text = String(n[f.key] ?? '');
-    this.mode = { kind: 'refs', picker: new RefPicker(`Insert a variable into ${at}`, this.doc.references(n.id)), node: n.id, f, text, placer: null };
-    this.message = null;
-  }
-
-  private onRefPick(m: Extract<Mode, { kind: 'refs' }>, r: RefPick): void {
-    if (!r || this.mode !== m) return;
-    if (r.kind === 'cancel') return this.inspectField(m.node, m.f);
-    // After the last one put into this text, so several go in one after another; else at its end.
-    const last = this.lastRef?.text === m.text && this.lastRef.at === `${m.node}.${m.f.key}` ? this.lastRef.pos : m.text.length;
-    m.placer = new RefPlacer({ field: `${m.node}.${m.f.key}`, text: m.text, ref: r.ref.text, pos: last });
-    if (!m.text) this.placeRef(m, m.placer);
-  }
-
-  private onRefsKey(m: Extract<Mode, { kind: 'refs' }>, k: Key): void {
-    if (!m.placer) return this.onRefPick(m, m.picker.key(k));
-    const r = m.placer.key(k);
-    if (r === 'insert') this.placeRef(m, m.placer);
-    else if (r === 'cancel') this.inspectField(m.node, m.f);
-  }
-
-  /** One undo step. */
-  private placeRef(m: Extract<Mode, { kind: 'refs' }>, placer: RefPlacer): void {
-    this.inspectField(m.node, m.f);
-    const n = this.doc.node(m.node);
-    if (!n || String(n[m.f.key] ?? '') !== m.text) return this.flash(`${m.node}.${m.f.key} changed meanwhile: nothing was inserted`, true);
-    const { text, end } = insertRef(m.text, placer.pos, placer.ref);
-    this.doc.seal();
-    this.writeField(m.node, m.f, text);
-    this.doc.seal();
-    this.changed();
-    this.lastRef = { at: `${m.node}.${m.f.key}`, text, pos: end };
-    this.flash(`inserted ${placer.ref} into ${m.node}.${m.f.key} (u undoes, once the inspector is closed)`);
-  }
-
-  private inspectField(id: string, f: Field): void {
-    const n = this.doc.node(id);
-    this.mode = n ? { kind: 'inspect', node: id, field: Math.max(0, this.fieldsOf(n).findIndex((x) => x.key === f.key)) } : { kind: 'normal' };
-  }
-
-  /** An agent node's fields depend on its provider (a codex profile, claude's efforts, …). */
-  private fieldsOf(n: RawNode): Field[] {
-    return inspectorFields(n, this.doc.agentOf(n.id));
-  }
-
-  /** Write a field: the node's own, or a setting of its agent (kept on the node, never on the shared definition). */
-  private writeField(id: string, f: Field, v: unknown): void {
-    const k = agentSetting(f);
-    if (k) this.doc.setAgentSetting(id, k, v === undefined || v === '' ? undefined : String(v));
-    else this.doc.setNodeField(id, f.key, v);
+  /** Step `id`, to give it an agent: in its open form, else in the document. */
+  private agentStep(id: string): AgentStep {
+    const v = this.form?.id === id ? this.form.view : null;
+    const m = v?.model;
+    if (v && m instanceof NodeFormModel) return { id: m.node, doc: m.draft, use: (name, def) => v.keep(() => m.useAgent(name, def)), saved: (name, o) => v.keep(() => m.useSavedAgent(name, o)) };
+    return { id, doc: this.doc, use: (name, def) => (this.doc.useAgent(id, name, def), this.changed()), saved: (name) => (this.doc.useSavedAgent(id, name), this.changed()) };
   }
 
   /** Re-read `.rex-wf/agents/`: another canvas, Home or an editor may have added one meanwhile. */
@@ -2187,43 +2141,64 @@ export class EditorApp {
   }
 
   /** The library both Home and the editor offer: this workflow's agents, the project's, each provider's. */
-  private agentPicker(n: RawNode, back: () => void): void {
+  private agentPicker(s: AgentStep): void {
     this.refreshLibrary();
+    const ref = s.doc.node(s.id)?.agent as AgentRef | undefined;
     const picker = new AgentPicker({
-      title: `Agent for ${n.id}`,
-      entries: agentEntries({ workflow: this.doc.json.agents as Record<string, AgentDefinition> | undefined, project: this.o.vopts.repoAgents, natives: installedAgents(this.o.repo) }),
-      current: n.agent ? agentRefName(n.agent as AgentRef) : null,
+      title: `Agent for ${s.id}`,
+      entries: agentEntries({ workflow: s.doc.json.agents as Record<string, AgentDefinition> | undefined, project: this.o.vopts.repoAgents, natives: installedAgents(this.o.repo) }),
+      current: ref ? agentRefName(ref) : null,
     });
     const done = (r: Exclude<AgentPick, null>) => {
-      if (r.kind === 'cancel') return back();
-      if (r.kind === 'create') return this.agentForm(n, { title: 'New custom agent', name: r.name }, back);
-      this.doc.useAgent(n.id, r.entry.name, r.entry.def);
-      this.changed();
-      back();
+      if (r.kind === 'create') return this.agentForm(s, { title: 'New custom agent', name: r.name }, (name) => s.saved(name));
+      if (r.kind === 'pick') s.use(r.entry.name, r.entry.def);
     };
     this.mode = { kind: 'agents', picker, done };
   }
 
   private onAgentPick(m: Extract<Mode, { kind: 'agents' }>, r: AgentPick): void {
     if (!r || this.mode !== m) return;
-    this.mode = { kind: 'normal' };
+    this.home();
     m.done(r);
   }
 
-  /** Fill in an agent, save it to the project library and use it on `n`. `source`: the library agent being edited. */
-  private agentForm(n: RawNode, o: { title: string; name?: string; def?: AgentDefinitionInput; source?: string }, back: () => void): void {
+  /** Fill in an agent, save it to the project library, then `use` it. `source`: the library agent it may replace (it is that one being edited). */
+  private agentForm(s: AgentStep, o: { title: string; name?: string; def?: AgentDefinitionInput; source?: string }, use: (name: string) => void): void {
     const form = new AgentForm({ title: o.title, name: o.name, ...(o.def ? { def: o.def } : {}), natives: installedAgents(this.o.repo), canWrite: !!process.env.REX_BLOCK });
     const save = (name: string, def: AgentDefinitionInput) => {
-      const taken = this.doc.savedAgentConflict(n.id, name);
+      const taken = s.doc.savedAgentConflict(s.id, name);
       if (taken) throw new Error(taken);
       saveProjectAgent(this.o.repo, name, def, { overwrite: name === o.source });
       this.refreshLibrary();
-      this.doc.useSavedAgent(n.id, name);
-      this.changed();
-      back();
-      this.flash(`saved .rex-wf/agents/${name}.json; ${n.id} uses it`);
+      use(name);
+      this.home();
+      this.rebuild(); // other steps may run it too
+      this.flash(`saved .rex-wf/agents/${name}.json${name === o.source ? ': every step that uses it changed' : `; ${s.id} uses it`}`);
     };
-    this.mode = { kind: 'agentForm', form, save, back };
+    this.mode = { kind: 'agentForm', form, save };
+  }
+
+  /**
+   * The step's agent and the project library: save what the step runs under a new name, duplicate the
+   * library agent for this step, or edit it for every step. Only the last one changes a library file that exists.
+   */
+  private libraryForm(s: AgentStep, what: 'saveAgent' | 'copyAgent' | 'editAgent'): void {
+    this.refreshLibrary();
+    const ref = s.doc.node(s.id)?.agent as AgentRef | undefined;
+    const name = ref ? agentRefName(ref) : '';
+    const own = (s.doc.json.agents as Record<string, AgentDefinitionInput> | undefined)?.[name];
+    const raw = own ?? readProjectAgent(this.o.repo, name || '-');
+    if (!ref || !raw) return this.flash(`${s.id} has no agent definition to save: pick an agent first`, true);
+    const free = (base: string) => {
+      let n = base;
+      for (let i = 2; this.o.vopts.repoAgents?.[n] || (n !== name && s.doc.agents()[n]); i++) n = `${base}_${i}`;
+      return n;
+    };
+    if (what === 'editAgent') return this.agentForm(s, { title: `Edit ${name} for every step that uses it`, name, def: raw, source: name }, (n) => n !== name && s.saved(n, { keep: true }));
+    if (what === 'copyAgent') return this.agentForm(s, { title: `Duplicate ${name} for ${s.id}`, name: free(`${name}_copy`), def: raw }, (n) => s.saved(n, { keep: true }));
+    const def = resolveAgent(ref, { [name]: raw as AgentDefinition })! as AgentDefinitionInput;
+    const fresh = (PROVIDERS as readonly string[]).includes(name) || !own;
+    this.agentForm(s, { title: `Save ${s.id}'s agent for reuse`, name: fresh ? free(`${s.id}_agent`) : name, def }, (n) => s.saved(n));
   }
 
   private onAgentForm(m: Extract<Mode, { kind: 'agentForm' }>, r: AgentFormResult): void {
@@ -2235,8 +2210,7 @@ export class EditorApp {
         m.form.error = (e as Error).message;
       }
     } else if (r.kind === 'cancel') {
-      this.mode = { kind: 'normal' };
-      m.back();
+      this.home();
     } else {
       void this.openEditor(m.form, 'role instructions', 'instructions.md', r.text, (text) => {
         if (editorText(text) === editorText(r.text)) return null; // looked, changed nothing: an instructions_file stays
@@ -2247,73 +2221,6 @@ export class EditorApp {
         if (!ok) this.flash('no pane for $EDITOR here: type the instructions in the form', true);
       }, (e: Error) => this.flash(e.message, true));
     }
-  }
-
-  /** `save as reusable`: this node's agent, its own settings included, as a library agent. */
-  private saveReusable(n: RawNode, back: () => void): void {
-    const ref = n.agent as AgentRef | undefined;
-    const name = ref ? agentRefName(ref) : '';
-    const own = (this.doc.json.agents as Record<string, AgentDefinitionInput> | undefined)?.[name];
-    const saved = own ? null : readProjectAgent(this.o.repo, name || '-');
-    const raw = own ?? saved;
-    if (!ref || !raw) return this.flash(`${n.id} has no agent definition to save: pick an agent first`, true);
-    const def = resolveAgent(ref, { [name]: raw as AgentDefinition })! as AgentDefinitionInput;
-    const fresh = (PROVIDERS as readonly string[]).includes(name);
-    this.agentForm(n, { title: `Save ${n.id}'s agent for reuse`, name: fresh ? `${n.id}_agent` : name, def, ...(saved ? { source: name } : {}) }, back);
-  }
-
-  /** Native agents of the node's provider; any name can be typed too. */
-  private nativePicker(n: RawNode, provider: Provider, set: (v: unknown) => void, back: () => void): void {
-    const word = provider === 'codex' ? 'profile' : 'agent';
-    const typed = (buf: string) => {
-      this.mode = { kind: 'input', title: `${n.id}: ${provider} ${word} (empty: none)`, buf, submit: (t) => set(t.trim() || undefined) };
-    };
-    const names = installedAgents(this.o.repo)(provider);
-    const cur = this.doc.agentOf(n.id)?.native;
-    if (!names.length) return typed(cur ?? '');
-    const entries: AgentEntry[] = names.map((native) => ({ group: provider, name: native, provider, native, detail: `installed ${word}` }));
-    this.mode = {
-      kind: 'agents',
-      picker: new AgentPicker({ title: `${provider} ${word} for ${n.id}`, entries, create: 'Type a name, or none…', current: cur ?? null }),
-      done: (r) => (r.kind === 'pick' ? set(r.entry.native) : r.kind === 'create' ? typed(r.name || (cur ?? '')) : back()),
-    };
-  }
-
-  /**
-   * Attach slots: name the slot after a live agent pane (any Rex session), or type a name. Only the
-   * name is saved; the pane is bound when the run starts (--bind), so no block id reaches the file.
-   * `set` also gets the provider a picked pane runs, when known, and returns false when it refused (it says why).
-   * A name another node uses with another provider is numbered when taken from a pane, asked again when typed.
-   */
-  private async slotPicker(n: RawNode, set: (v: string | undefined, provider?: Provider) => false | void): Promise<void> {
-    const typed = (buf = String(n.slot ?? n.id), why = 'a name; bind a pane at run: --bind <slot>=<block>') => {
-      this.mode = {
-        kind: 'input',
-        title: `${n.id}.slot (${why})`,
-        buf,
-        submit: (t) => {
-          const bad = this.doc.slotConflict(n.id, t.trim() || n.id);
-          if (bad) typed(t, `${bad}: choose another name`);
-          else set(t.trim() || undefined);
-        },
-      };
-    };
-    // Outside Rex there are no panes to name it after.
-    if (!process.env.REX_BLOCK) return typed();
-    const picker = new PanePicker({ rex: this.rex, title: `Slot for ${n.id}: name it after a live pane (bound at run time)`, actions: [{ key: 't', hint: 'type a name' }], onChange: () => this.render() });
-    this.mode = {
-      kind: 'panes',
-      picker,
-      done: (r) => {
-        if (!r || r.kind === 'cancel') return;
-        if (r.kind === 'action') return typed();
-        const provider = r.pane.provider ?? undefined;
-        const name = r.pane.label.toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^[^a-z]+/, '') || n.id;
-        if (set(this.doc.freeSlot(n.id, name, provider), provider) === false) return;
-        this.flash(`run with --bind ${String(this.doc.node(n.id)?.slot)}=${r.pane.block_id}`);
-      },
-    };
-    void picker.refresh();
   }
 
   /** A picker result: the mode closes first (so `done` may open another), unless nothing was decided. */
@@ -2328,25 +2235,6 @@ export class EditorApp {
       }
     }
     this.render();
-  }
-
-  /** Multiline fields open `$EDITOR` in a Rex split next to the canvas; the value is read back when it closes. */
-  private async editInEditor(n: RawNode, f: Field, back: () => void): Promise<void> {
-    const orig = String(fieldValue(n, f, this.doc.agentOf(n.id)) ?? '');
-    const at = `${n.id}.${f.key}`;
-    if (await this.openEditor(at, at, `${at}.md`, orig, (written) => (this.applyEditorText(n.id, f, orig, written, back) === 'updated' ? `${at} updated` : null))) return;
-    // Not inside Rex: edit on the bar (newlines as \n).
-    this.mode = {
-      kind: 'input',
-      title: `${n.id}.${f.key} (\\n = newline)`,
-      buf: orig.replace(/\n/g, '\\n'),
-      submit: (t) => {
-        this.writeField(n.id, f, parseFieldInput(f, t.replace(/\\n/g, '\n')));
-        this.doc.seal();
-        this.changed();
-        back();
-      },
-    };
   }
 
   /**
@@ -2395,30 +2283,15 @@ export class EditorApp {
     }, 500);
     return true;
   }
-
-  /**
-   * Apply text written in $EDITOR to node `id`'s field. Trailing-newline differences (editors add
-   * one) do not count as an edit; the original's final newline, if any, is kept. Throws when the node
-   * is gone. Returns to the inspector only if the user is still inspecting that node.
-   */
-  private applyEditorText(id: string, f: Field, orig: string, written: string, back: () => void): 'updated' | 'unchanged' {
-    if (editorText(written) === editorText(orig)) return 'unchanged';
-    const value = editorText(written) + (orig.endsWith('\n') ? '\n' : '');
-    this.writeField(id, f, parseFieldInput(f, value));
-    this.doc.seal();
-    this.changed();
-    if (this.mode.kind === 'inspect' && this.mode.node === id) back();
-    return 'updated';
-  }
 }
 
 /** Text back from `$EDITOR`, without what editors change by themselves (CRLF, a final newline). */
 const editorText = (s: string) => s.replace(/\r\n?/g, '\n').replace(/\n$/, '');
 
 const BAR_TAIL = '  q quit  ? help';
-const BAR_HINT = `a add  i insert  b branch  d delete  e inspect  c connect  x edges  L layout  0 fit  u undo  U redo  V validate  R run${BAR_TAIL}`;
+const BAR_HINT = `a add  i insert  b branch  d delete  e edit  c connect  x lines  L layout  0 fit  u undo  U redo  V validate  R run${BAR_TAIL}`;
 
-const ADDED_BY_MOUSE = (id: string) => `added ${id} (double-click to edit, drag ● to connect)`;
+const ADDED_BY_MOUSE = (id: string) => `added ${id} (click it to edit, drag ● to connect)`;
 
 const LAUNCH_KEYS = '[Enter/S] Start (in a pane below; it closes once the run is up)   [Esc] cancel';
 
@@ -2426,16 +2299,16 @@ const LAUNCH_KEYS = '[Enter/S] Start (in a pane below; it closes once the run is
 const HELP = [
   'rex-wf canvas — editing',
   '',
-  'mouse    click a +, or drag a toolbox item onto a line or under a box',
-  '         drag ├─● onto a node to connect · double-click a node: inspect',
+  'mouse    click a step: its settings · a line\'s name: the line\'s',
+  '         click a +, or drag from + Add step onto a line or under a box',
+  '         drag ├─● onto a node to connect · double-click empty space: add',
   '         drag a node up/down to reorder it (unconnected: onto a line)',
-  '         drag empty space or wheel: pan · double-click empty space: add',
-  '         click a line\'s name: its settings · Esc cancels a drag',
+  '         drag empty space or wheel: pan · Esc cancels a drag',
   'arrows   select (hjkl too) · Tab cycles',
   'a        add · i insert after · b parallel branch · J/K reorder · d del',
-  'e/Enter  inspector: ↑↓ field · Enter edits ($EDITOR) · v: add a variable',
+  'e/Enter  its settings: Tab next · ←→ change · Ctrl-S apply · Esc close',
   'c        connect: pick a port, then the target (a cycle becomes a loop)',
-  'x        its edges: delete, loop bound, when exhausted, label',
+  'x        its lines: where to, label, loop limit, delete',
   'L        auto-layout · 0 fits the graph in view · t toggles the toolbox',
   'u / U    undo / redo',
   'V        validate (errors show on the nodes too)',

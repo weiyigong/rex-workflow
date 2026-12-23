@@ -9,7 +9,6 @@ import { agentEntries, agentFile, agentProblem, projectAgents, readProjectAgent,
 import { AgentForm } from '../../src/canvas/agentForm.ts';
 import { AgentPicker } from '../../src/canvas/agentPicker.ts';
 import { Screen } from '../../src/canvas/buffer.ts';
-import { inspectorFields } from '../../src/canvas/inspector.ts';
 import { palette } from '../../src/canvas/renderer.ts';
 import { type AgentDefinitionInput, AgentDefinitionSchema } from '../../src/schema/agents.ts';
 import { type Harness, ch, editorHarness, named, toolCell } from './helpers/editorHarness.ts';
@@ -53,18 +52,18 @@ function setup() {
     edges: [{ from: 'start.out', to: 'w' }, { from: 'w.done', to: 'done' }],
   };
   fs.writeFileSync(file, JSON.stringify(wf, null, 2) + '\n');
-  const h = editorHarness(file, { repo, cols: 140, rows: 40 });
+  const h = editorHarness(file, { repo, cols: 140, rows: 45, toolbox: true });
   apps.push(h);
   return { repo, file, h };
 }
 const type = async (h: Harness, s: string) => {
   for (const c of s) await h.key(ch(c));
 };
-/** Open the inspector on `node` at `field` and press Enter. */
-const editField = async (h: Harness, node: string, key: string) => {
-  const n = h.a.doc.node(node);
-  h.a.view.selected = node;
-  h.a.mode = { kind: 'inspect', node, field: inspectorFields(n, h.a.doc.agentOf(node)).findIndex((f) => f.key === key) };
+const keys = (h: Harness): string[] => h.a.form.view.model.rows().flatMap((r: any) => r.items.flatMap((i: any) => i.key ?? []));
+const draftAgent = (h: Harness) => h.a.form.view.model.draft.agentOf('w');
+/** Save the agent form that is open. */
+const save = async (h: Harness) => {
+  while (h.a.mode.form.current !== 'save') await h.key(named('down'));
   await h.key(named('enter'));
 };
 
@@ -166,85 +165,126 @@ describe('form', () => {
 });
 
 describe('in the editor', () => {
-  it('all 26+ agents of a project are searchable and selectable from the inspector', async () => {
+  it('all 26+ agents of a project are searchable and selectable from the form', async () => {
     const { h, repo } = setup();
-    await editField(h, 'w', 'agent');
+    h.a.openForm('w');
+    await h.use('agent');
     expect(h.a.mode.kind).toBe('agents');
     const names = h.a.mode.picker.rows().filter((r: any) => r.kind === 'agent').map((r: any) => r.entry.native ?? r.entry.name);
     expect(names).toEqual(expect.arrayContaining(['lead', 'helper', 'team_01', 'team_14', 'native-1', 'native-12', 'claude', 'codex', 'agy']));
     expect(names.length).toBeGreaterThanOrEqual(2 + 14 + 12 + 3);
     await type(h, 'team_13');
     await h.key(named('enter'));
+    expect(h.a.mode.kind).toBe('form');
+    expect(h.a.doc.node('w').agent).toBe('lead'); // not before Apply
+    expect(h.dump()).toContain('from the project library');
+    await h.use('apply');
     expect(h.a.doc.node('w').agent).toBe('team_13');
     expect(h.a.doc.json.agents.team_13).toBeUndefined(); // the library's, not copied
-    await editField(h, 'w', 'agent');
+    h.a.openForm('w');
+    await h.use('agent');
     await type(h, 'native-12');
     await h.key(named('enter'));
+    await h.use('apply');
     expect(h.a.doc.agentOf('w')).toMatchObject({ provider: 'claude', native: 'native-12' });
     expect(h.a.doc.validate().ok).toBe(true);
     expect(fs.readdirSync(path.join(repo, '.rex-wf', 'agents'))).toHaveLength(14); // picking writes no file
-    await h.key(named('esc'));
     await h.key(ch('u'));
     await h.key(ch('u'));
     expect(h.a.doc.node('w').agent).toBe('lead');
   });
 
-  it('structured settings stay on the node; the provider decides which there are; unset, the definition shows through', async () => {
+  it('settings stay on the step, marked, with a way back; the provider decides which there are', async () => {
     const { h } = setup();
-    const keys = () => inspectorFields(h.a.doc.node('w'), h.a.doc.agentOf('w')).map((f) => f.key);
-    expect(keys()).toEqual(expect.arrayContaining(['agent.provider', 'agent.native', 'agent.model', 'agent.effort', 'agent.instructions', 'prompt', 'workspace', 'session', 'agent.save']));
-    await editField(h, 'w', 'agent.model');
-    expect(h.a.mode).toMatchObject({ kind: 'input', buf: 'opus' });
-    h.a.mode.buf = 'sonnet';
-    await h.key(named('enter'));
-    expect(h.a.doc.node('w').agent).toEqual({ use: 'lead', model: 'sonnet' });
-    expect(h.a.doc.json.agents.lead.model).toBe('opus');
-    expect(h.dump()).toContain('sonnet  (this node)');
-    await editField(h, 'w', 'agent.effort');
-    expect(h.a.mode.items.map((i: any) => i.label)).toEqual(['low', 'medium', 'high', 'xhigh', 'max', '(as the agent defines it)']);
-    await h.key(ch('5'));
-    await editField(h, 'w', 'agent.instructions');
-    await type(h, 'Be brief.\\nBe kind.');
-    await h.key(named('enter'));
-    expect(h.a.doc.node('w').agent).toEqual({ use: 'lead', model: 'sonnet', effort: 'max', instructions: 'Be brief.\nBe kind.' });
+    const before = h.a.doc.text();
+    h.a.openForm('w');
+    expect(keys(h)).toEqual(expect.arrayContaining(['provider', 'native', 'model', 'effort', 'mode', 'prompt', 'sec:role', 'sec:place', 'saveAgent']));
+    await h.fill('model', 'sonnet');
+    h.click(h.textCell('○ max'));
+    expect(h.a.form.view.model.draft.node('w').agent).toEqual({ use: 'lead', model: 'sonnet', effort: 'max' });
+    expect(h.a.form.view.model.draft.json.agents.lead.model).toBe('opus');
+    expect(h.dump()).toMatch(/Model +sonnet .*overridden \[ Reset \]/);
+    expect(h.dump()).toMatch(/Permissions .*inherited/);
+    await h.use('sec:role');
+    h.a.form.view.focus = 'instructions';
+    h.a.onPaste('Be brief.\nBe kind.');
+    await h.key(named('tab'));
+    expect(h.a.form.view.model.draft.node('w').agent).toEqual({ use: 'lead', model: 'sonnet', effort: 'max', instructions: 'Be brief.\nBe kind.' });
+    // Another provider: its own settings only, the role kept. Back again: what it had.
+    h.click(h.textCell('○ Codex'));
+    expect(draftAgent(h)).toMatchObject({ provider: 'codex', instructions: 'Be brief.\nBe kind.' });
+    expect(draftAgent(h).model).toBeUndefined();
+    expect(h.dump()).toMatch(/Effort +set in the codex profile/);
+    h.click(h.textCell('○ Claude'));
+    expect(h.a.form.view.model.draft.node('w').agent).toEqual({ use: 'lead', model: 'sonnet', effort: 'max', instructions: 'Be brief.\nBe kind.' });
+    await h.use('reset:model');
+    expect(draftAgent(h).model).toBe('opus');
+    await h.use('apply');
     expect(h.a.doc.validate().ok).toBe(true);
-    // Another provider: its own settings only, the role kept.
-    await editField(h, 'w', 'agent.provider');
-    await h.key(ch('3')); // codex
-    expect(h.a.doc.agentOf('w')).toMatchObject({ provider: 'codex', instructions: 'Be brief.\nBe kind.' });
-    expect(h.a.doc.agentOf('w')!.model).toBeUndefined();
-    expect(keys()).not.toContain('agent.effort');
-    expect(h.a.doc.validate().ok).toBe(true);
-    await h.key(named('esc'));
+    expect(h.a.doc.node('w').agent).toEqual({ use: 'lead', effort: 'max', instructions: 'Be brief.\nBe kind.' });
     await h.key(ch('u'));
-    await editField(h, 'w', 'agent.model');
-    h.a.mode.buf = '';
-    await h.key(named('enter'));
-    expect(h.a.doc.agentOf('w')!.model).toBe('opus');
+    expect(h.a.doc.text()).toBe(before);
   });
 
-  it('save as reusable writes the node\'s effective agent and points the node at it; reopening shows every field', async () => {
+  it('manual permissions and tool limits survive or stop a change of provider', async () => {
+    const { h } = setup();
+    h.a.doc.setAgentSetting('w', 'mode', 'manual');
+    h.a.openForm('w');
+    h.click(h.textCell('○ Agy'));
+    expect(draftAgent(h)).toMatchObject({ provider: 'agy', mode: 'manual' });
+    await h.esc();
+    await h.esc();
+    h.a.doc.json.agents.lead = { ...FULL };
+    h.a.openForm('w');
+    h.click(h.textCell('○ Codex'));
+    expect(draftAgent(h).provider).toBe('claude');
+    expect(h.dump().replace(/[\s│]+/g, ' ')).toContain('codex cannot enforce its tools/disallowed_tools');
+  });
+
+  it('save as reusable writes the effective agent under a new name; duplicating keeps the step\'s own settings; only an explicit edit changes a library file', async () => {
     const { h, repo } = setup();
     h.a.doc.json.agents.lead = { ...FULL };
     h.a.doc.setAgentSetting('w', 'model', 'sonnet');
-    await editField(h, 'w', 'agent.save');
-    expect(h.a.mode.kind).toBe('agentForm');
+    h.a.openForm('w');
+    await h.use('saveAgent');
     expect(h.a.mode.form.name).toBe('lead');
     for (let i = 0; i < 4; i++) await h.key(named('backspace'));
     await type(h, 'strict');
-    while (h.a.mode.form?.current !== 'save') await h.key(named('down'));
-    await h.key(named('enter'));
-    expect(h.a.mode.kind).toBe('inspect');
+    await save(h);
+    expect(h.a.mode.kind).toBe('form');
+    expect(readProjectAgent(repo, 'strict')).toEqual({ ...FULL, model: 'sonnet' });
+    expect(h.a.form.view.model.draft.node('w').agent).toBe('strict');
+    await h.use('apply');
     expect(h.a.doc.node('w').agent).toBe('strict');
-    expect(readProjectAgent(repo, 'strict')).toEqual({ ...FULL, model: 'sonnet' });
     expect(h.a.doc.agentOf('w')).toMatchObject({ ...FULL, model: 'sonnet' });
-    // Again, now as an edit of the library agent itself.
-    await editField(h, 'w', 'agent.save');
-    expect(h.a.mode.form.def).toEqual({ ...FULL, model: 'sonnet' });
-    while (h.a.mode.form?.current !== 'save') await h.key(named('down'));
-    await h.key(named('enter'));
-    expect(h.a.mode.kind).toBe('inspect');
+
+    // An override on the step, applied: the library file stays as it was.
+    h.a.openForm('w');
+    await h.fill('model', 'haiku');
+    await h.use('apply');
     expect(readProjectAgent(repo, 'strict')).toEqual({ ...FULL, model: 'sonnet' });
+    // Saving that under the library's own name is refused, too.
+    h.a.openForm('w');
+    await h.use('saveAgent');
+    expect(h.a.mode.form.name).toBe('w_agent');
+    h.a.mode.form.name = 'strict';
+    await save(h);
+    expect(h.dump()).toContain('strict.json already exists');
+    await h.esc();
+
+    await h.use('copyAgent');
+    expect(h.a.mode.form.name).toBe('strict_copy');
+    await save(h);
+    expect(readProjectAgent(repo, 'strict_copy')).toEqual({ ...FULL, model: 'sonnet' });
+    expect(h.a.form.view.model.draft.node('w').agent).toEqual({ use: 'strict_copy', model: 'haiku' });
+
+    await h.use('editAgent');
+    expect(h.dump()).toContain('Edit strict_copy for every step that uses it');
+    h.a.mode.form.def = { ...h.a.mode.form.def, native: 'other' };
+    await save(h);
+    expect(readProjectAgent(repo, 'strict_copy')).toEqual({ ...FULL, model: 'sonnet', native: 'other' });
+    expect(readProjectAgent(repo, 'strict')).toEqual({ ...FULL, model: 'sonnet' });
+    expect(draftAgent(h)).toMatchObject({ native: 'other', model: 'haiku' });
   });
 
   it('a library name another node\'s workflow agent holds is refused in the form, with nothing written', async () => {
@@ -252,10 +292,10 @@ describe('in the editor', () => {
     const id = h.a.doc.addNode('agent', { x: 0, y: 0 });
     h.a.doc.useAgent(id, 'helper');
     h.a.rebuild();
-    await editField(h, 'w', 'agent.save');
+    h.a.openForm('w');
+    await h.use('saveAgent');
     h.a.mode.form.name = 'helper';
-    while (h.a.mode.form.current !== 'save') await h.key(named('down'));
-    await h.key(named('enter'));
+    await save(h);
     expect(h.a.mode.kind).toBe('agentForm');
     expect(h.dump()).toContain('its own "helper"');
     expect(readProjectAgent(repo, 'helper')).toBeNull();
@@ -283,13 +323,11 @@ describe('in the editor', () => {
     const { h } = setup();
     h.drag(toolCell(h, 'existing'), h.edgeCell('w.done->done'));
     await new Promise((r) => setImmediate(r));
-    expect(h.a.mode).toMatchObject({ kind: 'input' });
-    h.a.mode.buf = 'my_claude';
-    await h.key(named('enter'));
+    expect(h.a.form.view.model.runIn).toBe('pane');
+    for (const k of ['native', 'model', 'effort', 'mode', 'sec:place']) expect(keys(h)).not.toContain(k);
+    await h.fill('slot', 'my_claude');
+    await h.use('apply');
     expect(h.a.doc.node('agent_1')).toMatchObject({ target: 'attach', slot: 'my_claude' });
-    const keys = inspectorFields(h.a.doc.node('agent_1'), h.a.doc.agentOf('agent_1')).map((f) => f.key);
-    expect(keys).toContain('slot');
-    for (const k of ['agent.native', 'agent.model', 'agent.effort', 'workspace', 'session']) expect(keys).not.toContain(k);
     expect(h.a.doc.validate().ok).toBe(true);
     // Turning a spawned node into an attached one takes its launch settings along, in one step.
     h.a.doc.setAgentSetting('w', 'model', 'sonnet');
@@ -299,20 +337,25 @@ describe('in the editor', () => {
     expect(h.a.doc.validate().ok).toBe(true);
   });
 
-  it('every inspector field can be reached in a 24-row pane', async () => {
+  it('every control of the form can be reached in a 24-row pane, by Tab and by the wheel', async () => {
     const { h } = setup();
-    h.a.scr.resize(110, 24);
-    h.a.view.selected = 'w';
-    await h.key(ch('e'));
-    const fields = inspectorFields(h.a.doc.node('w'), h.a.doc.agentOf('w'));
-    for (let i = 0; i < fields.length; i++) {
-      expect(h.dump()).toContain(` ${fields[h.a.mode.field]!.label}`);
-      await h.key(named('down'));
+    h.a.scr.resize(80, 24);
+    h.a.openForm('w');
+    for (const s of ['role', 'outs', 'place', 'more']) await h.use(`sec:${s}`);
+    const v = h.a.form.view;
+    v.focus = v.stops()[0].item.key;
+    v.follow = true;
+    const seen = new Set<string>();
+    for (let i = v.stops().length; i > 0; i--) {
+      h.a.render();
+      const c = v.layout().placed.find((p: any) => p.item.key === v.focus);
+      if (c) expect(c.y >= v.scroll && c.y < v.scroll + v.body.h, v.focus).toBe(true);
+      seen.add(v.focus);
+      await h.key(named('tab'));
     }
-    for (let i = 0; i < fields.length - 1; i++) await h.key(named('down'));
-    const last = fields.at(-1)!;
-    const L = h.a.layout().inspector;
-    const row = h.dump().split('\n').findIndex((l) => l.includes(` ${last.label}`));
-    expect(h.a.hitAt(L.x + 4, row)).toEqual({ kind: 'inspectorRow', field: fields.length - 1 });
+    expect([...seen].sort()).toEqual(v.stops().map((s: any) => s.item.key).sort());
+    for (let i = 0; i < 40; i++) h.wheel({ x: 40, y: 3 }, 1);
+    h.a.render();
+    expect(h.dump()).toContain('Title');
   });
 });

@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Screen } from '../../src/canvas/buffer.ts';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
-import { RefPicker, RefPlacer, insertRef } from '../../src/canvas/refPicker.ts';
+import { RefPicker } from '../../src/canvas/refPicker.ts';
 import { palette } from '../../src/canvas/renderer.ts';
+import { type TextEdit, drawEdit, editClick, editKey, editWheel, insertRef, newEdit, pasteText, showCursor } from '../../src/canvas/textEdit.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { isTemplated, referencesFor } from '../../src/schema/references.ts';
 import { NODE_FIELDS, RUN_FIELDS, SHELL_RUN_VARS } from '../../src/schema/template.ts';
@@ -177,75 +178,87 @@ describe('what is offered', () => {
 });
 
 describe('where it goes', () => {
-  const placer = (text: string, pos: number, ref = '{{run.id}}') => new RefPlacer({ field: 'w.prompt', text, ref, pos });
-  const show = (pl: RefPlacer, cols = 60, rows = 20) => {
-    const scr = new Screen(cols, rows);
-    pl.draw(scr, palette(true));
+  const W = 40;
+  const size = { multiline: true, width: W - 1, page: 5 };
+  const edit = (text: string, pos: number): TextEdit => ({ ...newEdit(text), pos });
+  const show = (e: TextEdit, w = W, h = 8) => {
+    const scr = new Screen(w + 2, h + 2);
+    showCursor(e, h, { ...size, width: w - 1 });
+    drawEdit(scr, palette(true), { x: 1, y: 1, w, h }, e, { multiline: true, focused: true, bg: '1;1;1', fg: null });
     return scr.dump();
   };
-  const press = (pl: RefPlacer, ...keys: string[]) => keys.forEach((k) => pl.key(named(k as 'left')));
+  const press = (e: TextEdit, ...keys: string[]) => keys.map((k) => editKey(e, named(k as 'left'), size)).at(-1);
 
   it('puts the text in at the position; braces keep a shell name apart from what follows', () => {
     expect(insertRef('ab', 1, '{{run.id}}')).toEqual({ text: 'a{{run.id}}b', end: 11 });
     expect(insertRef('x ', 2, '$WF_BASE').text).toBe('x $WF_BASE');
     expect(insertRef('/x', 0, '$WF_BASE').text).toBe('$WF_BASE/x');
     expect(insertRef('_x', 0, '$WF_BASE').text).toBe('$' + '{WF_BASE}_x');
+    // Never into a variable that is there: beside it, on the nearer side.
+    expect(insertRef('a {{run.input}} b', 4, '{{iter}}').text).toBe('a {{iter}}{{run.input}} b');
+    expect(insertRef('a {{run.input}} b', 13, '{{iter}}').text).toBe('a {{run.input}}{{iter}} b');
   });
 
-  it('moves by character and line, and never into a variable that is there', () => {
-    const text = 'one {{run.input}} two\n\nend';
-    const pl = placer(text, 99);
-    expect(pl.pos).toBe(text.length);
-    press(pl, 'up');
-    expect(pl.pos).toBe(22);
-    press(pl, 'left');
-    expect(pl.pos).toBe(21);
-    press(pl, 'left', 'left', 'left', 'left');
-    expect(pl.pos).toBe(17);
-    press(pl, 'left');
-    expect(pl.pos).toBe(4);
-    press(pl, 'right');
-    expect(pl.pos).toBe(17);
-    expect(placer(text, 6).pos).toBe(4);
-    expect(placer(text, 15).pos).toBe(17);
-    press(pl, 'down', 'down', 'down');
-    expect(pl.pos).toBe(text.length - 3); // the empty line put the cursor at column 0
+  it('moves by character and line; at the first and the last row the form takes over', () => {
+    const text = 'one two\n\nend';
+    const e = newEdit(text);
+    expect(e.pos).toBe(text.length);
+    press(e, 'up');
+    expect(e.pos).toBe(8); // the empty line
+    press(e, 'left');
+    expect(e.pos).toBe(7);
+    expect(press(e, 'up')).toBeNull();
+    expect(press(e, 'down')).toBe('moved');
+    press(e, 'down');
+    expect(e.pos).toBe(9); // the empty line put the cursor at column 0
+    expect(press(e, 'down')).toBeNull();
+    expect(e.text).toBe(text);
+  });
+
+  it('types, deletes and pastes at the cursor; one line takes no newline', () => {
+    const e = edit('ab👩‍💻c', 2);
+    expect(editKey(e, ch('x'), size)).toBe('changed');
+    press(e, 'right', 'backspace');
+    expect([e.text, e.pos]).toEqual(['abxc', 3]);
+    press(e, 'enter', 'delete');
+    expect([e.text, e.pos]).toEqual(['abx\n', 4]);
+    pasteText(e, 'one\r\ntwo\x1b[31m', true);
+    expect(e.text).toMatch(/^abx\none\ntwo/);
+    expect(e.text).not.toContain('\x1b');
+    const one = edit('ab', 1);
+    expect(editKey(one, named('enter'), { multiline: false, width: 10 })).toBeNull();
+    pasteText(one, 'x\ny', false);
+    expect(one.text).not.toContain('\n');
   });
 
   it('every position is reached once each way, through wrapped lines, wide characters and tabs', () => {
     const text = 'aé漢字👩‍💻\tb'.repeat(9) + '\n\n' + 'x'.repeat(130) + '\n';
-    const pl = placer(text, 0);
-    show(pl, 40, 16);
-    const right = [pl.pos];
-    for (;;) {
-      press(pl, 'right');
-      if (pl.pos === right.at(-1)) break;
-      right.push(pl.pos);
-    }
+    const e = edit(text, 0);
+    const walk = (k: string) => {
+      const at = [e.pos];
+      for (;;) {
+        press(e, k);
+        if (e.pos === at.at(-1)) return at;
+        at.push(e.pos);
+      }
+    };
+    const right = walk('right');
     expect(right.at(-1)).toBe(text.length);
-    const left = [pl.pos];
-    for (;;) {
-      press(pl, 'left');
-      if (pl.pos === left.at(-1)) break;
-      left.push(pl.pos);
-    }
-    expect(left).toEqual([...right].reverse());
+    expect(walk('left')).toEqual([...right].reverse());
   });
 
   it('a click places the cursor; a long text scrolls to it, at any size', () => {
     const text = Array.from({ length: 60 }, (_, i) => `line ${i}`).join('\n');
-    const pl = placer(text, text.length);
-    expect(show(pl)).toContain('line 59');
-    pl.mouse({ x: 0, y: 0, button: 0, wheel: -1 } as never);
-    const d = show(pl).split('\n');
-    const y = d.findIndex((l) => l.includes('line 50'));
-    pl.mouse({ x: d[y]!.indexOf('line 50') + 5, y, button: 0, wheel: 0, release: false, drag: false } as never);
-    expect(pl.pos).toBe(text.indexOf('line 50') + 5);
-    for (const [c, r] of [[20, 8], [10, 5], [3, 2], [200, 60]] as const) expect(() => show(pl, c, r)).not.toThrow();
+    const e = newEdit(text);
+    expect(show(e)).toContain('line 59');
+    expect(editWheel(e, -5, 8, size)).toBe(true);
+    editClick(e, 5, 0, size); // rows 47…54 show now
+    expect(e.pos).toBe(text.indexOf('line 47') + 5);
+    for (const [c, r] of [[20, 8], [10, 5], [3, 2], [200, 60]] as const) expect(() => show(e, c, r)).not.toThrow();
   });
 
   it('control characters in the text never reach the screen', () => {
-    expect(show(placer('a\x1b[31mb\x07', 0))).toContain('a·[31mb·');
+    expect(show(edit('a\x1b[31mb\x07', 0))).toContain('a·[31mb·');
   });
 
   it('searches by name, step and description', () => {
@@ -263,80 +276,64 @@ describe('where it goes', () => {
   });
 });
 
-describe('in the inspector', () => {
+describe('in the form of a step', () => {
   const open = (raw: object = FLOW) => {
-    const h = editorHarness(savedFile(raw), { cols: 150, rows: 45 });
+    const h = editorHarness(savedFile(raw), { cols: 100, rows: 45 });
     apps.push(h);
     return h;
-  };
-  const at = (h: Harness, id: string, key: string) => {
-    h.a.openInspector(id);
-    h.a.mode.field = h.a.fieldsOf(h.a.doc.node(id)).findIndex((f: { key: string }) => f.key === key);
   };
   const type = async (h: Harness, s: string) => {
     for (const c of s) await h.key(ch(c));
   };
 
-  it('v, search, Enter, move, Enter: one undo step; the next one goes in after it', async () => {
+  it('+ Insert variable, search, Enter: in at the cursor, the next one after it; Apply is one undo step', async () => {
     const h = open();
     const before = h.a.doc.text();
-    at(h, 'code', 'prompt');
-    expect(h.dump()).toContain('[v] insert a variable');
-    await type(h, 'v');
+    h.a.openForm('code');
+    h.a.form.view.focus = 'prompt'; // "Do it", the cursor at its end
+    await h.key(named('left'));
+    await h.key(named('left'));
+    await h.use('var:prompt');
     expect(h.dump()).toContain('Insert a variable into code.prompt');
     await type(h, 'plan path');
     await h.key(named('enter'));
-    expect(h.dump()).toContain('Where in code.prompt?  {{nodes.plan.path}}');
-    await h.key(named('left'));
-    await h.key(named('left'));
+    expect(h.value('prompt')).toBe('Do {{nodes.plan.path}}it');
+    expect(h.a.form.view.focus).toBe('prompt'); // typing goes on after it
+    await type(h, ', ');
+    await h.use('var:prompt');
+    await type(h, 'iter');
     await h.key(named('enter'));
-    expect(h.a.doc.node('code').prompt).toBe('Do {{nodes.plan.path}}it');
-    expect(h.a.mode.kind).toBe('inspect');
-    await type(h, 'viter');
-    await h.key(named('enter'));
-    await h.key(named('enter'));
-    expect(h.a.doc.node('code').prompt).toBe('Do {{nodes.plan.path}}{{iter}}it');
-    await h.esc();
-    await type(h, 'u');
-    expect(h.a.doc.node('code').prompt).toBe('Do {{nodes.plan.path}}it');
+    await h.use('apply');
+    expect(h.a.doc.node('code').prompt).toBe('Do {{nodes.plan.path}}, {{iter}}it');
     await type(h, 'u');
     expect(h.a.doc.text()).toBe(before);
     await type(h, 'U');
-    expect(h.a.doc.node('code').prompt).toBe('Do {{nodes.plan.path}}it');
+    expect(h.a.doc.node('code').prompt).toBe('Do {{nodes.plan.path}}, {{iter}}it');
   });
 
-  it('by mouse, pasted search and all; Esc at either step changes nothing', async () => {
+  it('by mouse, pasted search and all; Esc in the list changes nothing', async () => {
     const h = open();
-    const before = h.a.doc.text();
-    at(h, 'check', 'cmd');
-    const bar = h.dump().split('\n');
-    const y = bar.findIndex((l) => l.includes('[v] insert'));
-    h.click({ x: bar[y]!.indexOf('[v]') + 1, y });
-    await new Promise((r) => setTimeout(r, 5));
-    expect(h.a.mode.kind).toBe('refs');
+    h.a.openForm('check');
+    h.click(h.textCell('+ Insert variable'));
     h.a.onPaste('WF_REF_CODE');
-    const d = h.dump().split('\n');
-    const ry = d.findIndex((l) => l.includes(' $WF_REF_CODE'));
-    h.click({ x: d[ry]!.indexOf('$WF_REF_CODE') + 1, y: ry });
-    expect(h.a.mode.placer.ref).toBe('$WF_REF_CODE');
-    await h.esc();
-    expect(h.a.mode.kind).toBe('inspect');
-    await type(h, 'v');
-    await h.esc();
-    expect([h.a.mode.kind, h.a.doc.text()]).toEqual(['inspect', before]);
+    await h.esc(); // the search
+    await h.esc(); // the list
+    expect([h.a.form.view.picker, h.a.form.view.model.dirty]).toEqual([null, false]);
+    h.click(h.textCell('+ Insert variable'));
+    h.a.onPaste('WF_REF_CODE');
+    h.click(h.textCell('$WF_REF_CODE', 'Search:'));
+    expect(h.value('cmd')).toContain('$WF_REF_CODE');
   });
 
-  it('goes straight into an empty field; says no on a field without variables', async () => {
+  it('a preview says what each variable stands for, and which is none', async () => {
     const h = open();
-    at(h, 'code', 'reentry_prompt');
-    h.a.doc.setNodeField('code', 'reentry_prompt', undefined);
-    await type(h, 'vfeedback');
-    await h.key(named('enter'));
-    expect(h.a.doc.node('code').reentry_prompt).toBe('{{feedback}}');
-    at(h, 'code', 'session');
-    await type(h, 'v');
-    expect(h.a.mode.kind).toBe('inspect');
-    expect(h.dump()).toContain('session takes no variables');
+    h.a.openForm('code');
+    await h.key(named('esc'));
+    h.a.openForm('code');
+    h.a.form.view.put('prompt', 'Read {{nodes.plan.path}} and {{nodes.nope.path}}');
+    await h.use('preview:prompt');
+    expect(h.dump()).toMatch(/Read ‹[^›]+› and/);
+    expect(h.dump().replace(/\s+/g, ' ')).toContain('✗ {{nodes.nope.path}}');
   });
 
   it('lets go of the field when the editor pane closes, even if its file cannot be read back', async () => {
@@ -347,41 +344,63 @@ describe('in the inspector', () => {
     let there = true;
     h.a.rex = { sessionOf: async () => 's1', newSplit: async (_s: string, _b: string, o: { argv: string[] }) => ((file = o.argv[3]!), { block_ids: ['ed'] }), focus: async () => undefined, blockExists: async () => there };
     try {
-      at(h, 'code', 'prompt');
-      await h.key(named('enter'));
-      await vi.waitFor(() => expect(h.a.inEditor.has('code.prompt')).toBe(true));
+      h.a.openForm('code');
+      await h.use('editor:prompt');
+      await vi.waitFor(() => expect(h.a.inEditor.has('code.prompt') && file).toBeTruthy());
       fs.chmodSync(file, 0);
       there = false;
       await vi.waitFor(() => expect(h.dump()).toContain('code.prompt not applied'), 5000);
       expect(h.a.inEditor.size).toBe(0);
-      at(h, 'code', 'prompt');
-      await type(h, 'v');
-      expect(h.a.mode.kind).toBe('refs');
+      h.a.form.view.focus = 'prompt';
+      await type(h, '!');
+      expect(h.a.form.view.model.dirty).toBe(true);
     } finally {
       if (before === undefined) delete process.env.REX_BLOCK;
       else process.env.REX_BLOCK = before;
     }
   });
 
-  it('keeps out of a field that is open in $EDITOR or changed meanwhile', async () => {
-    const h = open();
-    h.a.inEditor.add('code.prompt');
-    at(h, 'code', 'prompt');
-    await type(h, 'v');
-    expect(h.dump()).toContain('is open in your editor');
-    h.a.inEditor.clear();
-    await type(h, 'viter');
-    await h.key(named('enter'));
-    h.a.doc.setNodeField('code', 'prompt', 'other text');
-    await h.key(named('enter'));
-    expect(h.a.doc.node('code').prompt).toBe('other text');
-    expect(h.dump()).toContain('nothing was inserted');
+  it('what is saved in $EDITOR goes to the open form, or to the file when the form was closed, but never over another edit', async () => {
+    const before = process.env.REX_BLOCK;
+    process.env.REX_BLOCK = 'b-editor';
+    try {
+      for (const how of ['open', 'closed', 'changed'] as const) {
+        const h = open();
+        let file = '';
+        let there = true;
+        h.a.rex = { sessionOf: async () => 's1', newSplit: async (_s: string, _b: string, o: { argv: string[] }) => ((file = o.argv[3]!), { block_ids: ['ed'] }), focus: async () => undefined, blockExists: async () => there };
+        h.a.openForm('code');
+        await h.use('editor:prompt');
+        await vi.waitFor(() => expect(file).toBeTruthy());
+        if (how !== 'open') await h.esc();
+        if (how === 'changed') h.a.doc.setNodeField('code', 'prompt', 'other text');
+        const was = h.a.doc.text();
+        fs.writeFileSync(file, 'Do it\nwell\n');
+        there = false;
+        await vi.waitFor(() => expect(h.a.inEditor.size).toBe(0), 5000);
+        h.a.render();
+        if (how === 'open') {
+          expect(h.value('prompt')).toBe('Do it\nwell');
+          expect(h.a.doc.text()).toBe(was);
+        } else if (how === 'closed') {
+          expect(h.a.doc.node('code').prompt).toBe('Do it\nwell');
+          h.a.doc.undo();
+          expect(h.a.doc.text()).toBe(was);
+        } else {
+          expect(h.a.doc.text()).toBe(was);
+          expect(h.a.message.text).toContain(`your text is kept in ${file}`);
+        }
+      }
+    } finally {
+      if (before === undefined) delete process.env.REX_BLOCK;
+      else process.env.REX_BLOCK = before;
+    }
   });
 
   it('draws at any size', async () => {
     const h = open();
-    at(h, 'report', 'template');
-    await type(h, 'v');
+    h.a.openForm('report');
+    await h.use('var:template');
     for (const [c, r] of [[80, 24], [40, 12], [12, 6], [4, 3]] as const) {
       h.a.scr.resize(c, r);
       expect(() => h.a.render()).not.toThrow();

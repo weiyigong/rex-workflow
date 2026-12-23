@@ -29,7 +29,7 @@ const FAN = {
   nodes: [{ id: 'start', type: 'start' }, ...['a', 'b', 'c'].map((id) => ({ id, type: 'shell', cmd: 'true' })), { id: 'all', type: 'join' }, { id: 'done', type: 'end' }],
   edges: [...['a', 'b', 'c'].map((to) => ({ from: 'start.out', to })), ...['a', 'b', 'c'].map((n) => ({ from: `${n}.ok`, to: 'all' })), { from: 'all.out', to: 'done' }],
 };
-const open = (wf: object = FRESH, o: { cols?: number; rows?: number } = {}): Harness => {
+const open = (wf: object = FRESH, o: { cols?: number; rows?: number; toolbox?: boolean } = {}): Harness => {
   const h = editorHarness(savedFile(wf), { cols: 140, rows: 45, ...o });
   apps.push(h);
   return h;
@@ -127,7 +127,7 @@ describe('+ slots', () => {
   });
 
   it('a first branch beside a lone step brings its join, in the same undo step', async () => {
-    const h = open();
+    const h = open(FRESH, { toolbox: true });
     h.click(edgeSlot(h, 'start.out->done'));
     await h.key(ch(digit(h, 'command')));
     const before = h.a.doc.text();
@@ -171,7 +171,7 @@ describe('+ slots', () => {
 
 describe('drag and drop', () => {
   it('a toolbox item dropped on a line goes into it; elsewhere it waits unconnected below the graph', async () => {
-    const h = open(FAN);
+    const h = open(FAN, { toolbox: true });
     h.drag(toolCell(h, 'gate'), h.edgeCell('all.out->done'));
     expect(edges(h)).toContain('all.out->gate_1');
     expect(edges(h)).toContain('gate_1.approved->done');
@@ -282,7 +282,7 @@ describe('keyboard', () => {
 });
 
 describe('the file', () => {
-  it('opening, resizing, panning, inspecting and quitting never write it', async () => {
+  it('opening, resizing, panning, looking at a form and quitting never write it', async () => {
     for (const wf of [FAN, JSON.parse(fs.readFileSync(savedFile(), 'utf8')), generateWorkflow('gated')]) {
       const h = open(wf);
       const file = h.a.o.file as string;

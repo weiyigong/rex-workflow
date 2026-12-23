@@ -8,9 +8,9 @@ import { MANUAL, savedFile as savedFileOf } from './helpers/editorHarness.ts';
 import { structuredLayout } from '../../src/canvas/autoLayout.ts';
 import { edgeId, parseEdgeFrom } from '../../src/schema/workflow.ts';
 import { WorkflowDoc, renameTemplateRefs } from '../../src/canvas/editor.ts';
-import { EditorApp, parseMaxTraversals } from '../../src/canvas/editorApp.ts';
+import { EditorApp } from '../../src/canvas/editorApp.ts';
 import { History } from '../../src/canvas/history.ts';
-import { inspectorFields, parseFieldInput } from '../../src/canvas/inspector.ts';
+import { NodeFormModel, parseMaxTraversals } from '../../src/canvas/nodeFormModel.ts';
 import { previewLines } from '../../src/canvas/launchBox.ts';
 import { type Key, Term } from '../../src/canvas/term.ts';
 import { launcherArgv } from '../../src/cli/launch.ts';
@@ -186,7 +186,7 @@ describe('autoLayout', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Review fixes: file sync never loses an outside edit; rename keeps refs; inspector edits
+// Review fixes: file sync never loses an outside edit; rename keeps refs; form edits
 // ---------------------------------------------------------------------------
 
 const tick = () => new Promise((r) => setTimeout(r, 20)); // a distinct mtime for the next write
@@ -297,16 +297,19 @@ describe('WorkflowDoc rename and field edits (review fixes)', () => {
     expect(doc.node('done')).toBeDefined();
   });
 
-  it('object-form verdicts are edited as JSON and survive an unchanged Enter', () => {
-    const verdicts = { approved: { exclusive: true }, changes: {} };
-    const node = { id: 'rev', type: 'agent' as const, verdicts };
-    const f = inspectorFields(node).find((x) => x.key === 'verdicts')!;
-    expect(f.kind).toBe('json');
-    expect(parseFieldInput(f, JSON.stringify(verdicts))).toEqual(verdicts);
-    const list = inspectorFields({ id: 'a', type: 'agent', verdicts: ['done'] }).find((x) => x.key === 'verdicts')!;
-    expect(list.kind).toBe('list');
-    expect(parseFieldInput(list, 'done, blocked')).toEqual(['done', 'blocked']);
-    expect(parseFieldInput(list, JSON.stringify(verdicts))).toEqual(verdicts); // never split into garbage
+  it('object-form verdicts are rows, and applying the form unchanged is no edit', () => {
+    const doc = WorkflowDoc.create(tmpFile(), 'mine', opts);
+    const id = doc.addNode('agent', { x: 0, y: 0 }, 'rev');
+    doc.setNodeField(id, 'verdicts', { approved: { exclusive: true }, changes: {} });
+    const before = doc.text();
+    const m = new NodeFormModel(doc, id, { natives: () => [] });
+    m.press('sec:outs');
+    const items = m.rows().flatMap((r) => r.items);
+    expect(items.filter((i: any) => i.key?.startsWith('name:')).map((i: any) => i.value)).toEqual(['approved', 'changes']);
+    expect(items.filter((i: any) => i.key?.startsWith('only:')).map((i: any) => i.value)).toEqual([true, false]);
+    expect(JSON.stringify(m.rows())).not.toContain('exclusive\\":');
+    expect(m.apply(doc)).toBeNull();
+    expect(doc.text()).toBe(before);
   });
 
   it('max traversals must be a whole number ≥ 1', () => {
@@ -318,7 +321,7 @@ describe('WorkflowDoc rename and field edits (review fixes)', () => {
 });
 
 // ---------------------------------------------------------------------------
-// EditorApp (no terminal, no Rex): conflict handling, prompts, inspector, pixels
+// EditorApp (no terminal, no Rex): conflict handling, forms, pixels
 // ---------------------------------------------------------------------------
 
 const ch = (c: string): Key => ({ kind: 'char', ch: c, ctrl: false, alt: false });
@@ -515,133 +518,150 @@ describe('EditorApp conflicts (review fixes)', () => {
   });
 });
 
-describe('EditorApp prompts and inspector (review fixes)', () => {
-  it('clearing the id field is refused; the node keeps its id', async () => {
+describe('EditorApp forms and $EDITOR (review fixes)', () => {
+  const ctrlS: Key = { kind: 'char', ch: 's', ctrl: true, alt: false };
+  /** The control `key` of the open form, with `text` typed into it instead of what it had. */
+  const type = async (a: any, key: string, text: string) => {
+    a.form.view.focus = key;
+    await a.onKey({ kind: 'char', ch: 'u', ctrl: true, alt: false });
+    for (const x of text) await a.onKey(ch(x));
+  };
+
+  it('clearing the step name is refused; the node keeps its id', async () => {
     const { a } = editorApp(savedFile());
-    a.mode = { kind: 'inspect', node: 'done', field: 0 };
-    await a.onKey(named('enter'));
-    expect(a.mode).toMatchObject({ kind: 'input', buf: 'done' });
-    a.mode.buf = '';
-    await a.onKey(named('enter'));
-    expect(a.message).toMatchObject({ text: 'id is required', error: true });
+    a.openForm('done');
+    await type(a, 'id', '');
+    await a.onKey(ctrlS);
+    expect(a.mode.kind).toBe('form');
+    a.render();
+    expect(a.scr.dump()).toContain('✗ lower-case letters, digits and _');
     expect(a.doc.node('done')).toBeDefined();
     expect(a.doc.node('undefined')).toBeUndefined();
     a.closed = true;
   });
 
-  it('edge max traversals: 0 is refused, and each submitted value is its own undo step', async () => {
+  it('edge max traversals: 0 is refused, and each applied value is its own undo step', async () => {
     const { a } = editorApp(savedFile());
     a.doc.addNode('shell', { x: 100, y: 40 }, 'sh');
     const r = a.doc.connect('sh', 'fail', 'sh');
-    const prompt = async (t: string) => {
-      a.oneEdgeMenu(r.edge);
-      const item = a.mode.items.findIndex((i: { label: string }) => i.label.startsWith('Max traversals'));
-      await a.onKey(ch(String(item + 1)));
-      a.mode.buf = t;
-      await a.onKey(named('enter'));
+    const apply = async (t: string) => {
+      if (a.mode.kind !== 'form') a.openEdge(r.edge);
+      await type(a, `max:${r.edge}`, t);
+      await a.onKey(ctrlS);
     };
-    await prompt('0');
-    expect(a.message.error).toBe(true);
+    await apply('0');
+    expect(a.mode.kind).toBe('form');
     expect(a.doc.edge(r.edge).max_traversals).toBe(3);
-    await prompt('5');
-    await prompt('7');
+    await apply('5');
+    await apply('7');
     expect(a.doc.edge(r.edge).max_traversals).toBe(7);
     a.doc.undo();
     expect(a.doc.edge(r.edge).max_traversals).toBe(5);
     a.closed = true;
   });
 
-  it('the loop prompt after connect seals its edit too', async () => {
+  it('the loop form after connect seals its edit too', async () => {
     const { a } = editorApp(savedFile());
     a.doc.addNode('shell', { x: 100, y: 40 }, 'sh');
     a.connect('sh', 'fail', 'sh');
-    expect(a.mode.kind).toBe('input');
-    a.mode.buf = '4';
-    await a.onKey(named('enter'));
-    a.oneEdgeMenu('sh.fail->sh');
-    const item = a.mode.items.findIndex((i: { label: string }) => i.label.startsWith('Max traversals'));
-    await a.onKey(ch(String(item + 1)));
-    a.mode.buf = '9';
-    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('form');
+    await type(a, 'max:sh.fail->sh', '4');
+    await a.onKey(ctrlS);
+    a.openEdge('sh.fail->sh');
+    await type(a, 'max:sh.fail->sh', '9');
+    await a.onKey(ctrlS);
     a.doc.undo();
     expect(a.doc.edge('sh.fail->sh').max_traversals).toBe(4);
     a.closed = true;
   });
 
-  it('object-form verdicts round-trip through the inspector unchanged', async () => {
-    const { a } = editorApp(savedFile());
-    a.doc.addNode('agent', { x: 100, y: 40 }, 'rev');
-    const verdicts = { approved: { exclusive: true }, changes: {} };
-    a.doc.setNodeField('rev', 'verdicts', verdicts);
-    const field = inspectorFields(a.doc.node('rev'), a.doc.agentOf('rev')).findIndex((f) => f.key === 'verdicts');
-    a.mode = { kind: 'inspect', node: 'rev', field };
-    await a.onKey(named('enter'));
-    expect(a.mode.buf).toBe(JSON.stringify(verdicts));
-    await a.onKey(named('enter'));
-    expect(a.doc.node('rev').verdicts).toEqual(verdicts);
-    a.closed = true;
-  });
-
-  it('$EDITOR text: an unchanged file (editor added a newline) is no edit; a gone node throws; the mode is left alone', () => {
-    const { a } = editorApp(savedFile());
-    a.doc.addNode('report', { x: 100, y: 40 }, 'rep');
-    const f = inspectorFields(a.doc.node('rep')).find((x) => x.key === 'template')!;
-    const orig = a.doc.node('rep').template as string;
-    expect(orig.endsWith('\n')).toBe(true);
-    const back = () => (a.mode = { kind: 'inspect', node: 'rep', field: 2 });
-    const before = a.doc.text();
-    expect(a.applyEditorText('rep', f, orig, orig.replace(/\n$/, ''), back)).toBe('unchanged');
-    expect(a.applyEditorText('rep', f, orig, orig + '\n'.replace('\n', ''), back)).toBe('unchanged');
-    expect(a.doc.text()).toBe(before);
-    a.mode = { kind: 'conflict' };
-    expect(a.applyEditorText('rep', f, orig, '# new\n', back)).toBe('updated');
-    expect(a.doc.node('rep').template).toBe('# new\n'); // the original's final newline kept
-    expect(a.mode.kind).toBe('conflict');
-    a.doc.deleteNode('rep');
-    expect(() => a.applyEditorText('rep', f, orig, '# lost?\n', back)).toThrow(/no node/);
-    a.closed = true;
-  });
-
-  it('$EDITOR text is kept in its temp file (and named) when applying it fails', async () => {
-    const { a } = editorApp(savedFile());
-    a.doc.addNode('agent', { x: 100, y: 40 }, 'coder');
-    let tmp = '';
-    a.rex = {
-      sessionOf: async () => 'session:1',
-      newSplit: async (_s: string, _b: string, o: { argv: string[] }) => ((tmp = o.argv[3]!), { block_ids: ['block:ed'] }),
-      focus: async () => undefined,
-      blockExists: async () => false,
-    };
+  describe('$EDITOR', () => {
     const prevBlock = process.env.REX_BLOCK;
-    process.env.REX_BLOCK = 'block:me';
-    try {
-      const f = inspectorFields(a.doc.node('coder')).find((x) => x.key === 'prompt')!;
-      await a.editInEditor(a.doc.node('coder'), f, () => undefined);
+    let tmp = '';
+    afterEach(() => {
+      if (prevBlock === undefined) delete process.env.REX_BLOCK;
+      else process.env.REX_BLOCK = prevBlock;
+      if (tmp) fs.rmSync(path.dirname(tmp), { recursive: true, force: true });
+      tmp = '';
+    });
+    /** Open the text `key` of step `id` in an editor that never runs: `tmp` is its file, `quit()` ends it. */
+    const edit = async (id: string, type: 'agent' | 'report', key: string) => {
+      const { a } = editorApp(savedFile());
+      a.doc.addNode(type, { x: 100, y: 40 }, id);
+      let live = true;
+      a.rex = {
+        sessionOf: async () => 'session:1',
+        newSplit: async (_s: string, _b: string, o: { argv: string[] }) => ((tmp = o.argv[3]!), { block_ids: ['block:ed'] }),
+        focus: async () => undefined,
+        blockExists: async () => live,
+      };
+      process.env.REX_BLOCK = 'block:me';
+      a.openForm(id);
+      a.form.view.focus = `editor:${key}`;
+      await a.onKey(named('enter'));
+      for (let i = 0; i < 100 && !tmp; i++) await tick();
+      return { a, quit: async () => ((live = false), await new Promise((r) => setTimeout(r, 700))) };
+    };
+
+    it('an unchanged text (the editor added a newline) is no edit', async () => {
+      const { a, quit } = await edit('coder', 'agent', 'prompt');
+      const before = a.doc.text();
+      fs.appendFileSync(tmp, '\n');
+      await quit();
+      expect(a.form.view.model.dirty).toBe(false);
+      expect(a.doc.text()).toBe(before);
+      a.closed = true;
+    });
+
+    it('goes into the open form, and Apply keeps it; a final newline it had stays', async () => {
+      const { a, quit } = await edit('rep', 'report', 'template');
+      expect(a.doc.node('rep').template.endsWith('\n')).toBe(true);
+      fs.writeFileSync(tmp, '# new');
+      await quit();
+      expect(a.doc.node('rep').template).not.toContain('# new');
+      await a.onKey(ctrlS);
+      expect(a.doc.node('rep').template).toBe('# new\n');
+      a.closed = true;
+    });
+
+    it('goes to the document when the form was closed meanwhile, whatever dialog is open', async () => {
+      const { a, quit } = await edit('coder', 'agent', 'prompt');
+      await a.onKey(named('esc'));
+      a.mode = { kind: 'conflict' };
+      fs.writeFileSync(tmp, 'my long prompt\n');
+      await quit();
+      expect(a.doc.node('coder').prompt).toBe('my long prompt');
+      expect(a.mode.kind).toBe('conflict');
+      a.closed = true;
+    });
+
+    it('is kept in its temp file (and named) when applying it fails', async () => {
+      const { a, quit } = await edit('coder', 'agent', 'prompt');
+      await a.onKey(named('esc'));
       fs.writeFileSync(tmp, 'my long prompt\n');
       a.doc.deleteNode('coder'); // gone while the editor was open
-      await new Promise((r) => setTimeout(r, 700));
+      await quit();
       expect(fs.readFileSync(tmp, 'utf8')).toBe('my long prompt\n');
       expect(a.message.text).toContain(tmp);
       expect(a.message.error).toBe(true);
-    } finally {
-      if (prevBlock === undefined) delete process.env.REX_BLOCK;
-      else process.env.REX_BLOCK = prevBlock;
       a.closed = true;
-      if (tmp) fs.rmSync(path.dirname(tmp), { recursive: true, force: true });
-    }
+    });
   });
 
-  it('pixel sprites are clipped to the graph area while the inspector is open', () => {
+  it('pixel sprites are clipped to the graph area beside the drawer; the graph has the whole width without it', () => {
     const { a } = editorApp(savedFile());
+    a.scr.resize(170, 30);
     const areas: { cols: number; left?: number; top?: number }[] = [];
     a.pixels.frame = (_s: unknown, _sc: unknown, _v: unknown, _p: unknown, area: { cols: number }) => (areas.push(area), '');
     a.render();
-    a.mode = { kind: 'inspect', node: 'start', field: 0 };
+    a.openForm('start');
     a.render();
-    // [cols, left, top]: the graph rect right of the open toolbox (19) and below the toolbar (row 0).
-    expect(areas.map((x) => [x.cols, x.left, x.top])).toEqual([
-      [100 - 19, 19, 1],
-      [100 - 19 - 46, 19, 1],
+    a.render();
+    const w = a.layout().drawer.w;
+    expect(w).toBeGreaterThan(0);
+    expect([areas[0], areas.at(-1)!].map((x) => [x!.cols, x!.left, x!.top])).toEqual([
+      [170, 0, 1],
+      [170 - w, 0, 1],
     ]);
     a.closed = true;
   });

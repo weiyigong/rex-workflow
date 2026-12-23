@@ -94,17 +94,15 @@ describe('labels end to end', () => {
     expect(buildScene(graphOfRun(old)).boxes.size).toBe(4);
   });
 
-  it('a click on a label opens that edge; its new label shows at once', () => {
+  it('a click on a label opens that line; its new label shows at once', async () => {
     const t = open(NAMED);
     t.click(cellOf(t, 'ask.approved->done'));
-    expect(t.a.mode).toMatchObject({ kind: 'menu', title: 'Edge ask.approved->done' });
-    t.a.mode = { kind: 'normal' };
+    expect(t.a.form.view.model.title).toBe('Line ask.approved → done');
+    await t.esc();
     t.click(cellOf(t, 'ask.rejected->work'));
-    expect(t.a.mode.title).toBe('Edge ask.rejected->work');
-    expect(t.a.mode.items.map((i: { label: string }) => i.label)).toContain('Max traversals (2)');
-    t.a.mode.items.find((i: { label: string }) => i.label.startsWith('Label')).run();
-    t.a.mode.submit('try harder');
-    t.a.render();
+    expect(t.dump()).toContain('↺ at most 2');
+    await t.fill('label', 'try harder');
+    await t.use('apply');
     expect(t.dump()).toContain(' ↺ try harder · 0/2');
   });
 
@@ -115,12 +113,11 @@ describe('labels end to end', () => {
     t.click(cellOf(t, fan.edge.id));
     expect(t.a.mode.items).toHaveLength(2);
     t.a.mode.items[1].run();
-    expect(t.a.mode.title).toMatch(/^Edge plan_gate\.approve->coder_/);
-    t.a.mode = { kind: 'normal' };
+    expect(t.a.form.id).toMatch(/^plan_gate\.approve->coder_/);
     const d = open(generateWorkflow('discuss', {}), 200);
     const gone = d.a.scene.routes.find((r: any) => r.edge.id.endsWith('~exhausted') && r.label);
     d.click(cellOf(d, gone.edge.id));
-    expect(d.a.mode.title).toBe(`Edge ${gone.edge.id.replace('~exhausted', '')}`);
+    expect(d.a.form.id).toBe(gone.edge.id.replace('~exhausted', ''));
   });
 
   it('dragging from a label pans, and changes nothing in the file', () => {

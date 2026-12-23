@@ -5,7 +5,6 @@
 import fs from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { toolbarButtons } from '../../src/canvas/chrome.ts';
-import { inspectorFields } from '../../src/canvas/inspector.ts';
 import { PRESETS } from '../../src/canvas/presets.ts';
 import { PanePicker } from '../../src/canvas/panePicker.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
@@ -20,7 +19,7 @@ afterEach(() => {
   if (prevBlock === undefined) delete process.env.REX_BLOCK;
   else process.env.REX_BLOCK = prevBlock;
 });
-const open = (wf?: object, o: { cols?: number; rows?: number } = {}): Harness => {
+const open = (wf?: object, o: { cols?: number; rows?: number; toolbox?: boolean } = {}): Harness => {
   const h = editorHarness(savedFile(wf), o);
   apps.push(h);
   return h;
@@ -56,7 +55,7 @@ describe('M6 review: correctness', () => {
   it('pressing a partly visible node does not scroll the view (mouse selection never moves the view)', () => {
     const wf = JSON.parse(fs.readFileSync(savedFile(), 'utf8'));
     wf.nodes.push({ id: 'far', type: 'report', ui: { x: 704, y: 40 } });
-    const h = open(wf, { cols: 110, rows: 30 });
+    const h = open(wf, { cols: 91, rows: 30 });
     const g = h.a.layout().graph;
     const b = h.a.scene.boxes.get('far');
     const sx = b.x - h.a.view.ox + g.x;
@@ -74,40 +73,24 @@ describe('M6 review: correctness', () => {
     expect(h.a.panned).toBe(false);
   });
 
-  it('a double-click on the already-selected inspector row edits once (bool toggles once; enum opens its menu and keeps it)', async () => {
+  it('a double-click on a control of the form uses it once (a switch turns once; a picker opens and stays)', async () => {
     const h = open();
     h.a.doc.addNode('agent', { x: 400, y: 200 });
     h.a.rebuild();
-    h.a.view.selected = 'agent_1';
-    await h.key(named('enter'));
-    const fields = inspectorFields(h.a.doc.node('agent_1'), h.a.doc.agentOf('agent_1'));
-    const L = h.a.layout();
-    const rowOf = (key: string): Cell => ({ x: L.inspector.x + 5, y: L.inspector.y + 2 + fields.findIndex((f) => f.key === key) });
-    const bool = rowOf('writes_brief');
-    h.click(bool);
-    await tick();
-    expect(h.a.doc.node('agent_1').writes_brief).toBeUndefined();
-    const undo0 = h.a.doc.history.undoStack.length;
-    h.dblclick(bool);
-    await tick();
-    expect(h.a.doc.node('agent_1').writes_brief).toBe(true);
-    expect(h.a.doc.history.undoStack.length - undo0).toBe(1);
-    expect(h.a.mode.kind).toBe('inspect');
-    // A slow second click on the selected row still edits (click, then click again).
-    h.click(bool, { dt: 1000 });
-    await tick();
-    expect(h.a.doc.node('agent_1').writes_brief).toBeUndefined();
-    const en = rowOf('target');
-    h.click(en);
-    await tick();
-    h.dblclick(en);
-    await tick();
-    expect(h.a.mode.kind).toBe('menu');
-    expect(h.a.mode.title).toBe('agent_1.target');
+    h.a.openForm('agent_1');
+    await h.use('sec:more');
+    h.dblclick(h.textCell('[ ] a brief'));
+    expect(h.value('writes_brief')).toBe(true);
+    expect(h.a.mode.kind).toBe('form');
+    // A slow second click turns it again.
+    h.click(h.textCell('[x] a brief'));
+    expect(h.value('writes_brief')).toBe(false);
+    h.dblclick(h.textCell('[ ▾ ]', 'Model'));
+    expect(h.a.form.view.picker).toBeTruthy();
   });
 
   it('Esc during a move: the dragged position never reaches the disk, and the header does not stay "saving…"', async () => {
-    const h = open();
+    const h = open(undefined, { toolbox: true });
     h.click(toolCell(h, 'agent')); // arms the 250 ms autosave
     const c = h.cellOf('start');
     h.drag(c, { x: c.x + 6, y: c.y + 2 }, { noRelease: true });
@@ -122,18 +105,17 @@ describe('M6 review: correctness', () => {
     expect(h.dump()).not.toContain('saving…');
   });
 
-  it('inspector open at 40–48 cols: a click inside the panel never reaches the toolbox under it', async () => {
-    for (const cols of [40, 45, 48]) {
-      const h = open(undefined, { cols, rows: 20 });
+  it('a click inside the form never reaches what lies under it, however narrow the pane', async () => {
+    for (const cols of [40, 45, 48, 100, 170]) {
+      const h = open(undefined, { cols, rows: 20, toolbox: true });
       await h.key(ch('e'));
-      const L = h.a.layout();
-      for (let x = L.inspector.x; x < Math.min(cols, 3); x++) for (const y of [1, 3, 4]) expect(['inspectorRow', 'inert']).toContain(h.a.hitAt(x, y).kind);
-      const n0 = h.a.doc.json.nodes.length;
-      h.click({ x: Math.max(1, L.inspector.x + 1), y: 3 });
-      expect(h.a.doc.json.nodes.length).toBe(n0);
-      const pref = h.a.toolboxPref;
-      h.click({ x: Math.max(1, L.inspector.x + 1), y: 1 });
-      expect(h.a.toolboxPref).toBe(pref);
+      h.a.render();
+      const b = h.a.form.view.rect;
+      const before = h.a.doc.text();
+      for (let y = b.y; y < b.y + b.h; y++) h.click({ x: b.x + 1, y });
+      expect(h.a.mode.kind).toBe('form');
+      expect(h.a.doc.text()).toBe(before);
+      expect(h.a.toolboxPref).toBe('open');
     }
   });
 
@@ -175,31 +157,28 @@ describe('M6 review: correctness', () => {
     expect(h.a.doc.text()).toBe(text);
   });
 
-  it('a toolbox click or drop while inspecting inspects the new node (inspector and selection agree)', async () => {
-    const h = open();
+  it('a toolbox click beside the drawer closes the form and adds the node', async () => {
+    const h = open(undefined, { toolbox: true });
     await h.key(ch('e'));
-    h.click(toolCell(h, 'agent'));
-    expect(h.a.view.selected).toBe('agent_1');
-    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'agent_1' });
-    h.drag(toolCell(h, 'command'), { x: 60, y: 30 });
+    expect(h.a.layout().drawer).toBeTruthy();
+    h.click(toolCell(h, 'command'));
+    expect(h.a.mode.kind).toBe('normal');
     expect(h.a.view.selected).toBe('command_1');
-    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'command_1' });
-    expect(h.dump()).toContain('Inspect command_1 (shell)');
   });
 });
 
 describe('M6 review: regression', () => {
-  it('CONFLICT stays on screen at every pane size and in inspect mode; the name and save state too', async () => {
+  it('CONFLICT stays on screen at every pane size and with a form open; the name and save state too', async () => {
     for (const rows of [24, 9]) {
       for (let cols = 40; cols <= 200; cols += 3) {
-        for (const inspect of [false, true]) {
+        for (const form of [false, true]) {
           const h = editorHarness(savedFile(), { cols, rows });
-          if (inspect) await h.key(ch('e'));
+          if (form) await h.key(ch('e'));
           let d = h.dump();
-          expect(d, `${cols}x${rows} ${inspect ? 'inspect' : 'normal'}`).toMatch(/saved/);
+          expect(d, `${cols}x${rows} ${form ? 'form' : 'normal'}`).toMatch(/saved/);
           h.a.conflict = true;
           d = h.dump();
-          expect(d, `${cols}x${rows} ${inspect ? 'inspect' : 'normal'}`).toContain('CONFLICT');
+          expect(d, `${cols}x${rows} ${form ? 'form' : 'normal'}`).toContain('CONFLICT');
           h.close();
         }
       }
@@ -245,7 +224,7 @@ describe('M6 review: regression', () => {
     h.press(c.x, c.y, { button: 2 });
     expect(h.a.tracker.active).toBeNull();
     await h.key(ch('a'));
-    expect(h.a.mode.kind).toBe('menu');
+    expect(h.a.mode.kind).toBe('add');
     await h.esc();
     // A left press held on the inert key bar: keys wait, and the bar says so.
     const L = h.a.layout();
@@ -260,7 +239,7 @@ describe('M6 review: regression', () => {
 
   it('the default key bar is the contract text and always keeps "q quit  ? help" in view', () => {
     const wide = open(undefined, { cols: 180, rows: 45 });
-    expect(barLine(wide).trim()).toBe('a add  i insert  b branch  d delete  e inspect  c connect  x edges  L layout  0 fit  u undo  U redo  V validate  R run  q quit  ? help');
+    expect(barLine(wide).trim()).toBe('a add  i insert  b branch  d delete  e edit  c connect  x lines  L layout  0 fit  u undo  U redo  V validate  R run  q quit  ? help');
     for (const cols of [60, 80, 100, 110, 120]) {
       const h = open(undefined, { cols, rows: 24 });
       expect(barLine(h).trimEnd(), `${cols}`).toMatch(/q quit {2}\? help$/);
@@ -271,7 +250,7 @@ describe('M6 review: regression', () => {
 describe('M6 review: UX', () => {
   it('a toolbox drop onto a line makes room: no box overlaps another, the edges run start → new → done, one u restores', async () => {
     for (const dx of [-6, 0, 6]) {
-      const h = open(undefined, { cols: 100, rows: 30 });
+      const h = open(undefined, { cols: 100, rows: 30, toolbox: true });
       const before = h.a.doc.text();
       const e = h.edgeCell('start.out->done');
       h.drag(toolCell(h, 'agent'), { x: e.x + dx, y: e.y });
@@ -288,7 +267,7 @@ describe('M6 review: UX', () => {
   });
 
   it('a move-insert makes room too', async () => {
-    const h = open(undefined, { cols: 100, rows: 30 });
+    const h = open(undefined, { cols: 100, rows: 30, toolbox: true });
     h.drag(toolCell(h, 'agent'), h.edgeCell('start.out->done'));
     h.drag(toolCell(h, 'command'), { x: 40, y: 20 });
     expect(edges(h)).toEqual(['start.out->agent_1', 'agent_1.done->done']);
@@ -299,7 +278,7 @@ describe('M6 review: UX', () => {
   });
 
   it('a free handle whose ─● cells hold a line shows ● on the border and claims only that cell', () => {
-    const h = open(undefined, { cols: 100, rows: 30 });
+    const h = open(undefined, { cols: 100, rows: 30, toolbox: true });
     const hs = h.a.handlesNow();
     // Every unconnected handle: either its ─● cells are free (drawn), or it is marked blocked.
     h.drag(toolCell(h, 'agent'), h.edgeCell('start.out->done'));
@@ -330,23 +309,23 @@ describe('M6 review: UX', () => {
     for (const s of ['press any key', 'q ', 'R ', 'V ', 's ', 'double-click', 'd del']) expect(d, s).toContain(s);
   });
 
-  it('toolbar buttons: full labels only when all seven fit; narrower, compact ones, and Run is never dropped before Validate', () => {
+  it('toolbar buttons: full labels only when all fit; narrower, compact ones, and Run is never dropped before Validate', () => {
     for (let w = 10; w <= 200; w++) {
       const bs = toolbarButtons(w);
       const acts = bs.map((b) => b.action);
-      if (bs.some((b) => b.label === '[ Undo ]')) expect(acts, `${w}`).toHaveLength(7);
+      if (bs.some((b) => b.label === '[ Undo ]')) expect(acts, `${w}`).toHaveLength(8);
       if (acts.includes('validate')) expect(acts, `${w}`).toContain('run');
       for (const b of bs) expect(b.x + b.w).toBeLessThanOrEqual(w);
     }
-    expect(toolbarButtons(66).map((b) => b.label).join(' ')).toBe('[ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]');
-    expect(toolbarButtons(65).map((b) => b.label).join(' ')).toBe('[u] [U] [L] [0] [V] [R▶] [?]');
+    expect(toolbarButtons(79).map((b) => b.label).join(' ')).toBe('[+ Add step] [ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]');
+    expect(toolbarButtons(78).map((b) => b.label).join(' ')).toBe('[+ Add step] [u] [U] [L] [0] [V] [R▶] [?]');
   });
 
   it('hints: a toolbox click flashes like a drop; the fit flash names a real remedy; help names double-click on empty space', async () => {
-    const h = open();
+    const h = open(undefined, { toolbox: true });
     h.click(toolCell(h, 'agent'));
-    expect(h.a.message.text).toBe('added agent_1 (double-click to edit, drag ● to connect)');
-    const big = open(undefined, { cols: 50, rows: 12 });
+    expect(h.a.message.text).toBe('added agent_1 (click it to edit, drag ● to connect)');
+    const big = open(undefined, { cols: 50, rows: 12, toolbox: true });
     for (let i = 0; i < 4; i++) big.drag(toolCell(big, 'agent'), { x: 20, y: 5 });
     await big.key(ch('L'));
     await big.key(ch('0'));
@@ -356,7 +335,7 @@ describe('M6 review: UX', () => {
   });
 
   it('during a link drag exits stay drawn and the band never overwrites an existing line', () => {
-    const h = open(undefined, { cols: 180, rows: 45 });
+    const h = open(undefined, { cols: 180, rows: 45, toolbox: true });
     h.drag(toolCell(h, 'command'), { x: 60, y: 25 });
     const route = h.edgeCell('start.out->done');
     const before = [...h.dump().split('\n')[route.y]!];
@@ -368,16 +347,14 @@ describe('M6 review: UX', () => {
     h.release(h.cellOf('start').x, h.cellOf('start').y);
   });
 
-  it('a 15-row pane lists all ten toolbox items; » with no room for the toolbox says why', async () => {
-    const h = open(undefined, { cols: 100, rows: 15 });
+  it('a 15-row pane lists all ten toolbox items; t with no room for the toolbox says why', async () => {
+    const h = open(undefined, { cols: 100, rows: 15, toolbox: true });
     const d = h.dump();
     for (const { icon } of PRESETS) expect(d.split('\n').slice(0, 12).some((l) => l.startsWith(` ${icon}`)), icon).toBe(true);
     expect(h.a.hitAt(1, toolCell(h, 'end').y)).toEqual({ kind: 'tool', preset: 'end' });
-    const w = open(undefined, { cols: 80, rows: 24 });
-    await w.key(ch('e'));
-    const L = w.a.layout();
-    expect(L.toolbox.state).toBe('collapsed');
-    w.click({ x: 1, y: L.toolbox.y });
+    const w = open(undefined, { cols: 39, rows: 24 });
+    await w.key(ch('t'));
+    expect(w.a.layout().toolbox.state).toBe('closed');
     expect(w.a.message.text).toContain('no room');
   });
 });

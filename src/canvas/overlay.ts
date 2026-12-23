@@ -2,7 +2,7 @@
  * M6 graph overlays (DESIGN-M6 §2.3): output handles, the edge index used for drop-on-a-line, the
  * link rubber band, the toolbox ghost, the edge highlight and the target mark. Geometry is pure;
  * every drawing function is clipped to the graph rect `g` (screen cells) so nothing spills onto the
- * toolbar, toolbox, inspector or footer. `sv` is always the shifted view from `screenView`.
+ * toolbar, toolbox, drawer or footer. `sv` is always the shifted view from `screenView`.
  */
 import type { NodeType } from '../schema/workflow.ts';
 import { type Screen, type Style, clusterWidth, fit, graphemes, textWidth } from './buffer.ts';

@@ -12,6 +12,7 @@ import { type Key, type Mouse, Term } from '../../src/canvas/term.ts';
 import type { PaneRex } from '../../src/engine/panes.ts';
 import type { ProgramRecord } from '../../src/engine/rexClient.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { until } from './helpers/editorHarness.ts';
 
 const ch = (c: string): Key => ({ kind: 'char', ch: c, ctrl: false, alt: false });
 const named = (name: 'enter' | 'esc' | 'down' | 'up'): Key => ({ kind: 'key', name, shift: false });
@@ -295,9 +296,9 @@ describe('CanvasApp Rebind uses the pane picker', () => {
   });
 });
 
-// ─────────────────────────── EditorApp: the attach slot field names the slot after a picked pane
+// ─────────────────────────── EditorApp: the form of an attach step names the slot after a picked pane
 
-describe('EditorApp slot picker', () => {
+describe('EditorApp: an existing pane', () => {
   const prevBlock = process.env.REX_BLOCK;
   afterEach(() => {
     if (prevBlock === undefined) delete process.env.REX_BLOCK;
@@ -323,35 +324,45 @@ describe('EditorApp slot picker', () => {
     const { a, file, id } = editor();
     try {
       a.rex = fakeRex(PANES).rex;
-      const n = a.doc.node(id);
-      await a.slotPicker(n, (v: unknown) => {
-        a.doc.setNodeField(id, 'slot', v);
-        a.doc.save();
-      });
-      expect(a.mode.kind).toBe('panes');
-      await a.mode.picker.refresh();
+      a.openForm(id);
+      expect(a.scr.dump()).toBeDefined();
+      await until(() => a.form.view.model.panes);
+      a.render();
+      expect(a.scr.dump()).toMatch(/○ .*Claude .* claude/);
+      a.form.view.focus = 'pane:b-cl';
       await a.onKey(named('enter'));
+      expect(a.form.view.model.draft.node(id).slot).toBe('claude');
+      expect(a.scr.dump()).toMatch(/● .*Claude/);
+      await a.onKey({ kind: 'char', ch: 's', ctrl: true, alt: false });
+      expect(a.mode.kind).toBe('normal');
       expect(a.doc.node(id).slot).toBe('claude');
       expect(a.message.text).toBe('run with --bind claude=b-cl');
+      a.doc.save();
       expect(fs.readFileSync(file, 'utf8')).not.toContain('b-cl');
     } finally {
       a.closed = true;
     }
   });
 
-  it('t types a name instead; outside Rex the name prompt opens directly', async () => {
-    process.env.REX_BLOCK = 'b-editor';
-    const { a, id } = editor();
-    try {
-      a.rex = fakeRex(PANES).rex;
-      await a.slotPicker(a.doc.node(id), () => {});
-      await a.onKey(ch('t'));
-      expect(a.mode).toMatchObject({ kind: 'input', buf: id });
-      delete process.env.REX_BLOCK;
-      await a.slotPicker(a.doc.node(id), () => {});
-      expect(a.mode.kind).toBe('input');
-    } finally {
-      a.closed = true;
+  it('the slot can be named by typing, inside Rex and outside it', async () => {
+    for (const block of ['b-editor', undefined]) {
+      if (block) process.env.REX_BLOCK = block;
+      else delete process.env.REX_BLOCK;
+      const { a, id } = editor();
+      try {
+        const { rex } = fakeRex(block ? PANES : []);
+        if (!block) rex.listSessions = () => Promise.reject(new Error('asked Rex, outside of it'));
+        a.rex = rex;
+        a.openForm(id);
+        await until(() => a.form.view.model.panes);
+        a.form.view.focus = 'slot';
+        for (const c of 'my_pane') await a.onKey(ch(c));
+        await a.onKey({ kind: 'char', ch: 's', ctrl: true, alt: false });
+        expect(a.doc.node(id).slot).toBe('my_pane');
+        expect(a.message.text).toContain('updated helper');
+      } finally {
+        a.closed = true;
+      }
     }
   });
 });

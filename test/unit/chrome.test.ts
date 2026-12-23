@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Screen } from '../../src/canvas/buffer.ts';
-import { drawChrome, editorLayout, hitChrome, hotspotAt, scanHotspots, toolbarButtons } from '../../src/canvas/chrome.ts';
+import { addList, drawAddList, drawChrome, editorLayout, hitAddList, hitChrome, hotspotAt, scanHotspots, toolbarButtons } from '../../src/canvas/chrome.ts';
 import { type EditorLayout, type ToolAction } from '../../src/canvas/interaction.ts';
 import { PixelTier } from '../../src/canvas/pixels.ts';
 import { PRESETS } from '../../src/canvas/presets.ts';
@@ -10,8 +10,8 @@ import { graphOf } from './helpers/graph.ts';
 
 const p = palette(true);
 const HEAD = ' mine · editing mine.json · saved ';
-const layout = (cols: number, rows: number, o: Partial<{ toolbox: 'auto' | 'open' | 'collapsed'; inspector: boolean; head: string; status: 'saved' | 'saving' | 'conflict' }> = {}) =>
-  editorLayout(cols, rows, { toolbox: 'auto', inspector: false, head: HEAD, ...o });
+const layout = (cols: number, rows: number, o: Partial<{ toolbox: 'open' | 'closed'; drawer: boolean; head: string; status: 'saved' | 'saving' | 'conflict' }> = {}) =>
+  editorLayout(cols, rows, { toolbox: 'open', head: HEAD, ...o });
 type ChromeState = Parameters<typeof drawChrome>[3];
 const ST: ChromeState = { enabled: true, canUndo: true, canRedo: true, valid: 'ok', pressed: null, activeTool: null, headColor: p.accent };
 
@@ -26,35 +26,32 @@ describe('M6 chrome', () => {
     expect(L.toolbar).toEqual({ x: 0, y: 0, w: 180, h: 1 });
     expect(L.toolbox).toEqual({ x: 0, y: 1, w: 19, h: 41, state: 'open' });
     expect(L.graph).toEqual({ x: 19, y: 1, w: 161, h: 41 });
-    expect(L.inspector).toBe(null);
+    expect(L.drawer).toBe(null);
     expect([L.ruleRow, L.infoRow, L.barRow]).toEqual([42, 43, 44]);
     expect([L.cols, L.rows]).toEqual([180, 45]);
+    // Closed, the graph has the whole width.
+    expect(layout(180, 45, { toolbox: 'closed' })).toMatchObject({ graph: { x: 0, y: 1, w: 180, h: 41 }, toolbox: { w: 0, state: 'closed' } });
   });
 
-  it('editorLayout: inspector open at 100 cols → graph {19,1,35,26}; at 80 cols toolbox collapses to keep ≥ 30', () => {
-    const L = layout(100, 30, { inspector: true });
-    expect(L.graph).toEqual({ x: 19, y: 1, w: 35, h: 26 });
-    expect(L.toolbox.state).toBe('open');
-    expect(L.inspector).toEqual({ x: 54, y: 0, w: 46, h: 27 });
-    expect(L.toolbar).toEqual({ x: 0, y: 0, w: 54, h: 1 });
-    const N = layout(80, 30, { inspector: true });
-    expect(N.toolbox.state).toBe('collapsed');
-    expect(N.graph).toEqual({ x: 4, y: 1, w: 30, h: 26 });
-    expect(N.graph.w).toBeGreaterThanOrEqual(30);
-    // An explicit 'open' preference is still forced to collapse; without the inspector it stays open.
-    expect(layout(80, 30, { inspector: true, toolbox: 'open' }).toolbox.state).toBe('collapsed');
-    expect(layout(80, 30, { toolbox: 'open' }).toolbox.state).toBe('open');
+  it('editorLayout: a form is a drawer beside the graph from 145 cols on; below, the graph keeps its width', () => {
+    for (const cols of [40, 80, 144]) {
+      const N = layout(cols, 30, { toolbox: 'closed', drawer: true });
+      expect(N.drawer).toBe(null);
+      expect(N.graph.w).toBe(cols);
+    }
+    for (const cols of [145, 170, 240]) {
+      const L = layout(cols, 45, { toolbox: 'closed', drawer: true });
+      expect(L.drawer!.w).toBeGreaterThanOrEqual(66);
+      expect(L.graph.w).toBeGreaterThanOrEqual(78);
+      expect(L.drawer).toEqual({ x: L.graph.w, y: 1, w: cols - L.graph.w, h: 41 });
+      expect(L.toolbar!.w).toBe(cols);
+    }
   });
 
-  it('editorLayout: <70 cols collapsed, <40 cols hidden, <10 rows no toolbar (graph.y = 0)', () => {
-    expect(layout(70, 30).toolbox.state).toBe('open');
-    const c = layout(69, 30);
-    expect(c.toolbox).toMatchObject({ state: 'collapsed', w: 4 });
-    expect(c.graph).toEqual({ x: 4, y: 1, w: 65, h: 26 });
-    expect(layout(60, 30, { toolbox: 'open' }).toolbox.state).toBe('open');
-    expect(layout(80, 30, { toolbox: 'collapsed' }).toolbox.state).toBe('collapsed');
-    const h = layout(39, 30, { toolbox: 'open' });
-    expect(h.toolbox).toMatchObject({ state: 'hidden', w: 0 });
+  it('editorLayout: no room for the toolbox under 40 cols, <10 rows no toolbar (graph.y = 0)', () => {
+    expect(layout(40, 30).toolbox.state).toBe('open');
+    const h = layout(39, 30);
+    expect(h.toolbox).toMatchObject({ state: 'closed', w: 0 });
     expect(h.graph.x).toBe(0);
     const s = layout(120, 9);
     expect(s.toolbar).toBe(null);
@@ -65,24 +62,24 @@ describe('M6 chrome', () => {
     expect(layout(120, 10).toolbar).not.toBe(null);
   });
 
-  it('toolbarButtons: full labels when all seven fit (≥66), compact [u] [U] [L] [0] [V] [R▶] [?] below, drops ? then Fit (then Layout, Redo, Validate, Undo; Run last) when too narrow', () => {
+  it('toolbarButtons: full labels when all eight fit (≥79), compact below with + Add step named down to 42, then ? Fit Layout Redo Validate Undo Add go; Run last', () => {
+    const FULL = '[+ Add step] [ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]';
+    const labels = (w: number, o = {}) => toolbarButtons(w, o).map((b) => b.label).join(' ');
     const full = toolbarButtons(180);
-    expect(full.map((b) => b.label).join(' ')).toBe('[ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]');
+    expect(labels(180)).toBe(FULL);
     expect(full[0]!.x).toBe(1);
     for (let i = 1; i < full.length; i++) expect(full[i]!.x).toBe(full[i - 1]!.x + full[i - 1]!.w + 1);
-    // Full labels need 66 cells (65 from x=1); narrower, all seven compact ones (never fewer buttons
-    // on a wider toolbar).
-    expect(toolbarButtons(66).map((b) => b.label).join(' ')).toBe('[ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]');
-    expect(toolbarButtons(65).map((b) => b.label).join(' ')).toBe('[u] [U] [L] [0] [V] [R▶] [?]');
-    expect(toolbarButtons(180, { compact: true }).map((b) => b.label).join(' ')).toBe('[u] [U] [L] [0] [V] [R▶] [?]');
-    const compact = toolbarButtons(61);
-    expect(compact.map((b) => b.label).join(' ')).toBe('[u] [U] [L] [0] [V] [R▶] [?]');
-    expect(toolbarButtons(29).map((b) => b.action)).toContain('help');
-    expect(toolbarButtons(28).map((b) => b.action)).toEqual(['undo', 'redo', 'layout', 'fit', 'validate', 'run']);
-    expect(toolbarButtons(24).map((b) => b.action)).toEqual(['undo', 'redo', 'layout', 'validate', 'run']);
-    expect(toolbarButtons(20).map((b) => b.action)).toEqual(['undo', 'redo', 'validate', 'run']);
-    expect(toolbarButtons(12).map((b) => b.action)).toEqual(['undo', 'run']);
-    expect(toolbarButtons(5).map((b) => b.action)).toEqual(['run']);
+    expect(labels(79)).toBe(FULL);
+    for (const w of [78, 60, 42]) expect(labels(w)).toBe('[+ Add step] [u] [U] [L] [0] [V] [R▶] [?]');
+    expect(labels(180, { compact: true })).toBe('[+ Add step] [u] [U] [L] [0] [V] [R▶] [?]');
+    for (const w of [41, 33]) expect(labels(w)).toBe('[+] [u] [U] [L] [0] [V] [R▶] [?]');
+    const actions = (w: number) => toolbarButtons(w).map((b) => b.action);
+    expect(actions(32)).toEqual(['add', 'undo', 'redo', 'layout', 'fit', 'validate', 'run']);
+    expect(actions(28)).toEqual(['add', 'undo', 'redo', 'layout', 'validate', 'run']);
+    expect(actions(24)).toEqual(['add', 'undo', 'redo', 'validate', 'run']);
+    expect(actions(16)).toEqual(['add', 'undo', 'run']);
+    expect(actions(12)).toEqual(['add', 'run']);
+    expect(actions(5)).toEqual(['run']);
     for (const w of [10, 24, 28, 40, 62, 100]) for (const b of toolbarButtons(w)) expect(b.x + b.w).toBeLessThanOrEqual(w);
   });
 
@@ -91,34 +88,32 @@ describe('M6 chrome', () => {
     expect(L.header!.text).toBe(HEAD);
     expect(L.header!.text).toContain('editing mine.json');
     expect(L.header!.x).toBe(180 - HEAD.length - 1); // right-aligned as before M6
-    // Inspector open at 100 cols: 54-col toolbar, compact buttons, the short form.
-    expect(layout(100, 30, { inspector: true }).header!.text).toBe(' saved ');
-    expect(layout(100, 30, { inspector: true, head: ' mine · editing mine.json · saving… ', status: 'saving' }).header!.text).toBe(' saving… ');
-    expect(layout(100, 30, { inspector: true, head: ' mine · editing mine.json · CONFLICT (s to resolve) ', status: 'conflict' }).header!.text).toBe(' CONFLICT (s) ');
-    expect(layout(34, 30).header).toBe(null); // 29-col button row + 2 gap leaves no room for " saved "
+    // At 100 cols the full labels leave room for the short form.
+    expect(layout(100, 30).header!.text).toBe(' saved ');
+    expect(layout(100, 30, { head: ' mine · editing mine.json · saving… ', status: 'saving' }).header!.text).toBe(' saving… ');
+    expect(layout(100, 30, { head: ' mine · editing mine.json · CONFLICT (s to resolve) ', status: 'conflict' }).header!.text).toBe(' CONFLICT (s) ');
+    expect(layout(38, 30).header).toBe(null); // the buttons leave no room for " saved "
     for (let cols = 20; cols <= 200; cols++) {
-      for (const inspector of [false, true]) {
-        const M = layout(cols, 30, { inspector });
-        if (!M.header || !M.toolbar) continue;
-        const last = M.buttons.at(-1)!;
-        expect(M.header.x).toBeGreaterThanOrEqual(last.x + last.w + 2);
-        expect(M.header.x + M.header.text.length).toBeLessThanOrEqual(M.toolbar.w);
-      }
+      const M = layout(cols, 30);
+      if (!M.header || !M.toolbar) continue;
+      const last = M.buttons.at(-1)!;
+      expect(M.header.x).toBeGreaterThanOrEqual(last.x + last.w + 2);
+      expect(M.header.x + M.header.text.length).toBeLessThanOrEqual(M.toolbar.w);
     }
   });
 
   it('header: a CONFLICT takes compact labels, then fewer buttons, before it gives up the toolbar', () => {
     const conflict = ' mine · editing mine.json · CONFLICT (s to resolve) ';
-    // 80 cols: full labels end at 66, no room for the 14-col short form; compact labels make room.
+    // 80 cols: full labels end at 79, no room for the 14-col short form; compact labels make room.
     const L = layout(80, 24, { head: conflict, status: 'conflict' });
     expect(L.header!.text).toBe(' CONFLICT (s) ');
-    expect(L.buttons.map((b) => b.label).join(' ')).toBe('[u] [U] [L] [0] [V] [R▶] [?]');
-    // 40 cols: even compact needs 29; buttons go (? and Fit) so the conflict shows.
+    expect(L.buttons.map((b) => b.label).join(' ')).toBe('[+ Add step] [u] [U] [L] [0] [V] [R▶] [?]');
+    // 40 cols: even compact needs 33; buttons go so the conflict shows.
     const N = layout(40, 24, { head: conflict, status: 'conflict' });
     expect(N.header!.text).toBe(' CONFLICT (s) ');
-    expect(N.buttons.map((b) => b.action)).toEqual(['undo', 'redo', 'layout', 'validate', 'run']);
+    expect(N.buttons.map((b) => b.action)).toEqual(['add', 'undo', 'redo', 'validate', 'run']);
     // No conflict: the buttons win (the editor puts the header on the rule row instead).
-    expect(layout(70, 24).buttons.map((b) => b.label)).toContain('[ Undo ]');
+    expect(layout(80, 24).buttons.map((b) => b.label)).toContain('[ Undo ]');
     for (let cols = 31; cols <= 200; cols++) {
       const M = layout(cols, 24, { head: conflict, status: 'conflict' });
       expect(M.header?.text ?? '', `${cols}`).toContain('CONFLICT');
@@ -138,7 +133,7 @@ describe('M6 chrome', () => {
     PRESETS.forEach((t, i) => expect(hitChrome(T, 1, T.toolbox.y + 1 + i)).toEqual({ kind: 'tool', preset: t.id }));
   });
 
-  it('hitChrome: each button span, header, toggle row, every tool row (open and collapsed), inert blanks, null inside graph', () => {
+  it('hitChrome: each button span, header, toggle row, every tool row, inert blanks, null inside graph', () => {
     const L = layout(180, 45, { head: ' mine · editing mine.json · CONFLICT (s to resolve) ', status: 'conflict' });
     for (const b of L.buttons) {
       expect(hitChrome(L, b.x, 0)).toEqual({ kind: 'button', action: b.action });
@@ -152,28 +147,26 @@ describe('M6 chrome', () => {
     // Without a conflict the header text is not clickable.
     const S = layout(180, 45);
     expect(hitChrome(S, S.header!.x + 2, 0)).toEqual({ kind: 'inert' });
-    for (const st of ['open', 'collapsed'] as const) {
-      const T = layout(180, 45, { toolbox: st });
-      for (let x = 0; x < T.toolbox.w; x++) {
-        expect(hitChrome(T, x, 1)).toEqual({ kind: 'toolboxToggle' });
-        const rows = Array.from({ length: 40 }, (_, y) => hitChrome(T, x, 2 + y)!);
-        expect(rows.filter((t) => t.kind === 'tool')).toEqual(PRESETS.map((t) => ({ kind: 'tool', preset: t.id })));
-        expect(hitChrome(T, x, 2)).toEqual(st === 'open' ? { kind: 'inert' } : { kind: 'tool', preset: 'agent' }); // the AI heading
-        expect(hitChrome(T, x, 41)).toEqual({ kind: 'inert' });
-      }
-      expect(hitChrome(T, T.toolbox.w, 2)).toBe(null); // first graph column
-      expect(hitChrome(T, 100, 20)).toBe(null);
-      expect(hitChrome(T, 5, 42)).toBe(null); // footer: not chrome
+    const T = layout(180, 45);
+    for (let x = 0; x < T.toolbox.w; x++) {
+      expect(hitChrome(T, x, 1)).toEqual({ kind: 'toolboxToggle' });
+      const rows = Array.from({ length: 40 }, (_, y) => hitChrome(T, x, 2 + y)!);
+      expect(rows.filter((t) => t.kind === 'tool')).toEqual(PRESETS.map((t) => ({ kind: 'tool', preset: t.id })));
+      expect(hitChrome(T, x, 2)).toEqual({ kind: 'inert' }); // the AI heading
+      expect(hitChrome(T, x, 41)).toEqual({ kind: 'inert' });
     }
+    expect(hitChrome(T, T.toolbox.w, 2)).toBe(null); // first graph column
+    expect(hitChrome(T, 100, 20)).toBe(null);
+    expect(hitChrome(T, 5, 42)).toBe(null); // footer: not chrome
     const H = layout(30, 20);
-    expect(hitChrome(H, 0, 2)).toBe(null); // hidden toolbox: the graph starts at x=0
-    // The inspector is not chrome; its row-0 cells are outside the (narrower) toolbar.
-    const I = layout(100, 30, { inspector: true });
-    expect(hitChrome(I, 60, 0)).toBe(null);
+    expect(hitChrome(H, 0, 2)).toBe(null); // no toolbox: the graph starts at x=0
+    // A form's drawer is not chrome.
+    const I = layout(170, 30, { drawer: true });
+    expect(hitChrome(I, I.drawer!.x + 5, 5)).toBe(null);
   });
 
   it('drawChrome: no ─ │ ╭ ╮ ╰ ╯ anywhere in toolbar or toolbox (both states)', () => {
-    for (const st of ['open', 'collapsed'] as const) {
+    for (const st of ['open', 'closed'] as const) {
       for (const [cols, rows] of [[180, 45], [100, 30], [61, 12]] as const) {
         const L = layout(cols, rows, { toolbox: st });
         const scr = new Screen(cols, rows);
@@ -184,6 +177,7 @@ describe('M6 chrome', () => {
         expect(lines[0]).not.toMatch(/[─│╭╮╰╯]/);
         expect(lines[0]).not.toMatch(/[─│┌┐└┘▶▲]{2,}/);
         expect(lines[0]!.startsWith('─')).toBe(false);
+        if (st === 'closed') continue;
         for (let y = L.toolbox.y; y < L.toolbox.y + L.toolbox.h; y++) {
           const tb = lines[y]!.slice(0, L.toolbox.w);
           expect(tb).not.toMatch(/[─│╭╮╰╯]/);
@@ -206,10 +200,6 @@ describe('M6 chrome', () => {
     ]);
     expect(rowText(scr, 0)).toContain('[ Run ▶ ]');
     expect(rowText(scr, 0)).toContain('editing mine.json');
-    const C = layout(180, 45, { toolbox: 'collapsed' });
-    const sc = new Screen(180, 45);
-    drawChrome(sc, p, C, ST);
-    expect(sc.dump().split('\n').slice(1, 12).map((l) => l.slice(0, 4).trimEnd())).toEqual([' »', ' ◉', ' ◈', ' ↗', ' >_', ' #!', ' ✓', ' ◇', ' ⊕', ' ≡', ' ◎']);
     // Short toolbox: no headings or hints, nothing past h.
     const S = layout(180, 15);
     const ss = new Screen(180, 15);
@@ -218,7 +208,7 @@ describe('M6 chrome', () => {
     expect(ss.dump()).not.toMatch(/drag onto|Automation/);
     expect(ss.dump()).toContain('◎  End');
     expect(rowText(ss, 12).slice(0, 19).trim()).toBe('');
-    // Hidden: nothing drawn in the graph rows.
+    // Closed: nothing drawn in the graph rows.
     const H = layout(39, 20);
     const sh = new Screen(39, 20);
     drawChrome(sh, p, H, ST);
@@ -258,6 +248,29 @@ describe('M6 chrome', () => {
     expect(sgrAt(scr, 5, 7)).toContain(p.selBg); // " >_ Command" row
     expect(sgrAt(scr, 5, 6)).not.toContain(p.selBg);
     expect(sgrAt(scr, 18, 7)).toContain(p.barBg); // the gutter column stays barBg
+  });
+
+  it('the Add step list hangs from its button, fits any pane, and every row is what a click there gives', () => {
+    for (const [cols, rows] of [[180, 45], [80, 24], [60, 18], [40, 14]] as const) {
+      const L = layout(cols, rows, { toolbox: 'closed' });
+      for (const line of [null, 'plan.done → code'])
+        for (const near of [null, { x: cols - 2, y: rows - 4 }]) {
+          const a = addList(L, line, near);
+          const { x, y, w, h } = a.rect;
+          expect(x >= 0 && x + w <= cols && y >= (L.toolbar?.h ?? 0) && y + h <= L.ruleRow, `${cols}x${rows}`).toBe(true);
+          if (!near) expect(x).toBe(label(L, 'add')!.x);
+          const scr = new Screen(cols, rows);
+          drawAddList(scr, p, a, 'canvas', null);
+          const got = a.rows.map((_, i) => hitAddList(a, x + 2, y + 1 + i));
+          const tools = got.flatMap((t) => (t.kind === 'tool' ? [t.preset] : []));
+          expect(tools).toEqual(PRESETS.slice(0, tools.length).map((t) => t.id));
+          expect(got.filter((t) => t.kind === 'addPlace')).toHaveLength(line ? 2 : 0);
+          a.rows.forEach((r, i) => r.kind === 'item' && expect(rowText(scr, y + 1 + i)).toContain(`[${r.digit}] `));
+          if (rows >= 24) expect(tools).toHaveLength(PRESETS.length);
+          expect(hitAddList(a, x, y)).toEqual({ kind: 'inert' });
+          expect(hitAddList(a, x - 1, y)).toEqual({ kind: 'outside' });
+        }
+    }
   });
 
   it('scanHotspots: "[1] done" full-row, "[Enter/S] Start   [Esc] cancel" two spans, "[y] yes   [n/Esc] no" → y/n, "[Enter] ok" → enter; "[ Undo ]" ignored', () => {

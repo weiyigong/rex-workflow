@@ -19,7 +19,7 @@ afterEach(() => {
   if (prevBlock === undefined) delete process.env.REX_BLOCK;
   else process.env.REX_BLOCK = prevBlock;
 });
-const open = (wf?: object, o: { cols?: number; rows?: number } = {}): Harness => {
+const open = (wf?: object, o: { cols?: number; rows?: number; toolbox?: boolean } = {}): Harness => {
   const h = editorHarness(savedFile(wf), o);
   apps.push(h);
   return h;
@@ -70,22 +70,22 @@ describe('Codex M6 review: dialogs and hotspots', () => {
     await until(() => splits.length === 1);
   });
 
-  it('[P1] a double-click on an edge row of a three-edge x menu opens its submenu and deletes nothing', async () => {
+  it('[P1] a double-click on a row of a three-line x menu opens that line and deletes nothing', async () => {
     const h = open();
     const id = h.a.doc.addNode('shell', { x: 400, y: 300 });
     h.a.doc.connect('start', 'out', id);
     h.a.doc.connect(id, 'ok', 'done');
     h.a.doc.connect(id, 'fail', 'done');
     h.a.rebuild();
-    h.click(h.cellOf(id));
+    h.select(id);
     await h.key(ch('x'));
-    expect(h.a.mode).toMatchObject({ kind: 'menu', title: `Edges of ${id}` });
+    expect(h.a.mode).toMatchObject({ kind: 'menu', title: `Lines of ${id}` });
     expect(h.a.mode.items).toHaveLength(3);
     const before = edges(h);
     const row = hotspot(h, (k) => isKey(k, '1'));
     h.dblclick({ x: Math.floor(h.a.scr.cols / 2), y: row.y });
     await tick();
-    expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Edge start.out->shell_1' });
+    expect(h.a.form.view.model.edge).toBe('start.out->shell_1');
     expect(edges(h)).toEqual(before);
   });
 
@@ -108,22 +108,20 @@ describe('Codex M6 review: dialogs and hotspots', () => {
     expect(splits).toEqual([]);
   });
 
-  it('[P2] a 70-col Loop prompt: the visible [Enter] ok is clickable though "cancel" is clipped', async () => {
-    const h = open(undefined, { cols: 70, rows: 30 });
-    h.a.toolboxPref = 'collapsed'; // both boxes in view
-    h.a.doc.addNode('agent', { x: 120, y: 300 });
-    h.a.doc.addNode('shell', { x: 300, y: 300 });
-    h.a.doc.connect('agent_1', 'done', 'shell_1');
-    h.a.rebuild();
-    h.drag(h.handleCell('shell_1', 'fail'), h.cellOf('agent_1'));
-    expect(h.a.mode).toMatchObject({ kind: 'input', title: 'Loop shell_1.fail->agent_1: max traversals' });
-    const bar = h.dump().split('\n')[h.a.layout().barRow]!;
-    expect(bar).toContain('[Enter] ok');
-    expect(bar).not.toContain('cancel');
-    h.click(hotspot(h, (k) => isKey(k, 'enter')));
-    await tick();
-    expect(h.a.mode.kind).toBe('normal');
-    expect(h.a.doc.edge('shell_1.fail->agent_1')).toMatchObject({ loop: true, max_traversals: 3 });
+  it('[P2] in a narrow pane the form of a new loop shows its buttons whole, and they work', () => {
+    for (const cols of [70, 40]) {
+      const h = open(undefined, { cols, rows: 30 });
+      h.a.doc.addNode('agent', { x: 16, y: 300 });
+      h.a.doc.addNode('shell', { x: 160, y: 300 });
+      h.a.doc.connect('agent_1', 'done', 'shell_1');
+      h.a.rebuild();
+      h.a.connect('shell_1', 'fail', 'agent_1');
+      expect(h.a.form.view.focus).toBe('max:shell_1.fail->agent_1');
+      h.feed('\x7f7');
+      h.click(h.textCell('[ Apply ]'));
+      expect(h.a.mode.kind).toBe('normal');
+      expect(h.a.doc.edge('shell_1.fail->agent_1')).toMatchObject({ loop: true, max_traversals: 7 });
+    }
   });
 
   it('[P1] a double-click on a toolbar button that opens a dialog leaves it open ([ Validate ], [ ? ])', async () => {
@@ -154,15 +152,15 @@ describe('Codex M6 review: dialogs and hotspots', () => {
 
   it('[P3] the compact save status comes from the document, not from the workflow name', () => {
     const toolbar = (h: Harness) => h.dump().split('\n')[0]!;
-    const saving = open(fresh('power_saving'), { cols: 80, rows: 24 });
+    const saving = open(fresh('power_saving'), { cols: 90, rows: 24 });
     expect(saving.a.doc.dirty).toBe(false);
     expect(toolbar(saving)).toMatch(/ saved$/);
     expect(toolbar(saving)).not.toContain('saving');
-    const conflicts = open(fresh('RESOLVE_CONFLICTS'), { cols: 80, rows: 24 });
+    const conflicts = open(fresh('RESOLVE_CONFLICTS'), { cols: 90, rows: 24 });
     expect(toolbar(conflicts)).not.toContain('CONFLICT');
-    expect(conflicts.a.layout().buttons[0].label).toBe('[ Undo ]');
+    expect(conflicts.a.layout().buttons[1].label).toBe('[ Undo ]');
     // A full header naming CONFLICTS is not the clickable conflict header either.
-    const L = editorLayout(180, 45, { toolbox: 'auto', inspector: false, head: ' RESOLVE_CONFLICTS · editing mine.json · saved ', status: 'saved' });
+    const L = editorLayout(180, 45, { toolbox: 'closed', head: ' RESOLVE_CONFLICTS · editing mine.json · saved ', status: 'saved' });
     expect(L.header!.text).toContain('RESOLVE_CONFLICTS');
     const wide = open(fresh('RESOLVE_CONFLICTS'), { cols: 180, rows: 45 });
     const hd = wide.a.layout().header;
@@ -189,7 +187,7 @@ describe('Codex M6 review: drops and drags', () => {
         { from: 'b.ok', to: 'done' },
         { from: 'b.fail', to: 'a', loop: true, max_traversals: 2, on_exhausted: 'done' },
       ],
-    });
+    }, { toolbox: true });
     h.a.render();
     const scene = h.a.scene;
     const ok = scene.routes.find((r: any) => r.edge.id === 'b.ok->done');
@@ -208,7 +206,7 @@ describe('Codex M6 review: drops and drags', () => {
   });
 
   it('[P2] releasing an isolated node over the toolbox never inserts it into a line hidden behind it', () => {
-    const h = open();
+    const h = open(undefined, { toolbox: true });
     h.a.doc.addNode('shell', { x: 480, y: 300 });
     h.a.rebuild();
     h.a.render();
@@ -255,7 +253,7 @@ describe('Codex M6 review: drops and drags', () => {
     const h = open(wf, { cols: 90, rows: 30 });
     const before = h.a.doc.text();
     h.dblclick({ x: 72, y: 15 });
-    expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Add node' });
+    expect(h.a.mode).toMatchObject({ kind: 'add', place: 'canvas' });
     await h.key(ch('1'));
     expect(h.a.doc.node('agent_1').ui).toBeUndefined();
     expect(overlapping(h)).toEqual([]);
@@ -265,7 +263,7 @@ describe('Codex M6 review: drops and drags', () => {
   });
 
   it('[P2] after Fit, a drop in the margin left of / above scene cell 1 lands exactly at the drop point', async () => {
-    const h = open(undefined, { cols: 100, rows: 25 });
+    const h = open(undefined, { cols: 100, rows: 25, toolbox: true });
     const before = h.a.doc.text();
     await h.key(ch('0'));
     h.a.render();
@@ -280,7 +278,7 @@ describe('Codex M6 review: drops and drags', () => {
   });
 
   it('[P2] after Fit, a double-click add and a toolbox click land where shown and nothing else moves', async () => {
-    const h = open(undefined, { cols: 100, rows: 25 });
+    const h = open(undefined, { cols: 100, rows: 25, toolbox: true });
     const before = h.a.doc.text();
     await h.key(ch('0'));
     h.a.render();
@@ -289,7 +287,7 @@ describe('Codex M6 review: drops and drags', () => {
     expect(view0.ox).toBeLessThan(0); // Fit centred the graph: the view starts in the margin
     for (const at of [{ x: 60, y: 18 }, { x: 25, y: 3 }]) {
       h.dblclick(at);
-      expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Add node' });
+      expect(h.a.mode).toMatchObject({ kind: 'add', place: 'canvas' });
       await h.key(ch('4'));
       const id = h.a.view.selected;
       expect(h.cellOf(id)).toEqual(at);
@@ -300,7 +298,7 @@ describe('Codex M6 review: drops and drags', () => {
     await h.key(ch('u'));
     expect(h.a.doc.text()).toBe(before);
 
-    const k = open(undefined, { cols: 100, rows: 25 });
+    const k = open(undefined, { cols: 100, rows: 25, toolbox: true });
     await k.key(ch('0'));
     k.a.render();
     const s0 = k.cellOf('start');
@@ -309,16 +307,16 @@ describe('Codex M6 review: drops and drags', () => {
   });
 
   it('[P2] a toolbox click never stacks the new box on another one (with or without a selection)', () => {
-    const h = open(undefined, { cols: 100, rows: 30 });
-    h.click(h.cellOf('start'));
+    const h = open(undefined, { cols: 100, rows: 30, toolbox: true });
+    h.select('start');
     expect(h.a.view.selected).toBe('start');
     h.click(toolCell(h, 'command'));
     expect(h.a.doc.node('command_1')).toBeTruthy();
     expect(overlapping(h)).toEqual([]);
-    h.dblclick(h.cellOf('done'));
-    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'done' });
+    h.click(h.cellOf('done'));
+    expect(h.a.form.id).toBe('done');
 
-    const k = open(undefined, { cols: 100, rows: 30 });
+    const k = open(undefined, { cols: 100, rows: 30, toolbox: true });
     k.a.view.selected = null;
     k.a.render();
     k.click(toolCell(k, 'gate'));
@@ -327,15 +325,15 @@ describe('Codex M6 review: drops and drags', () => {
   });
 
   it('[P2] a drop on an existing node does not stack: both stay visible and hit-test as themselves', async () => {
-    const h = open();
+    const h = open(undefined, { toolbox: true });
     h.drag(toolCell(h, 'command'), h.cellOf('done'));
     expect(h.a.doc.node('command_1')).toBeTruthy();
     expect(overlapping(h)).toEqual([]);
     h.dblclick(h.cellOf('command_1'));
-    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'command_1' });
+    expect(h.a.form.id).toBe('command_1');
     await h.esc();
     h.dblclick(h.cellOf('done'));
-    expect(h.a.mode).toMatchObject({ kind: 'inspect', node: 'done' });
+    expect(h.a.form.id).toBe('done');
     await h.esc();
     // A node moved onto another one does not stack either.
     h.drag(h.cellOf('start'), h.cellOf('done'));
