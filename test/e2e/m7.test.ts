@@ -154,7 +154,7 @@ load().setup({ bin = ${lua(BIN)}, node = ${lua(process.execPath)}, state_dir = $
     await waitFor('picker open on old snapshots', () => fs.existsSync(ready));
     send(block, 'n');
     await shows(block, 'Press n again to pick');
-    await new Promise((r) => setTimeout(r, 700)); // pressed again, not held down
+    await new Promise((r) => setTimeout(r, 2100)); // pressed again, not held down
     send(block, 'n');
     await shows(block, 'Feedback for');
     send(block, '\x13'); // Ctrl-S

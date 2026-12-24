@@ -111,7 +111,7 @@ export class CanvasApp {
   constructor(runId: string, initialFocus?: FocusTarget) {
     this.runId = runId;
     this.initialFocus = initialFocus;
-    this.term = new Term();
+    this.term = new Term(process.stdin, process.stdout, { releases: true });
     this.scr = new Screen(80, 24);
   }
 
@@ -710,6 +710,7 @@ export class CanvasApp {
     }
     if (m.kind === 'file') {
       this.touch();
+      this.card()?.saw(k);
       if (m.view.key(k) === 'close') this.mode = m.back;
       return this.render();
     }
@@ -886,7 +887,7 @@ export class CanvasApp {
     if (!card) {
       card = new DecisionCard(new DecisionModel(this.snap!, { node_id: n.id, iter: n.iter }, this.drafts.get(gateKey(n.id, n.iter))), o);
       this.readReview(card);
-    }
+    } else if (o.key) card.saw({ kind: 'char', ch: o.key, ctrl: false, alt: false });
     this.mode = { kind: 'card', card };
   }
 
@@ -894,8 +895,7 @@ export class CanvasApp {
   private readReview(card: DecisionCard): void {
     const file = card.model.evidence.find((e) => path.basename(e.file) === 'gate.md')?.file;
     try {
-      // An agent's words in it must not take back their indent and pass for the daemon's own lines.
-      card.model.review = file ? readHead(file, { maxBytes: REVIEW_BYTES, overwrite: false }).lines.join('\n') : null;
+      card.model.review = file ? readHead(file, { maxBytes: REVIEW_BYTES }).lines.join('\n') : null;
     } catch {
       card.model.review = null;
     }

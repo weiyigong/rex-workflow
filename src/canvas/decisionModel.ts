@@ -129,7 +129,11 @@ export class DecisionModel {
 
   get evidence(): Evidence[] {
     const g = this.gate;
-    const files = [g?.artifact, ...(g?.artifacts ?? []), ...this.before().map((n) => n.artifact)];
+    const own = g?.artifacts ?? [];
+    // Where the workflow picks nothing to show, the changes of the agents before the gate are part of what it is about.
+    const picked = own.some((f) => f !== g?.artifact && baseName(f) !== 'gate.md' && baseName(f) !== 'prompt.md');
+    const diffs = (n: NodeView) => (picked ? [] : (n.artifacts ?? []).filter((f) => baseName(f) === 'diff.patch'));
+    const files = [g?.artifact, ...own, ...this.before().flatMap((n) => [n.artifact, ...diffs(n)])];
     return [...new Set(files)].flatMap((file) => (file && baseName(file) !== 'prompt.md' ? [{ label: this.nameOf(file), file }] : []));
   }
 

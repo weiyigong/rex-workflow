@@ -8,7 +8,7 @@ import { readHead } from '../../src/canvas/fileView.ts';
 import { SpriteLayer } from '../../src/canvas/sprites.ts';
 import { type Key, type KeyName, type Mouse, Term } from '../../src/canvas/term.ts';
 import type { NodeView } from '../../src/schema/ipc.ts';
-import { decision } from './helpers/decision.ts';
+import { decision, needs } from './helpers/decision.ts';
 
 let tmp: string;
 let gateDir: string;
@@ -68,7 +68,7 @@ describe('what the card shows of the review file', () => {
     expect(c.text()).toContain('Integration: abc (1 commits over main)');
     put('gate.md', '# Gate Land gate (iter 1)\n\nIntegration: `def` \x1b[31m(2 commits over main)\u{202e}\n');
     c.update();
-    expect(c.text()).toContain('Integration: def (2 commits over main)');
+    expect(c.text()).toContain('Integration: def ^[[31m(2 commits over main)<U+202E>');
     fs.rmSync(file);
     c.update();
     expect(c.text()).toContain('Test: ok · passed on retry');
@@ -163,11 +163,46 @@ describe('files read from the card', () => {
   });
 });
 
+it('nothing in a diff or a text takes back what is before it; only the log of a command is read like a terminal', async () => {
+  const text = '-const safe = 1;\r+const evil = 2;\n+ab\b\bcd\x9b1m\tx\r\n';
+  const c = app({ artifact: put('diff.patch', text) });
+  await c.press('enter', 'v');
+  expect(c.text()).toContain('-const safe = 1;^M+const evil = 2;');
+  expect(c.text()).toMatch(/\+ab\^H\^Hcd<U\+009B>1m +x\^M/);
+  const log = app({ artifact: put('shell.log', '10%\r100%\nab\b\bcd\n') });
+  await log.press('enter', 'v');
+  expect(log.text()).toMatch(/▸ shell\.log[^▸]+│ 100%[^▸]+│ cd /);
+});
+
 it('a line full of backspaces is cut before it is cleaned up, and says so', () => {
   const at = performance.now();
-  const { lines, cut } = readHead(put('bs.log', 'x'.repeat(120_000) + '\b'.repeat(120_000)));
+  const { lines, cut } = readHead(put('bs.log', 'x'.repeat(120_000) + '\b'.repeat(120_000)), { log: true });
   expect([lines.length, cut]).toEqual([1, true]);
   expect(performance.now() - at).toBeLessThan(2000); // 11 s without the cut
+});
+
+it('a key held down since the canvas used it itself takes no step on the card that it leads to', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const c = app();
+  let answer!: (r: unknown) => void;
+  c.a.ipc.call = (_: string, params: Record<string, unknown>) => (c.calls.push(params), new Promise((r) => { answer = r; }));
+  await c.press('enter');
+  const sent = c.press('y');
+  await settle();
+  vi.advanceTimersByTime(3000);
+  await c.press('esc', 'y'); // opens the card that still waits for its answer
+  answer(needs());
+  await sent;
+  vi.advanceTimersByTime(500);
+  await c.press('y');
+  expect(c.text()).toContain('Let go of y');
+  expect(c.calls).toHaveLength(1);
+
+  const q = app({ artifact: put('gate.md', 'x'), choices: [{ id: 'quit', label: 'Give up', key: 'q', note: 'none', landing: false }] });
+  await q.press('enter', 'v', 'q');
+  vi.advanceTimersByTime(500);
+  await q.press('q');
+  expect([q.a.mode.kind, q.calls]).toEqual(['card', []]);
 });
 
 it('a jump to a gate that waits again opens a card that can decide in place of the stale one', async () => {

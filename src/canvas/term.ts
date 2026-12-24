@@ -15,7 +15,8 @@ export type KeyName = 'up' | 'down' | 'left' | 'right' | 'enter' | 'esc' | 'tab'
  * pasted newline as text instead of submitting.
  */
 export type Key =
-  | { kind: 'char'; ch: string; ctrl: boolean; alt: boolean; burst?: boolean }
+  /** `fresh`: the terminal reported that this key was let go since it last came, so it is not held down. */
+  | { kind: 'char'; ch: string; ctrl: boolean; alt: boolean; burst?: boolean; fresh?: boolean }
   | { kind: 'key'; name: KeyName; shift: boolean; alt?: boolean; burst?: boolean };
 
 export interface Mouse {
@@ -47,6 +48,10 @@ export interface TermEvents {
 }
 
 const ESC = '\x1b';
+/** The numeric keypad in the Kitty protocol: characters from 57399 on, then these keys. */
+const KEYPAD = 57399;
+const KEYPAD_CHARS = '0123456789./*-+\r=,';
+const KEYPAD_KEYS: (KeyName | null)[] = ['left', 'right', 'up', 'down', 'pgup', 'pgdn', 'home', 'end', null, 'delete'];
 const PASTE_END = `${ESC}[201~`;
 /** How long an unfinished escape sequence may wait for its next bytes. */
 const ESC_WAIT_MS = 30;
@@ -92,11 +97,16 @@ export class Term extends EventEmitter<TermEvents> {
   private pendingSince: number | null = null;
   private active = false;
   private probeWaiters: ((s: string) => void)[] = [];
+  private readonly releases: boolean;
+  /** Characters whose key was let go since they last came, in lower case (a release names the unshifted key). */
+  private readonly letGo = new Set<string>();
 
-  constructor(input: NodeJS.ReadStream = process.stdin, output: NodeJS.WriteStream = process.stdout) {
+  /** `releases`: ask for key releases (Kitty keyboard protocol). A terminal without them ignores that. */
+  constructor(input: NodeJS.ReadStream = process.stdin, output: NodeJS.WriteStream = process.stdout, o: { releases?: boolean } = {}) {
     super();
     this.input = input;
     this.output = output;
+    this.releases = o.releases ?? false;
   }
 
   write(s: string): void {
@@ -118,6 +128,8 @@ export class Term extends EventEmitter<TermEvents> {
     this.output.on('resize', this.onResize);
     // alt screen, hide cursor, button+drag mouse (SGR), focus events, in-band resize (2048), bracketed paste (2004)
     this.write(`${ESC}[?1049h${ESC}[?25l${ESC}[?1000h${ESC}[?1002h${ESC}[?1006h${ESC}[?1004h${ESC}[?2048h${ESC}[?2004h`);
+    // Event types only: text still comes as plain text, whatever the layout or input method.
+    if (this.releases) this.write(`${ESC}[>2u`);
   }
 
   /** Restore the terminal. Synchronous and idempotent, so it is safe from a process 'exit' handler. */
@@ -129,6 +141,8 @@ export class Term extends EventEmitter<TermEvents> {
     this.pendingSince = null;
     this.buf = '';
     this.paste = null;
+    this.letGo.clear();
+    if (this.releases) this.write(`${ESC}[<u`);
     this.write(`${ESC}[?2004l${ESC}[?2048l${ESC}[?1004l${ESC}[?1006l${ESC}[?1002l${ESC}[?1000l${ESC}[0m${ESC}[?25h${ESC}[?1049l`);
     this.input.off('data', this.onData);
     this.input.off('end', this.onHangup);
@@ -322,13 +336,38 @@ export class Term extends EventEmitter<TermEvents> {
     if (c === '\r' || c === '\n') this.emit('key', { kind: 'key', name: 'enter', shift: false, alt, ...burst });
     else if (c === '\t') this.emit('key', { kind: 'key', name: 'tab', shift: false, alt, ...burst });
     else if (code === 0x7f || code === 0x08) this.emit('key', { kind: 'key', name: 'backspace', shift: false, alt, ...burst });
-    else if (code < 0x20) this.emit('key', { kind: 'char', ch: String.fromCharCode(code + 96), ctrl: true, alt, ...burst });
+    else if (code < 0x20) {
+      const ch = String.fromCharCode(code + 96);
+      this.emit('key', { kind: 'char', ch, ctrl: true, alt, ...burst, ...this.fresh(ch) });
+    }
     else {
       const ch = String.fromCodePoint(s.codePointAt(0)!);
-      this.emit('key', { kind: 'char', ch, ctrl: false, alt, ...burst });
+      this.emit('key', { kind: 'char', ch, ctrl: false, alt, ...burst, ...this.fresh(ch) });
       return ch.length;
     }
     return 1;
+  }
+
+  private fresh(ch: string): { fresh?: true } {
+    return this.letGo.delete(ch.toLowerCase()) ? { fresh: true } : {};
+  }
+
+  /** `CSI code;mods u`: a key that is no plain text, which means the same as its old form. */
+  private kittyKey(code: number, mods: number): void {
+    const alt = !!(mods & 2);
+    // Super, Hyper and Meta are not for us; from 57344 on are keys without a character.
+    if (!code || mods & 0b111000) return;
+    const keypad = KEYPAD_KEYS[code - KEYPAD - KEYPAD_CHARS.length];
+    if (keypad) return void this.emit('key', { kind: 'key', name: keypad, shift: !!(mods & 1), alt });
+    if (code >= 57344 && code <= 63743) return;
+    if (code === 27 || (code === 91 && mods & 4)) this.emit('key', { kind: 'key', name: 'esc', shift: false });
+    else if (code === 9 && mods & 1) this.emit('key', { kind: 'key', name: 'backtab', shift: true, alt });
+    else if (mods & 4 && code !== 9 && code !== 13 && code !== 127) {
+      if (code === 32 || (code >= 64 && code < 127)) this.plain(String.fromCharCode(code & 0x1f), alt);
+    } else {
+      const ch = String.fromCodePoint(code);
+      this.plain(mods & 1 ? ch.toUpperCase() : ch, alt);
+    }
   }
 
   private parseCsi(s: string): number {
@@ -393,7 +432,19 @@ export class Term extends EventEmitter<TermEvents> {
       this.paste = '';
       return;
     }
-    const mods = (Number(params.split(';')[1]) || 1) - 1;
+    const [mod, event] = (params.split(';')[1] ?? '').split(':').map(Number);
+    const mods = (mod || 1) - 1;
+    const first = parseInt(params, 10) || 0;
+    const code = KEYPAD_CHARS.codePointAt(first - KEYPAD) ?? first;
+    if (event === 3) {
+      if (final === 'u' && code <= 0x10ffff) this.letGo.add(String.fromCodePoint(code).toLowerCase());
+      return;
+    }
+    if (final === 'u' && !priv) {
+      // Reported as a repeat: whatever was let go before, this one is held.
+      if (event === 2 && code <= 0x10ffff) this.fresh(String.fromCodePoint(code));
+      return void (code <= 0x10ffff && this.kittyKey(code, mods));
+    }
     const shift = !!(mods & 1);
     const alt = !!(mods & 2);
     const names: Record<string, KeyName> = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end', Z: 'backtab' };
@@ -403,9 +454,8 @@ export class Term extends EventEmitter<TermEvents> {
       return;
     }
     if (final === '~') {
-      const code = params.split(';')[0];
       const map: Record<string, KeyName> = { '5': 'pgup', '6': 'pgdn', '3': 'delete', '1': 'home', '4': 'end' };
-      const name = map[code ?? ''];
+      const name = map[code];
       if (name) this.emit('key', { kind: 'key', name, shift, alt });
     }
   }

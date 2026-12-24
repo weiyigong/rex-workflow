@@ -51,6 +51,14 @@ describe('what there is to read', () => {
     expect(labels(joined)).toEqual(['a output']);
   });
 
+  it('has the diff of an agent before a gate that shows nothing of its own', () => {
+    const dir = `${RUN}/nodes/coder/iter-2`;
+    const coder = node('coder', { label: 'Coder', iter: 2, artifact: `${dir}/output.md`, artifacts: [`${dir}/diff.patch`, `${dir}/prompt.md`] });
+    const labels = (artifacts: string[]) => open(decision({ nodes: [coder], gate: { artifacts }, edges: [edge('coder', 'done', 'land_gate')] })).evidence.map((e) => e.label);
+    expect(labels([GATE.artifact!])).toEqual(['Review file', 'Coder output · iter 2', 'Coder diff · iter 2']);
+    expect(labels(GATE.artifacts!)).toEqual(['Review file', 'Integration diff', 'Coder output · iter 2']);
+  });
+
   it('counts the step of a used-up loop that ends at the gate', () => {
     const loop = (traversals: number) => open(decision({ gate: { artifact: null, artifacts: [] }, edges: [edge('test', 'fail', 'coder', { loop: true, max: 2, traversals, on_exhausted: 'land_gate' })] })).evidence;
     expect(loop(1)).toEqual([]);

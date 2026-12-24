@@ -35,9 +35,11 @@ const CARD_W = 90;
 const MIN = { cols: 24, rows: 8 };
 const LABEL_W = 10;
 const TEXT_ROWS = [3, 10] as const;
-/** A key that comes again sooner is held down (longer than the usual delay before keys repeat). */
-const HELD_MS = 600;
+/** Where the terminal reports no key releases: a key that comes again sooner may be held down (macOS waits up to 1.8 s before it repeats one). */
+const HELD_MS = 2000;
+const KEY_NAMES: Record<string, string> = { enter: 'Enter', ' ': 'Space', '^s': 'Ctrl-S' };
 
+const keyId = (k: Key) => (k.kind === 'key' ? k.name : (k.ctrl ? '^' : '') + k.ch);
 const inside = (r: Rect, x: number, y: number) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 const button = (label: string, w = Infinity) => `[ ${fit(label, w - 4)} ]`;
 
@@ -52,11 +54,18 @@ export class DecisionCard {
   private step: Phase;
   private since: number;
   private press: ControlId | null = null;
-  /** The last letter or digit, and when it came: also one that did nothing, or a held key would pass for a new one. */
-  private last: { ch: string; at: number } | null = null;
+  /** The last key, and when it came: also one that did nothing, or a held key would pass for a new one. */
+  private last: { key: string; at: number } | null = null;
+  /** The key being handled, when it may still be held down from the step before: it must not take the next one. */
+  private held: string | null = null;
   private readonly edit: TextEdit;
   private scroll = 0;
-  private follow = false;
+  /** Bring the control in use into view: `step` leaves an error that needs the room, `user` does not. */
+  private follow: 'step' | 'user' | null = null;
+  /** Bring the cursor of the text into view (the wheel must be able to leave it). */
+  private reveal = true;
+  /** The scroll on the screen now. */
+  private drawn = 0;
   private rect: Rect | null = null;
   private body: Rect = { x: 0, y: 0, w: 1, h: 1 };
   private controls: Control[] = [];
@@ -72,7 +81,7 @@ export class DecisionCard {
     const asked = o.key === undefined ? undefined : model.choiceFor(o.key);
     this.asked = asked ? `pick:${asked.id}` : null;
     if (asked) {
-      this.last = { ch: o.key!, at: this.since };
+      this.last = { key: o.key!, at: this.since };
       model.notice = { text: `Press ${o.key} again to pick ${asked.label}`, error: false };
     }
   }
@@ -85,7 +94,13 @@ export class DecisionCard {
     this.press = null;
     this.scroll = 0;
     this.focus = p.kind === 'writing' ? 'text' : null;
-    this.follow = p.kind === 'writing';
+    this.follow = p.kind === 'writing' ? 'step' : null;
+    this.reveal = true;
+  }
+
+  /** A key that the host used itself, to open this card or to come back to it: held down, it comes here next. */
+  saw(k: Key): void {
+    this.last = { key: keyId(k), at: this.now() };
   }
 
   key(k: Key): CardEvent {
@@ -93,8 +108,9 @@ export class DecisionCard {
     this.press = null;
     const m = this.model;
     const now = this.now();
-    const held = k.kind === 'char' && this.last?.ch === k.ch && now - this.last.at < HELD_MS;
-    if (k.kind === 'char') this.last = { ch: k.ch, at: now };
+    const key = keyId(k);
+    this.held = this.last?.key === key && now - this.last.at < HELD_MS && !(k.kind === 'char' && k.fresh) ? key : null;
+    this.saw(k);
     if (this.guard && (k.kind !== 'char' || k.ch !== this.guard.key)) this.guard.key = null;
     if (k.kind === 'key' && k.name === 'esc') return m.back() ? null : { kind: 'close' };
     const step = m.phase.kind;
@@ -109,44 +125,52 @@ export class DecisionCard {
     // Typed ahead, or pasted into a terminal that does not mark a paste: not a decision.
     if (k.burst) return this.say('Several keys came at once, so none was used: press one at a time');
     if (k.kind === 'char') {
-      if (save && step === 'writing') return this.sent(m.submit());
+      if (save && step === 'writing') return this.use('send');
       if (k.ctrl || k.alt) return null;
-      return k.ch === ' ' && step !== 'writing' ? this.use(this.focus) : this.letter(k, held);
+      return k.ch === ' ' && step !== 'writing' ? this.activate() : this.letter(k);
     }
-    if (k.name === 'enter') return k.alt ? null : this.use(this.focus);
+    if (k.name === 'enter') return k.alt ? null : this.activate();
     if (k.name === 'tab' || k.name === 'down' || k.name === 'right') this.move(1);
     else if (k.name === 'backtab' || k.name === 'up' || k.name === 'left') this.move(-1);
     else this.page(k.name);
     return null;
   }
 
-  private letter(k: Extract<Key, { kind: 'char' }>, held: boolean): CardEvent {
+  /** Enter or Space on the control in use: never on one that is out of sight. */
+  private activate(): CardEvent {
+    const c = this.controls.find((x) => x.id === this.focus);
+    if (c) {
+      const { h } = this.body;
+      const rows = Math.min(c.y + c.h, this.scroll + h) - Math.max(c.y, this.scroll);
+      if (this.scroll !== this.drawn || rows < Math.min(c.h, h)) {
+        this.follow = 'user';
+        return this.model.notice ? null : this.say('That was out of sight: look, then press it again');
+      }
+    }
+    return this.use(this.focus);
+  }
+
+  private letter(k: Extract<Key, { kind: 'char' }>): CardEvent {
     const m = this.model;
     const step = m.phase.kind;
     if (step === 'writing') {
       this.typed(k);
       return null;
     }
-    // One long press must not pick a choice and then confirm it too.
-    if (held && (step === 'choosing' ? m.choiceFor(k.ch) : step === 'confirming' && k.ch === 'y')) return this.say(`Let go of ${k.ch}, then press it again`);
     if (step === 'choosing') {
       const c = m.choiceFor(k.ch);
       if (c && this.guard && this.guard.key !== k.ch) {
         this.guard.key = k.ch;
         return this.say(`This card opened by itself; press ${k.ch} again`);
       }
-      if (c) {
-        this.guard = null;
-        return this.use(`pick:${c.id}`);
-      }
+      if (c) return this.use(`pick:${c.id}`);
     }
-    if (step === 'confirming') {
-      if (k.ch === 'y') return this.sent(m.submit());
+    if (m.phase.kind === 'confirming') {
+      if (k.ch === 'y') return this.use('confirm');
       if (k.ch === 'n') return m.back(), null;
-      if (k.ch === 'A' && m.phase.kind === 'confirming' && m.phase.audit.ackRequired) {
-        m.acknowledge(true);
+      if (k.ch === 'A' && m.phase.audit.ackRequired) {
         this.go('ack');
-        return null;
+        return m.phase.acked ? null : this.use('ack');
       }
     }
     if (k.ch !== 'v') return null;
@@ -175,6 +199,7 @@ export class DecisionCard {
     if (m.drag) return null;
     const pressed = this.press;
     this.press = null;
+    this.held = null;
     if (m.release) {
       if (!c || c.id !== pressed) return null;
       this.focus = c.id;
@@ -203,7 +228,7 @@ export class DecisionCard {
 
   private sent(params: ReturnType<DecisionModel['submit']>): CardEvent {
     if (params) return { kind: 'send', params };
-    if (this.model.phase === this.step && this.step.kind === 'writing') this.go('text');
+    if (this.model.phase === this.step && this.step.kind === 'writing') this.go('text', 'step');
     return null;
   }
 
@@ -212,15 +237,17 @@ export class DecisionCard {
   }
 
   private typed(k: Key): boolean {
+    this.reveal = true;
     const did = editKey(this.edit, k, this.size);
     if (did === 'changed') this.model.write(this.edit.text);
     if (did) this.go('text');
     return !!did;
   }
 
-  private go(id: ControlId): void {
+  private go(id: ControlId, follow: 'step' | 'user' = 'user'): void {
     this.focus = id;
-    this.follow = true;
+    this.follow = follow;
+    this.reveal = true;
   }
 
   private move(d: 1 | -1): void {
@@ -247,10 +274,13 @@ export class DecisionCard {
       const evidence = m.evidence[Number(id.slice(4))];
       return evidence ? { kind: 'view', evidence } : null;
     }
+    if (id === 'cancel' || id === 'close') return { kind: 'close' };
+    if (id === 'back') return m.back(), null;
+    // What is left gives consent, and each such step needs a key press of its own.
+    if (this.held) return m.notice?.error ? null : this.say(`Let go of ${KEY_NAMES[this.held] ?? this.held}, wait 2 s, then press it again`);
+    this.guard = null;
     if (id.startsWith('pick:')) return this.sent(m.pick(id.slice(5)));
     if (id === 'send' || id === 'confirm') return this.sent(m.submit());
-    if (id === 'cancel' || id === 'close') return { kind: 'close' };
-    if (id === 'back') m.back();
     if (id === 'ack' && p.kind === 'confirming') m.acknowledge(!p.acked);
     return null;
   }
@@ -374,7 +404,8 @@ export class DecisionCard {
       const most = Math.max(1, Math.floor(room / 3));
       const cut = lines.length > most && this.vReads;
       for (const l of cut ? lines.slice(0, most - 1) : lines) say(l);
-      if (cut) say('… v opens all of it', 'dim');
+      // While feedback is written, v is text.
+      if (cut) say(p.kind === 'writing' ? `… all of it is in [ ${m.evidence[0]!.label} ]` : '… v opens all of it', 'dim');
     }
     const last = !tall && p.kind !== 'stale';
     if (!last) read();
@@ -445,10 +476,12 @@ export class DecisionCard {
     scr.text(b.x, y + 1, this.title(W), { ...edge, bold: true });
 
     const on = L.controls.find((c) => c.id === this.focus);
-    if (on?.id === 'text') showCursor(this.edit, on.h, this.size);
-    if (this.follow && on && !long) this.scroll = Math.max(on.y + on.h - b.h, Math.min(this.scroll, on.y - (on.id === 'text' ? 1 : 0)));
-    this.follow = false;
-    this.scroll = Math.max(0, Math.min(this.scroll, L.height - b.h));
+    if (on?.id === 'text' && this.reveal) showCursor(this.edit, on.h, this.size);
+    else if (on?.id === 'text') editWheel(this.edit, 0, on.h, this.size);
+    this.reveal = false;
+    if (on && (this.follow === 'user' || (this.follow === 'step' && !long))) this.scroll = Math.max(on.y + on.h - b.h, Math.min(this.scroll, on.y - (on.id === 'text' ? 1 : 0)));
+    this.follow = null;
+    this.scroll = this.drawn = Math.max(0, Math.min(this.scroll, L.height - b.h));
     const shows = (ry: number) => ry >= this.scroll && ry < this.scroll + b.h;
     const top = b.y - this.scroll;
     for (const t of L.words) if (shows(t.y)) scr.text(b.x + t.x, top + t.y, fit(t.text, W - t.x), { ...bg, fg: p[t.tone], bold: t.bold });
@@ -485,4 +518,4 @@ function choiceFace(c: ChoiceRow): string {
 }
 
 const choiceHint = (c: ChoiceRow) =>
-  [c.leads, c.landing ? 'lands after you confirm' : null, c.feedback === 'none' ? null : `feedback ${c.feedback}`].filter(Boolean).join(' · ');
+  [c.leads, c.landing ? 'can land · asks to confirm' : null, c.feedback === 'none' ? null : `feedback ${c.feedback}`].filter(Boolean).join(' · ');

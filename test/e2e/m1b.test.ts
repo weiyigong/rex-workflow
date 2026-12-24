@@ -38,7 +38,7 @@ async function start(e: Env, runId: string): Promise<{ session: string; canvas: 
 }
 
 /** Longer than a card takes for one long press: the same key is then pressed again. */
-const apart = () => new Promise((r) => setTimeout(r, 700));
+const apart = () => new Promise((r) => setTimeout(r, 2100));
 
 const node = async (e: Env, runId: string, id: string) => (await status(e, runId)).nodes.find((n) => n.id === id)!;
 

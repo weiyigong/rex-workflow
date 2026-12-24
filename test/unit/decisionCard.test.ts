@@ -48,7 +48,7 @@ function show(o: { size?: [number, number]; snap?: RunSnapshot; guarded?: boolea
     mouse(x, y, m);
     mouse(x, y, { ...m, release: true });
   };
-  const wait = (ms = 1000) => void (time += ms);
+  const wait = (ms = 2100) => void (time += ms);
   const answer = (over: Partial<ConfirmInfo> = {}) => {
     model.answered(needs(over));
     draw();
@@ -61,7 +61,7 @@ const approved = { run_id: 'r1', node: 'land_gate', iter: 1, choice: 'approved',
 describe('choosing', () => {
   it('shows the gate, what to read, and where every choice leads', () => {
     const c = show();
-    for (const s of ['Your decision · Land gate · iter 1', 'Test: ok · passed on retry', '[ Review file ]', '[ Integration diff ]', '[ Coder output · iter 2 ]', '[ Test log ]', '[ 1 Approve (y) ]', '→ Land on main · lands after you confirm', '[ 2 Reject (n) ]', '↺ Coder · 1/3 used · feedback optional', 'feedback required', '[ Cancel ]']) expect(c.text()).toContain(s);
+    for (const s of ['Your decision · Land gate · iter 1', 'Test: ok · passed on retry', '[ Review file ]', '[ Integration diff ]', '[ Coder output · iter 2 ]', '[ Test log ]', '[ 1 Approve (y) ]', '→ Land on main · can land · asks to confirm', '[ 2 Reject (n) ]', '↺ Coder · 1/3 used · feedback optional', 'feedback required', '[ Cancel ]']) expect(c.text()).toContain(s);
     expect(c.sent).toEqual([]);
   });
 
@@ -216,6 +216,28 @@ describe('feedback', () => {
     expect([c.sent, c.closed(), c.model.draft]).toEqual([[], 0, 'fix it']);
   });
 
+  it('stays where the wheel scrolled it until a key moves the cursor', () => {
+    const c = show({ draft: Array.from({ length: 30 }, (_, i) => `row ${i};`).join('\n') });
+    c.press('n');
+    expect(c.text()).toContain('row 29;');
+    const [x, y] = c.at('row 29;');
+    for (let i = 0; i < 12; i++) c.mouse(x, y, { wheel: -1 });
+    c.draw();
+    expect(c.text()).toContain('row 0;');
+    expect(c.text()).not.toContain('row 29;');
+    c.press('left');
+    expect(c.text()).toContain('row 29;');
+  });
+
+  it('tells where the rest of a long review is, while v is text', () => {
+    const c = show({ review: Array.from({ length: 40 }, (_, i) => `line ${i}`).join('\n') });
+    expect(c.text()).toContain('… v opens all of it');
+    c.press('n', 'v');
+    expect(c.text()).not.toContain('v opens');
+    expect(c.text()).toContain('… all of it is in [ Review file ]');
+    expect([c.viewed, c.model.draft]).toEqual([[], 'v']);
+  });
+
   it('is kept when another choice is picked, and by the model when the card closes', () => {
     const c = show({ draft: 'from before' });
     c.press('n');
@@ -340,10 +362,10 @@ describe('the confirm', () => {
 
 describe('a key held down', () => {
   /** What a terminal sends for one long press: the key, and after a delay the key again and again. */
-  const hold = (c: ReturnType<typeof show>, key: string, each: (ms: number) => void = () => {}) => {
+  const hold = (c: ReturnType<typeof show>, key: string, each: (ms: number) => void = () => {}, delay = 500) => {
     c.press(key);
-    c.wait(500);
-    for (let ms = 500; ms <= 3500; ms += 30) {
+    c.wait(delay);
+    for (let ms = delay; ms <= delay + 3000; ms += 30) {
       each(ms);
       c.press(key);
       c.wait(30);
@@ -360,10 +382,74 @@ describe('a key held down', () => {
     });
     expect(c.sent).toEqual([approved]);
     expect(c.model.phase.kind).toBe('confirming');
-    expect(c.text()).toContain('Let go of y, then press it again');
+    expect(c.text()).toContain('Let go of y, wait 2 s, then press it again');
     c.wait();
     c.press('y');
     expect(c.sent).toEqual([approved, { ...approved, confirm_sha: SHA }]);
+  });
+
+  it('is told from a second press even with the longest delay before keys repeat', () => {
+    const c = show();
+    hold(c, 'y', (ms) => { if (ms === 1800) c.answer(); }, 1800);
+    expect(c.sent).toEqual([approved]);
+    expect(c.model.phase.kind).toBe('confirming');
+  });
+
+  it('that picked a choice does not accept untested code too', () => {
+    const c = show({ snap: decision({ gate: { choices: [{ id: 'approved', label: 'Approve', key: 'A', note: 'none', landing: true }] } }) });
+    hold(c, 'A', (ms) => { if (ms === 500) c.answer({ test_status: 'skipped', ack_required: true }); });
+    expect(c.model.phase).toMatchObject({ kind: 'confirming', acked: false });
+    c.press(char('A', { fresh: true }));
+    expect(c.model.phase).toMatchObject({ acked: true });
+    c.press('y');
+    expect(c.last()).toMatchObject({ confirm_sha: SHA, ack_untested: SHA });
+  });
+
+  it.each([' ', 'enter'])('that accepts untested code does not take it back: %j', (key) => {
+    const c = show();
+    c.press('y');
+    c.answer({ test_status: 'skipped', ack_required: true });
+    c.press('down');
+    hold(c, key);
+    expect(c.model.phase).toMatchObject({ kind: 'confirming', acked: true });
+    expect(c.sent).toEqual([approved]);
+  });
+
+  it('sends feedback once, also when that fails, and keeps the reason in sight', () => {
+    const c = show();
+    c.press(...'nx', SAVE);
+    c.model.failed('daemon went away');
+    for (let i = 0; i < 20; i++) {
+      c.wait(100);
+      c.press(SAVE);
+    }
+    expect(c.sent).toHaveLength(1);
+    expect(c.text()).toContain('daemon went away');
+  });
+
+  it('stays held through a click', () => {
+    const c = show();
+    c.press('y');
+    c.answer();
+    c.wait(500);
+    c.press('y');
+    c.click('Confirm 1a2b');
+    c.wait(30);
+    c.press('y');
+    expect(c.sent).toEqual([approved]);
+  });
+
+  it('is no matter where the terminal reports that it was let go, or where another key came between', () => {
+    const c = show({ key: 'y' });
+    c.press(char('y', { fresh: true }));
+    c.answer();
+    c.press(char('y', { fresh: true }));
+    expect(c.last()).toEqual({ ...approved, confirm_sha: SHA });
+    const other = show({ key: 'y' });
+    other.press('1');
+    other.answer();
+    other.press('y');
+    expect(other.last()).toEqual({ ...approved, confirm_sha: SHA });
   });
 
   it.each([{ key: 'y' }, { guarded: true }])('picks nothing on a card that it opened, or that opened under it: %j', (o) => {
@@ -371,7 +457,7 @@ describe('a key held down', () => {
     if (o.key) c.wait(500); // the press itself went to the canvas
     hold(c, 'y');
     expect(c.sent).toEqual([]);
-    expect(c.text()).toContain('Let go of y, then press it again');
+    expect(c.text()).toContain('Let go of y, wait 2 s, then press it again');
     c.wait();
     c.press('y');
     expect(c.sent).toEqual([approved]);
@@ -527,6 +613,43 @@ describe('small panes', () => {
       c.mouse(5, 3, { wheel: 1 });
     }
     for (const word of longError.split(' ')) expect(seen).toContain(word);
+  });
+
+  it('after a long error, the arrows bring each choice into view, and Enter uses only what is in view', () => {
+    const c = show({ size: [40, 12] });
+    c.press('y');
+    c.model.failed(longError);
+    c.draw();
+    expect(c.text()).not.toContain('[ 1 Approve (y) ]');
+    c.press('down');
+    expect(c.text()).toContain('[ 1 Approve (y) ]');
+    c.press('down', 'down');
+    expect(c.text()).toContain('[ 3 Run the');
+    c.press('up', 'up');
+    for (const [away, use] of [['home', 'enter'], ['wheel', ' ']] as const) {
+      if (away === 'wheel') for (let i = 0; i < 9; i++) c.mouse(5, 3, { wheel: -1 });
+      else c.press(away);
+      expect(c.text()).not.toContain('[ 1 Approve (y) ]');
+      c.press(use);
+      expect(c.sent).toHaveLength(1);
+      expect(c.text()).toContain('[ 1 Approve (y) ]');
+    }
+    c.wait();
+    c.press('enter');
+    expect(c.sent).toHaveLength(2);
+  });
+
+  it('uses no choice that End or the wheel moved out of view', () => {
+    const c = show({ size: [40, 12] });
+    c.press('down', 'end');
+    expect(c.text()).not.toContain('[ 1 Approve (y) ]');
+    c.press('enter');
+    expect(c.sent).toEqual([]);
+    expect(c.text()).toContain('[ 1 Approve (y) ]');
+    expect(c.text()).toContain('out of sight');
+    c.wait();
+    c.press('enter');
+    expect(c.sent).toEqual([approved]);
   });
 
   it.each<[number, number]>([[23, 30], [80, 7], [1, 1]])('%ix%i: decides nothing blind', (cols, rows) => {

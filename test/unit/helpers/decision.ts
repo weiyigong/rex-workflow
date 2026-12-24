@@ -3,8 +3,8 @@ import { vi } from 'vitest';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../../../src/schema/ipc.ts';
 import { landingText } from '../../../src/engine/render.ts';
 
-/** A second later on a fake clock: the same key is then pressed again, not held down. */
-export const later = () => void vi.setSystemTime(Date.now() + 1000);
+/** Later on a fake clock: the same key is then pressed again, not held down. */
+export const later = () => void vi.setSystemTime(Date.now() + 2100);
 
 export const SHA = '1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d';
 export const RUN = '/repo/.rex-wf/runs/r1';

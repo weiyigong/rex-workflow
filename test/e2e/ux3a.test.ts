@@ -18,7 +18,7 @@ afterEach(async () => {
 
 const rex = (args: string[], input?: string) => execFileSync('rex', ['-S', SERVER, '--autostart=false', ...args], { encoding: 'utf8', input, timeout: 15_000 });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-/** Longer than one long press of a key, and than a double click: what comes next is meant. */
+/** Longer than a double click: what comes next is meant. */
 const apart = () => sleep(700);
 /** Long enough for a decision that must not come. */
 const quiet = () => sleep(1500);
@@ -59,6 +59,8 @@ function open(e: Env, args: string[], o: { size?: { columns: number; rows: numbe
     gone: (what: string) => until(`${what} off the screen`, () => !text().includes(what)),
     type: (t: string, block = b) => rex(['send', '-s', block, '-b', block, t]),
     key: (k: string) => rex(['send-key', '-s', b, '-b', b, k]),
+    /** A letter or digit pressed and let go. `action`: only that part of it. */
+    press: (c: string, action?: 'press' | 'repeat' | 'release') => rex(['send-key', '-s', b, '-b', b, ...(action ? ['--action', action] : []), /[A-Z]/.test(c) ? `shift+${c.toLowerCase()}` : c]),
     click: async (what: string) => {
       await apart(); // never a double click with the one before, nor the first moment of a card
       const { x, y } = find(what);
@@ -142,7 +144,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await p.shows(CARD);
     p.key('esc');
     await p.gone(CARD);
-    p.type('y');
+    p.press('y');
     await p.shows('Press y again to pick Approve');
     p.key('esc');
     await p.gone(CARD);
@@ -150,17 +152,17 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     const target = { canvas_id: p.b, node_id: 'sign', iter: 1, pending_gate: true };
     expect(ipc(e, 'canvas_focus', target)).toEqual({ status: 'current', handled: [p.b] });
     await p.shows(CARD);
-    p.type('y');
+    p.press('y');
     await p.shows('This card opened by itself; press y again');
     // The same from the command line, in a canvas of its own.
     const q = open(e, ['canvas', '--run', run, '--node', 'sign', '--iter', '1']);
     await q.shows(CARD);
-    q.type('1');
+    q.press('1');
     await q.shows('This card opened by itself; press 1 again');
     await quiet();
     expect(decided(e, run)).toEqual([]);
 
-    p.type('y');
+    p.press('y');
     await ended(e, run);
     expect(decided(e, run)).toMatchObject([{ node: 'sign', iter: 1, choice: 'approved', note: null }]);
     await p.gone(CARD);
@@ -196,7 +198,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     p.key('enter');
     await p.shows('Your decision · sign · iter 2');
     expect(decided(e, run)).toHaveLength(1);
-    p.type('y');
+    p.press('y');
     await ended(e, run);
     expect(decided(e, run).map((x) => [x.iter, x.choice])).toEqual([[1, 'rejected'], [2, 'approved']]);
   }, 120_000);
@@ -212,7 +214,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     const same = () => waitFor('the graph as it was', () => p.text() === graph, 10_000, 150).catch(() => expect(p.text()).toBe(graph));
     p.key('enter');
     await p.shows(CARD);
-    p.type('u');
+    p.press('u');
     await p.shows('[ Confirm: Publish ]');
     expect(p.text()).toContain('Publish it?');
     p.key('esc');
@@ -252,7 +254,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await p.shows('◆ your call');
     p.key('enter');
     await p.shows(CARD);
-    p.type('n');
+    p.press('n');
     await p.shows('Feedback for Reject (optional)');
     p.type('half a thought');
     await p.shows('half a thought');
@@ -309,7 +311,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await p.shows('◆ your call');
     p.key('enter');
     await p.shows('Your decision · land_gate · iter 1');
-    p.type('y');
+    p.press('y');
     await p.shows(`Confirm ${head.slice(0, 10)} · tests passed`);
     expect(p.text()).toContain(head);
     expect(p.text()).toContain('Land changes onto main?');
@@ -317,7 +319,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await quiet();
     expect(decided(e, run)).toEqual([]);
     expect(git(e, 'rev-parse', 'main')).toBe(base);
-    p.type('y');
+    p.press('y');
     await ended(e, run);
     expect(decided(e, run)).toMatchObject([{ choice: 'approved', approved_sha: head, confirmed: true }]);
     expect(git(e, 'rev-parse', 'main')).toBe(head);
@@ -329,17 +331,17 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await p.shows('◆ your call');
     p.key('enter');
     await p.shows('Your decision · land_gate · iter 1');
-    p.type('y');
+    p.press('y');
     await p.shows(`Confirm ${head.slice(0, 10)}`);
     const moved = git(e, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit-tree', `${head}^{tree}`, '-p', head, '-m', 'behind their back');
     git(e, 'update-ref', `refs/heads/${branch}`, moved);
     await apart();
-    p.type('y');
+    p.press('y');
     await p.shows('the integration branch moved since this gate opened');
     expect(p.text()).toContain('Your decision · land_gate · iter 1');
     await p.shows(`Integration: ${moved.slice(0, 10)}`); // the review file of the new commit
     await apart();
-    p.type('y');
+    p.press('y');
     await p.shows('was never tested');
     await quiet();
     expect(decided(e, run)).toEqual([]);
@@ -352,30 +354,57 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await p.shows('◆ your call');
     p.key('enter');
     await p.shows('Your decision · land_gate · iter 1');
-    p.type('y');
+    p.press('y');
     await p.shows(`Confirm ${head.slice(0, 10)} · tests SKIPPED`);
     expect(p.text()).toContain(`[ ] Land untested code at ${head.slice(0, 10)}`);
     await apart();
-    p.type('y');
+    p.press('y');
     await p.shows('No tests ran at this commit: press A to accept that, then y');
-    p.type('A');
+    p.press('A');
     await p.shows('[x] Land untested code');
     await quiet();
     expect(events(e, run).filter((x) => x.t === 'gate_decided' || x.t === 'override')).toEqual([]);
-    p.type('y');
+    p.press('y');
     await ended(e, run);
     expect(events(e, run).filter((x) => x.t === 'override')).toMatchObject([{ kind: 'untested_ack', node: 'land_gate', sha: head }]);
     expect(decided(e, run)).toMatchObject([{ choice: 'approved', approved_sha: head, confirmed: true }]);
     expect(git(e, 'rev-parse', 'main')).toBe(head);
   }, 120_000);
 
+  it('ux3a.7 · keys held down, however slowly they repeat, take one step each; let go and pressed at once, they take the next', async () => {
+    const { e, run, head } = await landing('ux3a-held', 'true');
+    const p = open(e, ['canvas', '--run', run]);
+    await p.shows('Enter decide');
+    const hold = async (key: string) => {
+      p.press(key, 'press');
+      await sleep(1200); // a long delay before the first repeat
+      for (let i = 0; i < 8; i++) p.press(key, 'repeat');
+    };
+    await hold('y');
+    await p.shows('Let go of y');
+    expect(p.text()).toContain('Your decision · land_gate · iter 1');
+    p.press('y', 'release');
+    await hold('y');
+    await p.shows('Let go of y');
+    expect(p.text()).toContain('[ ] Land untested code');
+    p.press('y', 'release');
+    await hold('A');
+    p.press('A', 'release');
+    expect(p.text()).toContain('[x] Land untested code');
+    await quiet();
+    expect(decided(e, run)).toEqual([]);
+    p.press('y');
+    await ended(e, run);
+    expect(decided(e, run)).toMatchObject([{ choice: 'approved', approved_sha: head, confirmed: true }]);
+  }, 120_000);
+
   it('ux3a.8 · the gate of the demo is decided with the mouse alone', async () => {
     const e = makeEnv('ux3a-demo', review);
     const p = open(e, ['demo', '--fast'], { size: { columns: 100, rows: 28 } });
     await p.shows('Test failed');
-    p.type('r');
+    p.press('r');
     await p.shows('Retry the command');
-    p.type('1');
+    p.press('1');
     await p.shows('Review · Enter to decide');
     await p.click('Review diff');
     await p.shows('Your decision · Review diff · iter 1');
@@ -409,7 +438,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     };
     await reach(['land_gate · iter 1', '[ Review file ]', '[ Integration diff ]', '[ worker output ]', '[ test log ]', '[ 1 Approve', '[ 2 Reject'], '[ Cancel ]');
     expect(decided(e, run)).toEqual([]);
-    p.type('y');
+    p.press('y');
     await p.shows(`${head.slice(0, 10)} · `);
     await reach(['Land changes onto main?', `Commit    ${head.slice(0, 10)}`, '2 commits over main', 'Tests     passed', '[ Integration diff ]', '[ Confirm: Approve ]'], '[ Back ]');
     expect(p.text()).toContain(head.slice(0, 10)); // in the title, wherever the rest is scrolled

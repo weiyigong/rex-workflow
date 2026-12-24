@@ -183,6 +183,51 @@ describe('Term input parser', () => {
     for (const c of ['\r', '\x1b', '\x7f', '\x85', '']) expect(isPrintable(c)).toBe(false);
   });
 
+  it('tells a key that was let go from one that is held down, where the terminal reports releases', () => {
+    const { t, evs } = term();
+    const seen = (bytes: string) => {
+      evs.length = 0;
+      t.feed(bytes);
+      return evs.map((e) => ('key' in e ? e.key : e));
+    };
+    const y = { kind: 'char', ch: 'y', ctrl: false, alt: false };
+    expect(seen('y')).toEqual([y]);
+    expect(seen('y')).toEqual([y]);
+    expect(seen('\x1b[121;1:3u')).toEqual([]);
+    expect(seen('y')).toEqual([{ ...y, fresh: true }]);
+    expect(seen('y')).toEqual([y]);
+    expect(seen('\x1b[121;1:3u\x1b[121;1:2u')).toEqual([y]); // a reported repeat
+    // A release names the key without Shift.
+    expect(seen('A\x1b[97;2:3uA')).toEqual([{ ...y, ch: 'A' }, { ...y, ch: 'A', fresh: true }]);
+  });
+
+  it('reads the keys that a terminal with key releases sends in another form as the same keys', () => {
+    const { t, evs } = term();
+    t.feed('\x1b[27u\x1b[27;1:3u\x1b[99;5u\x1b[99;5:3u\x1b[9;2u\x1b[13;5u\x1b[127;3u\x1b[1;1:1A\x1b[1;1:2A\x1b[1;1:3A\x1b[5;1:3~\x1b[120;4u\x1b[121;9u\x1b[57441;2u\x1b[1114112u\x1b[27;129u');
+    expect(keyNames(evs)).toEqual(['esc', 'char:c', 'backtab', 'enter', 'backspace', 'up', 'up', 'char:X', 'esc']);
+    expect(evs[1]).toMatchObject({ key: { ctrl: true } });
+    expect(evs[7]).toMatchObject({ key: { alt: true } });
+  });
+
+  it('reads the numeric keypad and Ctrl-[ as before in Rex, which then sends them as codes', () => {
+    const { t, evs } = term();
+    t.feed('\x1b[57414u\x1b[57414;1:2u\x1b[57414;1:3u\x1b[57400u\x1b[57400;1:3u\x1b[57400u\x1b[91;5u\x1b[91;5:3u\x1b[57409u\x1b[57419u\x1b[57426u\x1b[57427u\x1b[57358u');
+    expect(keyNames(evs)).toEqual(['enter', 'enter', 'char:1', 'char:1', 'esc', 'char:.', 'up', 'delete']);
+    expect(evs.map((e) => 'key' in e && e.key.kind === 'char' && !!e.key.fresh)).toEqual([false, false, false, true, false, false, false, false]);
+  });
+
+  it('asks for releases only when told to, on the alternate screen, and takes that back', () => {
+    const written = (releases: boolean) => {
+      const out: string[] = [];
+      const t = new Term({ isTTY: false, setEncoding() {}, on() {}, off() {}, resume() {}, pause() {} } as unknown as NodeJS.ReadStream, { write: (s: string) => out.push(s), on() {}, off() {} } as unknown as NodeJS.WriteStream, { releases });
+      t.enter();
+      t.leave();
+      return out.join('');
+    };
+    expect(written(true)).toMatch(/\x1b\[\?1049h.*\x1b\[>2u.*\x1b\[<u.*\x1b\[\?1049l/s);
+    expect(written(false)).not.toMatch(/\x1b\[[<>]\d*u/);
+  });
+
   it('enter/leave cycles leave no listeners behind (Home re-enters terms in one process)', async () => {
     const { PassThrough } = await import('node:stream');
     const input = new PassThrough() as unknown as NodeJS.ReadStream;
@@ -691,7 +736,7 @@ describe('CanvasApp', () => {
         await a.onKey(ch('y'));
       }
       expect(calls).toHaveLength(asked);
-      expect(shown(a)).toContain('Let go of y, then press it again');
+      expect(shown(a)).toContain('Let go of y, wait 2 s, then press it again');
       if (!asked) {
         later();
         await a.onKey(ch('y'));
