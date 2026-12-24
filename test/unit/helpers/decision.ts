@@ -1,6 +1,6 @@
 /** A run that waits at its land gate, and what the daemon answers when a choice needs a confirm. */
 import { vi } from 'vitest';
-import type { ConfirmInfo, NodeView, RunSnapshot } from '../../../src/schema/ipc.ts';
+import type { ConfirmInfo, EdgeDelivery, NodeView, RunSnapshot } from '../../../src/schema/ipc.ts';
 import { landingText } from '../../../src/engine/render.ts';
 
 /** Later on a fake clock: the same key is then pressed again, not held down. */
@@ -14,6 +14,8 @@ export const node = (id: string, over: Partial<NodeView> = {}): NodeView =>
 
 export const edge = (from: string, port: string, to: string, over: Partial<RunSnapshot['edges'][number]> = {}): RunSnapshot['edges'][number] =>
   ({ id: `${from}.${port}->${to}`, from, port, to, loop: false, max: null, traversals: 0, on_exhausted: null, ...over });
+
+export const delivery = (edgeId: string, fromIteration = 1, over: Partial<EdgeDelivery> = {}): EdgeDelivery => ({ edgeId, fromIteration, generation: 1, kind: 'forward', ...over });
 
 export const GATE = node('land_gate', {
   type: 'gate', label: 'Land gate', status: 'waiting on you', finished_at: null,

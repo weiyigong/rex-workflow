@@ -5,7 +5,7 @@
  * (node, iter) it was opened on.
  */
 import { attentionNode } from '../schema/attention.ts';
-import type { ConfirmInfo, FocusTarget, IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import type { ConfirmInfo, EdgeDelivery, FocusTarget, IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
 
 type GateDecide = IpcMethods['gate_decide'];
 type RawChoice = NonNullable<NodeView['choices']>[number];
@@ -54,6 +54,8 @@ export function choiceFor<T extends Pick<RawChoice, 'key'>>(choices: readonly T[
 
 export const shortSha = (sha: string) => sha.slice(0, 10);
 const usedUp = (e: RunSnapshot['edges'][number]) => e.loop && e.traversals >= (e.max ?? 1);
+/** What a delivery stands for: a join passes on what made it fire. */
+const sources = (d: EdgeDelivery): EdgeDelivery[] => d.via?.flatMap(sources) ?? [d];
 const baseName = (file: string) => file.slice(file.lastIndexOf('/') + 1);
 
 export class DecisionModel {
@@ -117,12 +119,25 @@ export class DecisionModel {
     return ways.length ? ways.join(', ') : null;
   }
 
-  private before(id = this.node, seen = new Set([this.node])): NodeView[] {
+  /** The steps whose results the gate is about: those that activated it, or could have where the daemon does not say. */
+  private before(): NodeView[] {
+    const { nodes, edges } = this.lastWaiting;
+    const arrivals = this.gate?.arrivals;
+    if (!arrivals) return this.upstream();
+    const from = arrivals.flatMap(sources).flatMap((d) => {
+      const id = edges.find((e) => e.id === d.edgeId)?.from;
+      // A step that has run again since shows the results of its new iteration.
+      return nodes.filter((n) => n.id === id && n.type !== 'start' && n.iter === d.fromIteration);
+    });
+    return [...new Set(from)];
+  }
+
+  private upstream(id = this.node, seen = new Set([this.node])): NodeView[] {
     return this.lastWaiting.edges.filter((e) => e.to === id || (e.on_exhausted === id && usedUp(e))).flatMap((e) => {
       if (seen.has(e.from)) return [];
       seen.add(e.from);
       const n = this.lastWaiting.nodes.find((x) => x.id === e.from);
-      if (n?.type === 'join') return this.before(n.id, seen);
+      if (n?.type === 'join') return this.upstream(n.id, seen);
       return n?.finished_at && n.type !== 'start' ? [n] : [];
     });
   }

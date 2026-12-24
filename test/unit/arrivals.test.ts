@@ -1,12 +1,14 @@
 /**
  * 3a.1: a prompt whose template shows {{arrivals}} never gets them again from the Context Pack, and a
- * discussion reports how it really ended (agreed, round limit reached, stopped).
+ * discussion reports how it really ended (agreed, round limit reached, stopped). And what a canvas is told
+ * of the arrivals: what activated a gate is what its card offers to read.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { DecisionModel } from '../../src/canvas/decisionModel.ts';
 import { graphOfRun } from '../../src/canvas/graphModel.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { discussionOf } from '../../src/engine/discussion.ts';
@@ -14,7 +16,7 @@ import { RunHost, createRun } from '../../src/engine/reconciler.ts';
 import type { LayoutNode, RexClient } from '../../src/engine/rexClient.ts';
 import { parseWorkflowOrThrow, validateWorkflow } from '../../src/schema/validate.ts';
 import { type Raw as RawGraph, graphOf } from './helpers/graph.ts';
-import { happy, loadTemplate, simulate } from '../helpers.ts';
+import { type Responder, happy, loadTemplate, simulate } from '../helpers.ts';
 
 let tmp = '';
 const saved: Record<string, string | undefined> = {};
@@ -83,7 +85,8 @@ async function run(raw: unknown, input = 'review the parser') {
   const { workflow, agents } = parseWorkflowOrThrow(raw, { forkProviders: ['claude'] });
   const runId = `r-arr-${seq}`;
   await createRun({ repo, runId, workflow, agents, source: null, input, params: {}, bindings: {}, worktreesRoot: path.join(dir, 'wt') });
-  const host = RunHost.open(repo, runId, { rex: fakeRex(), procs: { snapshot: async () => new Map(), openFiles: async () => [] } });
+  const rex = fakeRex();
+  const host = RunHost.open(repo, runId, { rex, procs: { snapshot: async () => new Map(), openFiles: async () => [] } });
   const file = (node: string, iter: number, name: string) => path.join(host.paths.iterDir(node, iter), name);
   /** Kick until `node` has a prompt for `iter`, and return it. */
   const promptOf = async (node: string, iter = 1): Promise<string> => {
@@ -102,7 +105,7 @@ async function run(raw: unknown, input = 'review the parser') {
     if (node === 'planner') fs.writeFileSync(file(node, iter, 'brief.md'), 'brief\n');
     fs.writeFileSync(file(node, iter, 'result.json'), JSON.stringify({ ticket, generation, status: 'ok', verdicts: [verdict], data: {}, summary: 's', error: null, session_id: `sess-${node}`, brief_sha: null, output_path: null, artifacts: [], completed_at: '2026-01-01T00:00:00Z' }));
   };
-  return { host, promptOf, finish, file };
+  return { host, rex, promptOf, finish, file };
 }
 
 const mark = (node: string, iter = 1) => `HANDOFF-${node}-${iter}`;
@@ -276,5 +279,70 @@ describe('the graph a canvas gets', () => {
     expect(live.edges).toEqual(graphOf(wf).edges);
     expect(live.edges.map((e) => e.label)).toEqual(expect.arrayContaining(['ready', 'not yet']));
     expect(live.nodes.filter((n) => n.kind === 'end').map((n) => [n.id, n.outcome])).toEqual([['done', 'completed'], ['aborted', 'stopped']]);
+  });
+
+  it('gets REX_WF_REDUCE_MOTION from the daemon, as its pane inherits nothing', async () => {
+    const envOf = async (value?: string) => {
+      vi.stubEnv('REX_WF_REDUCE_MOTION', value);
+      const { host, rex } = await run(chain({ prompt: 'Continue.' }));
+      const created = vi.spyOn(rex, 'createSession');
+      await host.kick();
+      vi.unstubAllEnvs();
+      host.dispose();
+      return JSON.stringify(created.mock.calls[0]);
+    };
+    expect(await envOf('1')).toContain('"REX_WF_REDUCE_MOTION":"1"');
+    expect(await envOf()).not.toContain('REX_WF_REDUCE_MOTION');
+  });
+});
+
+describe('what the card of a gate offers to read', () => {
+  /** The gated template at its land gate, after its first test failed and a person answered `choice`. */
+  async function atLandGate(choice: 'retest' | 'override') {
+    const { host, file } = await run(generateWorkflow('gated', {}));
+    const respond: Responder = happy({
+      test: (i) => ({ verdicts: [i === 1 ? 'fail' : 'ok'] }),
+      test_gate: () => ({ verdicts: [choice] }),
+      land_gate: () => 'hang',
+    });
+    for (const ev of simulate(host.core.wf, respond).log.slice(1)) host.core.apply(ev); // the run has its own start
+    for (const [node, iter, name] of [['reviewer', 1, 'output.md'], ['test', 1, 'shell.log'], ['test', 2, 'shell.log'], ['test_gate', 1, 'feedback.md'], ['land_gate', 1, 'gate.md']] as const) {
+      fs.mkdirSync(path.dirname(file(node, iter, name)), { recursive: true });
+      fs.writeFileSync(file(node, iter, name), 'x\n');
+    }
+    const snap = host.snapshot();
+    const read = (s = snap) => {
+      const m = new DecisionModel(s, { node_id: 'land_gate', iter: 1 });
+      expect(m.phase.kind).toBe('choosing');
+      return { files: m.evidence.map((e) => path.relative(path.dirname(path.dirname(path.dirname(file('test', 1, 'x')))), e.file)), summary: m.summary };
+    };
+    host.dispose();
+    return { snap, read };
+  }
+  const shown = ['land_gate/iter-1/gate.md', 'reviewer/iter-1/output.md']; // the workflow says so
+
+  it('is the test that passed, not the gate that had it run again', async () => {
+    const { snap, read } = await atLandGate('retest');
+    expect(read().files).toEqual([...shown, 'test/iter-2/shell.log']);
+    expect(read().summary).toEqual([expect.stringMatching(/: ok$/)]);
+    // An older daemon does not say what led here, so all that could have is offered.
+    const older = { ...snap, nodes: snap.nodes.map(({ arrivals: _a, ...n }) => n) };
+    expect(read(older).files).toEqual([...shown, 'test/iter-2/shell.log', 'test_gate/iter-1/feedback.md']);
+    expect(read(older).summary).toHaveLength(2);
+  });
+
+  it('is the gate that overrode the test when that is what led here', async () => {
+    const { read } = await atLandGate('override');
+    expect(read().files).toEqual([...shown, 'test/iter-1/shell.log', 'test_gate/iter-1/feedback.md']);
+    expect(read().summary).toEqual([expect.stringMatching(/: override$/)]);
+  });
+
+  it('gets the deliveries of the run with it', async () => {
+    const { snap } = await atLandGate('retest');
+    expect(snap.nodes.find((n) => n.id === 'test')!.arrivals).toMatchObject([{ edgeId: 'test_gate.retest->test', fromIteration: 1, kind: 'loop' }]);
+    expect(snap.nodes.find((n) => n.id === 'land')!.arrivals).toEqual([]);
+    expect(snap.transitions!.slice(-3).map((t) => [t.kind, t.edgeId, t.fromIteration])).toEqual([
+      ['forward', 'test.fail->test_gate', 1], ['loop', 'test_gate.retest->test', 1], ['forward', 'test.ok->land_gate', 2],
+    ]);
   });
 });

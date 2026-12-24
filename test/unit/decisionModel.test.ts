@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { DecisionModel } from '../../src/canvas/decisionModel.ts';
 import { landingText } from '../../src/engine/render.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
-import { GATE, RUN, SHA, decision, edge, needs, node } from './helpers/decision.ts';
+import { GATE, RUN, SHA, decision, delivery, edge, needs, node } from './helpers/decision.ts';
 
 const at = (iter = 1) => ({ node_id: 'land_gate', iter });
 const open = (snap = decision(), draft?: string) => new DecisionModel(snap, at(), draft);
@@ -63,6 +63,26 @@ describe('what there is to read', () => {
     const loop = (traversals: number) => open(decision({ gate: { artifact: null, artifacts: [] }, edges: [edge('test', 'fail', 'coder', { loop: true, max: 2, traversals, on_exhausted: 'land_gate' })] })).evidence;
     expect(loop(1)).toEqual([]);
     expect(loop(2)).toHaveLength(1);
+  });
+
+  it('is of the steps that activated the gate, where the daemon says which', () => {
+    const step = (id: string, iter = 1) => node(id, { iter, artifact: `${RUN}/nodes/${id}/iter-${iter}/output.md` });
+    const read = (arrivals: NodeView['arrivals']) => {
+      const m = open(decision({
+        nodes: [node('start', { type: 'start' }), step('a', 2), step('b'), step('c'), node('j', { type: 'join' })],
+        gate: { artifact: null, artifacts: [], arrivals },
+        edges: [edge('start', 'out', 'land_gate'), edge('a', 'done', 'j'), edge('b', 'done', 'j'), edge('j', 'out', 'land_gate'), edge('c', 'done', 'land_gate'), edge('c', 'fail', 'a', { loop: true, on_exhausted: 'land_gate' })],
+      }));
+      expect(m.summary).toEqual(m.evidence.map((e) => `${e.label[0]}: done`));
+      return m.evidence.map((e) => e.label);
+    };
+    const joined = (...via: ReturnType<typeof delivery>[]) => delivery('j.out->land_gate', 1, { via });
+    expect(read(undefined)).toEqual(['a output · iter 2', 'b output', 'c output']);
+    expect(read([joined(delivery('a.done->j', 2))])).toEqual(['a output · iter 2']);
+    expect(read([joined(delivery('a.done->j', 2), delivery('b.done->j'))])).toEqual(['a output · iter 2', 'b output']);
+    expect(read([joined(delivery('a.done->j', 1), delivery('b.done->j'))])).toEqual(['b output']); // a has run again since
+    expect(read([delivery('c.done->land_gate'), delivery('c.fail->a', 1, { kind: 'exhausted' })])).toEqual(['c output']);
+    expect(read([delivery('start.out->land_gate')])).toEqual([]);
   });
 
   it('sums up the review file without its lists of files, or the steps before it when there is none', () => {
