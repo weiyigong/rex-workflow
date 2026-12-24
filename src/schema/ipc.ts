@@ -84,12 +84,37 @@ export interface ConfirmInfo {
   ack_required?: boolean;
 }
 
+/** How a token travelled: along its edge, back over a loop, or to the `on_exhausted` target of a used-up loop. */
+export type DeliveryKind = 'forward' | 'loop' | 'exhausted';
+
+/** One token that reached a node: the workflow edge it came over and the iteration of the edge's source that sent it. */
+export interface EdgeDelivery {
+  /** For `exhausted`: the loop that ran out (its token goes to `on_exhausted`, not to the loop's target). */
+  edgeId: string;
+  fromIteration: number;
+  /** Activation generation of the sending iteration. */
+  generation: number;
+  kind: DeliveryKind;
+  /** Sent by a join: what made it fire. An input kept from an earlier round is not in here. */
+  via?: EdgeDelivery[];
+}
+
+/** One delivery as it happened. `sequence` grows by one per delivery of the run and is the same after a replay. */
+export interface EdgeTransition extends Omit<EdgeDelivery, 'via'> {
+  sequence: number;
+}
+
+/** The most transitions a snapshot carries: the latest ones, oldest first. */
+export const MAX_TRANSITIONS = 64;
+
 export type NodeView = {
   id: string;
   type: string;
   status: string;
   iter: number;
   label: string;
+  /** What activated this iteration (empty: nothing yet; absent from older daemons, which cannot say). */
+  arrivals?: EdgeDelivery[];
   /** Timing of this iteration, from the replayable node history. */
   started_at?: string | null;
   finished_at?: string | null;
@@ -141,6 +166,8 @@ export interface RunSnapshot {
     priority?: number;
   }[];
   holds: { id: string; seq?: number; node: string; reason: string; detail: string }[];
+  /** The latest deliveries (at most MAX_TRANSITIONS). A client shows those past the last sequence it saw (absent from older daemons). */
+  transitions?: EdgeTransition[];
   overrides: string[];
   /** Setup warnings (e.g. a copy_untracked file that is not gitignored), once each. */
   warnings?: string[];
