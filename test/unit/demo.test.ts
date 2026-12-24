@@ -63,6 +63,40 @@ describe('demo', () => {
     await expect(driver.call('recover', { ...ref, node: 'test', action: 'retry' })).rejects.toThrow();
   });
 
+  it('hands over from step to step as a real run does: each time once, and never for a retry or a rejection', async () => {
+    const sent = () => snap.transitions!.map((t) => `${t.sequence} ${t.kind} ${snap.edges.find((e) => e.id === t.edgeId)!.from}#${t.fromIteration} ${snap.edges.find((e) => e.id === t.edgeId)!.to}`);
+    const fed = (id: string) => get(id).arrivals!.map((a) => `${snap.edges.find((e) => e.id === a.edgeId)!.from}#${a.fromIteration}`);
+    const expected = ['1 forward start#1 coder'];
+    expect(sent()).toEqual(expected);
+    expect([fed('coder'), fed('test')]).toEqual([['start#1'], []]);
+    vi.advanceTimersByTime(200);
+    expected.push('2 forward coder#1 test');
+    expect(sent()).toEqual(expected);
+    await driver.call('recover', { ...ref, node: 'test', action: 'retry' });
+    expect(sent()).toEqual(expected);
+    expect([get('test').iter, fed('test')]).toEqual([2, ['coder#1']]);
+    vi.advanceTimersByTime(100);
+    expected.push('3 forward test#2 gate');
+    expect(sent()).toEqual(expected);
+    expect(fed('gate')).toEqual(['test#2']);
+    await driver.call('gate_decide', approval);
+    expect(sent()).toEqual(expected); // still to be confirmed
+    await driver.call('gate_decide', { ...approval, confirm_sha: 'deca7ed123456789012345678901234567890abc' });
+    expected.push('4 forward gate#1 land');
+    expect(sent()).toEqual(expected);
+    vi.runAllTimers();
+    expect(sent()).toEqual([...expected, '5 forward land#1 end']);
+
+    driver = new DemoDriver(fs.mkdtempSync(path.join(dir, 'again-')), 100);
+    await driver.subscribeCanvas('demo', 'canvas', (s) => { snap = s; });
+    vi.advanceTimersByTime(200);
+    await driver.call('recover', { ...ref, node: 'test', action: 'complete', port: 'ok' });
+    const byHand = ['1 forward start#1 coder', '2 forward coder#1 test', '3 forward test#1 gate'];
+    expect(sent()).toEqual(byHand);
+    await driver.call('gate_decide', { ...approval, choice: 'rejected' });
+    expect(sent()).toEqual(byHand);
+  });
+
   it('never describes an override as passed, and rejection never lands', async () => {
     vi.advanceTimersByTime(200);
     await driver.call('recover', { ...ref, node: 'test', action: 'complete', port: 'ok' });

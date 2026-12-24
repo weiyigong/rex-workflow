@@ -11,7 +11,7 @@ const SHA = 'deca7ed123456789012345678901234567890abc';
 const now = () => new Date().toISOString();
 
 function node(id: string, type: string, label: string, x: number, y: number): NodeView {
-  return { id, type, label, ui: { x: x * 8, y: y * 20 }, status: 'not reached', iter: 0 };
+  return { id, type, label, ui: { x: x * 8, y: y * 20 }, status: 'not reached', iter: 0, arrivals: [] };
 }
 
 /** One scripted run. The only clock advances working nodes. Holds and approvals wait indefinitely. */
@@ -47,13 +47,14 @@ export class DemoDriver implements CanvasIpc {
     Object.assign(this.coder, { status: 'working', iter: 1, started_at: t, provider: 'simulated', detail: 'Rename the inbox' });
     this.snap = {
       run_id: 'demo', workflow: 'Simulated', repo: dir, rex_session: null, canvas_block: null,
-      started_at: t, workflow_changed: false, generation: 0, nodes, holds: [], overrides: [],
+      started_at: t, workflow_changed: false, generation: 0, nodes, holds: [], overrides: [], transitions: [],
       state: 'running', detail: '0 tokens · no repo changes',
       edges: nodes.slice(1).map((n, i) => ({
         id: 'e' + i, from: nodes[i]!.id, to: n.id, port: ['out', 'done', 'ok', 'approved', 'ok'][i]!,
         loop: false, max: null, traversals: 0, on_exhausted: null,
       })),
     };
+    this.deliver(this.coder);
   }
 
   async subscribeCanvas(_run: string, _canvas: string, update: (s: RunSnapshot) => void) {
@@ -75,6 +76,16 @@ export class DemoDriver implements CanvasIpc {
     if (this.update && !s.paused && s.state === 'running') this.timer = setTimeout(() => this.advance(), this.pace);
   }
 
+  /** The step before `to` hands over to it. */
+  private deliver(to: NodeView): void {
+    const { nodes, edges, generation } = this.snap;
+    const transitions = this.snap.transitions!;
+    const edge = edges.find((e) => e.to === to.id)!;
+    const sent = { edgeId: edge.id, fromIteration: nodes.find((n) => n.id === edge.from)!.iter, generation, kind: 'forward' as const };
+    to.arrivals = [sent];
+    transitions.push({ ...sent, sequence: transitions.length + 1 });
+  }
+
   private runTest(): void {
     Object.assign(this.test, { status: 'working', iter: this.test.iter + 1, started_at: now(), finished_at: null, detail: 'pnpm test', artifact: null });
     this.snap.state = 'running';
@@ -82,6 +93,7 @@ export class DemoDriver implements CanvasIpc {
   }
 
   private review(): void {
+    this.deliver(this.gate);
     Object.assign(this.gate, {
       iter: 1, status: 'waiting on you', started_at: now(), artifact: this.diff, artifacts: [this.test.artifact],
       choices: [{ id: 'approved', label: 'Approve', key: 'y', note: 'none', landing: true },
@@ -96,6 +108,7 @@ export class DemoDriver implements CanvasIpc {
     const finished_at = now();
     if (coder.status === 'working') {
       Object.assign(coder, { status: 'done', finished_at, artifact: this.diff });
+      this.deliver(test);
       this.runTest();
     } else if (test.status === 'working' && test.iter === 1) {
       const hold = { id: 'test:1:failed', reason: 'check_failed', detail: 'timeout · v log · r recover' };
@@ -109,6 +122,7 @@ export class DemoDriver implements CanvasIpc {
     } else if (land.status === 'working') {
       Object.assign(land, { status: 'ok', finished_at });
       Object.assign(end, { status: 'completed', iter: 1, started_at: finished_at, finished_at });
+      this.deliver(end);
       snap.state = 'ended';
       snap.detail = 'completed · q to quit';
     }
@@ -143,6 +157,7 @@ export class DemoDriver implements CanvasIpc {
         } };
       }
       Object.assign(this.land, { status: 'working', iter: 1, started_at: now() });
+      this.deliver(this.land);
       snap.state = 'running';
       snap.detail = 'simulating landing';
     } else if (choice === 'rejected') {
