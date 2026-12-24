@@ -18,7 +18,7 @@ import { type ShellRunVar, isNoopTestCmd, parseTemplate, renderParamsOnly } from
 import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, parseSession, portPriority } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
-import { ROUTING_HOLDS, RunCore } from './core.ts';
+import { ROUTING_HOLDS, RunCore, deliveryOf } from './core.ts';
 import { discussionText } from './discussion.ts';
 import { EventLog, readEvents } from './eventLog.ts';
 import { exists, nowIso, readJson, sha256, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
@@ -2346,7 +2346,7 @@ export class RunHost {
     const server = this.rex.server ?? process.env.REX_SERVER;
     if (server) env.REX_SERVER = server;
     // The canvas may be what starts the next daemon, so it gets the e2e hook too.
-    for (const k of ['REX_WF_STATE_DIR', 'REX_WF_REX_SERVER', 'REX_WF_FAKE_AGENT']) if (process.env[k]) env[k] = process.env[k]!;
+    for (const k of ['REX_WF_STATE_DIR', 'REX_WF_REX_SERVER', 'REX_WF_FAKE_AGENT', 'REX_WF_REDUCE_MOTION']) if (process.env[k]) env[k] = process.env[k]!;
     // After `q` the pane drops to a login shell, so the engine can relaunch the canvas in place.
     const argv = ['/bin/sh', '-c', '"$0" canvas --run "$1"; exec "${SHELL:-/bin/zsh}" -l', this.meta().bin, this.runId];
     return shellBlock({ label: 'rex-wf canvas', argv, cwd: this.paths.repo, env, keepOpen: true });
@@ -2503,6 +2503,7 @@ export class RunHost {
         type: def.type,
         status,
         iter: n.iter,
+        arrivals: n.arrivals.map(deliveryOf),
         started_at: record?.activatedAt ?? null,
         finished_at: record ? (record.completedAt ?? s.ended?.at ?? null) : null,
         label: def.label ?? def.id,
@@ -2548,6 +2549,7 @@ export class RunHost {
         ...(e.raw.label ? { label: e.raw.label } : {}),
       })),
       holds: [...s.holds.values()].map((h) => ({ id: h.id, seq: h.seq, node: h.node, reason: h.reason, detail: h.detail })),
+      transitions: [...s.transitions],
       warnings: [...this.warnings],
       paused: s.paused,
       ...(s.bindings.size ? { bindings: Object.fromEntries(s.bindings) } : {}),

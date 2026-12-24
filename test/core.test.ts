@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { replay, RunCore } from '../src/engine/core.ts';
+import { deliveryOf, replay, RunCore } from '../src/engine/core.ts';
+import { type EdgeTransition, MAX_TRANSITIONS } from '../src/schema/ipc.ts';
 import { parseWorkflowOrThrow } from '../src/schema/validate.ts';
 import { happy, iterations, loadTemplate, simulate } from './helpers.ts';
 
@@ -123,6 +124,89 @@ describe('RunCore — dispatched join (lead)', () => {
     const { core } = simulate(loadTemplate('lead'), happy({ lead: () => ({ verdicts: ['finish'] }) }));
     expect(core.state.ended?.outcome).toBe('completed');
     expect(iterations(core, 'join_round')).toBe(0);
+  });
+});
+
+describe('RunCore — deliveries', () => {
+  const said = (d: { kind: string; edgeId: string; fromIteration: number }) => `${d.kind} ${d.edgeId} #${d.fromIteration}`;
+  const once = (first: string[], then: string[]) => (i: number) => ({ verdicts: i === 1 ? first : then });
+  /** What activated each iteration of a node; a join's token with what made it fire. */
+  const activatedBy = (core: RunCore, id: string) =>
+    core.node(id).history.map((h) => h.arrivals.map(deliveryOf).map((d) => [said(d), ...(d.via ?? []).map((v) => `  ${said(v)}`)]).flat());
+
+  it.each([
+    ['linear-m1a', happy(), ['forward start.out->worker #1', 'forward worker.done->check #1', 'forward check.ok->report #1', 'forward report.out->done #1']],
+    // The revision comes back through the join without the coder who had nothing to revise.
+    ['team', happy({ reviewer: once(['revise_1'], ['pass']), integrate: () => 'hang' }), [
+      'forward start.out->planner #1', 'forward planner.done->coder_1 #1', 'forward planner.done->coder_2 #1',
+      'forward coder_1.done->join_coders #1', 'forward coder_2.done->join_coders #1', 'forward join_coders.out->reviewer #1',
+      'loop reviewer.revise_1->coder_1 #1', 'forward coder_1.done->join_coders #2', 'forward join_coders.out->reviewer #2', 'forward reviewer.pass->integrate #2',
+    ]],
+    // Three loops, then a stop: the used-up loop delivers nothing when nobody takes its token.
+    ['solo', happy({ test: () => ({ verdicts: ['fail'] }) }), [
+      'forward start.out->worker #1',
+      ...[1, 2, 3].flatMap((i) => [`forward worker.done->integrate #${i}`, `forward integrate.ok->test #${i}`, `loop test.fail->worker #${i}`]),
+      'forward worker.done->integrate #4', 'forward integrate.ok->test #4',
+    ]],
+  ])('%s: lists each one once, in order, numbered from 1', (name, respond, expected) => {
+    const { transitions } = simulate(loadTemplate(name), respond).core.state;
+    expect(transitions.map(said)).toEqual(expected);
+    expect(transitions.map((t) => t.sequence)).toEqual(expected.map((_, i) => i + 1));
+    expect(transitions.some((t) => 'via' in t)).toBe(false);
+  });
+
+  it('a join passes on only what is new since it last fired', () => {
+    const { core } = simulate(loadTemplate('team'), happy({ reviewer: once(['revise_1'], ['pass']) }));
+    expect(activatedBy(core, 'join_coders')).toEqual([['forward coder_1.done->join_coders #1', 'forward coder_2.done->join_coders #1'], ['forward coder_1.done->join_coders #2']]);
+    expect(activatedBy(core, 'reviewer')).toEqual([
+      ['forward join_coders.out->reviewer #1', '  forward coder_1.done->join_coders #1', '  forward coder_2.done->join_coders #1'],
+      ['forward join_coders.out->reviewer #2', '  forward coder_1.done->join_coders #2'],
+    ]);
+    expect(activatedBy(core, 'coder_1')).toEqual([['forward planner.done->coder_1 #1'], ['loop reviewer.revise_1->coder_1 #1']]);
+  });
+
+  it('a dispatched join passes on the branches of its round, also one that has run before', () => {
+    const rounds = [['to_helper_1', 'to_research'], ['to_helper_2'], ['to_helper_1'], ['finish']];
+    const { core } = simulate(loadTemplate('lead'), happy({ lead: (i) => ({ verdicts: rounds[i - 1]! }) }));
+    expect(activatedBy(core, 'join_round').map((r) => r.sort())).toEqual([
+      ['forward helper_1.done->join_round #1', 'forward researcher.done->join_round #1'],
+      ['forward helper_2.done->join_round #1'],
+      ['forward helper_1.done->join_round #2'],
+    ]);
+  });
+
+  it('a used-up loop names itself on the way to its other target, and the loops not taken with it deliver nothing', () => {
+    const { core } = simulate(loadTemplate('gated'), happy({ reviewer: (i) => ({ verdicts: i <= 3 ? ['revise_1'] : ['revise_1', 'revise_2'] }), review_gate: () => 'hang' }));
+    expect(activatedBy(core, 'review_gate')).toEqual([['exhausted reviewer.revise_1->coder_1 #4']]);
+    expect(core.state.transitions.filter((t) => t.kind !== 'forward').map(said)).toEqual([
+      ...[1, 2, 3].map((i) => `loop reviewer.revise_1->coder_1 #${i}`), 'exhausted reviewer.revise_1->coder_1 #4',
+    ]);
+  });
+
+  it('a retry delivers nothing, and runs on what activated the node before', () => {
+    const { core, emit } = simulate(loadTemplate('linear-m1a'), happy({ worker: () => 'hang' }));
+    emit({ t: 'node_reactivate', node: 'worker', reason: 'retry' });
+    emit(core.activationEvent('worker'));
+    expect(core.node('worker').iter).toBe(2);
+    expect(activatedBy(core, 'worker')).toEqual([['forward start.out->worker #1'], ['forward start.out->worker #1']]);
+    expect(core.state.transitions.map(said)).toEqual(['forward start.out->worker #1']);
+    emit({ t: 'node_completed', node: 'worker', iter: 2, generation: core.node('worker').activeGen!, status: 'ok', verdicts: ['done'], data: {} });
+    expect(core.state.transitions.map(said)).toEqual(['forward start.out->worker #1', 'forward worker.done->check #2']);
+  });
+
+  it('a long run keeps the latest ones, and a replay numbers them the same', () => {
+    const wf = loadTemplate('lead');
+    const { log } = simulate(wf, happy({ lead: (i) => ({ verdicts: [i <= 20 ? 'to_helper_1' : 'finish'] }), round_gate: () => ({ verdicts: ['continue'] }) }));
+    const core = new RunCore(wf);
+    const all: EdgeTransition[] = [];
+    for (const ev of log) {
+      core.apply(ev);
+      all.push(...core.state.transitions.filter((t) => t.sequence > (all.at(-1)?.sequence ?? 0)));
+    }
+    expect(all.length).toBeGreaterThan(MAX_TRANSITIONS);
+    expect(all.map((t) => t.sequence)).toEqual(all.map((_, i) => i + 1));
+    expect(core.state.transitions).toEqual(all.slice(-MAX_TRANSITIONS));
+    expect(replay(wf, log).state.transitions).toEqual(core.state.transitions);
   });
 });
 

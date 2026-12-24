@@ -6,6 +6,7 @@
  * `events.jsonl` always reproduces identical state. No I/O happens in this module.
  */
 import type { Arrival, EventOf, HoldReason, RunEvent, RunMeta, TestStatus, Usage } from '../schema/events.ts';
+import { type EdgeDelivery, type EdgeTransition, MAX_TRANSITIONS } from '../schema/ipc.ts';
 import { isNoopTestCmd, renderParamsOnly } from '../schema/template.ts';
 import { Graph, type GraphEdge } from '../schema/graph.ts';
 import { type Workflow, type WorkflowNode, gateChoices, nodePorts, parseSession } from '../schema/workflow.ts';
@@ -124,6 +125,8 @@ export interface RunState {
   clearedHolds: Set<string>;
   /** Current base SHA (run start, moved by base_rebased). */
   baseSha: string | null;
+  /** The latest deliveries (at most MAX_TRANSITIONS), oldest first. */
+  transitions: EdgeTransition[];
   gateDecisions: { node: string; iter: number; choice: string; note: string | null; at: string; approvedSha: string | null }[];
   paused: boolean;
   stopped: boolean;
@@ -201,6 +204,7 @@ export class RunCore {
       bindings: new Map(),
       clearedHolds: new Set(),
       baseSha: null,
+      transitions: [],
       gateDecisions: [],
       paused: false,
       stopped: false,
@@ -532,7 +536,7 @@ export class RunCore {
     }
     c.delivered = deliveries.length > 0;
     for (const d of deliveries) {
-      this.deliver(d.to, {
+      const arrival: Arrival = {
         edge: d.edge.id,
         from: nodeId,
         port: d.edge.port,
@@ -542,7 +546,12 @@ export class RunCore {
         loop: d.loop,
         ...(d.exhausted ? { exhausted: true } : {}),
         ...(this.def(nodeId).type === 'join' && n.arrivals.length ? { via: n.arrivals } : {}),
-      });
+      };
+      // First, because a join that this makes fire delivers in turn.
+      const { via: _via, ...sent } = deliveryOf(arrival);
+      s.transitions.push({ ...sent, sequence: (s.transitions.at(-1)?.sequence ?? 0) + 1 });
+      if (s.transitions.length > MAX_TRANSITIONS) s.transitions.shift();
+      this.deliver(d.to, arrival);
     }
   }
 
@@ -817,6 +826,17 @@ export class RunCore {
 
 function sameArrival(a: Arrival, b: Arrival): boolean {
   return a.edge === b.edge && a.iter === b.iter && a.generation === b.generation;
+}
+
+/** An arrival as the canvas is told of it. */
+export function deliveryOf(a: Arrival): EdgeDelivery {
+  return {
+    edgeId: a.edge,
+    fromIteration: a.iter,
+    generation: a.generation,
+    kind: a.exhausted ? 'exhausted' : a.loop ? 'loop' : 'forward',
+    ...(a.via ? { via: a.via.map(deliveryOf) } : {}),
+  };
 }
 
 /** Build a core and replay a log. */
