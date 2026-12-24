@@ -10,14 +10,15 @@ import { type CellSize, QUERY_CELL_SIZE, parseCsiT } from './sprites.ts';
 export type KeyName = 'up' | 'down' | 'left' | 'right' | 'enter' | 'esc' | 'tab' | 'backtab' | 'backspace' | 'home' | 'end' | 'pgup' | 'pgdn' | 'delete';
 
 /**
- * `burst`: the key arrived in one read together with other plain keys (no escape sequence in it),
+ * `burst`: the key arrived in one read together with other key presses, however they were encoded,
  * which is how a paste looks on a terminal without bracketed paste. Note prompts use it to keep a
  * pasted newline as text instead of submitting.
+ * `fresh`: the terminal reported that this key was let go since it last came, so it is not held down.
+ * `repeat`: the terminal reported that it is held down.
  */
 export type Key =
-  /** `fresh`: the terminal reported that this key was let go since it last came, so it is not held down. */
-  | { kind: 'char'; ch: string; ctrl: boolean; alt: boolean; burst?: boolean; fresh?: boolean }
-  | { kind: 'key'; name: KeyName; shift: boolean; alt?: boolean; burst?: boolean };
+  | { kind: 'char'; ch: string; ctrl: boolean; alt: boolean; burst?: boolean; fresh?: boolean; repeat?: boolean }
+  | { kind: 'key'; name: KeyName; shift: boolean; alt?: boolean; burst?: boolean; fresh?: boolean; repeat?: boolean };
 
 export interface Mouse {
   button: number;
@@ -46,6 +47,8 @@ export interface TermEvents {
   /** Cell size in pixels (CSI 16 t reply or a mode-2048 resize report). */
   cellsize: [CellSize];
 }
+
+type TermEvent = { [K in keyof TermEvents]: [K, ...TermEvents[K]] }[keyof TermEvents];
 
 const ESC = '\x1b';
 /** The numeric keypad in the Kitty protocol: characters from 57399 on, then these keys. */
@@ -91,7 +94,8 @@ export class Term extends EventEmitter<TermEvents> {
   private buf = '';
   /** Text collected since ESC[200~ (null when not inside a bracketed paste). */
   private paste: string | null = null;
-  private burst = false;
+  /** What the current read holds, emitted once all of it is decoded: only then is it known how many keys came together. */
+  private decoded: TermEvent[] = [];
   private stallTimer: NodeJS.Timeout | null = null;
   /** When the unfinished unit at the start of buf began waiting (new bytes never extend its wait). */
   private pendingSince: number | null = null;
@@ -142,6 +146,7 @@ export class Term extends EventEmitter<TermEvents> {
     this.buf = '';
     this.paste = null;
     this.letGo.clear();
+    this.decoded = [];
     if (this.releases) this.write(`${ESC}[<u`);
     this.write(`${ESC}[?2004l${ESC}[?2048l${ESC}[?1004l${ESC}[?1006l${ESC}[?1002l${ESC}[?1000l${ESC}[0m${ESC}[?25h${ESC}[?1049l`);
     this.input.off('data', this.onData);
@@ -222,9 +227,19 @@ export class Term extends EventEmitter<TermEvents> {
 
   /** Feed raw input (public for tests). Keys, mouse, paste and replies are emitted synchronously. */
   feed(d: string): void {
-    this.burst = !d.includes(ESC) && [...d].length > 1;
     this.buf += d;
     this.drain();
+    this.flush();
+  }
+
+  private flush(): void {
+    const together = this.decoded.filter(([type]) => type === 'key').length > 1;
+    this.decoded.reverse();
+    // leave() in a handler drops the rest.
+    for (let e = this.decoded.pop(); e; e = this.decoded.pop()) {
+      if (e[0] === 'key' && together && !e[1].alt && (e[1].kind === 'char' || ['enter', 'tab', 'backspace'].includes(e[1].name))) e = ['key', { ...e[1], burst: true }];
+      this.emit(...(e as ['key', Key]));
+    }
   }
 
   private drain(): void {
@@ -244,7 +259,7 @@ export class Term extends EventEmitter<TermEvents> {
         const text = this.paste + this.buf.slice(0, end);
         this.paste = null;
         this.buf = this.buf.slice(end + PASTE_END.length);
-        this.emit('paste', text);
+        this.decoded.push(['paste', text]);
         continue;
       }
       if (!this.buf.length) break;
@@ -271,12 +286,17 @@ export class Term extends EventEmitter<TermEvents> {
 
   /** Input stopped mid-sequence: a lone ESC is the Esc key; an unfinished sequence is dropped (never typed). */
   private stall(): void {
+    this.expire();
+    this.flush();
+  }
+
+  private expire(): void {
     this.stallTimer = null;
     if (this.paste !== null) {
       const text = this.paste + this.buf;
       this.paste = null;
       this.buf = '';
-      this.emit('paste', text);
+      this.decoded.push(['paste', text]);
       return;
     }
     this.pendingSince = null;
@@ -286,7 +306,7 @@ export class Term extends EventEmitter<TermEvents> {
       // No terminator in time and no probe asked for one: it was Alt+<intro>; what followed was typed.
       const rest = this.buf.slice(2);
       this.buf = '';
-      this.emit('key', { kind: 'char', ch: intro, ctrl: false, alt: true });
+      this.decoded.push(['key', { kind: 'char', ch: intro, ctrl: false, alt: true }]);
       if (rest) {
         this.buf = rest;
         this.drain();
@@ -294,7 +314,7 @@ export class Term extends EventEmitter<TermEvents> {
       return;
     }
     this.buf = '';
-    this.emit('key', { kind: 'key', name: 'esc', shift: false });
+    this.decoded.push(['key', { kind: 'key', name: 'esc', shift: false }]);
   }
 
   /** Parse one input unit at the start of `s`; returns chars consumed (0 = incomplete). */
@@ -304,7 +324,7 @@ export class Term extends EventEmitter<TermEvents> {
     const n = s[1]!;
     // ESC ESC…: the first is the Esc key; the second starts the next unit (never Alt+Esc).
     if (n === ESC) {
-      this.emit('key', { kind: 'key', name: 'esc', shift: false });
+      this.decoded.push(['key', { kind: 'key', name: 'esc', shift: false }]);
       return 1;
     }
     if (n === '[') return this.parseCsi(s);
@@ -321,7 +341,7 @@ export class Term extends EventEmitter<TermEvents> {
       if (s.length < 3) return 0;
       const map: Record<string, KeyName> = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end' };
       const name = map[s[2]!];
-      if (name) this.emit('key', { kind: 'key', name, shift: false });
+      if (name) this.decoded.push(['key', { kind: 'key', name, shift: false }]);
       return 3;
     }
     // Alt+key
@@ -332,17 +352,16 @@ export class Term extends EventEmitter<TermEvents> {
   private plain(s: string, alt: boolean): number {
     const c = s[0]!;
     const code = c.charCodeAt(0);
-    const burst = this.burst && !alt ? { burst: true } : {};
-    if (c === '\r' || c === '\n') this.emit('key', { kind: 'key', name: 'enter', shift: false, alt, ...burst });
-    else if (c === '\t') this.emit('key', { kind: 'key', name: 'tab', shift: false, alt, ...burst });
-    else if (code === 0x7f || code === 0x08) this.emit('key', { kind: 'key', name: 'backspace', shift: false, alt, ...burst });
+    if (c === '\r' || c === '\n') this.decoded.push(['key', { kind: 'key', name: 'enter', shift: false, alt, ...this.fresh('\r') }]);
+    else if (c === '\t') this.decoded.push(['key', { kind: 'key', name: 'tab', shift: false, alt }]);
+    else if (code === 0x7f || code === 0x08) this.decoded.push(['key', { kind: 'key', name: 'backspace', shift: false, alt }]);
     else if (code < 0x20) {
       const ch = String.fromCharCode(code + 96);
-      this.emit('key', { kind: 'char', ch, ctrl: true, alt, ...burst, ...this.fresh(ch) });
+      this.decoded.push(['key', { kind: 'char', ch, ctrl: true, alt, ...this.fresh(ch) }]);
     }
     else {
       const ch = String.fromCodePoint(s.codePointAt(0)!);
-      this.emit('key', { kind: 'char', ch, ctrl: false, alt, ...burst, ...this.fresh(ch) });
+      this.decoded.push(['key', { kind: 'char', ch, ctrl: false, alt, ...this.fresh(ch) }]);
       return ch.length;
     }
     return 1;
@@ -358,10 +377,10 @@ export class Term extends EventEmitter<TermEvents> {
     // Super, Hyper and Meta are not for us; from 57344 on are keys without a character.
     if (!code || mods & 0b111000) return;
     const keypad = KEYPAD_KEYS[code - KEYPAD - KEYPAD_CHARS.length];
-    if (keypad) return void this.emit('key', { kind: 'key', name: keypad, shift: !!(mods & 1), alt });
+    if (keypad) return void this.decoded.push(['key', { kind: 'key', name: keypad, shift: !!(mods & 1), alt }]);
     if (code >= 57344 && code <= 63743) return;
-    if (code === 27 || (code === 91 && mods & 4)) this.emit('key', { kind: 'key', name: 'esc', shift: false });
-    else if (code === 9 && mods & 1) this.emit('key', { kind: 'key', name: 'backtab', shift: true, alt });
+    if (code === 27 || (code === 91 && mods & 4)) this.decoded.push(['key', { kind: 'key', name: 'esc', shift: false }]);
+    else if (code === 9 && mods & 1) this.decoded.push(['key', { kind: 'key', name: 'backtab', shift: true, alt }]);
     else if (mods & 4 && code !== 9 && code !== 13 && code !== 127) {
       if (code === 32 || (code >= 64 && code < 127)) this.plain(String.fromCharCode(code & 0x1f), alt);
     } else {
@@ -374,7 +393,11 @@ export class Term extends EventEmitter<TermEvents> {
     const m = /^\x1b\[([<?>=]?)([\d;:]*)([\x20-\x2f]*)([\x40-\x7e])/.exec(s);
     if (m) {
       const [all, priv, params, , final] = m;
+      const n = this.decoded.length;
       this.csi(priv!, params!, final!, all!);
+      const e = this.decoded[n];
+      // Reported as a repeat: whatever was let go before, this one is held.
+      if (e?.[0] === 'key' && /^\d*;\d*:2(;|$)/.test(params!)) e[1] = { ...e[1], repeat: true, fresh: undefined };
       return all!.length;
     }
     // A valid prefix: wait for the rest (the stall timer drops it if it never comes).
@@ -410,21 +433,21 @@ export class Term extends EventEmitter<TermEvents> {
     if (priv === '<' && (final === 'M' || final === 'm')) {
       const [b = 0, x = 1, y = 1] = params.split(';').map(Number);
       const wheel = b & 64 ? ((b & 1) ? 1 : -1) : 0;
-      this.emit('mouse', { button: b & 3, x: x - 1, y: y - 1, release: final === 'm', drag: !!(b & 32), wheel: wheel as -1 | 0 | 1 });
+      this.decoded.push(['mouse', { button: b & 3, x: x - 1, y: y - 1, release: final === 'm', drag: !!(b & 32), wheel: wheel as -1 | 0 | 1 }]);
       return;
     }
     if (final === 'I' || final === 'O') {
-      if (!params) this.emit('focus', final === 'I');
+      if (!params) this.decoded.push(['focus', final === 'I']);
       return;
     }
     if (final === 't') {
       const r = parseCsiT(params);
       // Cell size first: the resize handler then renders (once) at the new cell size.
-      if (r?.cell) this.emit('cellsize', r.cell);
+      if (r?.cell) this.decoded.push(['cellsize', r.cell]);
       if (r?.kind === 'resize' && r.rows && r.cols) {
         this.rows = r.rows;
         this.cols = r.cols;
-        this.emit('resize', { cols: r.cols, rows: r.rows });
+        this.decoded.push(['resize', { cols: r.cols, rows: r.rows }]);
       }
       return;
     }
@@ -441,8 +464,6 @@ export class Term extends EventEmitter<TermEvents> {
       return;
     }
     if (final === 'u' && !priv) {
-      // Reported as a repeat: whatever was let go before, this one is held.
-      if (event === 2 && code <= 0x10ffff) this.fresh(String.fromCodePoint(code));
       return void (code <= 0x10ffff && this.kittyKey(code, mods));
     }
     const shift = !!(mods & 1);
@@ -450,13 +471,13 @@ export class Term extends EventEmitter<TermEvents> {
     const names: Record<string, KeyName> = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end', Z: 'backtab' };
     const named = names[final];
     if (named) {
-      this.emit('key', { kind: 'key', name: named, shift, alt });
+      this.decoded.push(['key', { kind: 'key', name: named, shift, alt }]);
       return;
     }
     if (final === '~') {
       const map: Record<string, KeyName> = { '5': 'pgup', '6': 'pgdn', '3': 'delete', '1': 'home', '4': 'end' };
       const name = map[code];
-      if (name) this.emit('key', { kind: 'key', name, shift, alt });
+      if (name) this.decoded.push(['key', { kind: 'key', name, shift, alt }]);
     }
   }
 }

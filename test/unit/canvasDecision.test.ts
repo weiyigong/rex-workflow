@@ -174,6 +174,16 @@ it('nothing in a diff or a text takes back what is before it; only the log of a 
   expect(log.text()).toMatch(/▸ shell\.log[^▸]+│ 100%[^▸]+│ cd /);
 });
 
+it.each([100, 24, 12, 9])('a file full of tabs can be read to its end in a pane of %i columns', async (cols) => {
+  const c = app({ artifact: put('gate.md', `${'\t'.repeat(16_000)}\n`.repeat(16) + 'the end') });
+  await c.press('enter', 'v');
+  c.a.scr.resize(cols, 30);
+  await c.press('down', 'end'); // the first one draws at the new size
+  expect(c.text()).toContain('╭');
+  // Narrower, the key hints take the room.
+  if (cols > 12) expect(c.text()).toContain('the end');
+});
+
 it('a line full of backspaces is cut before it is cleaned up, and says so', () => {
   const at = performance.now();
   const { lines, cut } = readHead(put('bs.log', 'x'.repeat(120_000) + '\b'.repeat(120_000)), { log: true });

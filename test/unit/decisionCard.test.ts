@@ -427,6 +427,51 @@ describe('a key held down', () => {
     expect(c.text()).toContain('daemon went away');
   });
 
+  it('takes no step where the terminal reports the repeat, however late it comes', () => {
+    const c = show();
+    c.press('y');
+    c.answer({ test_status: 'skipped', ack_required: true });
+    c.wait(60_000);
+    c.press(char('A', { repeat: true }), 'x');
+    expect(c.model.phase).toMatchObject({ kind: 'confirming', acked: false });
+    c.press('A');
+    c.wait(60_000);
+    c.press(char('y', { repeat: true }));
+    expect(c.sent).toEqual([approved]);
+    expect(c.text()).toContain('Let go of y');
+    c.press('down', named('enter', { repeat: true }));
+    expect([c.sent.length, c.model.phase]).toMatchObject([1, { acked: true }]);
+    const opened = show({ guarded: true });
+    opened.press(char('y', { repeat: true }), char('y', { repeat: true }));
+    expect(opened.sent).toEqual([]);
+  });
+
+  it('is no matter for a second Enter after a reported release', () => {
+    const c = show({ size: [40, 12] });
+    c.press('down', 'end', 'enter', named('enter', { fresh: true })); // the first one only brings it into view
+    expect(c.sent).toEqual([approved]);
+    c.answer({ test_status: 'skipped', ack_required: true });
+    c.press('down', 'enter');
+    expect(c.model.phase).toMatchObject({ acked: true });
+    c.press(named('enter', { fresh: true }));
+    expect(c.model.phase).toMatchObject({ acked: false });
+  });
+
+  it('typed ahead in one read is refused, also with the releases in it', () => {
+    const c = show();
+    const term = new Term({} as NodeJS.ReadStream, { write() {} } as unknown as NodeJS.WriteStream);
+    term.on('key', (k) => c.press(k));
+    c.press('y');
+    c.answer({ test_status: 'skipped', ack_required: true });
+    term.feed('A\x1b[97;2:3uy\x1b[121;1:3u');
+    expect(c.sent).toEqual([approved]);
+    expect(c.model.phase).toMatchObject({ kind: 'confirming', acked: false });
+    expect(c.text()).toContain('press one at a time');
+    term.feed('A');
+    term.feed('\x1b[97;2:3uy');
+    expect(c.last()).toMatchObject({ confirm_sha: SHA, ack_untested: SHA });
+  });
+
   it('stays held through a click', () => {
     const c = show();
     c.press('y');

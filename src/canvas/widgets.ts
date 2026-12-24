@@ -194,7 +194,9 @@ export function drawBox(scr: Screen, p: Palette, lines: readonly string[], o: { 
   if (o.scroll) Object.assign(o.scroll, sc ? { page, max: mid - page, top: Math.max(0, Math.min(mid - page, o.scroll.top)) } : { top: 0, page: mid, max: 0 });
   if (sc) marks = { up: sc.top > 0 ? ' ↑ more ' : '', down: ` lines ${sc.top + 1}–${sc.top + page} of ${mid}${sc.top < sc.max ? ' · ↓ more' : ''} ` };
   const markW = sc ? textWidth(` lines ${mid}–${mid} of ${mid} · ↓ more `) : 0;
-  const w = Math.min(scr.cols - 4, Math.max(o.minWidth ?? 0, markW + 2, ...body.map(textWidth)) + 4);
+  // One by one: a long file in a narrow pane has more rows than a call takes arguments.
+  const widest = body.reduce((max, l) => Math.max(max, textWidth(l)), Math.max(o.minWidth ?? 0, markW + 2));
+  const w = Math.min(scr.cols - 4, widest + 4);
   if (w < 4 || h < 3) return null;
   const x = Math.floor((scr.cols - w) / 2);
   const y = Math.floor((scr.rows - h) / 2);

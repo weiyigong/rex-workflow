@@ -196,9 +196,65 @@ describe('Term input parser', () => {
     expect(seen('\x1b[121;1:3u')).toEqual([]);
     expect(seen('y')).toEqual([{ ...y, fresh: true }]);
     expect(seen('y')).toEqual([y]);
-    expect(seen('\x1b[121;1:3u\x1b[121;1:2u')).toEqual([y]); // a reported repeat
     // A release names the key without Shift.
-    expect(seen('A\x1b[97;2:3uA')).toEqual([{ ...y, ch: 'A' }, { ...y, ch: 'A', fresh: true }]);
+    expect(seen('A\x1b[97;2:3u')).toEqual([{ ...y, ch: 'A' }]);
+    expect(seen('A')).toEqual([{ ...y, ch: 'A', fresh: true }]);
+  });
+
+  it('says which keys the terminal reported as held down, and forgets their last release', () => {
+    const { t, evs } = term();
+    const states = (bytes: string) => {
+      evs.length = 0;
+      t.feed(bytes);
+      return evs.map((e) => 'key' in e && [e.key.fresh, e.key.repeat]);
+    };
+    expect(states('\x1b[115;5u')).toEqual([[undefined, undefined]]);
+    expect(states('\x1b[115;5:3u')).toEqual([]);
+    for (const again of ['\x1b[115;5:2u', '\x1b[121;1:2u', '\x1b[13;1:2u', '\x1b[57400;1:2u', '\x1b[1;1:2B', '\x1b[5;1:2~', '\x1b[27;1:2u']) expect(states(again)).toEqual([[undefined, true]]);
+    expect(states('\x1b[115;5u')).toEqual([[undefined, undefined]]);
+  });
+
+  it('tells a second Enter from a held one where its release is reported', () => {
+    const { t, evs } = term();
+    const enter = (bytes: string) => {
+      evs.length = 0;
+      t.feed(bytes);
+      return evs.map((e) => 'key' in e && !!e.key.fresh);
+    };
+    for (const [press, release] of [['\r', '\x1b[13;1:3u'], ['\x1b[57414u', '\x1b[57414;1:3u']] as const) {
+      expect(enter(press)).toEqual([false]);
+      expect(enter(release)).toEqual([]);
+      expect(enter(press)).toEqual([true]);
+      expect(enter(press)).toEqual([false]);
+    }
+  });
+
+  it('counts the key presses of a read, not its bytes, to tell keys typed ahead', () => {
+    const bursts = (bytes: string) => {
+      const { t, evs } = term();
+      t.feed(bytes);
+      return evs.map((e) => ('key' in e ? !!e.key.burst : null));
+    };
+    expect(bursts('A\x1b[97;2:3uy\x1b[121;1:3u')).toEqual([true, true]);
+    expect(bursts('\x1b[115;5u\x1b[13;2u')).toEqual([true, true]);
+    expect(bursts('\x1b[B\r')).toEqual([false, true]);
+    expect(bursts('y\x1b[121;1:3u')).toEqual([false]);
+    expect(bursts('\x1b[121;1:3uy')).toEqual([false]);
+    expect(bursts('y\x1b[<0;3;3M\x1b[I')).toEqual([false, null]);
+    expect(bursts('\x1b[200~ab\x1b[201~y')).toEqual([null, false]);
+  });
+
+  it('drops the rest of a read once a key left the terminal', () => {
+    const input = { isTTY: false, setEncoding() {}, on() {}, off() {}, resume() {}, pause() {} } as unknown as NodeJS.ReadStream;
+    const t = new Term(input, { write() {}, on() {}, off() {} } as unknown as NodeJS.WriteStream);
+    const got: string[] = [];
+    t.on('key', (k) => {
+      if (k.kind === 'char') got.push(k.ch);
+      if (got.length === 2) t.leave();
+    });
+    t.enter();
+    t.feed('abcd');
+    expect(got).toEqual(['a', 'b']);
   });
 
   it('reads the keys that a terminal with key releases sends in another form as the same keys', () => {

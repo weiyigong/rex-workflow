@@ -109,7 +109,7 @@ export class DecisionCard {
     const m = this.model;
     const now = this.now();
     const key = keyId(k);
-    this.held = this.last?.key === key && now - this.last.at < HELD_MS && !(k.kind === 'char' && k.fresh) ? key : null;
+    this.held = k.repeat || (this.last?.key === key && now - this.last.at < HELD_MS && !k.fresh) ? key : null;
     this.saw(k);
     if (this.guard && (k.kind !== 'char' || k.ch !== this.guard.key)) this.guard.key = null;
     if (k.kind === 'key' && k.name === 'esc') return m.back() ? null : { kind: 'close' };

@@ -262,8 +262,8 @@ choices with where each one leads.
 - Landing choices show the commit, its tests and every override. Press `y` to confirm. When no tests
   ran at that commit, press `A` to accept that first.
 - A key that you hold down takes one step only. To use the same key for the next step, let go and press
-  it again. In a terminal that does not report key releases, wait 2 seconds first or use another way
-  to choose, for example `1`, the arrow keys or the mouse.
+  it again. Where the terminal does not report that you let go (Rex does not for the main `Enter` key),
+  wait 2 seconds first or use another way to choose, for example `1`, the arrow keys or the mouse.
 - `v` opens the review file. `Esc` goes back from the confirm step, and closes the card from the
   choices. Neither decides anything.
 
