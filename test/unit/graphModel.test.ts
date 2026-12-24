@@ -48,6 +48,14 @@ describe('badges', () => {
     expect(badgeText(b, 11)).toBe('⚠ you ×3');
     expect(badgeText(b, 5)).toBe('⚠ you');
   });
+
+  it('a node at work says for how long, also in a narrow box', () => {
+    const at = '2026-12-21T12:00:00Z';
+    const node = (status: string) => graphOfRun({ nodes: [{ id: 'a', type: 'agent', label: 'a', iter: 2, status, started_at: at }], edges: [] }, null, Date.parse(at) + 65_000).nodes[0]!.badge!;
+    const say = [20, 18, 11, 7].map((w) => badgeText(node('working'), w));
+    expect(say).toEqual(['● working 1m05s ×2', '● working 1m05s ×2', '● 1m05s ×2', '● 1m05s']);
+    expect(badgeText(node('quiet'), 20)).toBe('◌ quiet ×2');
+  });
 });
 
 /** gate → done, both of its exits labelled, and a named loop. */

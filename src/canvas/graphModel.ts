@@ -4,7 +4,7 @@
  * sprites read nothing else. Everything that shapes the layout (titles, kinds, priorities, label widths)
  * is fixed by the workflow: a status, a badge or a count never moves a box or a line.
  */
-import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
+import type { DeliveryKind, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 import { FAILURE_PORT, type NodeType } from '../schema/workflow.ts';
 import { fit, textWidth } from './buffer.ts';
@@ -22,6 +22,8 @@ export interface GraphBadge {
   calls?: boolean;
   /** Iteration, from the second on. */
   times?: number;
+  /** How long a node at work has been at it. */
+  elapsed?: string;
 }
 
 export type EndOutcome = 'completed' | 'stopped' | 'failed';
@@ -74,6 +76,9 @@ const EXHAUSTED = '~exhausted';
 
 /** The workflow edge a drawn edge stands for (a loop's exhaustion route belongs to the loop). */
 export const workflowEdgeId = (id: string): string => (id.endsWith(EXHAUSTED) ? id.slice(0, -EXHAUSTED.length) : id);
+
+/** The drawn edge a delivery travels. */
+export const drawnEdgeId = (edgeId: string, kind: DeliveryKind): string => (kind === 'exhausted' ? edgeId + EXHAUSTED : edgeId);
 
 export const MAX_EDGE_LABEL = 24;
 
@@ -160,7 +165,8 @@ export function badgeText(b: GraphBadge, w: number): string {
   const times = b.times ? ` ×${b.times}` : '';
   const full = `${b.icon} ${b.text}`;
   const short = `${b.icon} ${b.short ?? b.text}`;
-  return [full + times, short + times, full].find((s) => textWidth(s) <= w) ?? fit(short, w);
+  const timed = b.elapsed ? [`${full} ${b.elapsed}${times}`, `${b.icon} ${b.elapsed}${times}`, `${b.icon} ${b.elapsed}`] : [];
+  return [...timed, full + times, short + times, full].find((s) => textWidth(s) <= w) ?? fit(short, w);
 }
 
 /** The badge of a run's node. */
@@ -196,8 +202,19 @@ function statusBadge(n: Pick<NodeView, 'status' | 'iter'>): GraphBadge {
   return { icon: '✓', text: s, tone: 'ok' }; // done, with its verdicts
 }
 
-/** The live monitor's graph. */
-export function graphOfRun(snap: Pick<RunSnapshot, 'nodes' | 'edges'>, selection: string | null = null): GraphViewModel {
+/** Time from start to finish (or now), as "12s", "3m05s", "1h02m". */
+export function duration(n: Pick<NodeView, 'started_at' | 'finished_at'>, now: number): string {
+  if (!n.started_at) return '–';
+  const ms = (n.finished_at ? Date.parse(n.finished_at) : now) - Date.parse(n.started_at);
+  if (!Number.isFinite(ms)) return '–';
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, '0')}s`;
+  return `${Math.floor(seconds / 3600)}h${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}m`;
+}
+
+/** The live monitor's graph. `now`: nodes at work say for how long. */
+export function graphOfRun(snap: Pick<RunSnapshot, 'nodes' | 'edges'>, selection: string | null = null, now?: number): GraphViewModel {
   const kinds = new Map(snap.nodes.map((n) => [n.id, n.type]));
   return {
     nodes: snap.nodes.map((n) => ({
@@ -206,7 +223,7 @@ export function graphOfRun(snap: Pick<RunSnapshot, 'nodes' | 'edges'>, selection
       title: n.label,
       subtitle: null,
       provider: n.provider ?? null,
-      badge: runBadge(n),
+      badge: now !== undefined && n.status === 'working' && n.started_at ? { ...runBadge(n), elapsed: duration(n, now) } : runBadge(n),
       muted: n.status === 'not reached',
       diagnostics: [],
       outcome: n.outcome ?? null,

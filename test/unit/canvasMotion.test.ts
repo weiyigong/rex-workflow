@@ -1,0 +1,420 @@
+/** The run monitor in motion: what an animation frame changes on screen, and what it must not touch. */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CanvasApp } from '../../src/canvas/app.ts';
+import { Screen } from '../../src/canvas/buffer.ts';
+import { graphOfRun } from '../../src/canvas/graphModel.ts';
+import { placeNodes, routeCells, routeEdges } from '../../src/canvas/layout.ts';
+import { FRAME_MS } from '../../src/canvas/motion.ts';
+import { SceneCache, buildScene } from '../../src/canvas/renderer.ts';
+import { SpriteLayer } from '../../src/canvas/sprites.ts';
+import { Term } from '../../src/canvas/term.ts';
+import { connectDaemon } from '../../src/engine/ipcClient.ts';
+import type { DeliveryKind, EdgeDelivery, EdgeTransition, NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { type Raw, runOf } from './helpers/graph.ts';
+
+vi.mock('../../src/canvas/layout.ts', async (original) => {
+  const real = await original<typeof import('../../src/canvas/layout.ts')>();
+  return { ...real, placeNodes: vi.fn(real.placeNodes), routeEdges: vi.fn(real.routeEdges) };
+});
+vi.mock('../../src/engine/ipcClient.ts', async (original) => ({ ...(await original<object>()), connectDaemon: vi.fn() }));
+
+const T0 = Date.parse('2026-12-21T12:00:00Z');
+const SPIN = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/;
+let tmp: string;
+beforeEach(() => {
+  vi.useFakeTimers({ now: T0 });
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rex-wf-motion-'));
+  vi.stubEnv('REX_WF_STATE_DIR', tmp);
+  vi.stubEnv('REX_BLOCK', '');
+  vi.stubEnv('REX_WF_REDUCE_MOTION', '');
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+/** start → code and lint → both (join) → ask → done; ask sends back to code, at most three times, then to help. */
+const WF: Raw = {
+  nodes: [
+    { id: 'start', type: 'start' }, { id: 'code', type: 'agent', agent: 'a', prompt: 'p' }, { id: 'lint', type: 'shell', command: 'x' },
+    { id: 'both', type: 'join' }, { id: 'ask', type: 'gate' }, { id: 'done', type: 'end' }, { id: 'help', type: 'agent', agent: 'a', prompt: 'p' },
+  ],
+  edges: [
+    { from: 'start.out', to: 'code' }, { from: 'start.out', to: 'lint' }, { from: 'code.done', to: 'both' }, { from: 'lint.ok', to: 'both' },
+    { from: 'both.out', to: 'ask' }, { from: 'ask.approved', to: 'done' }, { from: 'ask.rejected', to: 'code', loop: true, max_traversals: 3, on_exhausted: 'help' },
+  ],
+};
+const LOOP = 'ask.rejected->code';
+const came = (edgeId: string, o: Partial<EdgeDelivery> = {}): EdgeDelivery => ({ edgeId, fromIteration: 1, generation: 1, kind: 'forward', ...o });
+type O = { sent?: [string, DeliveryKind?][]; loops?: number; state?: string };
+function snap(nodes: Record<string, Partial<NodeView>>, { sent = [], loops = 0, state = 'running' }: O = {}): RunSnapshot {
+  const r = runOf(WF, 0, (n) => (nodes[n.id] ? { iter: 1, started_at: new Date(T0).toISOString(), ...nodes[n.id] } : {}));
+  return {
+    ...r, run_id: 'r1', workflow: 'wf', state, detail: '', holds: [], overrides: [],
+    edges: r.edges.map((e) => (e.loop ? { ...e, traversals: loops } : e)),
+    transitions: sent.map(([edgeId, kind = 'forward'], i): EdgeTransition => ({ edgeId, kind, sequence: i + 1, fromIteration: 1, generation: 1 })),
+  };
+}
+const CODING = snap({ start: { status: 'done' }, code: { status: 'working', arrivals: [came('start.out->code')] } }, { sent: [['start.out->code']] });
+
+/** A monitor on a terminal that remembers what was written. */
+function monitor(first: RunSnapshot | null, o: { pixels?: boolean; reduced?: boolean; cols?: number; rows?: number } = {}) {
+  vi.stubEnv('REX_WF_REDUCE_MOTION', o.reduced ? '1' : '');
+  const a = new CanvasApp('r1') as any;
+  let bytes = '';
+  a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write: (s: string) => void (bytes += s), off() {} } as unknown as NodeJS.WriteStream);
+  a.ipc = { call: vi.fn(async () => ({ ok: true })), close() {} };
+  if (o.pixels) a.pixels.layer = new SpriteLayer({ enabled: true, cell: { w: 8, h: 16 } });
+  a.scr.resize(o.cols ?? 150, o.rows ?? 30);
+  if (first) a.update(first);
+  return {
+    a,
+    /** What was written since the last call. */
+    written: () => { const s = bytes; bytes = ''; return s; },
+    shown: (): string => a.scr.dump(),
+    /** One entry per frame of `ms`: what `look` sees after it. */
+    frames: <T>(ms: number, look: () => T): T[] => Array.from({ length: Math.ceil(ms / FRAME_MS) }, () => (vi.advanceTimersByTime(FRAME_MS), look())),
+    box: (id: string) => { const b = a.scene.boxes.get(id); return { ...b, x: b.x - a.view.ox, y: b.y - a.view.oy }; },
+    /** The screen cells of a drawn edge, in the order of its line. */
+    way: (id: string): [number, number][] => routeCells(a.scene.routes.find((r: any) => r.edge.id === id).points).map(([x, y]) => [x - a.view.ox, y - a.view.oy]),
+  };
+}
+type Monitor = ReturnType<typeof monitor>;
+
+/** Cells where a moving monitor differs from the still picture of the same run. */
+function moved(m: Monitor, still: Monitor): { x: number; y: number; ch: string }[] {
+  const out = [];
+  for (let y = 0; y < m.a.scr.rows; y++) for (let x = 0; x < m.a.scr.cols; x++) if (m.a.scr.get(x, y) !== still.a.scr.get(x, y)) out.push({ x, y, ch: m.a.scr.get(x, y) });
+  return out;
+}
+
+describe('an animation frame', () => {
+  it.each([false, true])('changes cells and nothing else (pixels: %s)', (pixels) => {
+    const m = monitor(CODING, { pixels });
+    expect(m.written().includes('\x1b_G')).toBe(pixels);
+    vi.mocked(placeNodes).mockClear();
+    vi.mocked(routeEdges).mockClear();
+    const [boxes, view] = [structuredClone(m.a.scene.boxes), { ...m.a.view }];
+    const spin = m.box('code');
+    const icons = m.frames(5000, () => m.a.scr.get(spin.x + 2, spin.y + 2));
+    expect(new Set(icons).size).toBeGreaterThan(5);
+    for (const i of icons) expect(i).toMatch(SPIN);
+    const bytes = m.written();
+    expect(bytes.length).toBeGreaterThan(0);
+    expect(bytes).not.toContain('\x1b_G');
+    expect(bytes.length / 40).toBeLessThan(200); // a few cells each, never the screen
+    expect(placeNodes).not.toHaveBeenCalled();
+    expect(routeEdges).not.toHaveBeenCalled();
+    expect(m.a.ipc.call).not.toHaveBeenCalled();
+    expect(m.a.scene.boxes).toEqual(boxes);
+    expect(m.a.view).toEqual(view);
+  });
+
+  it('touches no border and no text of a box but its badge', () => {
+    const [m, still] = [monitor(CODING), monitor(CODING, { reduced: true })];
+    const b = m.box('code');
+    const inBoxes = m.frames(3000, () => moved(m, still)).flat().filter(({ x, y }) => [...m.a.scene.boxes.keys()].some((id: string) => {
+      const q = m.box(id);
+      return x >= q.x && x < q.x + q.w && y >= q.y && y < q.y + q.h;
+    }));
+    expect(new Set(inBoxes.map(({ x, y }) => `${x - b.x},${y - b.y}`))).toEqual(new Set(['2,2']));
+  });
+});
+
+describe('the frame timer', () => {
+  const only = (status: string) => snap({ start: { status: 'done' }, ask: { status } });
+
+  it('exists while something moves, once', () => {
+    const m = monitor(CODING);
+    expect(vi.getTimerCount()).toBe(1);
+    m.a.render();
+    m.a.update(CODING);
+    expect(vi.getTimerCount()).toBe(1);
+    // Nor does drawing put the next frame off.
+    vi.advanceTimersByTime(FRAME_MS - 1);
+    m.a.render();
+    m.written();
+    vi.advanceTimersByTime(1);
+    expect(m.written()).not.toBe('');
+  });
+
+  it.each(['quiet', 'idle', 'waiting on you', 'needs you', 'queued'])('does not exist for a run that is %s', (status) => {
+    monitor(only(status));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('ends with the run, after its last pulse', () => {
+    const m = monitor(CODING);
+    m.a.update(snap({ start: { status: 'done' }, code: { status: 'done' }, done: { status: 'done' } }, { sent: [['start.out->code'], ['ask.approved->done']], state: 'ended' }));
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(2000);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not exist with reduced motion, which still shows states and times', () => {
+    const m = monitor(CODING, { reduced: true });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(m.shown()).toContain('● 0s');
+    m.a.update(snap({ start: { status: 'done' }, code: { status: 'done' }, ask: { status: 'waiting on you' } }, { sent: [['start.out->code'], ['both.out->ask']] }));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(m.shown()).toContain('◆ your call');
+  });
+
+  it('stops without the focus, leaving the still picture, and starts again with it', async () => {
+    const [m, still] = [monitor(CODING), monitor(CODING, { reduced: true })];
+    vi.advanceTimersByTime(FRAME_MS);
+    expect(moved(m, still)).not.toEqual([]);
+    await m.a.onFocus(false);
+    expect(moved(m, still)).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+    m.a.term.probeTheme = async () => ({ fg: null, bg: null });
+    await m.a.onFocus(true);
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('stops while a card or the help covers the graph', async () => {
+    const m = monitor(snap({ code: { status: 'working' }, ask: { status: 'waiting on you' } }));
+    m.a.view.selected = 'ask';
+    const key = (k: object) => m.a.onKey({ ctrl: false, alt: false, shift: false, ...k });
+    for (const open of [{ kind: 'key', name: 'enter' }, { kind: 'char', ch: '?' }]) {
+      await key(open);
+      expect(m.shown()).not.toMatch(SPIN);
+      expect(vi.getTimerCount()).toBe(0);
+      await key({ kind: 'key', name: 'esc' });
+      expect(m.shown()).toMatch(SPIN);
+      expect(vi.getTimerCount()).toBe(1);
+    }
+  });
+
+  it('is gone after quitting', () => {
+    const m = monitor(CODING);
+    m.a.quit();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('markers', () => {
+  /** Where the head of a pulse (●) was, frame by frame, as places on the line of `edge`. */
+  const follow = (before: RunSnapshot, after: RunSnapshot, edge: string) => {
+    const [m, still] = [monitor(before), monitor(before, { reduced: true })];
+    m.a.update(after);
+    still.a.update(after);
+    const way = m.way(edge).map(String);
+    const at: number[] = [];
+    for (const cells of [moved(m, still), ...m.frames(600, () => moved(m, still))]) {
+      const dots = cells.filter((c) => /[●•]/.test(c.ch));
+      for (const c of dots) expect(way, `${c.ch} at ${c.x},${c.y}`).toContain(`${c.x},${c.y}`);
+      for (const c of dots) if (c.ch === '●') at.push(way.indexOf(`${c.x},${c.y}`));
+    }
+    return { m, still, way: m.way(edge), at };
+  };
+  const waiting = { start: { status: 'done' }, code: { status: 'done' }, lint: { status: 'ok' }, both: { status: 'done' }, ask: { status: 'waiting on you' } };
+  const past: [string][] = [['start.out->code']];
+
+  it('cross a line from its source to its target, and leave what they passed as it was', () => {
+    const { m, still, way, at } = follow(snap({ ...waiting, ask: { status: 'not reached', iter: 0 } }, { sent: past }), snap(waiting, { sent: [...past, ['both.out->ask']] }), 'both.out->ask');
+    expect(at.length).toBeGreaterThan(3);
+    expect(at).toEqual([...at].sort((x, y) => x - y));
+    expect([at[0], at.at(-1)]).toEqual([0, way.length - 1]);
+    vi.advanceTimersByTime(3000);
+    expect(m.shown()).toBe(still.shown());
+  });
+
+  it('go back along the lane of a loop, and by the line of a used-up one', () => {
+    const redo = snap({ ...waiting, ask: { status: 'rejected' } }, { sent: [...past, [LOOP, 'loop']], loops: 1 });
+    const back = follow(snap(waiting, { sent: past }), redo, LOOP);
+    const xs = back.at.map((i) => back.way[i]![0]);
+    expect(xs).toEqual([...xs].sort((x, y) => y - x));
+    expect(xs[0]! - xs.at(-1)!).toBeGreaterThan(20);
+    const out = follow(snap(waiting, { sent: past, loops: 3 }), snap({ ...waiting, ask: { status: 'rejected' } }, { sent: [...past, [LOOP, 'exhausted']], loops: 3 }), `${LOOP}~exhausted`);
+    expect(out.at.length).toBeGreaterThan(3);
+  });
+
+  it('feed a node behind a join only from the input that made it fire', () => {
+    const s = snap({ ...waiting, ask: { status: 'done' }, help: { status: 'working', arrivals: [came('both.out->ask', { via: [came('lint.ok->both')] })] } });
+    const [m, still] = [monitor(s), monitor(s, { reduced: true })];
+    const cells = new Set(m.frames(2400, () => moved(m, still)).flat().filter((c) => c.ch === '•').map((c) => `${c.x},${c.y}`));
+    const on = (id: string) => m.way(id).map(String).filter((c) => cells.has(c)).length;
+    const fresh = new Set([...m.way('both.out->ask'), ...m.way('lint.ok->both')].map(String));
+    expect(on('both.out->ask')).toBeGreaterThan(0);
+    expect(on('lint.ok->both')).toBeGreaterThan(0);
+    expect([...cells].filter((c) => !fresh.has(c))).toEqual([]);
+  });
+
+  it('stay out of the header, the footer and every label', () => {
+    const s = snap({ code: { status: 'working', iter: 2, arrivals: [came(LOOP, { kind: 'loop' })] } }, { loops: 1 });
+    const [m, still] = [monitor(s, { rows: 12, cols: 80 }), monitor(s, { rows: 12, cols: 80, reduced: true })];
+    for (const v of [m, still]) v.a.view.selected = null;
+    let dots = 0;
+    for (let oy = 0; oy < 8; oy++) {
+      for (const v of [m, still]) (v.a.view.oy = oy, v.a.render());
+      const label = still.shown().split('\n').map((l) => l.indexOf('↺ Rejected'));
+      for (const { x, y, ch } of m.frames(2400, () => moved(m, still)).flat()) {
+        if (ch === '•') dots++;
+        expect(y).toBeGreaterThan(0);
+        expect(y).toBeLessThan(9);
+        if (label[y]! >= 0) expect(x < label[y]! || x > label[y]! + 14).toBe(true);
+      }
+    }
+    expect(dots).toBeGreaterThan(0);
+  });
+});
+
+describe('what is state, not motion', () => {
+  it('a status or a count moves no box and lays nothing out', () => {
+    const m = monitor(CODING);
+    const { boxes, routes } = m.a.scene;
+    const lines = routes.map((r: any) => r.points);
+    vi.mocked(placeNodes).mockClear();
+    vi.mocked(routeEdges).mockClear();
+    m.a.update(snap({ start: { status: 'done' }, code: { status: 'working', iter: 2 }, ask: { status: 'rejected' } }, { loops: 2 }));
+    expect(m.shown()).toContain('↺ Rejected · 2/3');
+    expect(m.shown()).toMatch(/0s ×2/);
+    expect(m.a.scene.boxes).toBe(boxes);
+    m.a.scene.routes.forEach((r: any, i: number) => expect(r.points).toBe(lines[i]));
+    expect(placeNodes).not.toHaveBeenCalled();
+    expect(routeEdges).not.toHaveBeenCalled();
+    m.a.scr.resize(60, 30);
+    m.a.render();
+    expect(placeNodes).toHaveBeenCalled(); // another width may need another density
+  });
+
+  it('a call stands out from the start and stays so', () => {
+    const m = monitor(snap({ code: { status: 'needs you' } }));
+    expect(m.written()).toMatch(/\x1b\[0;1;7;[^m]*m⚠/);
+    const list = monitor(null);
+    list.a.listView = true;
+    list.a.update(snap({ code: { status: 'needs you' } }));
+    expect(list.written()).toMatch(/\x1b\[0;1;7;[^m]*m⚠/);
+  });
+});
+
+describe('the list', () => {
+  it.each([[30, false], [7, true]])('turns the spinner in the row of its node (%i rows)', (rows, scrolled) => {
+    const m = monitor(null, { rows });
+    m.a.listView = true;
+    m.a.update(snap({ help: { status: 'working' } }));
+    expect(m.a.list.scroll > 0).toBe(scrolled);
+    const rowsOf = m.frames(1000, () => m.shown().split('\n').filter((l) => SPIN.test(l)));
+    for (const r of rowsOf) {
+      expect(r).toHaveLength(1);
+      expect(r[0]).toMatch(/^› . working \d+s help/);
+    }
+    expect(new Set(rowsOf.map(String)).size).toBeGreaterThan(5);
+  });
+});
+
+/** A terminal and a Rex that answer at once, for a canvas that really runs. */
+function running(first: RunSnapshot) {
+  const m = monitor(null);
+  Object.assign(m.a.term, { enter() {}, leave() {}, probeTheme: async () => ({ fg: null, bg: null }), probeGraphics: async () => ({ kitty: false, cell: null }) });
+  Object.defineProperties(m.a.term, { cols: { get: () => 150 }, rows: { get: () => 30 } });
+  m.a.rex = { openBlocks: async () => new Set(), blockExists: async () => true };
+  let current = first;
+  const subs: ((s: RunSnapshot) => void)[] = [];
+  const ipc = () => ({ call: vi.fn(async (): Promise<unknown> => ({ ok: true })), close() {}, subscribeCanvas: async (_r: string, _c: string, on: (s: RunSnapshot) => void) => (subs.push(on), on(current)) });
+  return { ...m, ipc, subs, push: (s: RunSnapshot) => (current = s, subs.at(-1)!(s)), set: (s: RunSnapshot) => (current = s) };
+}
+
+describe('a canvas that runs', () => {
+  it('counts the seconds of a node at work, and is silent once the run has ended', async () => {
+    const m = running(CODING);
+    const done = m.a.run(m.ipc());
+    await vi.advanceTimersByTimeAsync(0);
+    const seen = [];
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      seen.push(/ (\d+s) /.exec(m.shown())?.[1]);
+    }
+    expect(seen).toEqual(['1s', '2s', '3s']);
+    m.a.listView = true; // which also times what has not finished
+    m.push(snap({ code: { status: 'cancelled' } }, { state: 'ended', sent: [['start.out->code']] }));
+    await vi.advanceTimersByTimeAsync(3000);
+    m.written();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(m.written()).toBe('');
+    m.a.quit();
+    await done;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('replays nothing after a lost connection', async () => {
+    const waiting = (sent: O['sent']) => snap({ code: { status: 'quiet' } }, { sent });
+    const m = running(waiting([['start.out->code']]));
+    const [one, two] = [m.ipc(), m.ipc()];
+    vi.mocked(connectDaemon).mockResolvedValueOnce(one as never).mockResolvedValueOnce(two as never);
+    const done = m.a.run();
+    await vi.advanceTimersByTimeAsync(0);
+    one.call.mockRejectedValue(new Error('gone'));
+    m.set(waiting([['start.out->code'], ['code.done->both']]));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(m.subs).toHaveLength(2);
+    const pulses = () => m.shown().split('●').length - 1;
+    expect(pulses()).toBe(0);
+    m.push(waiting([['start.out->code'], ['code.done->both'], ['both.out->ask']]));
+    expect(pulses()).toBe(1);
+    m.a.quit();
+    await done;
+  });
+});
+
+describe('the scene cache', () => {
+  const FIXTURES = ['templates', 'templates-manual'].flatMap((dir) => fs.readdirSync(path.resolve('test/fixtures', dir)).map((f) => path.join('test/fixtures', dir, f)));
+
+  it.each(FIXTURES)('gives what a new layout would, for any counts and widths: %s', (file) => {
+    const wf = JSON.parse(fs.readFileSync(file, 'utf8')) as Raw;
+    const cache = new SceneCache();
+    for (const cols of [160, 80, 160, 300]) {
+      for (const count of [() => 0, () => 1, (i: number) => i % 3, () => 2, () => 11]) {
+        const s = runOf(wf);
+        const g = graphOfRun({ ...s, edges: s.edges.map((e, i) => (e.loop ? { ...e, traversals: count(i) } : e)) });
+        expect(cache.get(g, cols)).toEqual(buildScene(g, { cols }));
+      }
+    }
+    const g = graphOfRun(runOf(wf, 1));
+    const scene = cache.get(g, 300);
+    expect(cache.get({ ...g, selection: 'x', nodes: g.nodes.map((n) => ({ ...n, badge: null, muted: false })) }, 300)).toBe(scene);
+    vi.mocked(routeEdges).mockClear();
+    cache.get(graphOfRun(runOf(wf, 2)), 300);
+    expect(routeEdges).not.toHaveBeenCalled();
+  });
+});
+
+describe('the screen overlay', () => {
+  const lineOf = (s: Screen) => s.flush().replace(/\x1b\[\?2026[hl]/g, '');
+
+  it('shows over the drawn cells and gives them back', () => {
+    const s = new Screen(6, 1);
+    s.text(0, 0, 'abcdef', { fg: '31' });
+    s.flush();
+    s.overlay(1, 0, '•', { bold: true });
+    s.overlay(2, 0, 'X');
+    s.overlay(3, 0, null, { inverse: true });
+    expect(s.dump()).toBe('a•Xdef');
+    expect(s.get(1, 0)).toBe('•');
+    expect(lineOf(s)).toBe('\x1b[1;2H\x1b[0;1m•\x1b[0;31mX\x1b[0;7md\x1b[0m');
+    s.clearOverlay();
+    expect(s.dump()).toBe('abcdef');
+    expect(lineOf(s)).toBe('\x1b[1;2H\x1b[0;31mbcd\x1b[0m');
+    expect(s.flush()).toBe('');
+  });
+
+  it('splits no wide glyph, takes none, and does not outlive a resize', () => {
+    const s = new Screen(5, 1);
+    s.text(0, 0, '中ab');
+    s.overlay(0, 0, 'x');
+    s.overlay(1, 0, 'x');
+    s.overlay(2, 0, '中');
+    s.overlay(9, 0, 'x');
+    expect(s.dump()).toBe('中ab');
+    s.overlay(2, 0, 'x');
+    expect(s.dump()).toBe('中xb');
+    s.resize(5, 1);
+    s.text(0, 0, 'hello');
+    expect(s.dump()).toBe('hello');
+  });
+});

@@ -401,6 +401,12 @@ Kitty graphics. `REX_WF_PIXELS` sets how a canvas starts:
 | `1` | pixels, if the terminal supports them |
 | `0` | cells |
 
+In the run monitor, a spinner turns on each step at work, and a quiet dot runs along the lines that
+started it. A bright dot crosses a line once when a step hands over, also back along a loop. A step that
+starts to need you blinks a few times, and one that finishes well shows its check mark for a moment.
+Nothing moves while the run waits or has ended, or while another pane has the focus.
+`REX_WF_REDUCE_MOTION=1` turns all of this off; states and times still update.
+
 The canvas gets mouse events per cell, with no hover, so handles and targets are shown only while
 you drag. Set `REX_WF_DOUBLE_CLICK_MS` (100–3000, default 400) if double-clicks are missed.
 

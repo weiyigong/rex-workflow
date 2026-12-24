@@ -138,6 +138,44 @@ export function fitScene(g: GraphViewModel, scene: Scene, cols: number): Scene {
   return placeNodes(nodes, edges, cols).mode === scene.mode ? scene : buildScene(g, { cols });
 }
 
+/**
+ * The scene of a run that goes on. A status, a badge or a selection is not part of it, and a loop's count only
+ * changes the words of a label, so all of these keep the boxes and routes; only another graph, or a pane width
+ * that calls for another density, is laid out anew.
+ */
+export class SceneCache {
+  private scene: Scene | null = null;
+  private key = '';
+  private cols = 0;
+
+  /** What buildScene would give, the same object while nothing in it changed. */
+  get(g: GraphViewModel, cols: number): Scene {
+    const { nodes, edges } = layoutInput(g);
+    // Loops that say the same share a label, and a label needs its width: that is all the layout reads of a count.
+    const shape = edges.map((e) => (e.loop && e.text ? { ...e, text: [textWidth(e.text), edges.findIndex((o) => o.text === e.text)] } : e));
+    const key = JSON.stringify([nodes, shape]);
+    if (!this.scene || key !== this.key) this.scene = buildScene(g, { cols });
+    else {
+      this.scene = retext(this.scene, edges);
+      if (cols !== this.cols) this.scene = fitScene(g, this.scene, cols);
+    }
+    this.key = key;
+    this.cols = cols;
+    return this.scene;
+  }
+}
+
+/** The scene with the current words of its loops, as wide as the old ones. */
+function retext(scene: Scene, edges: LEdge[]): Scene {
+  const now = new Map(edges.map((e) => [e.id, e]));
+  if (scene.routes.every((r) => r.edge.text === now.get(r.edge.id)!.text)) return scene;
+  const routes = scene.routes.map((r) => {
+    const edge = now.get(r.edge.id)!;
+    return { ...r, edge, label: r.label && r.edge.loop ? { ...r.label, text: edge.text! } : r.label };
+  });
+  return { ...scene, routes };
+}
+
 export function toneColor(t: BadgeTone, p: Palette): string {
   return p[t];
 }
@@ -157,6 +195,17 @@ export function accentOf(n: Pick<GraphNode, 'kind' | 'provider'>, p: Palette): s
 export function agentTag(n: GraphNode, b: Box, openPanes?: ReadonlySet<string>): string | null {
   const open = n.block && openPanes?.has(n.block) ? '↗' : '';
   return n.kind === 'agent' && (n.provider || open) && b.h >= 4 ? ` ${[n.provider, open].filter(Boolean).join(' ')} ` : null;
+}
+
+/** The cells that say how a node is doing, its state icon first; null when nothing does. */
+export function stateBadge(g: Pick<GraphViewModel, 'selection'>, n: GraphNode, b: Box, p: Palette, pixels: boolean): { x: number; y: number; text: string; style: Style } | null {
+  if (!n.badge) return null;
+  const { badge, icon, title } = textSpots(b);
+  // A shape too small for the badge's words shows its icon, once there is something to say.
+  if (!badge && (n.muted || (icon && n.kind === 'start' && !n.diagnostics.length))) return null;
+  const at = badge ?? title;
+  const style = { bg: g.selection === n.id && !pixels ? p.selBg : null, fg: toneColor(n.badge.tone, p), bold: n.badge.calls, inverse: n.badge.calls };
+  return { x: b.x + at.x, y: b.y + at.y, text: badge ? badgeText(n.badge, badge.w) : n.badge.icon, style };
 }
 
 export const ICON: Record<string, string> = {
@@ -231,27 +280,23 @@ export function drawGraph(scr: Screen, g: GraphViewModel, scene: Scene, view: Pa
     }
     const at = textSpots(b);
     const icon = ICON[n.kind] ?? '·';
-    const color = n.badge ? toneColor(n.badge.tone, p) : p.dim;
-    // A shape too small for the badge's words shows its icon, once there is something to say.
-    const state = n.badge && !n.muted ? n.badge.icon : null;
+    const state = stateBadge(g, n, b, p, px);
     const title: Style = { bg, bold: true, fg: n.muted ? p.dim : p.fg };
     if (at.icon) {
       // A circle: its icon inside, then its state and name underneath.
       text(b.x + at.icon.x, b.y + at.icon.y, icon, outline);
-      const lead = state && (n.kind !== 'start' || n.diagnostics.length) ? `${state} ` : '';
-      text(b.x + at.title.x, b.y + at.title.y, fit(lead + n.title, at.title.w), title);
-      if (lead) text(b.x + at.title.x, b.y + at.title.y, state!, { bg, fg: color }, at.title.w);
+      text(b.x + at.title.x, b.y + at.title.y, fit((state ? `${state.text} ` : '') + n.title, at.title.w), title);
     } else if (at.badge) {
       const lead = n.kind === 'gate' ? '' : `${icon} `;
       text(b.x + at.title.x, b.y + at.title.y, fit(lead + n.title, at.title.w), title);
       if (lead) text(b.x + at.title.x, b.y + at.title.y, icon, outline, at.title.w);
-      if (n.badge) text(b.x + at.badge.x, b.y + at.badge.y, badgeText(n.badge, at.badge.w), { bg, fg: color, bold: n.badge.calls });
-      else if (n.subtitle) text(b.x + at.badge.x, b.y + at.badge.y, fit(n.subtitle, at.badge.w), { bg, fg: p.accent });
+      if (!state && n.subtitle) text(b.x + at.badge.x, b.y + at.badge.y, fit(n.subtitle, at.badge.w), { bg, fg: p.accent });
     } else {
       // One row of text: the state icon takes the type icon's place (the shape still says the type).
-      text(b.x + at.title.x, b.y + at.title.y, fit(`${state ?? icon} ${n.title}`, at.title.w), title);
-      text(b.x + at.title.x, b.y + at.title.y, state ?? icon, state ? { bg, fg: color } : outline, at.title.w);
+      text(b.x + at.title.x, b.y + at.title.y, fit(`${state?.text ?? icon} ${n.title}`, at.title.w), title);
+      if (!state) text(b.x + at.title.x, b.y + at.title.y, icon, outline, at.title.w);
     }
+    if (state) text(state.x, state.y, state.text, state.style);
     const tag = agentTag(n, b, opts.openPanes);
     if (tag) text(b.x + b.w - 1 - textWidth(tag), b.y, tag, { ...outline, bold: sel || tag.includes('↗') });
   }

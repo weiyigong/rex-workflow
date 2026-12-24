@@ -190,6 +190,8 @@ export class Screen {
   rows: number;
   private front: Cell[];
   private back: Cell[];
+  /** By cell index: what shows instead of the drawn glyph, its style, or both. */
+  private over = new Map<number, Partial<Cell>>();
   private forceFull = true;
 
   constructor(cols: number, rows: number) {
@@ -204,6 +206,7 @@ export class Screen {
     this.rows = rows;
     this.front = new Array(cols * rows).fill(null).map(() => ({ ...BLANK, ch: '\0' }));
     this.back = new Array(cols * rows).fill(null).map(() => ({ ...BLANK }));
+    this.over.clear();
     this.forceFull = true;
   }
 
@@ -211,9 +214,30 @@ export class Screen {
     for (let i = 0; i < this.back.length; i++) this.back[i] = BLANK;
   }
 
+  /**
+   * Show another glyph and/or style over a drawn cell until clearOverlay(); null and no style keep the drawn
+   * ones. Ignored where it would split a wide glyph, and for a glyph that is not one cell wide.
+   */
+  overlay(x: number, y: number, ch: string | null, style?: Style): void {
+    if (x < 0 || y < 0 || x >= this.cols || y >= this.rows) return;
+    const i = y * this.cols + x;
+    if (this.back[i]!.ch === '' || (x + 1 < this.cols && this.back[i + 1]!.ch === '')) return;
+    if (ch !== null && (graphemes(ch).length !== 1 || textWidth(ch) !== 1)) return;
+    this.over.set(i, { ...(ch === null ? {} : { ch }), ...(style ? { sgr: sgrOf(style) } : {}) });
+  }
+
+  clearOverlay(): void {
+    this.over.clear();
+  }
+
+  private shown(i: number): Cell {
+    const o = this.over.get(i);
+    return o ? { ...this.back[i]!, ...o } : this.back[i]!;
+  }
+
   get(x: number, y: number): string {
     if (x < 0 || y < 0 || x >= this.cols || y >= this.rows) return '';
-    return this.back[y * this.cols + x]!.ch;
+    return this.shown(y * this.cols + x).ch;
   }
 
   /** One glyph (the first grapheme of `ch`); a wide glyph that does not fit at the right edge becomes a space. */
@@ -265,7 +289,7 @@ export class Screen {
     for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) this.put(i, j, ch, style);
   }
 
-  /** Diff back against front; returns the escape string (empty if nothing changed). */
+  /** Diff what is drawn, overlay included, against front; returns the escape string (empty if nothing changed). */
   flush(): string {
     let out = '';
     let curSgr: string | null = null;
@@ -274,7 +298,7 @@ export class Screen {
     for (let y = 0; y < this.rows; y++) {
       for (let x = 0; x < this.cols; x++) {
         const i = y * this.cols + x;
-        const b = this.back[i]!;
+        const b = this.shown(i);
         const f = this.front[i]!;
         if (!this.forceFull && b.ch === f.ch && b.sgr === f.sgr) continue;
         if (b.ch === '') {
@@ -304,7 +328,7 @@ export class Screen {
     const lines: string[] = [];
     for (let y = 0; y < this.rows; y++) {
       let l = '';
-      for (let x = 0; x < this.cols; x++) l += this.back[y * this.cols + x]!.ch;
+      for (let x = 0; x < this.cols; x++) l += this.shown(y * this.cols + x).ch;
       lines.push(l.replace(/\s+$/, ''));
     }
     return lines.join('\n');

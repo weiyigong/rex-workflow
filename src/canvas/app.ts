@@ -20,10 +20,12 @@ import { type CardEvent, DecisionCard } from './decisionCard.ts';
 import { DecisionModel, choiceFor } from './decisionModel.ts';
 import { FileView, readHead } from './fileView.ts';
 import { type GraphViewModel, graphOfRun } from './graphModel.ts';
-import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGraph, fitScene, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
+import { type Palette, type Scene, SceneCache, type ViewState, clampView, drawGraph, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
 import { GestureTracker } from './gesture.ts';
 import { drawRunList } from './listView.ts';
 import { LogView } from './logView.ts';
+import { FRAME_MS, MotionModel } from './motion.ts';
+import { paintGraphMotion, paintListMotion } from './motionView.ts';
 import { type Rect, clampList, listHit, listKey, listWheel, newList } from './widgets.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
@@ -71,9 +73,13 @@ export class CanvasApp {
   private rex = new RexClient();
   private readonly pixels = new PixelTier();
   private snap: RunSnapshot | null = null;
+  /** As drawn last. */
   private graph: GraphViewModel | null = null;
   private scene: Scene | null = null;
-  private sceneCols = 0;
+  private readonly scenes = new SceneCache();
+  private readonly motion = new MotionModel({ reduced: process.env.REX_WF_REDUCE_MOTION?.trim() === '1' });
+  /** The next animation frame, while something moves. */
+  private nextFrame: NodeJS.Timeout | null = null;
   private view: ViewState = { ox: 0, oy: 0, selected: null };
   private mode: Mode = { kind: 'normal' };
   private message: { text: string; error: boolean; at: number } | null = null;
@@ -187,6 +193,7 @@ export class CanvasApp {
               if (this.closed) return c.close();
               this.ipc.close();
               this.ipc = c;
+              this.motion.rebase();
               await subscribe(c);
             } catch (e) {
               this.flash(e instanceof DaemonVersionError ? e.message : 'daemon not reachable; retrying…', true);
@@ -203,7 +210,7 @@ export class CanvasApp {
               changed = true;
             }
             if (this.mode.kind === 'log' && this.mode.view.poll()) changed = true;
-            if (changed || this.listView) this.render();
+            if (changed || this.ticking()) this.render();
           }),
         1000),
       );
@@ -247,6 +254,7 @@ export class CanvasApp {
   private quit(): void {
     if (this.closed) return;
     this.closed = true; // first: no update / emitRecords may write after this
+    this.animate(0);
     try {
       if (!this.simulated) forgetReturns(this.canvasId);
     } catch {
@@ -263,9 +271,11 @@ export class CanvasApp {
   }
 
   private async onFocus(inFocus: boolean): Promise<void> {
+    this.motion.setFocused(inFocus);
     if (!inFocus) {
       this.gesture.abort();
       this.card()?.blur();
+      this.render(); // the still picture
     }
     if (!inFocus || this.closed) return;
     if (this.away) this.touch(); // back from an agent pane: same selection, and a fresh idle timer
@@ -284,11 +294,9 @@ export class CanvasApp {
     const first = !this.snap;
     const prev = new Map((this.snap?.nodes ?? []).map((n) => [n.id, n.status]));
     this.snap = s;
+    this.motion.observe(s, Date.now());
     if (this.live && s.nodes.some((n) => n.block_id && !this.openPanes.has(n.block_id) && prev.get(n.id) !== n.status)) void this.refreshPanes();
     this.listRows = s.nodes.map((n) => ({ ...n, selectable: true }));
-    this.graph = graphOfRun(s);
-    this.scene = buildScene(this.graph, { cols: this.scr.cols });
-    this.sceneCols = this.scr.cols;
     // A node that newly needs a human is queued for the selection; maybeAutoSelect decides when.
     const urgent = s.nodes.find((n) => URGENT.has(n.status) && prev.get(n.id) !== n.status);
     if (urgent && !first) this.pendingUrgent = urgent.id;
@@ -434,27 +442,24 @@ export class CanvasApp {
     if (this.closed) return;
     const scr = this.scr;
     const p = this.p;
+    const now = Date.now();
     scr.clear();
     const s = this.snap;
-    const footer = 3;
-    const graphRows = Math.max(1, scr.rows - footer);
-    const graph = this.graphNow();
-    if (!s || !graph || !this.scene) {
+    const graphRows = this.graphRows();
+    if (!s) {
       scr.text(2, 1, `rex-wf canvas — connecting to run ${this.runId}…`, { fg: p.dim });
     } else {
+      this.graph = graphOfRun(s, this.view.selected, now);
+      this.scene = this.scenes.get(this.graph, scr.cols);
       if (this.listView) {
         const r = this.listRect();
         this.list.cursor = this.listRows.findIndex((n) => n.id === this.view.selected);
         clampList(this.list, this.listRows, r.h);
         if (!this.view.selected) this.list.cursor = -1;
-        if (r.h) drawRunList(scr, p, r, this.list, this.listRows, Date.now(), this.openPanes);
+        if (r.h) drawRunList(scr, p, r, this.list, this.listRows, now, this.openPanes);
       } else {
-        if (this.sceneCols !== scr.cols) {
-          this.scene = fitScene(graph, this.scene, scr.cols);
-          this.sceneCols = scr.cols;
-        }
         clampView(this.view, this.scene, scr.cols, graphRows);
-        drawGraph(scr, graph, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene), openPanes: this.openPanes });
+        drawGraph(scr, this.graph, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene), openPanes: this.openPanes });
       }
       // Header (top-right): run state
       const schedPaused = s.state === 'running' && this.isPaused();
@@ -477,16 +482,48 @@ export class CanvasApp {
     if (this.mode.kind === 'file') this.mode.view.draw(scr, p);
     if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
     if (this.mode.kind === 'log') this.mode.view.draw(scr, p, { x: 0, y: 1, w: scr.cols, h: scr.rows - 2 });
-    const spr = this.pixels.frame(this.listView ? null : graph, this.scene, this.view, p, { cols: scr.cols, rows: Math.max(1, scr.rows - 3) }, this.overlayOpen(), this.openPanes);
+    this.paintMotion(now);
+    const spr = this.pixels.frame(this.listView ? null : this.graph, this.scene, this.view, p, { cols: scr.cols, rows: graphRows }, this.overlayOpen(), this.openPanes);
     const out = scr.flush();
     // Sprites and text in one synchronized update (flush() already closes it with ?2026l).
     if (spr) this.term.write('\x1b[?2026h' + spr + (out || '\x1b[?2026l'));
     else if (out) this.term.write(out);
+    this.animate(now);
   }
 
-  /** The graph with the current selection. */
-  private graphNow(): GraphViewModel | null {
-    return this.graph && { ...this.graph, selection: this.view.selected };
+  private graphRows(): number {
+    return Math.max(1, this.scr.rows - 3);
+  }
+
+  /** Put what moves at `now` over the drawn picture. */
+  private paintMotion(now: number): void {
+    this.scr.clearOverlay();
+    if (!this.snap || !this.graph || !this.scene || this.overlayOpen()) return;
+    const f = this.motion.frame(now);
+    if (this.listView) paintListMotion(this.scr, f, this.p, this.listRect(), this.list, this.listRows);
+    else paintGraphMotion(this.scr, f, this.graph, this.scene, this.view, this.p, this.graphRows(), this.pixels.on);
+  }
+
+  /** Keep one frame timer while something moves at `now` and can be seen, else none. */
+  private animate(now: number): void {
+    if (this.closed || this.overlayOpen() || !this.motion.moving(now)) {
+      if (this.nextFrame) clearTimeout(this.nextFrame);
+      this.nextFrame = null;
+      return;
+    }
+    this.nextFrame ??= setTimeout(() => this.guard(() => {
+      this.nextFrame = null;
+      const at = Date.now();
+      this.paintMotion(at);
+      const out = this.scr.flush();
+      if (out) this.term.write(out);
+      this.animate(at);
+    }), FRAME_MS).unref();
+  }
+
+  /** Does the view show a time that goes on? The list also times what waits. */
+  private ticking(): boolean {
+    return !!this.snap && this.snap.state !== 'ended' && this.snap.nodes.some((n) => n.status === 'working' || (this.listView && n.started_at && !n.finished_at));
   }
 
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */
