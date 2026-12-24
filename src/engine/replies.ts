@@ -37,7 +37,7 @@ export function notAnswered(p: Pick<PaneInfo, 'state'>): string | null {
 /** Throws with the reason when the tab is gone, runs no agent, is busy or shows nothing. */
 export async function captureReply(rex: ReplyRex, block: string, label?: string): Promise<Capture> {
   const check = async () => {
-    const r = await recheckPane(rex, block, label ? { label } : {});
+    const r = await recheckPane(rex, block, { anyHost: true, ...(label ? { label } : {}) });
     if (!r.ok || !r.pane) throw new Error(r.reason ?? `pane ${block} cannot be read`);
     const busy = notAnswered(r.pane);
     if (busy) throw new Error(`"${r.pane.label}" is ${busy}`);

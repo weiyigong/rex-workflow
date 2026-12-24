@@ -35,6 +35,7 @@ import { approvedTestStatus, landingText, flattenArrivals, formatArrivals, nodeI
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
 import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
 import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
+import { type HostCheck, checkHost } from './sameHost.ts';
 import { killGroup, readShellExit, startShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
 
@@ -105,8 +106,16 @@ const UNCONFIRMED = ':unconfirmed@';
  * never a consent: nothing is ever typed into a shell prompt.
  */
 const NO_AGENT = ':noagent@';
+/**
+ * Marks a hold on an attached pane of another host: `<node>:<iter>:missing_attach:otherhost@<block>`. Never
+ * a consent, and Clear refuses it: only a Rebind helps.
+ */
+const OTHER_HOST = ':otherhost@';
+/** The same for a pane whose host could not be told: re-checked every pass, never a consent. */
+const UNKNOWN_HOST = ':unknownhost@';
+const isHostHold = (id: string) => id.includes(OTHER_HOST) || id.includes(UNKNOWN_HOST);
 /** Delivery-safety holds: re-checked by every delivery attempt, superseded by the next one. */
-const isDeliveryHold = (id: string) => id.includes(UNCONFIRMED) || id.includes(NO_AGENT);
+const isDeliveryHold = (id: string) => id.includes(UNCONFIRMED) || id.includes(NO_AGENT) || isHostHold(id);
 /** The commit an agent's checkout was at when its iteration started (fork children start there). */
 const START_SHA_FILE = 'start-sha';
 /** The integration commit a `role: test` iteration runs against (written before the command starts). */
@@ -477,7 +486,26 @@ export class RunHost {
       if (this.deliveryTarget(node, iter, block)) this.hold(node.id, iter, 'missing_attach', `cannot inspect the pane bound to slot "${slot}": ${(e as Error).message}`);
       return null;
     }
+    // Before anything a human may have consented to: no consent covers a pane on another host.
+    const host = await checkHost(this.rex, block);
+    if (!this.deliveryTarget(node, iter, block)) return null;
+    if (host.kind !== 'same') {
+      this.holdHost(node, iter, block, host);
+      return null;
+    }
+    for (const h of [...this.core.state.holds.values()]) if (h.node === node.id && isHostHold(h.id)) this.emit({ t: 'hold_cleared', id: h.id, action: 'superseded' });
     return this.paneReady(node, iter, block, { where: `the pane bound to slot "${slot}" (${block})`, alternative: 'Rebind the slot', attach: true });
+  }
+
+  /** Hold an attach node whose pane is on another host, or may be. */
+  private holdHost(node: AgentNode, iter: number, block: string, host: Exclude<HostCheck, { kind: 'same' }>): void {
+    // A failed look says nothing new about a pane that is held already: it is looked at again next pass.
+    if (host.kind === 'unknown' && this.core.isHeld(node.id)) return;
+    const holdId = `${node.id}:${iter}:missing_attach${host.kind === 'other' ? OTHER_HOST : UNKNOWN_HOST}${block}`;
+    this.clearUnconfirmed(node.id, holdId, 'superseded');
+    if (this.core.state.holds.has(holdId)) return;
+    const next = host.kind === 'other' ? 'Rebind the slot to a pane on this host' : 'It is checked again by itself; or Rebind the slot';
+    this.emit({ t: 'hold', id: holdId, node: node.id, iter, reason: 'missing_attach', detail: `the pane bound to slot "${this.slotOf(node)}" (${block}) ${host.why}. rex-wf types nothing into it. ${next}` });
   }
 
   /**
@@ -1395,6 +1423,12 @@ export class RunHost {
         l.detail = rec?.msg ?? null;
         if (!n.nudged && now - l.idleSince > this.timing.nudgeAfterMs) {
           try {
+            if (this.isAttach(node)) {
+              const host = await checkHost(this.rex, block);
+              if (replaced()) continue;
+              if (host.kind === 'other') this.holdHost(node, iter, block, host);
+              if (host.kind !== 'same') continue; // not told: the nudge waits for the next poll
+            }
             // The process that reported idle must still be the foreground right before typing.
             if ((await this.rex.process(block)).foreground?.pid !== fg!.pid) continue;
             await this.rex.sendSubmit(block, nudgeText(this.ticketOf(n.id, n.iter), this.meta().bin, this.isAttach(node)));
@@ -1987,8 +2021,10 @@ export class RunHost {
         // takes that hold's id (the hold the human saw): a plain Clear never doubles as that consent,
         // even when such a hold replaced the one shown meanwhile.
         const mine = [...this.core.state.holds.values()].filter((h) => h.node === nodeId);
-        const hs = mine.filter((h) => (opts.hold ? h.id === opts.hold : !h.id.includes(UNCONFIRMED)));
+        const hs = mine.filter((h) => !h.id.includes(OTHER_HOST) && (opts.hold ? h.id === opts.hold : !h.id.includes(UNCONFIRMED)));
         if (!hs.length) {
+          const remote = mine.find((h) => h.id.includes(OTHER_HOST) && (!opts.hold || h.id === opts.hold));
+          if (remote) throw new Error(`${nodeId} cannot be cleared: ${remote.detail}`);
           const consent = opts.hold ? undefined : mine.find((h) => h.id.includes(UNCONFIRMED));
           if (consent) throw new Error(`${nodeId} is held until its pane is ready (${consent.detail}). To deliver anyway into that process, clear exactly that hold: --hold ${consent.id}`);
           throw new Error(opts.hold ? `${nodeId} has no hold ${opts.hold}` : `${nodeId} has no hold to clear`);
@@ -2125,6 +2161,8 @@ export class RunHost {
         const source = sourcePaneRefusal(this.paths, this.meta(), opts.block_id);
         if (source) throw new Error(source);
         if (!(await this.rex.blockExists(opts.block_id).catch(() => false))) throw new Error(`pane ${opts.block_id} does not exist`);
+        const host = await checkHost(this.rex, opts.block_id);
+        if (host.kind !== 'same') throw new Error(`pane ${opts.block_id} ${host.why}${host.kind === 'other' ? '; pick a pane on this host' : '; try again'}`);
         const fg = (await this.rex.process(opts.block_id)).foreground;
         if (!fg || isShellName(fg.name)) throw new Error(`pane ${opts.block_id} has no agent running (foreground: ${fg?.name ?? 'none'})`);
         // Again with no await before the event: a concurrent rebind of another slot may have taken it meanwhile.

@@ -21,6 +21,7 @@ import { type ProviderProbe, detectProviders, noProviderReason, providerOverride
 import { FORK_PROVIDERS, adapterFor } from '../engine/providers/index.ts';
 import { providerOfProcess } from '../engine/panes.ts';
 import { readReplies } from '../engine/replies.ts';
+import { type HostRex, checkHost, localHostOf } from '../engine/sameHost.ts';
 import { instructionsFilePath } from '../engine/prompt.ts';
 import { isShellName } from '../engine/procs.ts';
 import { RexClient } from '../engine/rexClient.ts';
@@ -33,7 +34,7 @@ export type PreviewSource =
   | { kind: 'file'; path: string };
 
 /** The Rex calls the attach check needs (RexClient fits; tests pass a fake). */
-export interface PaneProbe {
+export interface PaneProbe extends HostRex {
   blockExists(blockId: string): Promise<boolean>;
   process(blockId: string): Promise<{ foreground?: { name: string } | null }>;
 }
@@ -74,9 +75,10 @@ export interface PreviewRole {
 /**
  * `wrong_agent`: the pane runs something other than the slot's agent (the engine would not type into
  * it); `duplicate`: the pane is already bound to an earlier slot (each slot needs its own pane);
- * `reply_source`: a reply was copied from it, so nothing may be typed there.
+ * `reply_source`: a reply was copied from it, so nothing may be typed there; `other_host`: it runs on
+ * another machine than the Rex server, whose agent cannot read the task file.
  */
-export type AttachStatus = 'unbound' | 'ok' | 'missing' | 'shell' | 'wrong_agent' | 'duplicate' | 'reply_source';
+export type AttachStatus = 'unbound' | 'ok' | 'missing' | 'shell' | 'wrong_agent' | 'duplicate' | 'reply_source' | 'other_host';
 
 export interface PreviewAttach {
   slot: string;
@@ -326,7 +328,7 @@ export function previewArgs(
 
 /**
  * Non-throwing `--bind` check: every attach slot (`slot ?? id` of attach nodes) with its binding
- * status, plus diagnostics for unknown, unbound, gone or shell-only panes, a pane running another
+ * status, plus diagnostics for unknown, unbound, gone, other-host or shell-only panes, a pane running another
  * agent than the slot's (`providerOf` its nodes; the engine's own rule, so it would never type
  * there), and one pane bound to two slots. Rex is only asked when a slot is bound.
  */
@@ -364,6 +366,12 @@ export async function checkAttachSlots(
           fail('attach_missing', `--bind ${slot}=${block}: no such pane`);
           return row('missing');
         }
+        const host = await checkHost(probe, block);
+        if (host.kind === 'other') {
+          fail('attach_other_host', `--bind ${slot}=${block}: that pane ${host.why}; pick a pane on this host`);
+          return row('other_host');
+        }
+        if (host.kind === 'unknown') throw new Error(host.why);
         const fg = (await probe.process(block)).foreground ?? null;
         if (!fg || isShellName(fg.name)) {
           fail('attach_not_agent', `--bind ${slot}=${block}: no agent is running in that pane (foreground: ${fg?.name ?? 'none'}); start it first`);
@@ -402,7 +410,11 @@ function memoProbe(make: () => PaneProbe): PaneProbe {
   const get = () => (base ??= make());
   const exists = new Map<string, Promise<boolean>>();
   const procs = new Map<string, ReturnType<PaneProbe['process']>>();
+  let host: ReturnType<typeof localHostOf> | null = null;
   return {
+    localHost: () => (host ??= localHostOf(get())),
+    sessionOf: async (b) => (await get().sessionOf?.(b)) ?? null,
+    listBlocks: async (s) => (await get().listBlocks?.(s)) ?? [],
     blockExists: (b) => {
       if (!exists.has(b)) exists.set(b, get().blockExists(b));
       return exists.get(b)!;
@@ -883,7 +895,7 @@ function summarize(s: {
 // ---------------------------------------------------------------------------
 
 /** Error codes that mean "bad command line" (exit 2 for `run`, as before the preview existed). */
-const USAGE_CODES = new Set(['bad_options', 'unknown_param', 'attach_unknown_slot', 'attach_unbound', 'attach_missing', 'attach_not_agent', 'attach_wrong_agent', 'attach_duplicate', 'attach_reply_source', 'replies', 'include']);
+const USAGE_CODES = new Set(['bad_options', 'unknown_param', 'attach_unknown_slot', 'attach_unbound', 'attach_missing', 'attach_other_host', 'attach_not_agent', 'attach_wrong_agent', 'attach_duplicate', 'attach_reply_source', 'replies', 'include']);
 
 /** Exit code for a run refused by its preview: 2 for flag/binding problems, else 1. */
 export function refusalCode(p: LaunchPreview): number {

@@ -752,6 +752,7 @@ export class HomeApp {
       rex: this.paneRex(),
       title: `Combine replies: copy from which tab?${n ? ` (${n} copied, d when done)` : ' (it is only read)'}`,
       exclude: kept.map((r) => r.capture.pane.block_id),
+      anyHost: true,
       actions: n ? [{ key: 'd', hint: `done: combine ${n === 1 ? 'this one' : `these ${n}`}` }] : [],
       onChange: () => this.render(),
     });

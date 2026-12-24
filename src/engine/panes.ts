@@ -8,6 +8,7 @@ import { agyAdapter } from './providers/agy.ts';
 import { claudeAdapter } from './providers/claude.ts';
 import { codexAdapter } from './providers/codex.ts';
 import type { ProcessInfo, ProgramRecord, RexClient } from './rexClient.ts';
+import { checkHost, compareHost, localHostOf } from './sameHost.ts';
 
 export type PaneState = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
 
@@ -28,7 +29,7 @@ export interface PaneInfo {
 }
 
 /** The Rex calls pane listing needs (tests pass a fake). */
-export type PaneRex = Pick<RexClient, 'listSessions' | 'listBlocks' | 'process' | 'programStatus' | 'blockExists' | 'sessionOf'> & Partial<Pick<RexClient, 'view'>>;
+export type PaneRex = Pick<RexClient, 'listSessions' | 'listBlocks' | 'process' | 'programStatus' | 'blockExists' | 'sessionOf'> & Partial<Pick<RexClient, 'view' | 'localHost'>>;
 
 // The REAL adapters' names: `adapterFor` adds node/sh/bash under REX_WF_FAKE_AGENT, which would make
 // every node pane (a canvas, Home, the fake agent) look like all three providers at once.
@@ -112,19 +113,22 @@ async function mapLimit<T, R>(xs: readonly T[], n: number, fn: (x: T) => Promise
 /**
  * Placed, non-shell panes of every session (or only `session`), minus the caller's own pane
  * (`self`, default REX_BLOCK). Session order is kept; within it, panes running a known agent come
- * first. Throws when the sessions cannot be listed (no Rex server).
+ * first. Only panes on the Rex server's own host, the ones a slot can bind to, unless `anyHost` (to
+ * read replies). Throws when the sessions cannot be listed (no Rex server) or the host cannot be told.
  */
-export async function listPanes(rex: PaneRex, opts: { session?: string; self?: string | null } = {}): Promise<PaneInfo[]> {
+export async function listPanes(rex: PaneRex, opts: { session?: string; self?: string | null; anyHost?: boolean } = {}): Promise<PaneInfo[]> {
   const self = opts.self === undefined ? (process.env.REX_BLOCK ?? null) : opts.self;
   let sessions: { session_id: string; label?: string }[];
   if (opts.session) {
     const all = await rex.listSessions().catch(() => []);
     sessions = [{ session_id: opts.session, label: all.find((s) => s.session_id === opts.session)?.label }];
   } else sessions = await rex.listSessions();
+  const local = opts.anyHost ? null : await localHostOf(rex);
+  if (local?.kind === 'unavailable') throw new Error(`cannot tell which panes run on this host: ${local.error}`);
   const blocks = (
     await mapLimit(sessions, 4, async (s) => {
       const bs = await namedBlocks(rex, s.session_id).catch(() => []);
-      return bs.filter((b) => b.block_id !== self && (b.placement === undefined || b.placement === 'placed')).map((b) => ({ b, s }));
+      return bs.filter((b) => b.block_id !== self && (b.placement === undefined || b.placement === 'placed') && (!local || compareHost(local, b.host_id).kind === 'same')).map((b) => ({ b, s }));
     })
   ).flat();
   const live = await mapLimit(blocks, 8, async ({ b, s }) => ({ p: await inspect(rex, b, s.session_id, s.label || null), tab: b.tab }));
@@ -143,8 +147,8 @@ export interface PaneCheck {
   pane?: PaneInfo;
 }
 
-/** Is `blockId` still a live pane running a non-shell program? (Re-checked right before binding.) */
-export async function recheckPane(rex: PaneRex, blockId: string, hint: { label?: string } = {}): Promise<PaneCheck> {
+/** Is `blockId` still a live pane running a non-shell program, on this host unless `anyHost`? (Re-checked right before binding.) */
+export async function recheckPane(rex: PaneRex, blockId: string, hint: { label?: string; anyHost?: boolean } = {}): Promise<PaneCheck> {
   const name = hint.label ? `"${hint.label}"` : blockId;
   let exists: boolean;
   try {
@@ -153,6 +157,10 @@ export async function recheckPane(rex: PaneRex, blockId: string, hint: { label?:
     return { ok: false, reason: `cannot check pane ${name}: ${(e as Error).message.split('\n')[0]}` };
   }
   if (!exists) return { ok: false, reason: `pane ${name} is gone` };
+  if (!hint.anyHost) {
+    const host = await checkHost(rex, blockId);
+    if (host.kind !== 'same') return { ok: false, reason: `pane ${name}: ${host.why}` };
+  }
   const fg = (await rex.process(blockId).catch(() => null))?.foreground;
   if (!fg?.name) return { ok: false, reason: `pane ${name} has no program running` };
   if (isShellName(fg.name)) return { ok: false, reason: `pane ${name} has no agent running (only ${base(fg.name)})` };

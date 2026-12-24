@@ -10,7 +10,7 @@ import type { Diagnostic } from '../schema/validate.ts';
 const NAMES: Record<string, string> = { claude: 'Claude', agy: 'Agy', codex: 'Codex' };
 
 /** Attach errors that picking (another) pane for the slot fixes. */
-const PICK_CODES = new Set(['attach_unbound', 'attach_missing', 'attach_not_agent', 'attach_wrong_agent', 'attach_duplicate', 'attach_reply_source']);
+const PICK_CODES = new Set(['attach_unbound', 'attach_missing', 'attach_other_host', 'attach_not_agent', 'attach_wrong_agent', 'attach_duplicate', 'attach_reply_source']);
 
 /** Errors a pane pick cannot fix. */
 export function blockingErrors(p: LaunchPreview): Diagnostic[] {

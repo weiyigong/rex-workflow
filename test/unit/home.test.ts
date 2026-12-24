@@ -1597,3 +1597,22 @@ describe('decideCanvasTarget', () => {
     expect(decideCanvasTarget(input)).toEqual(want);
   });
 });
+
+describe('a pane on another host', () => {
+  it('is offered to combine its reply, never for an attach slot', async () => {
+    const { rex } = fakePanes();
+    const listBlocks = rex.listBlocks;
+    rex.localHost = async () => ({ kind: 'known', host_id: 'here' });
+    rex.listBlocks = async (s) => (await listBlocks(s)).map((b) => ({ ...b, host_id: b.block_id === 'b-cx' ? 'there' : 'here' }));
+    const offered = async (row: string) => {
+      const { a } = home({ repo: null, opts: { detect: only('claude'), panes: rex, workdir: repo } });
+      await select(a, row);
+      await a.onKey(named('enter'));
+      await a.mode.picker.refresh();
+      return a.mode.picker.rows().map((r: any) => r.pane.block_id);
+    };
+    expect(await offered('Combine replies…')).toEqual(['b-cl', 'b-cx']);
+    expect(await offered('Ask open agents…')).toEqual(['b-cl']);
+    expect(await offered('Discuss between open agents…')).toEqual(['b-cl']);
+  });
+});

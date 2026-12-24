@@ -52,7 +52,8 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
                              trim or delete the files and rex-wf run synthesize --replies <folder> [--attach --bind synthesize=block])
   rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--attach [--synthesizer panel_n|new]] [--max-rounds n] [--plan] [--param k=v]... [--out file] [--force]
   rex-wf validate <workflow.json>
-  rex-wf panes [--json] [--session S]   (open agent panes an attach slot can bind to)
+  rex-wf panes [--json] [--session S] [--any-host]   (open agent panes an attach slot can bind to;
+                             --any-host: also those on other hosts, which replies can only read)
   rex-wf status [--run <id>] [--json]
   rex-wf notify [--gate rex,macos,sound|none] [--hold ...] [--finish ...]   (how you are told; no flags: show)
   rex-wf canvas [--run <id> [--node <id> --iter <n>]] | canvas --edit <workflow>
@@ -451,9 +452,9 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case 'panes': {
-      const { values } = parseArgs({ args: rest, options: { json: { type: 'boolean' }, session: { type: 'string' } } });
+      const { values } = parseArgs({ args: rest, options: { json: { type: 'boolean' }, session: { type: 'string' }, 'any-host': { type: 'boolean' } } });
       const { listPanes, paneAgent } = await import('../engine/panes.ts');
-      const panes = await listPanes(new RexClient({ autostart: false }), values.session ? { session: values.session } : {});
+      const panes = await listPanes(new RexClient({ autostart: false }), { ...(values.session ? { session: values.session } : {}), anyHost: !!values['any-host'] });
       if (values.json) process.stdout.write(JSON.stringify(panes, null, 2) + '\n');
       else if (!panes.length) process.stdout.write('no agent panes are open\n');
       else for (const p of panes) process.stdout.write(`${p.block_id}  ${p.session_label ?? p.session_id} · ${p.label} · ${paneAgent(p)} · ${p.state}\n`);

@@ -53,6 +53,18 @@ export type JumpResult =
   /** Nothing was focused: the user has to go there themselves. */
   | { status: 'manual'; reason: string; place: PanePlace };
 
+export interface BlockInfo {
+  block_id: string;
+  label?: string;
+  placement?: string;
+  window_id?: string;
+  /** The machine and account the block runs as (`split --host`: not the server's). */
+  host_id?: string;
+}
+
+/** The server's own `host_id`. `legacy`: it answered and reports none. `unavailable`: it could not be asked now. */
+export type LocalHost = { kind: 'known'; host_id: string } | { kind: 'legacy' } | { kind: 'unavailable'; error: string };
+
 interface RexClientInfo {
   client_id: string;
   connection_state?: string;
@@ -173,9 +185,24 @@ export class RexClient {
     return this.api('session.new_layer', { session_id: session, window_id: windowId, bounds: [0.1, 0.08, 0.8, 0.84], focus: true, layout: shellBlock(spec) }, session);
   }
 
-  async listBlocks(session: string): Promise<{ block_id: string; label?: string; placement?: string; window_id?: string }[]> {
-    const r = await this.api<{ blocks: { block_id: string; label?: string; placement?: string; window_id?: string }[] | null }>('session.list_blocks', { session_id: session }, session);
+  async listBlocks(session: string): Promise<BlockInfo[]> {
+    const r = await this.api<{ blocks: BlockInfo[] | null }>('session.list_blocks', { session_id: session }, session);
     return r.blocks ?? [];
+  }
+
+  /**
+   * The host blocks of this server run on unless they were split onto another one. Asked every time: a
+   * long-lived daemon outlives a Rex upgrade. (`instance_id` is another thing: it changes per server start.)
+   */
+  async localHost(): Promise<LocalHost> {
+    try {
+      const r = await this.api<{ host_id?: string } | null>('server.status', {});
+      if (!r) return { kind: 'unavailable', error: 'server.status answered nothing' };
+      return r.host_id ? { kind: 'known', host_id: r.host_id } : { kind: 'legacy' };
+    } catch (e) {
+      if (e instanceof RexError && /method_not_found/.test(e.stderr)) return { kind: 'legacy' };
+      return { kind: 'unavailable', error: (e as Error).message.split('\n')[0]! };
+    }
   }
 
   /** Every session on the server (`session.list` → `{sessions:[{session_id, label}]}`). */

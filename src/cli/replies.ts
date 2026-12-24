@@ -10,7 +10,7 @@ import { RexClient } from '../engine/rexClient.ts';
 import { MAX_REPLIES, plainName, size } from '../engine/runInputs.ts';
 import { CliError } from './workflowFiles.ts';
 
-const USAGE = 'usage: rex-wf replies --out <folder> [--all] <block>...   (rex-wf panes lists the blocks of open agents)';
+const USAGE = 'usage: rex-wf replies --out <folder> [--all] <block>...   (rex-wf panes --any-host lists the blocks of open agents)';
 
 export async function runReplies(args: readonly string[], io: { rex?: ReplyRex; out?: (s: string) => void } = {}): Promise<number> {
   const out = io.out ?? ((s: string) => void process.stdout.write(s));

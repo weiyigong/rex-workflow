@@ -167,7 +167,7 @@ rex-wf canvas --edit <workflow>          # author a workflow on the canvas (crea
 rex-wf pause|resume|stop [--run <id>]    # stop never kills running agents
 rex-wf clean [--run <id>] [--yes]        # close the run's spawned panes; keeps branches, worktrees, attached panes
 rex-wf ref <node> | refs <join> | branch <node>   # snapshot SHAs and branches (inside a run)
-rex-wf panes [--json] [--session S]      # open agent panes an attach slot can bind to
+rex-wf panes [--json] [--session S] [--any-host]  # open agent panes an attach slot can bind to (--any-host: also those only replies can read)
 rex-wf replies --out <folder> <block>... # copy what open agents already answered (they are sent nothing)
 ```
 
@@ -500,7 +500,8 @@ answer too, so the preview and the report both say so. `--synthesizer panel_2` p
 `--synthesizer new` starts a separate agent (only in a Git repository).
 
 Every slot must be bound when the run starts, to a live pane with an agent in the foreground. A
-pane showing a bare shell is refused. Home, the editor's `R` and **Workflow: Run…** in the Rex
+pane showing a bare shell is refused. So is a pane that `rex split --host` runs on another machine: a task
+is a file here, which an agent there cannot read. Home, the editor's `R` and **Workflow: Run…** in the Rex
 palette let you pick the panes from a list instead of typing block ids; block ids are never saved
 in a workflow file or in the remembered choice.
 
@@ -544,6 +545,7 @@ protect the tabs the answers came from:
 From the command line:
 
 ```sh
+rex-wf panes --any-host                                  # the block ids; a tab on another host can be read too
 rex-wf replies --out /tmp/answers <block id> <block id>   # the last answer of each tab, one text file per tab; trim or delete the files
 rex-wf replies --all --out /tmp/sessions <block id>       # everything the tab holds
 rex-wf preview synthesize --replies /tmp/answers

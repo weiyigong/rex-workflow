@@ -19,6 +19,8 @@ export interface PanePickerOptions {
   exclude?: readonly string[];
   /** Only this session's panes. */
   session?: string;
+  /** Offer panes on other hosts too: only when the pane is read, never typed into. */
+  anyHost?: boolean;
   /** The caller's own pane, never offered (default REX_BLOCK). */
   self?: string | null;
   /** Extra single-key choices the host handles (shown in the hint line), e.g. `{key:'t', hint:'type a name'}`. */
@@ -69,7 +71,7 @@ export class PanePicker {
     let panes: PaneInfo[] | null = null;
     let err: string | null = null;
     try {
-      panes = await listPanes(this.o.rex, { ...(this.o.session ? { session: this.o.session } : {}), ...(this.o.self !== undefined ? { self: this.o.self } : {}) });
+      panes = await listPanes(this.o.rex, { ...(this.o.session ? { session: this.o.session } : {}), ...(this.o.self !== undefined ? { self: this.o.self } : {}), ...(this.o.anyHost ? { anyHost: true } : {}) });
     } catch (e) {
       err = `cannot list Rex panes: ${(e as Error).message.split('\n')[0]}`;
     }
@@ -139,7 +141,7 @@ export class PanePicker {
     this.busy = 'checking';
     this.error = null;
     this.o.onChange?.();
-    const r = await recheckPane(this.o.rex, pane.block_id, { label: pane.label });
+    const r = await recheckPane(this.o.rex, pane.block_id, { label: pane.label, ...(this.o.anyHost ? { anyHost: true } : {}) });
     if (this.closed) return null;
     this.busy = null;
     if (!r.ok) {

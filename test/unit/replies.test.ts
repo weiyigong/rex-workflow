@@ -35,6 +35,7 @@ interface Tab { /** The Rex tab's own label; the pane's is `label`. */ tab?: str
 function fakeRex(tabs: Record<string, Tab>) {
   const calls: string[] = [];
   const reads = {
+    localHost: async () => ({ kind: 'legacy' }),
     listSessions: async () => [{ session_id: 's', label: 'work' }],
     listBlocks: async () => Object.entries(tabs).map(([block_id, t]) => ({ block_id, label: t.label, placement: 'placed', window_id: `w-${block_id}` })),
     view: async () => ({ windows: Object.entries(tabs).map(([b, t]) => ({ window_id: `w-${b}`, label: t.tab ?? 'Window 793ab0a6' })) }),

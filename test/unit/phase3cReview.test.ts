@@ -46,6 +46,7 @@ interface Tab { label: string; fg: string; pid: number; text?: string; state?: s
 function fakeRex(tabs: Record<string, Tab>, over: Record<string, unknown> = {}) {
   const known: Record<string | symbol, unknown> = {
     server: null,
+    localHost: async () => ({ kind: 'legacy' }),
     createSession: async () => ({ session_id: 's', block_ids: ['canvas'], window_id: 'w' }),
     sessionExists: async () => true,
     listSessions: async () => [{ session_id: 's', label: 'work' }],
