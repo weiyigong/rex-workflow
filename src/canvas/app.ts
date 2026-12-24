@@ -19,13 +19,13 @@ import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
 import { type CardEvent, DecisionCard } from './decisionCard.ts';
 import { DecisionModel, choiceFor } from './decisionModel.ts';
 import { FileView, readHead } from './fileView.ts';
-import { type GraphViewModel, graphOfRun } from './graphModel.ts';
+import { type GraphViewModel, atWork, graphOfRun } from './graphModel.ts';
 import { type Palette, type Scene, SceneCache, type ViewState, clampView, drawGraph, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
 import { GestureTracker } from './gesture.ts';
 import { drawRunList } from './listView.ts';
 import { LogView } from './logView.ts';
 import { FRAME_MS, MotionModel } from './motion.ts';
-import { paintGraphMotion, paintListMotion } from './motionView.ts';
+import { graphMotionShows, listMotionShows, paintGraphMotion, paintListMotion } from './motionView.ts';
 import { type Rect, clampList, listHit, listKey, listWheel, newList } from './widgets.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
@@ -78,7 +78,7 @@ export class CanvasApp {
   private scene: Scene | null = null;
   private readonly scenes = new SceneCache();
   private readonly motion = new MotionModel({ reduced: process.env.REX_WF_REDUCE_MOTION?.trim() === '1' });
-  /** The next animation frame, while something moves. */
+  /** The next animation frame, while something moves in view. */
   private nextFrame: NodeJS.Timeout | null = null;
   private view: ViewState = { ox: 0, oy: 0, selected: null };
   private mode: Mode = { kind: 'normal' };
@@ -141,6 +141,9 @@ export class CanvasApp {
     for (const sig of signals) process.on(sig, onSignal);
     const timers: NodeJS.Timeout[] = [];
     try {
+      // enter() asks for focus reports, and one that comes while the probes below still wait is not repeated.
+      const early = (inFocus: boolean) => this.motion.setFocused(inFocus);
+      this.term.on('focus', early);
       this.term.enter();
       const theme = await this.untilClosed(this.term.probeTheme());
       this.p = palette(isDark(theme.bg));
@@ -166,6 +169,7 @@ export class CanvasApp {
           this.render();
         }),
       );
+      this.term.off('focus', early);
       this.term.on('focus', (inFocus) => void this.onFocus(inFocus).catch((e: unknown) => this.crash(e)));
       const subscribe = (ipc: CanvasIpc) => ipc.subscribeCanvas(
         this.runId, this.canvasId,
@@ -498,15 +502,23 @@ export class CanvasApp {
   /** Put what moves at `now` over the drawn picture. */
   private paintMotion(now: number): void {
     this.scr.clearOverlay();
-    if (!this.snap || !this.graph || !this.scene || this.overlayOpen()) return;
+    if (!this.graph || !this.scene || this.overlayOpen()) return;
     const f = this.motion.frame(now);
     if (this.listView) paintListMotion(this.scr, f, this.p, this.listRect(), this.list, this.listRows);
     else paintGraphMotion(this.scr, f, this.graph, this.scene, this.view, this.p, this.graphRows(), this.pixels.on);
   }
 
-  /** Keep one frame timer while something moves at `now` and can be seen, else none. */
+  /** Is something in motion at `now` where it can be seen? */
+  private motionShows(now: number): boolean {
+    if (!this.graph || !this.scene || this.overlayOpen()) return false;
+    const m = this.motion.inMotion(now);
+    if (this.listView) return listMotionShows(m, this.listRect(), this.list, this.listRows);
+    return graphMotionShows(this.scr, m, this.graph, this.scene, this.view, this.p, this.graphRows(), this.pixels.on);
+  }
+
+  /** Keep one frame timer while there is motion to be seen, else none; the next render() looks again. */
   private animate(now: number): void {
-    if (this.closed || this.overlayOpen() || !this.motion.moving(now)) {
+    if (this.closed || !this.motionShows(now)) {
       if (this.nextFrame) clearTimeout(this.nextFrame);
       this.nextFrame = null;
       return;
@@ -523,7 +535,7 @@ export class CanvasApp {
 
   /** Does the view show a time that goes on? The list also times what waits. */
   private ticking(): boolean {
-    return !!this.snap && this.snap.state !== 'ended' && this.snap.nodes.some((n) => n.status === 'working' || (this.listView && n.started_at && !n.finished_at));
+    return !!this.snap && this.snap.state !== 'ended' && this.snap.nodes.some((n) => atWork(n) || (this.listView && n.started_at && !n.finished_at));
   }
 
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */

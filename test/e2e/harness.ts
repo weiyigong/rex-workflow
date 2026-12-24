@@ -28,6 +28,13 @@ export function isolatedServerOk(): boolean {
   }
 }
 
+/** The command that runs `argv` on a terminal and keeps every byte it writes in `log`, at once. */
+export function recorded(log: string, argv: string[], platform: NodeJS.Platform = process.platform): string[] {
+  // script(1) of util-linux takes a shell command, that of BSD and macOS the words.
+  if (platform === 'linux') return ['/usr/bin/script', '-q', '-f', '-c', argv.map((a) => `'${a.replaceAll("'", "'\\''")}'`).join(' '), log];
+  return ['/usr/bin/script', '-q', '-t', '0', log, ...argv];
+}
+
 export interface Env {
   dir: string;
   repo: string;

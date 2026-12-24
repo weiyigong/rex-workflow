@@ -4,6 +4,7 @@
  * happened while someone watched. Where a token will go next is never guessed.
  */
 import type { DeliveryKind, EdgeDelivery, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import { atWork } from './graphModel.ts';
 
 /** Time between animation frames. */
 export const FRAME_MS = 125;
@@ -41,6 +42,13 @@ export const finishedWell = (status: string): boolean => !NOT_GOOD.has(status);
 const calls = (status: string) => status === 'needs you' || status === 'waiting on you';
 
 type Way = Pick<EdgeDelivery, 'edgeId' | 'kind'>;
+
+/** Everything that is in motion, also where it rests for a moment: badges by node, and edges. */
+export interface Moving {
+  badges: Map<string, 'spin' | 'soft' | 'check'>;
+  ways: Way[];
+}
+
 const wayKey = (w: Way) => `${w.kind} ${w.edgeId}`;
 
 export class MotionModel {
@@ -87,10 +95,22 @@ export class MotionModel {
     }
   }
 
-  /** Is there anything to animate? While there is not, no timer is needed. */
+  /** What there is to animate. While none of it can be seen, no timer is needed. */
+  inMotion(now: number): Moving {
+    const out: Moving = { badges: new Map(), ways: [] };
+    if (this.reduced || !this.focused) return out;
+    for (const [id, { as, from }] of this.badges) if (now - from < lasts(as)) out.badges.set(id, as);
+    out.ways.push(...this.pulses.filter((p) => now - p.from < PULSE_MS));
+    for (const n of this.working()) {
+      out.badges.set(n.id, 'spin');
+      out.ways.push(...feeding(n.arrivals ?? []));
+    }
+    return out;
+  }
+
   moving(now: number): boolean {
-    if (this.reduced || !this.focused) return false;
-    return this.working().length > 0 || this.pulses.some((p) => now - p.from < PULSE_MS) || [...this.badges.values()].some((b) => now - b.from < lasts(b.as));
+    const { badges, ways } = this.inMotion(now);
+    return badges.size > 0 || ways.length > 0;
   }
 
   frame(now: number): MotionFrame {
@@ -123,7 +143,7 @@ export class MotionModel {
   }
 
   private working(): NodeView[] {
-    return this.snap && this.snap.state !== 'ended' ? this.snap.nodes.filter((n) => n.status === 'working') : [];
+    return this.snap && this.snap.state !== 'ended' ? this.snap.nodes.filter(atWork) : [];
   }
 }
 

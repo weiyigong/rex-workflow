@@ -202,6 +202,9 @@ function statusBadge(n: Pick<NodeView, 'status' | 'iter'>): GraphBadge {
   return { icon: '✓', text: s, tone: 'ok' }; // done, with its verdicts
 }
 
+/** Is its iteration under way? The status of one that is over names its verdicts, and a port may be called `working` too. */
+export const atWork = (n: Pick<NodeView, 'status' | 'finished_at'>): boolean => n.status === 'working' && !n.finished_at;
+
 /** Time from start to finish (or now), as "12s", "3m05s", "1h02m". */
 export function duration(n: Pick<NodeView, 'started_at' | 'finished_at'>, now: number): string {
   if (!n.started_at) return '–';
@@ -223,7 +226,7 @@ export function graphOfRun(snap: Pick<RunSnapshot, 'nodes' | 'edges'>, selection
       title: n.label,
       subtitle: null,
       provider: n.provider ?? null,
-      badge: now !== undefined && n.status === 'working' && n.started_at ? { ...runBadge(n), elapsed: duration(n, now) } : runBadge(n),
+      badge: now !== undefined && atWork(n) && n.started_at ? { ...runBadge(n), elapsed: duration(n, now) } : runBadge(n),
       muted: n.status === 'not reached',
       diagnostics: [],
       outcome: n.outcome ?? null,

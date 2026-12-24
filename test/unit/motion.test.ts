@@ -81,6 +81,15 @@ describe('the incoming flow', () => {
   });
 });
 
+it('a gate whose choice is called "working" is over once it was made, however long the run waits for another', () => {
+  const s = run([['ask', 'working', 1, [came('start>ask')]], ['sign', 'waiting on you']]);
+  expect(watch(s).inMotion(T0)).toEqual({ badges: new Map([['ask', 'spin']]), ways: [came('start>ask')] });
+  s.nodes[0]!.finished_at = new Date(T0).toISOString();
+  const m = watch(s);
+  expect(m.moving(T0)).toBe(false);
+  expect(m.frame(T0 + 1800)).toMatchObject({ spinner: { nodes: [] }, markers: [] });
+});
+
 describe('the hand-off pulse', () => {
   const before = run([['a', 'idle'], ['b', 'not reached', 0]], [sent(1, 'start>a')]);
   const after = run([['a', 'idle'], ['b', 'not reached', 0]], [sent(1, 'start>a'), sent(2, 'a>b')]);

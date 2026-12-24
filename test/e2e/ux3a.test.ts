@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { RunEvent } from '../../src/schema/events.ts';
-import { BIN, type Env, SERVER, cli, events, git, ipc, isolatedServerOk, makeEnv, status, teardown, template, waitFor } from './harness.ts';
+import { BIN, type Env, SERVER, cli, events, git, ipc, isolatedServerOk, makeEnv, recorded, status, teardown, template, waitFor } from './harness.ts';
 
 const ok = isolatedServerOk();
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -25,13 +25,13 @@ const quiet = () => sleep(1500);
 
 type Pane = ReturnType<typeof open>;
 
-/** `rex-wf <args>` in a session of its own. `wrap` goes before the command. */
-function open(e: Env, args: string[], o: { size?: { columns: number; rows: number }; wrap?: string[]; env?: Record<string, string> } = {}) {
+/** `rex-wf <args>` in a session of its own. `wrap` makes the command that runs it. */
+function open(e: Env, args: string[], o: { size?: { columns: number; rows: number }; wrap?: (argv: string[]) => string[]; env?: Record<string, string> } = {}) {
   const env = { ...Object.fromEntries(Object.entries(e.env).filter(([k, v]) => v !== undefined && /^(REX_WF_|REX_SERVER|FAKE_|PATH|HOME|SHELL|TERM|USER|LANG)/.test(k))), ...o.env };
   const size = o.size ?? { columns: 120, rows: 40 };
   const r = JSON.parse(rex(['api', 'call', 'session.create', '-'], JSON.stringify({
     label: `ux3a ${path.basename(e.dir)}`,
-    initial_windows: [{ window_label: 'canvas', layout: { block: { flavor: 'com.superlogical.terminal.shell', label: 'canvas', options: { command: [...(o.wrap ?? []), BIN, ...args], cwd: e.repo, env, size, exit: { on_completion: false } } } } }],
+    initial_windows: [{ window_label: 'canvas', layout: { block: { flavor: 'com.superlogical.terminal.shell', label: 'canvas', options: { command: (o.wrap ?? ((argv) => argv))([BIN, ...args]), cwd: e.repo, env, size, exit: { on_completion: false } } } } }],
   }))) as { session_id: string; initial_windows: { block_ids: string[] }[] };
   const s = r.session_id;
   const b = r.initial_windows[0]!.block_ids[0]!;
@@ -228,7 +228,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await same();
 
     const log = path.join(e.dir, 'pixels.log');
-    const x = open(e, ['canvas', '--run', run], { env: { REX_WF_PIXELS: '1' }, wrap: ['/usr/bin/script', '-q', '-t', '0', log] });
+    const x = open(e, ['canvas', '--run', run], { env: { REX_WF_PIXELS: '1' }, wrap: (argv) => recorded(log, argv) });
     const images = () => placed(fs.readFileSync(log, 'latin1'));
     await x.shows('◆ your call');
     await x.shows('Enter decide');
@@ -250,7 +250,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     const e = makeEnv('ux3a-read', review);
     const run = 'read';
     await atGate(e, run, 'sign');
-    const p = open(e, ['canvas', '--run', run], inRex ? {} : { wrap: ['/usr/bin/env', '-u', 'REX_BLOCK'] });
+    const p = open(e, ['canvas', '--run', run], inRex ? {} : { wrap: (argv) => ['/usr/bin/env', '-u', 'REX_BLOCK', ...argv] });
     await p.shows('◆ your call');
     p.key('enter');
     await p.shows(CARD);

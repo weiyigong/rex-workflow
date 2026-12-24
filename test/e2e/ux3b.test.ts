@@ -9,7 +9,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
-import { BIN, type Env, SERVER, cli, daemonPid, ipc, isolatedServerOk, makeEnv, status, teardown, waitFor } from './harness.ts';
+import { BIN, type Env, SERVER, cli, daemonPid, ipc, isolatedServerOk, makeEnv, recorded, status, teardown, waitFor } from './harness.ts';
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -25,11 +25,11 @@ const settled = () => sleep(2500);
 /** `rex-wf <args>` in a pane of its own. `since(mark)`: what it wrote after `mark()`. */
 function open(e: Env, name: string, args: string[], extra: Record<string, string> = {}) {
   const log = path.join(e.dir, `${name}.bytes`);
-  const env = { ...Object.fromEntries(Object.entries(e.env).filter(([k, v]) => v !== undefined && /^(REX_WF_|REX_SERVER|FAKE_|PATH|HOME|SHELL|TERM|USER|LANG)/.test(k))), ...extra };
+  const env = { ...Object.fromEntries(Object.entries(e.env).filter(([k, v]) => v !== undefined && /^(REX_WF_|REX_SERVER|FAKE_|PATH|HOME|SHELL|TERM|USER|LANG)/.test(k))), REX_WF_REDUCE_MOTION: '0', ...extra }; // whatever the user of this machine prefers
   const r = JSON.parse(rex(['api', 'call', 'session.create', '-'], JSON.stringify({
     label: `ux3b ${name}`,
     initial_windows: [{ window_label: 'canvas', layout: { block: { flavor: 'com.superlogical.terminal.shell', label: 'canvas', options: {
-      command: ['/usr/bin/script', '-q', '-t', '0', log, BIN, ...args], cwd: e.repo, env, size: { columns: 140, rows: 40 }, exit: { on_completion: false },
+      command: recorded(log, [BIN, ...args]), cwd: e.repo, env, size: { columns: 140, rows: 40 }, exit: { on_completion: false },
     } } } }],
   }))) as { session_id: string; initial_windows: { block_ids: string[] }[] };
   cleanups.push(() => {
@@ -53,7 +53,9 @@ function open(e: Env, name: string, args: string[], extra: Record<string, string
   };
 }
 
-const image = (bytes: string) => bytes.includes('\x1b_G');
+const graphics = (bytes: string) => bytes.includes('\x1b_G');
+/** Was an image put on the screen? Any canvas asks whether it could be (`a=q`). */
+const image = (bytes: string) => /\x1b_G(?:[^;\x1b]*,)?a=[Tp]\b/.test(bytes);
 const count = (bytes: string, what: RegExp | string) => bytes.split(what).length - 1;
 
 /** A command that runs until the test lets it, then a gate that ends the run or sends it round again. */
@@ -94,7 +96,7 @@ describe.skipIf(!isolatedServerOk())('Live motion (isolated Rex)', { timeout: 15
     const p = open(r.e, 'canvas', ['canvas', '--run', run], { REX_WF_PIXELS: pixels });
     await p.shows(SPINNER);
     await settled();
-    expect(image(p.since(0))).toBe(true); // the probe at least, and in pixels the shapes
+    expect(image(p.since(0))).toBe(pixels === '1');
     let from = p.mark();
     await sleep(3000);
     const moving = p.since(from);
@@ -102,7 +104,7 @@ describe.skipIf(!isolatedServerOk())('Live motion (isolated Rex)', { timeout: 15
     expect(count(moving, SPINNER)).toBeLessThanOrEqual(27); // 8 a second, and some room
     expect(moving).toContain('•'); // start -> build feeds it
     expect(moving).not.toContain('●'); // and was handed over before this canvas looked
-    expect(image(moving)).toBe(false);
+    expect(graphics(moving)).toBe(false);
 
     from = p.mark();
     r.go(1);

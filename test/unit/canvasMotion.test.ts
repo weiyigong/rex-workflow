@@ -6,8 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasApp } from '../../src/canvas/app.ts';
 import { Screen } from '../../src/canvas/buffer.ts';
 import { graphOfRun } from '../../src/canvas/graphModel.ts';
-import { placeNodes, routeCells, routeEdges } from '../../src/canvas/layout.ts';
+import { exitRun, placeNodes, routeCells, routeEdges } from '../../src/canvas/layout.ts';
 import { FRAME_MS } from '../../src/canvas/motion.ts';
+import { edgeTracks } from '../../src/canvas/motionView.ts';
 import { SceneCache, buildScene } from '../../src/canvas/renderer.ts';
 import { SpriteLayer } from '../../src/canvas/sprites.ts';
 import { Term } from '../../src/canvas/term.ts';
@@ -80,7 +81,10 @@ function monitor(first: RunSnapshot | null, o: { pixels?: boolean; reduced?: boo
     frames: <T>(ms: number, look: () => T): T[] => Array.from({ length: Math.ceil(ms / FRAME_MS) }, () => (vi.advanceTimersByTime(FRAME_MS), look())),
     box: (id: string) => { const b = a.scene.boxes.get(id); return { ...b, x: b.x - a.view.ox, y: b.y - a.view.oy }; },
     /** The screen cells of a drawn edge, in the order of its line. */
-    way: (id: string): [number, number][] => routeCells(a.scene.routes.find((r: any) => r.edge.id === id).points).map(([x, y]) => [x - a.view.ox, y - a.view.oy]),
+    way: (id: string): [number, number][] => {
+      const r = a.scene.routes.find((e: any) => e.edge.id === id);
+      return routeCells([...exitRun(r, a.scene.boxes), ...r.points]).map(([x, y]) => [x - a.view.ox, y - a.view.oy]);
+    },
   };
 }
 type Monitor = ReturnType<typeof monitor>;
@@ -190,6 +194,52 @@ describe('the frame timer', () => {
     }
   });
 
+  it('exists in the list only while a row in motion is on screen', () => {
+    const m = monitor(null, { rows: 7 });
+    m.a.listView = true;
+    m.a.update(snap({ start: { status: 'done' }, code: { status: 'working', arrivals: [came('start.out->code')] } }));
+    m.a.view.selected = 'help'; // the last row
+    m.a.render();
+    expect(m.shown()).not.toMatch(SPIN);
+    expect(vi.getTimerCount()).toBe(0);
+    m.a.view.selected = 'code';
+    m.a.render();
+    expect(m.shown()).toMatch(SPIN);
+    expect(vi.getTimerCount()).toBe(1);
+    // A hand-off runs along a line, which a list does not have.
+    m.a.update(snap({ ask: { status: 'quiet' } }));
+    m.a.update(snap({ ask: { status: 'quiet' } }, { sent: [['both.out->ask']] }));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('exists in the graph only while the node or a line that feeds it is in view', () => {
+    const m = monitor(CODING, { cols: 12 });
+    m.a.view.selected = null; // which the view would follow
+    const [code, line] = [m.a.scene.boxes.get('code'), edgeTracks(m.a.scene).get('start.out->code')!];
+    const at = (ox: number) => {
+      m.a.view.ox = ox;
+      m.a.render();
+      expect(m.a.view.ox).toBe(ox);
+      return vi.getTimerCount();
+    };
+    expect(at(0)).toBe(1);
+    expect(at(line.at(-1)![0])).toBe(1);
+    expect(at(code.x + 2)).toBe(1); // its icon is in the first column
+    expect(at(code.x + 3)).toBe(0);
+    m.written();
+    vi.advanceTimersByTime(3000);
+    expect(m.written()).toBe('');
+    expect(at(0)).toBe(1);
+  });
+
+  it('does not exist for a gate that is over, though its choice is called "working"', () => {
+    const at = new Date(T0).toISOString();
+    const m = monitor(snap({ ask: { status: 'working', finished_at: at, arrivals: [came('both.out->ask')] }, help: { status: 'quiet' } }));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(m.a.ticking()).toBe(false);
+    expect(m.shown()).not.toMatch(/● (working )?\d+s/);
+  });
+
   it('is gone after quitting', () => {
     const m = monitor(CODING);
     m.a.quit();
@@ -222,6 +272,17 @@ describe('markers', () => {
     expect([at[0], at.at(-1)]).toEqual([0, way.length - 1]);
     vi.advanceTimersByTime(3000);
     expect(m.shown()).toBe(still.shown());
+  });
+
+  it.each([80, 120])('leave a gate where its line does, at its diamond (%i columns)', (cols) => {
+    const solo = JSON.parse(fs.readFileSync('test/fixtures/templates/solo.json', 'utf8')) as Raw;
+    const scene = buildScene(graphOfRun(runOf(solo)), { cols });
+    const gate = scene.boxes.get('land_gate')!;
+    const track = edgeTracks(scene).get('land_gate.approved->land')!;
+    expect(track.length).toBeGreaterThan(1); // it moves
+    expect(track[0]).toEqual([gate.x + 4, track.at(-1)![1]]); // right of the diamond
+    const { label } = scene.routes.find((r) => r.edge.id === 'land_gate.approved->land')!;
+    for (const [x, y] of track) expect(y === label!.y && x >= label!.x && x < label!.x + label!.text.length).toBe(false);
   });
 
   it('go back along the lane of a loop, and by the line of a used-up one', () => {
@@ -321,6 +382,22 @@ function running(first: RunSnapshot) {
 }
 
 describe('a canvas that runs', () => {
+  it.each(['probeTheme', 'probeGraphics'])('stands still if it lost the focus while it started (%s)', async (probe) => {
+    const m = running(CODING);
+    const answer = m.a.term[probe];
+    m.a.term[probe] = async () => (m.a.term.feed('\x1b[O'), answer());
+    const done = m.a.run(m.ipc());
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(m.shown()).toContain('● 3s');
+    expect(m.written()).not.toMatch(SPIN);
+    m.a.term[probe] = answer;
+    m.a.term.feed('\x1b[I');
+    await vi.advanceTimersByTimeAsync(FRAME_MS);
+    expect(m.written()).toMatch(SPIN);
+    m.a.quit();
+    await done;
+  });
+
   it('counts the seconds of a node at work, and is silent once the run has ended', async () => {
     const m = running(CODING);
     const done = m.a.run(m.ipc());
