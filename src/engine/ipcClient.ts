@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { type CanvasFocusEvent, type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION } from '../schema/ipc.ts';
+import { type CanvasFocusEvent, type DaemonFeature, type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION } from '../schema/ipc.ts';
 import { daemonLogFile, daemonSocket, stateDir } from './paths.ts';
 
 /** Absolute path of the `rex-wf` launcher (no spaces, so `Bash(<abs>/rex-wf done:*)` matches literally). */
@@ -80,6 +80,8 @@ export class IpcClient {
 
   call<M extends IpcMethod>(method: M, params: IpcMethods[M]['params'], timeoutMs = 30_000): Promise<IpcMethods[M]['result']> {
     if (this.closed) return Promise.reject(new Error('daemon connection closed'));
+    const refusal = 'action' in params && params.action === 'rebind' ? attachRefusal(this.daemon) : null;
+    if (refusal) return Promise.reject(refusal);
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const t = setTimeout(() => {
@@ -121,8 +123,15 @@ export class IpcClient {
   }
 }
 
-/** The running daemon speaks another protocol (e.g. it predates an update of this checkout). */
+/** The running daemon speaks another protocol or lacks a feature (e.g. it predates an update of this checkout). */
 export class DaemonVersionError extends Error {}
+
+/** Why no pane may be attached (launch, rebind) through this daemon: an older one types into a pane on any host. */
+export function attachRefusal(daemon: IpcClient['daemon']): DaemonVersionError | null {
+  const needs: DaemonFeature = 'same_host';
+  if (daemon.features.includes(needs)) return null;
+  return new DaemonVersionError(`rex-wf daemon is an older version that does not check a pane's host; stop it: kill ${daemon.pid} (it restarts on demand and picks its runs up again)`);
+}
 
 /** Connect and say hello; a daemon of another protocol is closed and refused (it holds the lock: no restart). */
 async function helloDaemon(): Promise<IpcClient> {

@@ -62,8 +62,11 @@ export interface BlockInfo {
   host_id?: string;
 }
 
-/** The server's own `host_id`. `legacy`: it answered and reports none. `unavailable`: it could not be asked now. */
+/** The server's own `host_id`. `legacy`: it has none, and cannot run a block elsewhere. `unavailable`: it could not be told now. */
 export type LocalHost = { kind: 'known'; host_id: string } | { kind: 'legacy' } | { kind: 'unavailable'; error: string };
+
+/** API revision of Rex 1.0.2, which creates every block on its own host. Later ones may not (`split --host`). */
+const LAST_LOCAL_ONLY_REVISION = 41;
 
 interface RexClientInfo {
   client_id: string;
@@ -196,9 +199,12 @@ export class RexClient {
    */
   async localHost(): Promise<LocalHost> {
     try {
-      const r = await this.api<{ host_id?: string } | null>('server.status', {});
+      const r = await this.api<{ host_id?: string; api_revision?: number } | null>('server.status', {});
       if (!r) return { kind: 'unavailable', error: 'server.status answered nothing' };
-      return r.host_id ? { kind: 'known', host_id: r.host_id } : { kind: 'legacy' };
+      if (r.host_id) return { kind: 'known', host_id: r.host_id };
+      // `api_revision` is left out when it is 0.
+      if ((r.api_revision ?? 0) <= LAST_LOCAL_ONLY_REVISION) return { kind: 'legacy' };
+      return { kind: 'unavailable', error: 'the Rex server does not say which host it runs on (it has no state directory)' };
     } catch (e) {
       if (e instanceof RexError && /method_not_found/.test(e.stderr)) return { kind: 'legacy' };
       return { kind: 'unavailable', error: (e as Error).message.split('\n')[0]! };

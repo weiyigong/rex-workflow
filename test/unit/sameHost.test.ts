@@ -47,11 +47,16 @@ class FakeRex {
   server = null;
   host: LocalHost = known;
   sent: { block: string; text: string }[] = [];
+  /** Runs while the host is being asked for. */
+  duringLookup: (() => unknown) | null = null;
   panes: Record<string, Pane> = {
     here: { host_id: HERE, fg: { pid: 11, name: 'claude' }, state: 'idle' },
     there: { host_id: THERE, fg: { pid: 12, name: 'claude' }, state: 'idle' },
   };
   async localHost() {
+    const during = this.duringLookup;
+    this.duringLookup = null;
+    await during?.();
     return this.host;
   }
   async listSessions() {
@@ -117,6 +122,13 @@ describe('RexClient.localHost', () => {
   it('is legacy only when the server answered: without a host_id, or that it has no such method', async () => {
     expect(await client('echo \'{"instance_id":"i"}\'').localHost()).toEqual(legacy);
     expect(await client('echo "no handler (status=404 code=method_not_found)" >&2; exit 1').localHost()).toEqual(legacy);
+  });
+
+  // Rex 1.0.2 (revision 41) cannot run a block on another host; a 1.1 without a state directory can, and names no host.
+  it('is not legacy when a Rex that can run panes elsewhere does not name its host', async () => {
+    const answering = (revision: number) => client(`echo '{"instance_id":"i","api_revision":${revision}}'`).localHost();
+    expect(await answering(41)).toEqual(legacy);
+    for (const revision of [42, 65]) expect(await answering(revision)).toMatchObject({ kind: 'unavailable', error: expect.stringContaining('does not say which host it runs on') });
   });
 
   it('is unavailable when the lookup itself failed', async () => {
@@ -230,7 +242,7 @@ const flow = {
   ],
 };
 let seq = 0;
-async function run(rex: FakeRex, block: string) {
+async function run(rex: FakeRex, block: string, nudgeAfterMs = 20) {
   const repo = path.join(tmp, `case-${++seq}`);
   fs.mkdirSync(repo, { recursive: true });
   const git = (...a: string[]) => execFileSync('git', a, { cwd: repo, stdio: 'ignore' });
@@ -238,7 +250,7 @@ async function run(rex: FakeRex, block: string) {
   git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
   const runId = `same-host-${seq}`;
   await createRun({ repo, runId, workflow: WorkflowSchema.parse(flow), agents: { claude: AgentDefinitionSchema.parse({ provider: 'claude' }) }, source: null, input: 'x', params: {}, bindings: { helper: block }, worktreesRoot: path.join(repo, 'wt') });
-  return RunHost.open(repo, runId, { rex: rex as unknown as RexClient, timing: { deadGraceMs: 0, nudgeAfterMs: 20 } });
+  return RunHost.open(repo, runId, { rex: rex as unknown as RexClient, timing: { deadGraceMs: 0, nudgeAfterMs } });
 }
 const holds = (host: RunHost) => [...host.core.state.holds.values()];
 /** Passes that each poll the agents too (normally at most every 1.5 s). */
@@ -343,9 +355,9 @@ describe('rebinding a slot', () => {
 
 describe('the automatic reminder', () => {
   /** The task was delivered; the agent then reports idle without a result. */
-  async function delivered(before: (rex: FakeRex) => void) {
+  async function delivered(before: (rex: FakeRex) => void, nudgeAfterMs?: number) {
     const rex = new FakeRex();
-    const host = await run(rex, 'here');
+    const host = await run(rex, 'here', nudgeAfterMs);
     await until(host, 'delivered', () => host.core.node('helper').send === 'done');
     expect(rex.sent).toHaveLength(1);
     before(rex);
@@ -362,13 +374,96 @@ describe('the automatic reminder', () => {
     expect(host.core.node('helper').nudged).toBeFalsy();
   });
 
-  it('waits while the host cannot be told, then goes out once', async () => {
+  it('is held, visibly, while the host cannot be told, then goes out once by itself', async () => {
     const { rex, host } = await delivered((r) => void (r.host = failing));
-    await passes(host, 10);
+    await until(host, 'held', () => holds(host).length > 0);
+    expect(holds(host)).toMatchObject([{ reason: 'missing_attach', detail: expect.stringMatching(/cannot tell which host it runs on: timed out.*checked again by itself/) }]);
+    await host.recover('helper', 'clear', {}); // no consent to type: held again
+    await until(host, 'held again', () => holds(host).length > 0);
+    const held = holds(host);
+    await passes(host);
+    expect(holds(host)).toEqual(held); // the same hold, not raised (and notified) anew by every poll
     expect(rex.sent).toHaveLength(1);
     expect(host.core.node('helper').nudged).toBeFalsy();
     rex.host = known;
     await until(host, 'reminded', () => host.core.node('helper').nudged);
     expect(rex.sent).toHaveLength(2);
+    expect(holds(host)).toEqual([]);
+  });
+
+  it('waits out a new idle period after such a hold, during which nobody watched the agent', async () => {
+    const { rex, host } = await delivered((r) => void (r.host = failing), 600);
+    await until(host, 'held', () => holds(host).length > 0);
+    rex.host = known;
+    await until(host, 'released', () => holds(host).length === 0);
+    await passes(host, 2);
+    expect(rex.sent).toHaveLength(1);
+    await until(host, 'reminded', () => rex.sent.length === 2);
+  });
+
+  it('a failed lookup that turns out to be another host can no longer be cleared', async () => {
+    const { rex, host } = await delivered((r) => void (r.host = failing));
+    await until(host, 'held', () => holds(host).length > 0);
+    rex.host = known;
+    rex.panes.here!.host_id = THERE;
+    await until(host, 'told apart', () => holds(host).some((h) => h.detail.includes('runs on another host')));
+    expect(holds(host)).toHaveLength(1);
+    await expect(host.recover('helper', 'clear', {})).rejects.toThrow(/cannot be cleared: .*another host/);
+    await passes(host);
+    expect(rex.sent).toHaveLength(1);
+  });
+
+  it('a pane that closes while its host cannot be told is reported as gone', async () => {
+    const { rex, host } = await delivered((r) => void (r.host = failing));
+    await until(host, 'held', () => holds(host).length > 0);
+    delete rex.panes.here;
+    await until(host, 'gone', () => holds(host).some((h) => h.detail.includes('is gone')));
+    expect(holds(host)).toHaveLength(1);
+  });
+
+  describe('is not typed when, while its host was looked up,', () => {
+    /** Runs `change` during the reminder's host lookup, and expects that nothing was typed. */
+    async function changing(change: (rex: FakeRex, host: RunHost) => unknown) {
+      const { rex, host } = await delivered(() => {});
+      let looked = false;
+      rex.duringLookup = async () => {
+        await change(rex, host);
+        looked = true;
+      };
+      await until(host, 'the lookup', () => looked);
+      await passes(host);
+      expect(rex.sent).toHaveLength(1);
+      return { rex, host };
+    }
+
+    it('the run was stopped: nor is the ended run held, whatever the lookup said', async () => {
+      for (const local of [known, failing]) {
+        const { host } = await changing((r, h) => ((r.host = local), h.stop()));
+        expect(host.core.state.ended?.outcome).toBe('stopped');
+        expect(holds(host)).toEqual([]);
+      }
+    });
+
+    it('the run was paused: it goes out after Resume', async () => {
+      const { rex, host } = await changing((_, h) => h.pause());
+      host.resume();
+      await until(host, 'reminded', () => rex.sent.length === 2);
+    });
+
+    for (const state of ['blocked', 'working']) {
+      it(`the agent became ${state}: it goes out once the agent is idle again`, async () => {
+        const { rex, host } = await changing((r) => void (r.panes.here!.state = state));
+        rex.panes.here!.state = 'idle';
+        await until(host, 'reminded', () => rex.sent.length === 2);
+      });
+    }
+
+    it('the agent recorded its result', async () => {
+      const { host } = await changing((_, h) => {
+        const result = { ticket: h.ticketOf('helper', 1), generation: h.core.node('helper').activeGen, status: 'ok', verdicts: ['done'], data: {}, summary: 'ok', error: null, session_id: null, brief_sha: null, output_path: null, artifacts: [], completed_at: '2026-01-01T00:00:00Z' };
+        fs.writeFileSync(path.join(h.paths.iterDir('helper', 1), 'result.json'), JSON.stringify(result));
+      });
+      expect(host.core.node('helper').completed?.status).toBe('ok');
+    });
   });
 });

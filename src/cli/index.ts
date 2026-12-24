@@ -10,7 +10,7 @@ import { replay } from '../engine/core.ts';
 import { readEvents } from '../engine/eventLog.ts';
 import { readJson } from '../engine/fsutil.ts';
 import { currentBranch, repoRoot, workspaceAt } from '../engine/git.ts';
-import { binPath, connectDaemon } from '../engine/ipcClient.ts';
+import { attachRefusal, binPath, connectDaemon } from '../engine/ipcClient.ts';
 import { defaultWorktreesRoot } from '../engine/paths.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { PlanDriftError, createRun, ensureRunsExcluded } from '../engine/reconciler.ts';
@@ -202,11 +202,17 @@ async function main(argv: string[]): Promise<number> {
       } catch (e) {
         throw new CliError(`could not start run ${runId}: ${(e as Error).message}`);
       }
+      const attaches = wf.nodes.some((n) => n.type === 'agent' && n.target === 'attach');
       // A daemon that runs since before this was known would take a tab a reply came from on a rebind.
       const guard: DaemonFeature = 'reply_sources';
-      if (inputs.some((x) => x.kind === 'reply') && wf.nodes.some((n) => n.type === 'agent' && n.target === 'attach') && !c.daemon.features.includes(guard)) {
+      if (inputs.some((x) => x.kind === 'reply') && attaches && !c.daemon.features.includes(guard)) {
         c.close();
         throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know which tabs to keep out of when an open agent combines replies. Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again; in a Git repository a new agent can combine them without that`);
+      }
+      const refusal = attaches ? attachRefusal(c.daemon) : null;
+      if (refusal) {
+        c.close();
+        throw new CliError(`could not start run ${runId}: ${refusal.message}, then start this again`);
       }
       // The base and instructions files were previewed (and confirmed) before the daemon was reached:
       // createRun refuses, registering nothing, when they changed in between.

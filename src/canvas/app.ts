@@ -993,6 +993,10 @@ export class CanvasApp {
     try {
       res = await this.ipc.call('recover', { run_id: this.runId, node: m.node, action: 'rebind', block_id: r.pane.block_id });
     } catch (e) {
+      if (e instanceof DaemonVersionError) {
+        if (this.mode === m) this.mode = { kind: 'normal' };
+        return this.flash(e.message, true); // no other pane would do
+      }
       if (this.mode === m) await m.picker.fail(`${(e as Error).message.split('\n')[0]} — pick another`);
       return;
     }

@@ -194,6 +194,29 @@ describe('daemon protocol negotiation', () => {
     }
   }, 30_000);
 
+  it('a rebind is not sent to a daemon that does not check the host of a pane; other recoveries are', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const sent: unknown[] = [];
+    await fakeDaemon(PROTOCOL_VERSION, 4242, (m, p) => (m === 'hello' ? null : (sent.push((p as { action: string }).action), { ok: true })), ['notify', 'reply_sources']);
+    const c = await connectDaemon();
+    const err = await c.call('recover', { run_id: 'r', node: 'helper', action: 'rebind', block_id: 'b' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DaemonVersionError);
+    expect((err as Error).message).toMatch(/older version.*kill 4242 .*restarts on demand/);
+    await c.call('recover', { run_id: 'r', node: 'helper', action: 'clear' });
+    c.close();
+    expect(sent).toEqual(['clear']);
+  });
+
+  it('a rebind is sent to a daemon of this version', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const { features } = (await new Daemon({ idleExitMs: 0 } as never)['handle']('hello', {} as never, null as never)) as { features: string[] };
+    expect(features).toContain('same_host');
+    await fakeDaemon(PROTOCOL_VERSION, 4242, () => ({ ok: true, detail: 'rebound' }), features);
+    const c = await connectDaemon();
+    await expect(c.call('recover', { run_id: 'r', node: 'helper', action: 'rebind', block_id: 'b' })).resolves.toMatchObject({ detail: 'rebound' });
+    c.close();
+  });
+
   describe('replies combined by an open agent', () => {
     /** A Rex with the open agent `c`, and copies of two others' replies as Home leaves them (a draft). */
     function openAgent(): { env: NodeJS.ProcessEnv; dir: string; draft: string } {
@@ -230,6 +253,20 @@ describe('daemon protocol negotiation', () => {
       expect(r.stderr).toMatch(/could not start run syn: .*older version.*kill 4242 .*restarts on demand/);
       expect(methods).toEqual(['hello']);
       expect(fs.existsSync(path.join(stateDir, 'runs', 'syn'))).toBe(false);
+      expectNotRegistered(dir, 'syn');
+      expect(fs.existsSync(draft)).toBe(true);
+    }, 30_000);
+
+    // Codex review of the same-host guard, 1: such a daemon delivers into a pane on another host.
+    it('are not handed to a running daemon that does not check the host of a pane either', async ({ skip }) => {
+      skip(!!noSockets, noSockets ?? undefined);
+      const { env, dir, draft } = openAgent();
+      const methods: string[] = [];
+      await fakeDaemon(PROTOCOL_VERSION, 4242, (m) => void methods.push(m), ['notify', 'reply_sources']);
+      const r = await runCli(dir, args(draft, true), env);
+      expect(r.code).not.toBe(0);
+      expect(r.stderr).toMatch(/could not start run syn: .*older version.*pane's host.*kill 4242 .*restarts on demand/);
+      expect(methods).toEqual(['hello']);
       expectNotRegistered(dir, 'syn');
       expect(fs.existsSync(draft)).toBe(true);
     }, 30_000);

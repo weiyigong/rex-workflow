@@ -111,7 +111,7 @@ const NO_AGENT = ':noagent@';
  * a consent, and Clear refuses it: only a Rebind helps.
  */
 const OTHER_HOST = ':otherhost@';
-/** The same for a pane whose host could not be told: re-checked every pass, never a consent. */
+/** The same for a pane whose host could not be told: re-checked until it is, never a consent. */
 const UNKNOWN_HOST = ':unknownhost@';
 const isHostHold = (id: string) => id.includes(OTHER_HOST) || id.includes(UNKNOWN_HOST);
 /** Delivery-safety holds: re-checked by every delivery attempt, superseded by the next one. */
@@ -603,6 +603,12 @@ export class RunHost {
   private onlyUnconfirmedHolds(nodeId: string): boolean {
     const hs = [...this.core.state.holds.values()].filter((h) => h.node === nodeId);
     return hs.length > 0 && hs.every((h) => isDeliveryHold(h.id));
+  }
+
+  /** Held only because the host of its pane could not be told, which every poll asks again. */
+  private heldOnUnknownHost(nodeId: string): boolean {
+    const hs = [...this.core.state.holds.values()].filter((h) => h.node === nodeId);
+    return hs.length > 0 && hs.every((h) => h.id.includes(UNKNOWN_HOST));
   }
 
   /** Checkout directory an agent node works in (null for attach). */
@@ -1315,8 +1321,10 @@ export class RunHost {
     const ps = (await this.procSnapshot()) ?? new Map<number, ProcRow>();
     for (const n of actives) {
       const node = this.core.def(n.id) as AgentNode;
-      if (this.core.isHeld(n.id) || this.spawning.has(n.id)) continue;
-      if (fs.existsSync(path.join(this.paths.iterDir(n.id, n.iter), ITER_FILES.result))) {
+      const hostUnknown = this.heldOnUnknownHost(n.id);
+      if ((this.core.isHeld(n.id) && !hostUnknown) || this.spawning.has(n.id)) continue;
+      const resultFile = path.join(this.paths.iterDir(n.id, n.iter), ITER_FILES.result);
+      if (fs.existsSync(resultFile)) {
         this.again = true;
         continue;
       }
@@ -1329,8 +1337,8 @@ export class RunHost {
       const now = Date.now();
       const block = n.blockId!;
       const iter = n.iter;
-      // A recovery may replace the pane while Rex is asked about it: what the old one shows no longer counts.
-      const replaced = () => n.phase !== 'active' || n.iter !== iter || n.blockId !== block || this.spawning.has(n.id);
+      // A recovery may replace the pane, or a stop end the run, while Rex is asked: what the pane shows no longer counts.
+      const replaced = () => !!this.core.state.ended || n.phase !== 'active' || n.iter !== iter || n.blockId !== block || this.spawning.has(n.id);
       let exists = true;
       try {
         exists = await this.rex.blockExists(block);
@@ -1341,6 +1349,7 @@ export class RunHost {
       if (replaced()) continue;
       if (!exists && this.isAttach(node)) {
         l.status = 'dead';
+        this.clearUnconfirmed(n.id, null, 'superseded');
         this.hold(n.id, n.iter, 'missing_attach', `the pane bound to slot "${this.slotOf(node)}" (${block}) is gone and no result was recorded (Rebind the slot)`);
         continue;
       }
@@ -1348,6 +1357,16 @@ export class RunHost {
         l.status = 'dead';
         this.hold(n.id, n.iter, 'dead_agent', `pane ${block} is gone and no result was recorded (Resume or Restart fresh)`);
         continue;
+      }
+      if (hostUnknown) {
+        const host = await checkHost(this.rex, block);
+        if (replaced()) continue;
+        if (host.kind !== 'same') {
+          this.holdHost(node, iter, block, host);
+          continue;
+        }
+        this.clearUnconfirmed(n.id, null, 'superseded');
+        l.idleSince = null; // the agent was not watched while held: it may have only just stopped
       }
       let fg: { pid: number; name: string } | null = null;
       let records: ProgramRecord[] = [];
@@ -1378,12 +1397,13 @@ export class RunHost {
       // Records owned by another (dead) process are stale (M0-1, M0-7). An attached pane is the user's
       // own (ARCH §3.4): only a record of the foreground process itself, and only while that process is
       // this provider's agent, counts there (the agent may have handed the terminal to $EDITOR, say).
-      const attachedAgent = this.isAttach(node) && adapter.processNames.includes(baseName(fg!.name));
-      const rec = this.isAttach(node)
-        ? attachedAgent
-          ? ownRecord(records, (r) => r.owner?.pid === fg!.pid)
-          : null
-        : ownRecord(records, (r) => !r.owner || r.owner.pid === fg!.pid || adapter.processNames.includes(r.owner.name));
+      const recordOf = (all: ProgramRecord[], front: { pid: number; name: string }) =>
+        ownRecord(all, (r) =>
+          this.isAttach(node)
+            ? r.owner?.pid === front.pid && adapter.processNames.includes(baseName(front.name))
+            : !r.owner || r.owner.pid === front.pid || adapter.processNames.includes(r.owner.name),
+        );
+      const rec = recordOf(records, fg!);
       const key = rec ? `${rec.state}|${rec.updated_at}|${rec.msg ?? ''}` : '';
       if (rec) l.sawRecord = true;
       if (key && key !== l.lastStatusKey) {
@@ -1426,11 +1446,17 @@ export class RunHost {
             if (this.isAttach(node)) {
               const host = await checkHost(this.rex, block);
               if (replaced()) continue;
-              if (host.kind === 'other') this.holdHost(node, iter, block, host);
-              if (host.kind !== 'same') continue; // not told: the nudge waits for the next poll
+              if (host.kind !== 'same') {
+                this.holdHost(node, iter, block, host);
+                continue;
+              }
             }
-            // The process that reported idle must still be the foreground right before typing.
-            if ((await this.rex.process(block)).foreground?.pid !== fg!.pid) continue;
+            // The process that reported idle must still be the foreground, and still idle, right before typing.
+            const front = (await this.rex.process(block)).foreground;
+            if (front?.pid !== fg!.pid) continue;
+            const latest = recordOf(await this.rex.programStatus(block), front)?.state;
+            if (latest !== 'done' && latest !== 'idle') continue;
+            if (replaced() || this.core.state.paused || fs.existsSync(resultFile)) continue;
             await this.rex.sendSubmit(block, nudgeText(this.ticketOf(n.id, n.iter), this.meta().bin, this.isAttach(node)));
             this.emit({ t: 'nudge_sent', node: n.id, iter: n.iter });
             l.nudgedAt = now;

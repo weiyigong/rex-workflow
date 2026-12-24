@@ -11,6 +11,7 @@ import { palette } from '../../src/canvas/renderer.ts';
 import { type Key, type Mouse, Term } from '../../src/canvas/term.ts';
 import type { PaneRex } from '../../src/engine/panes.ts';
 import type { ProgramRecord } from '../../src/engine/rexClient.ts';
+import { DaemonVersionError } from '../../src/engine/ipcClient.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
 import { until } from './helpers/editorHarness.ts';
 
@@ -281,6 +282,17 @@ describe('CanvasApp Rebind uses the pane picker', () => {
     expect(a.mode.picker.error).toBe('pane b-cl has no agent running — pick another');
     await a.onKey(named('esc'));
     expect(a.mode.kind).toBe('normal');
+  });
+
+  it('an older daemon that refuses every rebind closes the picker and says how to restart it', async () => {
+    const { a } = canvas(() => {
+      throw new DaemonVersionError('rex-wf daemon is an older version; stop it: kill 4242');
+    });
+    a.rex = fakeRex(PANES).rex;
+    await open(a);
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('normal');
+    expect(a.message).toMatchObject({ text: expect.stringContaining('kill 4242'), error: true });
   });
 
   it('a pane gone at pick time never reaches the daemon', async () => {

@@ -1,7 +1,7 @@
 /**
  * Same-host attach guard against real Rex: a pane that `rex split --host` put on a second isolated server
  * (its own state dir, so its own host_id) is refused on every attach path that a person can reach, and its
- * reply can still be read. Needs a Rex with `split --host` (1.1).
+ * reply can still be read. That case needs a Rex with `split --host` (1.1); the first runs on 1.0 too.
  */
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -18,6 +18,11 @@ afterEach(async () => {
 
 const rexAt = (server: string, args: string[], input?: string) => execFileSync('rex', ['-S', server, '--autostart=false', ...args], { encoding: 'utf8', input, timeout: 15_000, stdio: ['pipe', 'pipe', 'pipe'] });
 const api = <T>(server: string, method: string, params: object) => JSON.parse(rexAt(server, ['api', 'call', method, '-'], JSON.stringify(params))) as T;
+
+/** Whether both this `rex` and the server can put a pane on another host. */
+function canSplitToHost(): boolean {
+  return isolatedServerOk() && rexAt(SERVER, ['split', '--help']).includes('--host') && /"host": /.test(rexAt(SERVER, ['api', 'describe', 'session.list_blocks']));
+}
 
 /** A second isolated server, listed as a host of the first one. Returns the host's label. */
 async function otherHost(): Promise<string> {
@@ -67,7 +72,7 @@ describe.skipIf(!isolatedServerOk())('same-host attach guard (isolated Rex serve
     expect(await checkHost(rex, panes.blocks.local!)).toEqual({ kind: 'same' });
   });
 
-  it('a pane split onto another host is never offered, bound or rebound, and its reply can be read', async () => {
+  it.skipIf(!canSplitToHost())('a pane split onto another host is never offered, bound or rebound, and its reply can be read', async () => {
     const e = makeEnv('samehost', wf, { helper: { hang: true } });
     const panes = attachedPanes(e, ['local', 'spare']);
     cleanups.push(panes.close);

@@ -501,7 +501,8 @@ answer too, so the preview and the report both say so. `--synthesizer panel_2` p
 
 Every slot must be bound when the run starts, to a live pane with an agent in the foreground. A
 pane showing a bare shell is refused. So is a pane that `rex split --host` runs on another machine: a task
-is a file here, which an agent there cannot read. Home, the editor's `R` and **Workflow: Run…** in the Rex
+is a file here, which an agent there cannot read. While Rex does not say which host a pane is on (Rex 1.1
+cannot without a state directory), nothing is typed into it and Rex is asked again. Home, the editor's `R` and **Workflow: Run…** in the Rex
 palette let you pick the panes from a list instead of typing block ids; block ids are never saved
 in a workflow file or in the remembered choice.
 
