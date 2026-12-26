@@ -11,9 +11,9 @@ import { textWidth } from './buffer.ts';
 import { deleteImage, deletePlacement, encodePayload, place, transmitPayload } from './kitty.ts';
 import type { GraphViewModel } from './graphModel.ts';
 import { type LineStyle, exitRun, routeCells } from './layout.ts';
-import { type Palette, type Pan, type Scene, accentOf, agentTag, routeTone } from './renderer.ts';
+import { type Palette, type Pan, type Scene, accentOf, agentTag, routeTone, stateBadge } from './renderer.ts';
 import { type EdgeSpriteSpec, type Pt, type RectPx, type Rgb, type Rgba, pixelScale, rasterEdge, rasterNode, smoothRoute, strokeWidth } from './sdf.ts';
-import { anchorPx, outlineGlyphs } from './shapes.ts';
+import { anchorPx, figureSpan, outlineGlyphs } from './shapes.ts';
 
 // ---------------------------------------------------------------------------
 // Cell pixel size reports
@@ -158,6 +158,8 @@ export interface SpriteNode {
   bold: boolean;
   /** Columns [from, to) of the top border left open for text (relative to the box). */
   notch: [number, number] | null;
+  /** Cells left clear for a badge on a plate (relative to the box). */
+  window?: { x: number; y: number; w: number } | null;
 }
 
 /** An edge route in scene cells (orthogonal polyline as from layout.routeEdges). */
@@ -213,7 +215,11 @@ export function sceneToSprites(g: GraphViewModel, scene: Scene, view: Pan, p: Pa
     const idle = n.muted && !sel;
     const tag = agentTag(n, b, openPanes);
     const notch: [number, number] | null = tag === null ? null : [Math.max(1, b.w - 1 - textWidth(tag)), b.w - 1];
-    nodes.push({ id: n.id, type: n.kind, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(col, idle ? 0.55 : 1), fill: softFill(col, theme, idle ? 'idle' : sel ? 'selected' : 'normal'), bold: sel, notch });
+    const badge = n.badge?.calls ? stateBadge(g, n, b, p, true) : null;
+    // Words beside the figure have nothing over them.
+    const onFigure = badge && badge.x - b.x <= (figureSpan(b, badge.y - b.y)?.[1] ?? -1);
+    const window = onFigure ? { x: badge.x - b.x, y: badge.y - b.y, w: textWidth(badge.text) } : null;
+    nodes.push({ id: n.id, type: n.kind, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(col, idle ? 0.55 : 1), fill: softFill(col, theme, idle ? 'idle' : sel ? 'selected' : 'normal'), bold: sel, notch, window });
   }
   const pill = rgba(sgrToRgb(p.pillBg, fg), 1);
   // A line is cut wherever any label sits on it (bundled lines run under their sibling's label too).
@@ -601,7 +607,7 @@ export class SpriteLayer {
   }
 
   private nodeKey(n: SpriteNode): string {
-    return `${n.type}|${n.w}x${n.h}|${this.cell.w}x${this.cell.h}@${this.scale}|${colourKey(n.stroke)}|${colourKey(n.fill)}|${n.bold ? 1 : 0}|${n.notch ? n.notch.join('-') : ''}`;
+    return `${n.type}|${n.w}x${n.h}|${this.cell.w}x${this.cell.h}@${this.scale}|${colourKey(n.stroke)}|${colourKey(n.fill)}|${n.bold ? 1 : 0}|${n.notch ? n.notch.join('-') : ''}|${n.window ? `${n.window.x},${n.window.y},${n.window.w}` : ''}`;
   }
 
   private nodePayload(key: string, n: SpriteNode, st: FrameStats): { width: number; height: number; payload: string } {
@@ -611,7 +617,7 @@ export class SpriteLayer {
       this.payloads.set(key, hit);
       return hit;
     }
-    const r = rasterNode({ type: n.type, cols: n.w, rows: n.h, cellW: this.cell.w, cellH: this.cell.h, scale: this.scale, stroke: n.stroke, fill: n.fill, bold: n.bold, notch: n.notch });
+    const r = rasterNode({ type: n.type, cols: n.w, rows: n.h, cellW: this.cell.w, cellH: this.cell.h, scale: this.scale, stroke: n.stroke, fill: n.fill, bold: n.bold, notch: n.notch, window: n.window });
     const entry = { width: r.width, height: r.height, payload: encodePayload(r.rgba) };
     st.rasterNodes.push(n.id);
     this.payloads.set(key, entry);

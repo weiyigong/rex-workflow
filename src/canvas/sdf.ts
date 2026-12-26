@@ -185,6 +185,8 @@ export interface NodeSpriteSpec {
   bold?: boolean;
   /** Cell columns [from, to) on the top border to leave open for text drawn over it (agent provider tag). */
   notch?: [number, number] | null;
+  /** Cells left clear for text with a background of its own: at z=-1 a sprite covers the background of a cell (seen in Rex.app). */
+  window?: { x: number; y: number; w: number } | null;
 }
 
 /** Stroke width of a node outline or a connector, in device pixels. */
@@ -213,7 +215,12 @@ export function rasterNode(spec: NodeSpriteSpec): Raster {
     drawShape(c, bounds, (x, y) => Math.hypot(x - o.cx, y - o.cy) - inner, { stroke: spec.stroke, width: spec.scale });
   }
   if (o.kind === 'poly' && o.fold) for (let i = 1; i < o.fold.length; i++) strokeSegment(c, o.fold[i - 1]!, o.fold[i]!, spec.scale, spec.stroke);
-  return { width: W, height: H, rgba: c.toRGBA() };
+  const rgba = c.toRGBA();
+  if (spec.window) {
+    const { x, y, w } = spec.window;
+    for (let row = y * spec.cellH; row < (y + 1) * spec.cellH; row++) rgba.fill(0, (row * W + x * spec.cellW) * 4, (row * W + (x + w) * spec.cellW) * 4);
+  }
+  return { width: W, height: H, rgba };
 }
 
 // ---------------------------------------------------------------------------

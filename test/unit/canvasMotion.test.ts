@@ -9,8 +9,9 @@ import { graphOfRun } from '../../src/canvas/graphModel.ts';
 import { exitRun, placeNodes, routeCells, routeEdges } from '../../src/canvas/layout.ts';
 import { FRAME_MS } from '../../src/canvas/motion.ts';
 import { edgeTracks } from '../../src/canvas/motionView.ts';
-import { SceneCache, buildScene } from '../../src/canvas/renderer.ts';
-import { SpriteLayer } from '../../src/canvas/sprites.ts';
+import { SceneCache, buildScene, palette } from '../../src/canvas/renderer.ts';
+import { rasterNode } from '../../src/canvas/sdf.ts';
+import { SpriteLayer, contrast, sceneToSprites, sgrToRgb } from '../../src/canvas/sprites.ts';
 import { Term } from '../../src/canvas/term.ts';
 import { connectDaemon } from '../../src/engine/ipcClient.ts';
 import type { DeliveryKind, EdgeDelivery, EdgeTransition, NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
@@ -62,14 +63,22 @@ function snap(nodes: Record<string, Partial<NodeView>>, { sent = [], loops = 0, 
 }
 const CODING = snap({ start: { status: 'done' }, code: { status: 'working', arrivals: [came('start.out->code')] } }, { sent: [['start.out->code']] });
 
+/** Rex.app's own colours, as seen in its windows. */
+const LOOKS = {
+  dark: { dark: true, fg: { r: 235, g: 235, b: 229 }, bg: { r: 37, g: 38, b: 37 } },
+  light: { dark: false, fg: { r: 20, g: 20, b: 19 }, bg: { r: 250, g: 249, b: 245 } },
+};
+
 /** A monitor on a terminal that remembers what was written. */
-function monitor(first: RunSnapshot | null, o: { pixels?: boolean; reduced?: boolean; cols?: number; rows?: number } = {}) {
+function monitor(first: RunSnapshot | null, o: { pixels?: boolean; reduced?: boolean; cols?: number; rows?: number; light?: boolean; list?: boolean } = {}) {
   vi.stubEnv('REX_WF_REDUCE_MOTION', o.reduced ? '1' : '');
   const a = new CanvasApp('r1') as any;
   let bytes = '';
   a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write: (s: string) => void (bytes += s), off() {} } as unknown as NodeJS.WriteStream);
   a.ipc = { call: vi.fn(async () => ({ ok: true })), close() {} };
   if (o.pixels) a.pixels.layer = new SpriteLayer({ enabled: true, cell: { w: 8, h: 16 } });
+  a.setTheme(LOOKS[o.light ? 'light' : 'dark']);
+  a.listView = !!o.list;
   a.scr.resize(o.cols ?? 150, o.rows ?? 30);
   if (first) a.update(first);
   return {
@@ -345,12 +354,87 @@ describe('what is state, not motion', () => {
   });
 
   it('a call stands out from the start and stays so', () => {
-    const m = monitor(snap({ code: { status: 'needs you' } }));
-    expect(m.written()).toMatch(/\x1b\[0;1;7;[^m]*m⚠/);
-    const list = monitor(null);
-    list.a.listView = true;
-    list.a.update(snap({ code: { status: 'needs you' } }));
-    expect(list.written()).toMatch(/\x1b\[0;1;7;[^m]*m⚠/);
+    for (const list of [false, true]) expect(monitor(snap({ code: { status: 'needs you' } }), { list }).written()).toMatch(/\x1b\[0;1;38;5;16;48;5;203m⚠/);
+  });
+});
+
+describe('badges in the colours of the terminal', () => {
+  type Rgb = { r: number; g: number; b: number };
+  const over = (top: Rgb, a: number, under: Rgb): Rgb => ({ r: top.r * a + under.r * (1 - a), g: top.g * a + under.g * (1 - a), b: top.b * a + under.b * (1 - a) });
+
+  /**
+   * The cells of a badge as Rex.app shows them: a sprite at z=-1 is over the background of a cell and under
+   * its text. `contrast` is the worst that the text has to any pixel behind it.
+   */
+  function badge(m: Monitor, id: string, words: string, look: (typeof LOOKS)['dark']) {
+    const { a } = m;
+    const lines = m.shown().split('\n');
+    const y = a.listView ? lines.findIndex((l) => l.includes(words)) : m.box(id).y + (id === 'ask' ? m.box(id).h - 1 : 2);
+    const x = lines[y]!.indexOf(words);
+    expect(x, `${words} in ${lines[y]}`).toBeGreaterThanOrEqual(0);
+    const node = !a.listView && a.pixels.on ? sceneToSprites(a.graph, a.scene, a.view, a.p, look, { cols: 150, rows: 27 }).nodes.find((n) => n.id === id)! : null;
+    const [cellW, cellH] = [8, 16];
+    const img = node && rasterNode({ type: node.type, cols: node.w, rows: node.h, cellW, cellH, scale: 1, stroke: node.stroke, fill: node.fill, bold: node.bold, notch: node.notch, window: node.window });
+    return Array.from({ length: words.length }, (_, i) => {
+      const { sgr } = a.scr.shown(y * a.scr.cols + x + i) as { sgr: string };
+      const m2 = /^(1;)?(38;[25];[\d;]+?)(?:;(48;[25];[\d;]+))?$/.exec(sgr);
+      expect(m2, `style ${sgr}`).not.toBeNull(); // both colours by name, nothing inverse
+      const [fg, bg] = [sgrToRgb(m2![2]!, look.fg), sgrToRgb(m2![3], look.bg)];
+      let worst = contrast(fg, bg);
+      if (node && img) for (let py = 0; py < cellH; py++) for (let px = 0; px < cellW; px++) {
+        const k = ((y - m.box(id).y) * cellH + py) * img.width + (x + i - m.box(id).x) * cellW + px;
+        const at = k * 4;
+        if ((x + i - m.box(id).x) < node.w) worst = Math.min(worst, contrast(fg, over({ r: img.rgba[at]!, g: img.rgba[at + 1]!, b: img.rgba[at + 2]! }, img.rgba[at + 3]! / 255, bg)));
+      }
+      return { bold: !!m2![1], fg: m2![2]!, bg: m2![3] ?? null, contrast: worst };
+    });
+  }
+
+  const cases = (['dark', 'light'] as const).flatMap((theme) => [[theme, 'cells'], [theme, 'pixels'], [theme, 'list']] as const);
+
+  it.each(cases)('what calls for you is a plate that can be read in every phase of its pulse, selected or not (%s, %s)', (theme, tier) => {
+    const look = LOOKS[theme];
+    const p = palette(look.dark);
+    for (const [id, status, words, tone] of [['code', 'needs you', '⚠ needs you', p.needs], ['ask', 'waiting on you', '◆ your call', p.gate]] as const) for (const selected of [id, 'start']) {
+      const m = monitor(snap({ start: { status: 'done' } }), { light: theme === 'light', pixels: tier === 'pixels', list: tier === 'list' });
+      m.a.update(snap({ start: { status: 'done' }, [id]: { status } }));
+      m.a.view.selected = selected;
+      m.a.render();
+      const plates = new Set<string>();
+      for (const cells of [badge(m, id, words, look), ...m.frames(2000, () => badge(m, id, words, look))]) {
+        for (const c of cells) expect(c.contrast, `${words} ${c.fg} on ${c.bg}`).toBeGreaterThanOrEqual(4.5);
+        for (const c of cells) expect(c).toMatchObject({ bold: true, bg: expect.any(String) });
+        expect(new Set(cells.map((c) => c.bg)).size).toBe(1);
+        plates.add(cells[0]!.bg!);
+      }
+      expect([...plates].sort()).toEqual([p.onTone, tone].map((c) => c.replace('38;', '48;')).sort()); // it does pulse
+      expect(badge(m, id, words, look)[0]!.bg).toBe(tone.replace('38;', '48;')); // and rests lit
+    }
+  });
+
+  it.each(cases)('what just finished well can be read while it says so (%s, %s)', (theme, tier) => {
+    const look = LOOKS[theme];
+    const p = palette(look.dark);
+    const m = monitor(snap({ code: { status: 'working' } }), { light: theme === 'light', pixels: tier === 'pixels', list: tier === 'list' });
+    m.a.update(snap({ code: { status: 'done' } }));
+    const now = badge(m, 'code', '✓ done', look);
+    // Over a sprite no background shows, so there the words are bold; else the icon is on a plate.
+    if (tier === 'pixels') for (const c of now) expect(c).toMatchObject({ bold: true, fg: p.ok, bg: null });
+    else expect(now[0]).toMatchObject({ bold: true, fg: p.onTone, bg: p.ok.replace('38;', '48;') });
+    vi.advanceTimersByTime(2000);
+    const still = badge(m, 'code', '✓ done', look);
+    for (const c of still) expect(c).toMatchObject({ bold: false, fg: p.ok });
+    for (const [i, c] of now.entries()) expect(c.contrast).toBeGreaterThanOrEqual(Math.min(4.5, still[i]!.contrast));
+  });
+
+  it('a sprite leaves room for the plate of a call, and only while there is one', () => {
+    const window = (status: string, id = 'code') => {
+      const m = monitor(snap({ [id]: { status } }), { pixels: true });
+      return sceneToSprites(m.a.graph, m.a.scene, m.a.view, m.a.p, LOOKS.dark, { cols: 150, rows: 27 }).nodes.find((n) => n.id === id)!.window;
+    };
+    expect(window('needs you')).toEqual({ x: 2, y: 2, w: '⚠ needs you'.length });
+    for (const status of ['working', 'done', 'quiet', 'error']) expect(window(status)).toBeNull();
+    expect(window('waiting on you', 'ask')).toBeNull(); // beside its diamond
   });
 });
 

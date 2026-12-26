@@ -26,6 +26,8 @@ export interface Palette {
   ok: string;
   error: string;
   queued: string;
+  /** Text on a plate of one of the tones above. */
+  onTone: string;
   barBg: string;
   selBg: string;
   /** Identity colours, by node type and by agent provider. */
@@ -53,6 +55,7 @@ export function palette(dark: boolean): Palette {
         ok: '38;5;114',
         error: '38;5;203',
         queued: '38;5;246',
+        onTone: '38;5;16',
         barBg: '48;5;236',
         selBg: '48;5;238',
         type: { start: rgb('#6FCF9F'), end: rgb('#94A3B8'), agent: rgb('#A3ACBA'), shell: rgb('#7F9DBC'), gate: rgb('#E0A83A'), join: rgb('#A98BE8'), report: rgb('#4FB8AC') },
@@ -73,6 +76,7 @@ export function palette(dark: boolean): Palette {
         ok: '38;5;28',
         error: '38;5;160',
         queued: '38;5;243',
+        onTone: '38;5;231',
         barBg: '48;5;254',
         selBg: '48;5;252',
         type: { start: rgb('#2C9468'), end: rgb('#64748B'), agent: rgb('#6B7685'), shell: rgb('#55718F'), gate: rgb('#A9720C'), join: rgb('#7A5AC8'), report: rgb('#1B857A') },
@@ -180,6 +184,21 @@ export function toneColor(t: BadgeTone, p: Palette): string {
   return p[t];
 }
 
+/**
+ * Words on a plate, both colours named: what swaps the terminal's own colours (SGR 7) depends on what those are.
+ * A foreground fragment is a background one but for its first number.
+ */
+export function plateStyle(ink: string, plate: string): Style {
+  return { fg: ink, bg: plate.replace(/^38;/, '48;'), bold: true };
+}
+
+/** How a state is written. One that calls for you is a plate in its colour; `soft`, the other half of its pulse, is the same pair the other way round. */
+export function badgeStyle(b: { tone: BadgeTone; calls?: boolean }, p: Palette, bg: string | null, soft = false): Style {
+  const tone = toneColor(b.tone, p);
+  if (!b.calls) return { fg: tone, bg };
+  return soft ? plateStyle(tone, p.onTone) : plateStyle(p.onTone, tone);
+}
+
 /** A run node's badge as one string, for the views that list nodes. */
 export function statusStyle(n: Pick<NodeView, 'status' | 'iter'>, p: Palette): { color: string; badge: string } {
   const b = runBadge(n);
@@ -198,13 +217,13 @@ export function agentTag(n: GraphNode, b: Box, openPanes?: ReadonlySet<string>):
 }
 
 /** The cells that say how a node is doing, its state icon first; null when nothing does. */
-export function stateBadge(g: Pick<GraphViewModel, 'selection'>, n: GraphNode, b: Box, p: Palette, pixels: boolean): { x: number; y: number; text: string; style: Style } | null {
+export function stateBadge(g: Pick<GraphViewModel, 'selection'>, n: GraphNode, b: Box, p: Palette, pixels: boolean, soft = false): { x: number; y: number; text: string; style: Style } | null {
   if (!n.badge) return null;
   const { badge, icon, title } = textSpots(b);
   // A shape too small for the badge's words shows its icon, once there is something to say.
   if (!badge && (n.muted || (icon && n.kind === 'start' && !n.diagnostics.length))) return null;
   const at = badge ?? title;
-  const style = { bg: g.selection === n.id && !pixels ? p.selBg : null, fg: toneColor(n.badge.tone, p), bold: n.badge.calls, inverse: n.badge.calls };
+  const style = badgeStyle(n.badge, p, g.selection === n.id && !pixels ? p.selBg : null, soft);
   return { x: b.x + at.x, y: b.y + at.y, text: badge ? badgeText(n.badge, badge.w) : n.badge.icon, style };
 }
 

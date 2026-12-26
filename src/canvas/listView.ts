@@ -2,16 +2,16 @@ import { attentionReason, needsAttention } from '../schema/attention.ts';
 import type { NodeView } from '../schema/ipc.ts';
 import { type Screen, type Style, fit } from './buffer.ts';
 import { duration, runBadge } from './graphModel.ts';
-import { type Palette, statusStyle, toneColor } from './renderer.ts';
+import { type Palette, badgeStyle, statusStyle } from './renderer.ts';
 import { type ListRow, type ListState, type Rect, drawList } from './widgets.ts';
 
 export { duration };
 export const elapsed = (n: NodeView, now: number): string => duration(n, now);
 
 /** Where a row of `r` says how its node is doing, its icon first. */
-export function rowBadge(n: NodeView, r: Rect, p: Palette, selected: boolean): { x: number; text: string; style: Style } {
+export function rowBadge(n: NodeView, r: Rect, p: Palette, selected: boolean, soft = false): { x: number; text: string; style: Style } {
   const b = runBadge(n);
-  return { x: r.x + 2, text: r.w < 72 ? b.icon : fit(`${b.icon} ${b.text}`, 18), style: { fg: toneColor(b.tone, p), bg: selected ? p.selBg : undefined, bold: b.calls, inverse: b.calls } };
+  return { x: r.x + 2, text: r.w < 72 ? b.icon : fit(`${b.icon} ${b.text}`, 18), style: badgeStyle(b, p, selected ? p.selBg : null, soft) };
 }
 
 export function drawRunList(scr: Screen, p: Palette, r: Rect, st: ListState, nodes: readonly (NodeView & ListRow)[], now: number, openPanes?: ReadonlySet<string>): void {

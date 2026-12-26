@@ -4,7 +4,7 @@ import { type GraphViewModel, drawnEdgeId } from './graphModel.ts';
 import { exitRun, routeCells } from './layout.ts';
 import { rowBadge } from './listView.ts';
 import type { MotionFrame, Moving } from './motion.ts';
-import { type Palette, type Pan, type Scene, stateBadge } from './renderer.ts';
+import { type Palette, type Pan, type Scene, plateStyle, stateBadge } from './renderer.ts';
 import type { NodeView } from '../schema/ipc.ts';
 import type { ListState, Rect } from './widgets.ts';
 
@@ -32,11 +32,21 @@ export function edgeTracks(scene: Scene): Map<string, [number, number][]> {
   return out;
 }
 
-function paintBadge(f: MotionFrame, id: string, b: { x: number; y: number; text: string; style: Style }, paint: Paint): void {
+/**
+ * How many cells of a badge its motion changes. Just finished: its icon is on a plate for a moment. A sprite
+ * covers the background of its cells, so there all its words are bold instead.
+ */
+const motionCells = (as: 'spin' | 'soft' | 'check', text: string, pixels: boolean) => (as === 'soft' || (as === 'check' && pixels) ? textWidth(text) : 1);
+
+/** `at(soft)`: the badge as drawn, or in the soft half of its pulse. */
+function paintBadge(f: MotionFrame, id: string, at: (soft: boolean) => { x: number; y: number; text: string; style: Style } | null, p: Palette, pixels: boolean, paint: Paint): void {
   const as = f.badges.get(id);
-  if (f.spinner.nodes.includes(id)) paint(b.x, b.y, f.spinner.glyph);
-  else if (as === 'check') paint(b.x, b.y, null, { ...b.style, bold: true, inverse: true });
-  else if (as === 'soft') for (let i = 0; i < textWidth(b.text); i++) paint(b.x + i, b.y, null, { ...b.style, bold: false, inverse: false });
+  const b = at(as === 'soft');
+  if (!b) return;
+  if (f.spinner.nodes.includes(id)) return paint(b.x, b.y, f.spinner.glyph);
+  if (!as) return;
+  const style = as === 'soft' ? b.style : pixels ? { ...b.style, bold: true } : plateStyle(p.onTone, b.style.fg!);
+  for (let i = 0; i < motionCells(as, b.text, pixels); i++) paint(b.x + i, b.y, null, style);
 }
 
 /** Rows of the graph that can be seen: the header covers row 0. */
@@ -50,7 +60,7 @@ export function graphMotionShows(scr: Screen, m: Moving, g: GraphViewModel, scen
     const as = m.badges.get(n.id);
     const b = as && scene.boxes.get(n.id);
     const badge = b && stateBadge(g, n, b, p, pixels);
-    return !!badge && Array.from({ length: as === 'soft' ? textWidth(badge.text) : 1 }, (_, i) => badge.x + i).some((x) => shows(x, badge.y));
+    return !!badge && Array.from({ length: motionCells(as, badge.text, pixels) }, (_, i) => badge.x + i).some((x) => shows(x, badge.y));
   });
 }
 
@@ -72,8 +82,7 @@ export function paintGraphMotion(scr: Screen, f: MotionFrame, g: GraphViewModel,
   }
   for (const n of g.nodes) {
     const b = scene.boxes.get(n.id);
-    const badge = b && stateBadge(g, n, b, p, pixels);
-    if (badge) paintBadge(f, n.id, badge, paint);
+    if (b) paintBadge(f, n.id, (soft) => stateBadge(g, n, b, p, pixels, soft), p, pixels, paint);
   }
 }
 
@@ -85,6 +94,6 @@ export function listMotionShows(m: Moving, r: Rect, st: ListState, nodes: readon
 /** Over what drawRunList drew with the same arguments. */
 export function paintListMotion(scr: Screen, f: MotionFrame, p: Palette, r: Rect, st: ListState, nodes: readonly NodeView[]): void {
   nodes.slice(st.scroll, st.scroll + r.h).forEach((n, i) =>
-    paintBadge(f, n.id, { y: r.y + i, ...rowBadge(n, r, p, st.scroll + i === st.cursor) }, (x, y, ch, style) => scr.overlay(x, y, ch, style)),
+    paintBadge(f, n.id, (soft) => ({ y: r.y + i, ...rowBadge(n, r, p, st.scroll + i === st.cursor, soft) }), p, false, (x, y, ch, style) => scr.overlay(x, y, ch, style)),
   );
 }
