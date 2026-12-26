@@ -46,6 +46,8 @@ export interface TermEvents {
   hangup: [];
   /** Cell size in pixels (CSI 16 t reply or a mode-2048 resize report). */
   cellsize: [CellSize];
+  /** The terminal's colours changed to a dark (true) or light theme (mode 2031). */
+  theme: [boolean];
 }
 
 type TermEvent = { [K in keyof TermEvents]: [K, ...TermEvents[K]] }[keyof TermEvents];
@@ -100,7 +102,9 @@ export class Term extends EventEmitter<TermEvents> {
   /** When the unfinished unit at the start of buf began waiting (new bytes never extend its wait). */
   private pendingSince: number | null = null;
   private active = false;
-  private probeWaiters: ((s: string) => void)[] = [];
+  private left = false;
+  /** The probe that waits for replies. They do not say whose they are, so there is only one at a time. */
+  private probe: { done: Promise<void>; reply: (s: string) => void } | null = null;
   private readonly releases: boolean;
   /** Characters whose key was let go since they last came, in lower case (a release names the unshifted key). */
   private readonly letGo = new Set<string>();
@@ -120,6 +124,7 @@ export class Term extends EventEmitter<TermEvents> {
   enter(): void {
     if (this.active) return;
     this.active = true;
+    this.left = false;
     if (this.input.isTTY) this.input.setRawMode(true);
     this.input.setEncoding('utf8');
     this.input.on('data', this.onData);
@@ -130,8 +135,8 @@ export class Term extends EventEmitter<TermEvents> {
     this.cols = this.output.columns || 80;
     this.rows = this.output.rows || 24;
     this.output.on('resize', this.onResize);
-    // alt screen, hide cursor, button+drag mouse (SGR), focus events, in-band resize (2048), bracketed paste (2004)
-    this.write(`${ESC}[?1049h${ESC}[?25l${ESC}[?1000h${ESC}[?1002h${ESC}[?1006h${ESC}[?1004h${ESC}[?2048h${ESC}[?2004h`);
+    // alt screen, hide cursor, button+drag mouse (SGR), focus events, in-band resize (2048), bracketed paste (2004), theme changes (2031)
+    this.write(`${ESC}[?1049h${ESC}[?25l${ESC}[?1000h${ESC}[?1002h${ESC}[?1006h${ESC}[?1004h${ESC}[?2048h${ESC}[?2004h${ESC}[?2031h`);
     // Event types only: text still comes as plain text, whatever the layout or input method.
     if (this.releases) this.write(`${ESC}[>2u`);
   }
@@ -140,6 +145,7 @@ export class Term extends EventEmitter<TermEvents> {
   leave(): void {
     if (!this.active) return;
     this.active = false;
+    this.left = true;
     if (this.stallTimer) clearTimeout(this.stallTimer);
     this.stallTimer = null;
     this.pendingSince = null;
@@ -148,7 +154,7 @@ export class Term extends EventEmitter<TermEvents> {
     this.letGo.clear();
     this.decoded = [];
     if (this.releases) this.write(`${ESC}[<u`);
-    this.write(`${ESC}[?2004l${ESC}[?2048l${ESC}[?1004l${ESC}[?1006l${ESC}[?1002l${ESC}[?1000l${ESC}[0m${ESC}[?25h${ESC}[?1049l`);
+    this.write(`${ESC}[?2031l${ESC}[?2004l${ESC}[?2048l${ESC}[?1004l${ESC}[?1006l${ESC}[?1002l${ESC}[?1000l${ESC}[0m${ESC}[?25h${ESC}[?1049l`);
     this.input.off('data', this.onData);
     this.input.off('end', this.onHangup);
     this.input.off('close', this.onHangup);
@@ -174,45 +180,41 @@ export class Term extends EventEmitter<TermEvents> {
    * size in pixels (CSI 16 t), for the M3b pixel tier.
    */
   async probeGraphics(timeoutMs = 400): Promise<{ kitty: boolean; cell: CellSize | null }> {
-    const replies: string[] = [];
     let cell: CellSize | null = null;
     const onCell = (c: CellSize) => (cell = c);
     this.on('cellsize', onCell);
-    const done = new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, timeoutMs);
-      this.probeWaiters.push((s) => {
-        replies.push(s);
-        if (/^\x1b\[\?[\d;]*c$/.test(s)) {
-          clearTimeout(t);
-          resolve();
-        }
-      });
-    });
-    this.write(QUERY_CELL_SIZE + kittyProbe(PROBE_ID, true));
-    await done;
-    this.probeWaiters = [];
+    const replies = await this.ask(QUERY_CELL_SIZE + kittyProbe(PROBE_ID, true), timeoutMs);
     // The cell-size reply precedes DA1, but give a straggler a moment.
     if (!cell) await new Promise((r) => setTimeout(r, 30));
     this.off('cellsize', onCell);
     return { kitty: probeResult(replies.join(''), PROBE_ID) === true, cell };
   }
 
-  /** Probe fg/bg via OSC 10/11; DA1 always answers, so its reply ends the wait (M0-5). */
-  async probeTheme(timeoutMs = 400): Promise<{ fg: Rgb | null; bg: Rgb | null }> {
+  /** The replies to `query`, which ends with a DA1 request: every terminal answers that, so its reply ends the wait. */
+  private async ask(query: string, timeoutMs: number): Promise<string[]> {
+    while (this.probe) await this.probe.done;
+    if (this.left) return []; // the shell would get the replies
     const replies: string[] = [];
-    const done = new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, timeoutMs);
-      this.probeWaiters.push((s) => {
+    let resolve!: () => void;
+    const done = new Promise<void>((r) => (resolve = r));
+    const t = setTimeout(resolve, timeoutMs);
+    this.probe = {
+      done,
+      reply: (s) => {
         replies.push(s);
-        if (/^\x1b\[\?[\d;]*c$/.test(s)) {
-          clearTimeout(t);
-          resolve();
-        }
-      });
-    });
-    this.write(`${ESC}]10;?\x07${ESC}]11;?\x07${ESC}[c`);
+        if (/^\x1b\[\?[\d;]*c$/.test(s)) resolve();
+      },
+    };
+    this.write(query);
     await done;
-    this.probeWaiters = [];
+    clearTimeout(t);
+    this.probe = null;
+    return replies;
+  }
+
+  /** Probe fg/bg via OSC 10/11 (M0-5). */
+  async probeTheme(timeoutMs = 400): Promise<{ fg: Rgb | null; bg: Rgb | null }> {
+    const replies = await this.ask(`${ESC}]10;?\x07${ESC}]11;?\x07${ESC}[c`, timeoutMs);
     const parse = (n: number): Rgb | null => {
       const r = replies.find((x) => x.startsWith(`${ESC}]${n};`));
       const m = r && /rgb:([0-9a-f]+)\/([0-9a-f]+)\/([0-9a-f]+)/i.exec(r);
@@ -281,7 +283,7 @@ export class Term extends EventEmitter<TermEvents> {
 
   /** A probe is waiting for replies (strings are then always parsed as replies). */
   private get probing(): boolean {
-    return this.probeWaiters.length > 0;
+    return !!this.probe;
   }
 
   /** Input stopped mid-sequence: a lone ESC is the Esc key; an unfinished sequence is dropped (never typed). */
@@ -419,15 +421,19 @@ export class Term extends EventEmitter<TermEvents> {
     const end = bel >= 0 && (st < 0 || bel < st) ? bel + 1 : st >= 0 ? st + 2 : -1;
     if (end < 0) return s.length > 4096 ? s.length : 0;
     if (s[1] === ']' || s[1] === '_') {
-      const seq = s.slice(0, end);
-      for (const w of this.probeWaiters) w(seq);
+      this.probe?.reply(s.slice(0, end));
     }
     return end;
   }
 
   private csi(priv: string, params: string, final: string, all: string): void {
     if (priv === '?' && final === 'c') {
-      for (const w of this.probeWaiters) w(all);
+      this.probe?.reply(all);
+      return;
+    }
+    if (priv === '?' && final === 'n') {
+      const scheme = /^997;([12])$/.exec(params)?.[1];
+      if (scheme) this.decoded.push(['theme', scheme === '1']);
       return;
     }
     if (priv === '<' && (final === 'M' || final === 'm')) {

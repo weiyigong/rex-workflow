@@ -120,6 +120,7 @@ export function editorHarness(file: string, o: { cols?: number; rows?: number; r
   a.term.active = true; // as if entered, so leave() writes the restore sequence
   a.scr.resize(o.cols ?? 180, o.rows ?? 45);
   if (o.toolbox) a.toolboxPref = 'open';
+  a.followTheme();
   a.listen();
   a.rebuild();
   a.render();

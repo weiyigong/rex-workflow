@@ -6,7 +6,8 @@
 import type { GraphViewModel } from './graphModel.ts';
 import type { Palette, Pan, Scene } from './renderer.ts';
 import { SpriteLayer, oversizedEdges, sceneToSprites } from './sprites.ts';
-import type { Rgb, Term } from './term.ts';
+import type { Term } from './term.ts';
+import type { Theme } from './theme.ts';
 
 /**
  * Has a person checked the pixel tier in the real Rex app?
@@ -25,12 +26,6 @@ export function pixelMode(env: NodeJS.ProcessEnv = process.env): PixelMode {
 export function startsInPixels(mode: PixelMode, t: { kitty: boolean; cell: unknown; bg: unknown }, signedOff = PIXELS_SIGNED_OFF): boolean {
   if (!t.kitty || mode === '0') return false;
   return mode === '1' || (signedOff && !!t.cell && !!t.bg);
-}
-
-interface Theme {
-  fg: Rgb | null;
-  bg: Rgb | null;
-  dark: boolean;
 }
 
 const EMPTY = { nodes: [], edges: [], view: { ox: 0, oy: 0, cols: 0, rows: 0 } };

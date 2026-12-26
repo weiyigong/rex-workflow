@@ -30,6 +30,7 @@ import { type Rect, clampList, listHit, listKey, listWheel, newList } from './wi
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
+import { type Theme, ThemeProbe } from './theme.ts';
 
 /** What a mouse press landed on: a release only activates it if this is still what is there. */
 type Pressed = { id: string; iter: number; block: string | null } | null;
@@ -84,6 +85,7 @@ export class CanvasApp {
   private mode: Mode = { kind: 'normal' };
   private message: { text: string; error: boolean; at: number } | null = null;
   private p: Palette = palette(true);
+  private readonly themes = new ThemeProbe();
   private records = new Map<string, string>();
   private readonly runId: string;
   private readonly canvasId = process.env.REX_BLOCK || randomUUID();
@@ -144,6 +146,7 @@ export class CanvasApp {
       // enter() asks for focus reports, and one that comes while the probes below still wait is not repeated.
       const early = (inFocus: boolean) => this.motion.setFocused(inFocus);
       this.term.on('focus', early);
+      this.term.on('theme', (dark) => void this.onTheme(dark).catch((e: unknown) => this.crash(e)));
       this.term.enter();
       const theme = await this.untilClosed(this.term.probeTheme());
       this.p = palette(isDark(theme.bg));
@@ -283,14 +286,25 @@ export class CanvasApp {
     }
     if (!inFocus || this.closed) return;
     if (this.away) this.touch(); // back from an agent pane: same selection, and a fresh idle timer
-    const t = await this.term.probeTheme(250);
-    if (t.bg) {
-      this.p = palette(isDark(t.bg));
-      this.pixels.setTheme({ ...t, dark: isDark(t.bg) });
-    }
+    this.setTheme(await this.themes.read(this.term));
     this.pixels.invalidate(); // a tab switch may have dropped the images (M0-10)
     this.scr.resize(this.term.cols, this.term.rows);
     this.render();
+  }
+
+  /** The terminal changed its colours, with or without the focus: draw everything in the new ones. */
+  private async onTheme(dark: boolean): Promise<void> {
+    const t = await this.themes.read(this.term, dark);
+    if (!t || this.closed) return;
+    this.setTheme(t);
+    this.pixels.invalidate();
+    this.render();
+  }
+
+  private setTheme(t: Theme | null): void {
+    if (!t) return;
+    this.p = palette(t.dark);
+    this.pixels.setTheme(t);
   }
 
   private update(s: RunSnapshot, focus?: FocusTarget): void {

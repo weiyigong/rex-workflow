@@ -40,6 +40,7 @@ import { type Palette, type Scene, type ViewState, buildScene, clampView, drawGr
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
+import { type Theme, ThemeProbe } from './theme.ts';
 import { type AddList, type SaveStatus, addList, drawAddList, drawChrome, editorLayout, hitAddList, hitChrome, hotspotAt, scanHotspots, shortHead } from './chrome.ts';
 import { GestureTracker } from './gesture.ts';
 import { type ConnectCheck, type EditorLayout, type GestureEvent, type Handle, type Hotspot, type Rect, type Slot, TOOL_KEYS, type Target, type ToolAction, type ToolboxState, WHEEL_ROWS, targetKey } from './interaction.ts';
@@ -166,6 +167,7 @@ export class EditorApp {
   private drag: Drag | null = null;
   private message: { text: string; error: boolean; at: number } | null = null;
   private p: Palette = palette(true);
+  private readonly themes = new ThemeProbe();
   private closed = false;
   private resolveClosed!: () => void;
   private readonly closedP = new Promise<void>((r) => (this.resolveClosed = r));
@@ -227,6 +229,7 @@ export class EditorApp {
     for (const sig of signals) process.on(sig, onSignal);
     const timers: NodeJS.Timeout[] = [];
     try {
+      this.followTheme();
       this.term.enter();
       const theme = await this.term.probeTheme();
       this.p = palette(isDark(theme.bg));
@@ -256,15 +259,32 @@ export class EditorApp {
     this.term.on('focus', (inFocus) => void this.onFocus(inFocus).catch((e: Error) => this.flash(e.message, true)));
   }
 
+  /** Apart from listen(): the theme may change as soon as the terminal is asked to report it. */
+  private followTheme(): void {
+    this.term.on('theme', (dark) => void this.onTheme(dark).catch((e: Error) => this.flash(e.message, true)));
+  }
+
+  /** The terminal changed its colours, with or without the focus: draw everything in the new ones. */
+  private async onTheme(dark: boolean): Promise<void> {
+    const t = await this.themes.read(this.term, dark);
+    if (!t || this.closed) return;
+    this.setTheme(t);
+    this.pixels.invalidate();
+    this.render();
+  }
+
+  private setTheme(t: Theme | null): void {
+    if (!t) return;
+    this.p = palette(t.dark);
+    this.pixels.setTheme(t);
+  }
+
   /** Focus-out ends a mouse gesture (its release may never come); focus-in redraws in the theme of now. */
   private async onFocus(inFocus: boolean): Promise<void> {
     if (!inFocus) return this.abortGesture();
-    const t = await this.term.probeTheme(250);
+    const t = await this.themes.read(this.term);
     if (this.closed) return;
-    if (t.bg) {
-      this.p = palette(isDark(t.bg));
-      this.pixels.setTheme({ ...t, dark: isDark(t.bg) });
-    }
+    this.setTheme(t);
     this.pixels.invalidate(); // a tab switch or reconnect may have dropped the images (M0-10)
     this.scr.resize(this.term.cols, this.term.rows);
     this.render();

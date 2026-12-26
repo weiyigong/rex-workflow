@@ -32,7 +32,8 @@ import { AgentPicker, type AgentPick } from './agentPicker.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Palette, palette, statusStyle } from './renderer.ts';
 import { ReplyReview } from './replyReview.ts';
-import { type Key, type Mouse, Term, cleanPaste, isDark } from './term.ts';
+import { type Key, type Mouse, Term, cleanPaste } from './term.ts';
+import { type Theme, ThemeProbe } from './theme.ts';
 import { type BoxScroll, type ListRow, type ListState, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, inputKey, listClick, listKey, listWheel, newBoxScroll, newList } from './widgets.ts';
 
 
@@ -185,7 +186,7 @@ export class HomeApp {
   private readonly now: () => number;
   private readonly validate: (file: string) => WorkflowCheck;
   private p: Palette = palette(true);
-  private themed = false;
+  private readonly themes = new ThemeProbe();
   private mode: Mode = { kind: 'normal' };
   private message: { text: string; error: boolean; at: number } | null = null;
   private list: ListState = newList();
@@ -246,13 +247,13 @@ export class HomeApp {
     const onPaste = (t: string) => this.guard(() => this.onPaste(t));
     const onResize = ({ cols, rows }: { cols: number; rows: number }) => this.guard(() => (this.scr.resize(cols, rows), this.render()));
     const onHangup = () => this.quit();
+    const setTheme = (t: Theme | null) => t && (this.p = palette(t.dark));
+    const onTheme = (dark: boolean) => void this.themes.read(term, dark).then((t) => this.guard(() => setTheme(t) && this.render()));
     try {
+      term.on('theme', onTheme);
       term.enter();
-      if (!this.themed) {
-        const theme = await this.untilClosed(term.probeTheme());
-        this.p = palette(isDark(theme.bg));
-        this.themed = true;
-      }
+      // Each time it opens: the theme may have changed while a canvas had the terminal.
+      setTheme(await this.untilClosed(this.themes.read(term, null, 400)));
       this.scr.resize(term.cols, term.rows);
       term.on('key', onKey);
       term.on('mouse', onMouse);
@@ -283,6 +284,7 @@ export class HomeApp {
       this.quit();
       this.ipc?.close();
       this.ipc = null;
+      term.off('theme', onTheme);
       term.off('key', onKey);
       term.off('mouse', onMouse);
       term.off('paste', onPaste);
