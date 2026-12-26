@@ -105,9 +105,12 @@ export function handleAt(hs: readonly Handle[], sceneX: number, sceneY: number):
  * `─●`, or just `●` where a line passes that close. Pixel tier: sprites own the border and lines, so a
  * connected handle draws nothing and an unconnected one only `●` at x+w, with a dotted lead from a
  * gate's diamond (no `─`/`│`, which m3b forbids above the rule). `─●` and the selected node's port name
- * are drawn only on blank cells outside every box, and everything is clipped to `g`.
+ * are drawn only on blank cells outside every box, the name also off every line, and everything is clipped to `g`.
  */
 export function drawHandles(scr: Screen, p: Palette, hs: readonly Handle[], sv: ViewState, g: Rect, o: { pixels: boolean; selected: string | null; scene: Scene }): void {
+  let lines: EdgeIndex | null = null;
+  // In pixels a line leaves its cells blank.
+  const onLine = (x: number, y: number) => (lines ??= edgeIndex(o.scene)).has(`${x + sv.ox},${y}`);
   for (const h of hs) {
     const sel = o.selected === h.node;
     const sx = h.x - sv.ox;
@@ -142,7 +145,7 @@ export function drawHandles(scr: Screen, p: Palette, hs: readonly Handle[], sv: 
     if (!sel) continue;
     const w = textWidth(h.port);
     let room = true;
-    for (let x = dot + 1; x <= dot + 1 + w && room; x++) room = free(x);
+    for (let x = dot + 1; x <= dot + 1 + w && room; x++) room = free(x) && !onLine(x, h.y);
     if (room) scr.text(dot + 2, sy, h.port, { fg: p.dim });
   }
 }

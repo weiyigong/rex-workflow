@@ -3,6 +3,7 @@
  * into an EditorApp with no terminal and no Rex.
  */
 import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { boxSize } from '../../src/canvas/layout.ts';
 import { type NodeType } from '../../src/schema/workflow.ts';
@@ -668,6 +669,29 @@ describe('M6 gesture edges', () => {
     h.drag(toolCell(h, 'agent'), { x: 100, y: 30 });
     expect(h.a.doc.node('agent_2')).toBeTruthy();
     expect(ruleText(h)).not.toMatch(/[─│╭╮╰╯]/);
+  });
+});
+
+describe.each(['cells', 'pixels'])('a handle with a line close by (%s)', (tier) => {
+  const gated = () => JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '../fixtures/templates/gated.json'), 'utf8'));
+
+  it.each([['resolve_conflicts', 'near', 213, 'integrate'], ['coder_2', 'blocked', 80, 'coder_1']] as const)('%s.error (%s) is pulled from its dot to a step, and the band starts there', (id, how, cols, step) => {
+    const h = open(gated(), { cols: 300, rows: 60 });
+    if (tier === 'pixels') h.a.pixels.layer = new SpriteLayer({ enabled: true, cell: { w: 8, h: 16 } });
+    h.a.scr.resize(cols, 60);
+    h.a.rebuild();
+    h.select(id);
+    const from = h.handleCell(id, 'error');
+    const handle = h.a.handlesNow().find((q: { node: string; port: string }) => q.node === id && q.port === 'error');
+    expect(handle).toMatchObject({ connected: false, [how]: true });
+    expect([...h.dump().split('\n')[from.y]!][from.x]).toBe('●');
+    const view = { ...h.a.view };
+    const to = h.cellOf(step);
+    h.drag(from, to, { noRelease: true });
+    expect(h.a.drag).toMatchObject({ kind: 'link', from: id, port: 'error', ax: from.x, ay: from.y, to: step });
+    h.release(to.x, to.y);
+    expect(edges(h)).toContain(`${id}.error->${step}`);
+    expect(h.a.view).toMatchObject({ ox: view.ox, oy: view.oy });
   });
 });
 

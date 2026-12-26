@@ -199,7 +199,7 @@ export function editorHarness(file: string, o: { cols?: number; rows?: number; r
       a.render();
       const hd = a.handlesNow().find((q: { node: string; port: string }) => q.node === id && q.port === port);
       if (!hd) throw new Error(`no handle ${id}.${port}`);
-      return toScreen(a.view, a.layout().graph, hd.x + (hd.connected ? 0 : a.pixels.on ? 1 : 2), hd.y);
+      return toScreen(a.view, a.layout().graph, hd.x + (hd.connected || hd.blocked ? 0 : a.pixels.on || hd.near ? 1 : 2), hd.y);
     },
     edgeCell(edgeId) {
       a.render();

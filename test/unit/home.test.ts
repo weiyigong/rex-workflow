@@ -37,6 +37,7 @@ class FakeTerm extends EventEmitter {
   write(s: string) {
     this.out.push(s);
   }
+  async settle() {}
   async probeTheme() {
     return { fg: null, bg: null };
   }

@@ -5,6 +5,7 @@ import { CanvasApp } from '../../src/canvas/app.ts';
 import { HomeApp } from '../../src/canvas/homeApp.ts';
 import { palette } from '../../src/canvas/renderer.ts';
 import { SpriteLayer } from '../../src/canvas/sprites.ts';
+import { PROBE_ID } from '../../src/canvas/kitty.ts';
 import { type Rgb, Term } from '../../src/canvas/term.ts';
 import { ThemeProbe } from '../../src/canvas/theme.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
@@ -26,30 +27,50 @@ class FakeTerminal {
   private mode = false;
   readonly term: Term;
   private look: Look;
+  private reader: ((d: string) => void) | null = null;
+  private unread: string[] = [];
 
   constructor(look: Look) {
     this.look = look;
-    const input = { isTTY: false, setEncoding() {}, on() {}, off() {}, resume() {}, pause() {} };
+    this.term = this.open();
+  }
+
+  /** What an app in it reads and writes. What comes while none reads, the next one gets. */
+  open(): Term {
+    const input = {
+      isTTY: false, setEncoding() {}, pause() {},
+      on: (e: string, fn: (d: string) => void) => void (e === 'data' && (this.reader = fn)),
+      off: (e: string) => void (e === 'data' && (this.reader = null)),
+      resume: () => this.unread.splice(0).forEach((d) => this.send(d)),
+    };
     const output = { columns: 150, rows: 40, write: (s: string) => this.take(s), on() {}, off() {} };
-    this.term = new Term(input as unknown as NodeJS.ReadStream, output as unknown as NodeJS.WriteStream);
+    return new Term(input as unknown as NodeJS.ReadStream, output as unknown as NodeJS.WriteStream);
+  }
+
+  private send(d: string): void {
+    if (this.reader) this.reader(d);
+    else this.unread.push(d);
   }
 
   set(look: Look): void {
     this.look = look;
-    if (this.mode) this.term.feed(`\x1b[?997;${look === DARK ? 1 : 2}n`);
+    if (this.mode) this.send(`\x1b[?997;${look === DARK ? 1 : 2}n`);
   }
 
   private take(s: string): void {
     this.out += s;
     for (const [, on] of s.matchAll(/\x1b\[\?2031([hl])/g)) this.mode = on === 'h';
-    if (!s.includes('\x1b]11;?')) return;
+    const graphics = s.includes('\x1b_G') && s.includes('\x1b[16t');
+    if (!graphics && !s.includes('\x1b]11;?')) return;
     const osc = (n: number, c: Rgb) => `\x1b]${n};rgb:${[c.r, c.g, c.b].map((v) => v.toString(16).padStart(2, '0').repeat(2)).join('/')}\x1b\\`;
-    const reply = (this.says ? osc(10, this.look.fg) + osc(11, this.look.bg) : '') + '\x1b[?62;22c';
-    if (this.delay) setTimeout(() => this.term.feed(reply), this.delay);
-    else queueMicrotask(() => this.term.feed(reply));
+    const reply = (graphics ? `\x1b[6;16;8t\x1b_Gi=${PROBE_ID};OK\x1b\\` : this.says ? osc(10, this.look.fg) + osc(11, this.look.bg) : '') + '\x1b[?62;22c';
+    if (this.delay) setTimeout(() => this.send(reply), this.delay);
+    else queueMicrotask(() => this.send(reply));
   }
 }
 
+const NOTHING = { fg: null, bg: null };
+const cell = { w: 8, h: 16 };
 const settle = () => vi.advanceTimersByTimeAsync(1000);
 
 describe('Term: mode 2031', () => {
@@ -99,9 +120,94 @@ describe('Term: mode 2031', () => {
     t.term.leave();
     t.out = '';
     await settle();
-    expect(await first).toEqual(LIGHT);
-    expect(await queued).toEqual({ fg: null, bg: null });
+    expect(await Promise.all([first, queued])).toEqual([NOTHING, NOTHING]);
     expect(t.out).toBe('');
+  });
+
+  it('a reply that comes after its probe gave up is not taken for one to the next: the graphics are found', async () => {
+    const t = new FakeTerminal(DARK);
+    t.term.enter();
+    for (const delay of [300, 450]) {
+      t.delay = delay;
+      const [theme, graphics] = [t.term.probeTheme(250), t.term.probeGraphics()];
+      await settle();
+      expect(await theme).toEqual(NOTHING);
+      expect(await graphics).toEqual({ kitty: true, cell });
+    }
+    t.delay = 0;
+    const later = t.term.probeTheme();
+    await settle();
+    expect(await later).toEqual(DARK); // nothing is owed any more
+  });
+
+  it('of several replies that are late, none counts for a later probe', async () => {
+    const t = new FakeTerminal(DARK);
+    t.term.enter();
+    t.delay = 300;
+    const early = [t.term.probeTheme(100), t.term.probeTheme(100)];
+    await vi.advanceTimersByTimeAsync(210); // both gave up, and no reply is in
+    expect(await Promise.all(early)).toEqual([NOTHING, NOTHING]);
+    t.set(LIGHT);
+    const now = t.term.probeTheme(400);
+    await settle();
+    expect(await now).toEqual(LIGHT);
+  });
+
+  it('a reply that never comes is not waited for for ever, nor by the next one to use the terminal', async () => {
+    const t = new FakeTerminal(DARK);
+    t.term.enter();
+    const mute = async () => {
+      t.delay = 1e9;
+      const p = t.term.probeTheme(100);
+      await vi.advanceTimersByTimeAsync(110);
+      expect(await p).toEqual(NOTHING);
+      t.delay = 0;
+    };
+    const works = async () => {
+      const p = t.term.probeTheme(100);
+      await vi.advanceTimersByTimeAsync(110);
+      expect(await p).toEqual(DARK);
+    };
+    await mute();
+    await vi.advanceTimersByTimeAsync(2000);
+    await works();
+    await mute();
+    t.term.leave();
+    t.term.enter();
+    await works();
+  });
+
+  it('settle() waits for every reply that is still to come, but not for ever, and sends no more probes', async () => {
+    const t = new FakeTerminal(DARK);
+    t.term.enter();
+    const settled = (): Promise<number> => {
+      const from = Date.now();
+      return t.term.settle(500).then(() => Date.now() - from);
+    };
+    expect(await settled()).toBe(0); // nothing to wait for
+    t.term.leave();
+    t.term.enter();
+    t.delay = 200;
+    const [late, waits, queued] = [t.term.probeTheme(50), t.term.probeTheme(), t.term.probeTheme()];
+    await vi.advanceTimersByTimeAsync(60); // the first gave up, the second was sent, the third was not
+    const took = settled();
+    await settle();
+    expect(await took).toBe(190); // at 250, when the second has its reply
+    expect(await Promise.all([late, waits, queued])).toEqual([NOTHING, DARK, NOTHING]);
+    t.term.leave();
+    t.term.enter();
+    t.delay = 1e9;
+    void t.term.probeTheme();
+    const never = settled();
+    await settle();
+    expect(await never).toBe(500);
+    void t.term.probeTheme(); // sends nothing
+    t.term.leave();
+    t.term.enter();
+    void t.term.probeTheme();
+    const cut = settled();
+    t.term.leave();
+    expect(await cut).toBe(0);
   });
 });
 
@@ -156,7 +262,6 @@ const RUN = {
 } as unknown as RunSnapshot;
 
 interface Open { a: any; t: FakeTerminal; close(): void }
-const cell = { w: 8, h: 16 };
 
 /** The monitor, as run() starts it. */
 async function monitor(look: Look): Promise<Open> {
@@ -283,6 +388,7 @@ it('Home follows the theme, also one that changed while a canvas had the termina
     enter() {}
     leave() {}
     write() {}
+    async settle() {}
     probeTheme = async () => this.look;
   }
   const term = new HomeTerm();
@@ -304,4 +410,61 @@ it('Home follows the theme, also one that changed while a canvas had the termina
   expect(term.listenerCount('theme')).toBe(0);
   term.look = DARK;
   await run(async () => expect(home.p).toEqual(palette(true)));
+});
+
+describe('Home opens another app in its terminal while a reply is still to come', () => {
+  beforeEach(() => {
+    vi.stubEnv('REX_WF_PIXELS', '1');
+    vi.stubEnv('REX_WF_REDUCE_MOTION', '1');
+    vi.stubEnv('REX_BLOCK', '');
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  const homeIn = (t: FakeTerminal) => new HomeApp({ repo: '/nonexistent', term: t.term, connect: async () => { throw new Error('no daemon'); }, readIndex: () => ({}) } as never) as any;
+
+  it.each(['the monitor', 'the editor'])('%s starts in the colours of now, with its sprites', async (which) => {
+    const t = new FakeTerminal(DARK);
+    t.delay = 100;
+    const home = homeIn(t);
+    const ran = home.run();
+    await settle();
+    t.set(LIGHT); // Home asks for the colours ...
+    await vi.advanceTimersByTimeAsync(10);
+    t.set(DARK); // ... and would once more
+    home.exit({ kind: 'canvas', runId: 'r1' });
+    t.set(LIGHT); // reported while it closes
+    const asked = () => t.out.split('\x1b]11;?').length;
+    const before = asked();
+    expect(t.out).not.toContain('\x1b[?1049l');
+    const a = which === 'the editor' ? editorHarness(savedFile()).a : (new CanvasApp('r1') as any);
+    a.term = t.open();
+    const done = ran.then((next: unknown) => {
+      expect(next).toEqual({ kind: 'canvas', runId: 'r1' });
+      expect(t.out.endsWith('\x1b[?1049l')).toBe(true);
+      expect(asked()).toBe(before);
+      return a.run({ call: async () => ({ ok: true }), close() {}, subscribeCanvas: async (_r: string, _c: string, on: (s: RunSnapshot) => void) => on(RUN) });
+    });
+    await settle();
+    expect(a.p).toEqual(palette(false));
+    expect(a.pixels.theme).toEqual({ ...LIGHT, dark: false });
+    expect(a.pixels.on).toBe(true);
+    a.quit();
+    await done;
+  });
+
+  it('a signal that comes meanwhile restores the terminal at once, and nothing opens', async () => {
+    const t = new FakeTerminal(DARK);
+    t.delay = 1e9;
+    const home = homeIn(t);
+    const before = process.listeners('SIGTERM');
+    const ran = home.run();
+    await settle();
+    home.exit({ kind: 'edit', file: 'x' });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(t.out).not.toContain('\x1b[?1049l');
+    for (const fn of process.listeners('SIGTERM')) if (!before.includes(fn)) (fn as () => void)();
+    expect(t.out.endsWith('\x1b[?1049l')).toBe(true);
+    expect(await ran).toEqual({ kind: 'quit' });
+    expect(process.listeners('SIGTERM')).toEqual(before);
+  });
 });

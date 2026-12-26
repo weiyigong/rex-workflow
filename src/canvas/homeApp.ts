@@ -201,6 +201,7 @@ export class HomeApp {
   private daemonError: string | null = null;
   private menuRect: Rect | null = null;
   private closed = true;
+  private restored = false;
   private fatal: unknown = null;
   private result: HomeExit = { kind: 'quit' };
   private resolveClosed: () => void = () => {};
@@ -232,11 +233,17 @@ export class HomeApp {
    */
   async run(): Promise<HomeExit> {
     this.closed = false;
+    this.restored = false;
     this.fatal = null;
     this.result = { kind: 'quit' };
     this.mode = { kind: 'normal' };
     this.closedP = new Promise<void>((r) => (this.resolveClosed = r));
-    const onExit = () => this.quit();
+    // Also while the terminal settles for another app: nothing opens then.
+    const onExit = () => {
+      this.result = { kind: 'quit' };
+      this.quit();
+      this.restore();
+    };
     const signals = ['SIGTERM', 'SIGHUP', 'SIGINT'] as const;
     process.on('exit', onExit);
     for (const sig of signals) process.on(sig, onExit);
@@ -246,9 +253,8 @@ export class HomeApp {
     const onMouse = (m: Mouse) => this.guard(() => this.onMouse(m));
     const onPaste = (t: string) => this.guard(() => this.onPaste(t));
     const onResize = ({ cols, rows }: { cols: number; rows: number }) => this.guard(() => (this.scr.resize(cols, rows), this.render()));
-    const onHangup = () => this.quit();
     const setTheme = (t: Theme | null) => t && (this.p = palette(t.dark));
-    const onTheme = (dark: boolean) => void this.themes.read(term, dark).then((t) => this.guard(() => setTheme(t) && this.render()));
+    const onTheme = (dark: boolean) => void (this.closed || this.themes.read(term, dark).then((t) => this.guard(() => setTheme(t) && this.render())));
     try {
       term.on('theme', onTheme);
       term.enter();
@@ -259,7 +265,7 @@ export class HomeApp {
       term.on('mouse', onMouse);
       term.on('paste', onPaste);
       term.on('resize', onResize);
-      term.on('hangup', onHangup);
+      term.on('hangup', onExit);
       this.refresh();
       this.render();
       this.maybeConnect();
@@ -289,7 +295,9 @@ export class HomeApp {
       term.off('mouse', onMouse);
       term.off('paste', onPaste);
       term.off('resize', onResize);
-      term.off('hangup', onHangup);
+      if (!this.restored) await term.settle();
+      this.restore();
+      term.off('hangup', onExit);
       process.off('exit', onExit);
       for (const sig of signals) process.off(sig, onExit);
     }
@@ -311,13 +319,23 @@ export class HomeApp {
     }
   }
 
-  /** Restore the terminal and end run(). Synchronous and idempotent. */
+  /**
+   * End run(). Synchronous and idempotent. The terminal is restored at once, unless something else opens in
+   * it: then run() does that, once the terminal owes Home no reply.
+   */
   private quit(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.result.kind === 'quit') this.restore();
+    this.resolveClosed();
+  }
+
+  /** Synchronous and idempotent: also for a process that exits. */
+  private restore(): void {
+    if (this.restored) return;
+    this.restored = true;
     const left = this.result.kind !== 'exec' ? this.dropDraft() : null; // else the started command still reads it
     this.term.leave();
-    this.resolveClosed();
     if (left) process.stderr.write(`rex-wf: ${left}\n`);
   }
 

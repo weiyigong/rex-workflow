@@ -340,6 +340,8 @@ export interface EdgeSpriteSpec {
   arrow?: { length: number; halfWidth: number } | null;
   /** Rectangles cut out of the stroke (cells where a label is drawn over the line). */
   gaps?: RectPx[];
+  /** Rectangles that not even the arrow may touch (cells of a badge with a background of its own). */
+  clear?: RectPx[];
   /** The plate its label is written on, in the gap cut for it. */
   pill?: { rect: RectPx; color: Rgba } | null;
 }
@@ -366,11 +368,12 @@ export function rasterEdge(spec: EdgeSpriteSpec): Raster {
     line = trimEnd(line, length * 0.6);
   }
   strokeMask(W, H, line, spec.strokeWidth, spec.dash ?? null, mask);
-  for (const g of spec.gaps ?? []) {
+  const cut = (g: RectPx) => {
     const x0 = Math.max(0, Math.floor(g.x)), x1 = Math.min(W, Math.ceil(g.x + g.w));
     const y0 = Math.max(0, Math.floor(g.y)), y1 = Math.min(H, Math.ceil(g.y + g.h));
     for (let y = y0; y < y1; y++) mask.fill(0, y * W + x0, y * W + Math.max(x0, x1));
-  }
+  };
+  spec.gaps?.forEach(cut);
   if (tri) {
     const [a, b, c] = tri;
     const x0 = Math.max(0, Math.floor(Math.min(a.x, b.x, c.x) - 1)), x1 = Math.min(W, Math.ceil(Math.max(a.x, b.x, c.x) + 1));
@@ -381,6 +384,7 @@ export function rasterEdge(spec: EdgeSpriteSpec): Raster {
       if (cov > mask[k]!) mask[k] = cov;
     }
   }
+  spec.clear?.forEach(cut);
   const rgba = new Uint8Array(W * H * 4);
   for (let k = 0; k < W * H; k++) {
     const m = mask[k]!;

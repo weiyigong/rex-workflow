@@ -62,6 +62,8 @@ const PASTE_END = `${ESC}[201~`;
 const ESC_WAIT_MS = 30;
 const SEQ_WAIT_MS = 200;
 const PASTE_WAIT_MS = 1500;
+/** How long the reply to a probe that gave up may still come. After that it counts as lost. */
+const LATE_MS = 2000;
 /** Second bytes that start an OSC / DCS / APC / PM / SOS string (also Alt+] / P / _ / ^ / X). */
 const STRING_INTROS = new Set([']', 'P', '_', '^', 'X']);
 
@@ -104,7 +106,12 @@ export class Term extends EventEmitter<TermEvents> {
   private active = false;
   private left = false;
   /** The probe that waits for replies. They do not say whose they are, so there is only one at a time. */
-  private probe: { done: Promise<void>; reply: (s: string) => void } | null = null;
+  private probe: { done: Promise<void>; reply: (s: string) => void; wait: () => void; end: () => void } | null = null;
+  /** Probes that gave up before their reply came, each with when that reply counts as lost. Theirs come first. */
+  private late: number[] = [];
+  /** No probe is sent until the next enter(): another app gets the terminal. */
+  private settling = false;
+  private onSettled: (() => void) | null = null;
   private readonly releases: boolean;
   /** Characters whose key was let go since they last came, in lower case (a release names the unshifted key). */
   private readonly letGo = new Set<string>();
@@ -125,6 +132,7 @@ export class Term extends EventEmitter<TermEvents> {
     if (this.active) return;
     this.active = true;
     this.left = false;
+    this.settling = false;
     if (this.input.isTTY) this.input.setRawMode(true);
     this.input.setEncoding('utf8');
     this.input.on('data', this.onData);
@@ -153,6 +161,9 @@ export class Term extends EventEmitter<TermEvents> {
     this.paste = null;
     this.letGo.clear();
     this.decoded = [];
+    this.probe?.end();
+    this.late = []; // whoever reads the terminal next gets them (see settle)
+    this.onSettled?.();
     if (this.releases) this.write(`${ESC}[<u`);
     this.write(`${ESC}[?2031l${ESC}[?2004l${ESC}[?2048l${ESC}[?1004l${ESC}[?1006l${ESC}[?1002l${ESC}[?1000l${ESC}[0m${ESC}[?25h${ESC}[?1049l`);
     this.input.off('data', this.onData);
@@ -193,23 +204,65 @@ export class Term extends EventEmitter<TermEvents> {
   /** The replies to `query`, which ends with a DA1 request: every terminal answers that, so its reply ends the wait. */
   private async ask(query: string, timeoutMs: number): Promise<string[]> {
     while (this.probe) await this.probe.done;
-    if (this.left) return []; // the shell would get the replies
+    if (this.left || this.settling) return []; // whoever reads the terminal next would get the replies
     const replies: string[] = [];
     let resolve!: () => void;
     const done = new Promise<void>((r) => (resolve = r));
-    const t = setTimeout(resolve, timeoutMs);
-    this.probe = {
-      done,
-      reply: (s) => {
-        replies.push(s);
-        if (/^\x1b\[\?[\d;]*c$/.test(s)) resolve();
-      },
+    let timer: NodeJS.Timeout | undefined;
+    const end = () => {
+      clearTimeout(timer);
+      this.probe = null;
+      resolve();
     };
+    const wait = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        this.late.push(Date.now() + LATE_MS);
+        end();
+      }, timeoutMs);
+    };
+    this.probe = { done, reply: (s) => void replies.push(s), wait, end };
+    wait();
     this.write(query);
     await done;
-    clearTimeout(t);
-    this.probe = null;
     return replies;
+  }
+
+  /** A reply to a probe: to the oldest one that still waits for its DA1, which may have given up by now. */
+  private onReply(s: string): void {
+    const last = /^\x1b\[\?[\d;]*c$/.test(s);
+    this.dropLost();
+    if (this.late.length) {
+      if (!last) return;
+      this.late.shift();
+      if (!this.late.length) this.probe?.wait(); // its own reply is only next: count its time from here
+    } else {
+      this.probe?.reply(s);
+      if (last) this.probe?.end();
+    }
+    if (last && !this.probe && !this.late.length) this.onSettled?.();
+  }
+
+  private dropLost(): void {
+    this.late = this.late.filter((lost) => lost > Date.now());
+  }
+
+  /**
+   * Before leave(), where another app reads the same terminal next: it would take a reply that is still to
+   * come for one of its own. Sends no more probes and waits until all replies are in, `maxMs` at most.
+   */
+  async settle(maxMs = 1000): Promise<void> {
+    this.settling = true;
+    this.dropLost();
+    if (this.left || (!this.probe && !this.late.length)) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, maxMs);
+      this.onSettled = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    this.onSettled = null;
   }
 
   /** Probe fg/bg via OSC 10/11 (M0-5). */
@@ -421,14 +474,14 @@ export class Term extends EventEmitter<TermEvents> {
     const end = bel >= 0 && (st < 0 || bel < st) ? bel + 1 : st >= 0 ? st + 2 : -1;
     if (end < 0) return s.length > 4096 ? s.length : 0;
     if (s[1] === ']' || s[1] === '_') {
-      this.probe?.reply(s.slice(0, end));
+      this.onReply(s.slice(0, end));
     }
     return end;
   }
 
   private csi(priv: string, params: string, final: string, all: string): void {
     if (priv === '?' && final === 'c') {
-      this.probe?.reply(all);
+      this.onReply(all);
       return;
     }
     if (priv === '?' && final === 'n') {

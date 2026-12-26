@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { inflateSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasApp } from '../../src/canvas/app.ts';
 import { Screen } from '../../src/canvas/buffer.ts';
@@ -9,8 +10,8 @@ import { graphOfRun } from '../../src/canvas/graphModel.ts';
 import { exitRun, placeNodes, routeCells, routeEdges } from '../../src/canvas/layout.ts';
 import { FRAME_MS } from '../../src/canvas/motion.ts';
 import { edgeTracks } from '../../src/canvas/motionView.ts';
-import { SceneCache, buildScene, palette } from '../../src/canvas/renderer.ts';
-import { rasterNode } from '../../src/canvas/sdf.ts';
+import { SceneCache, buildScene, palette, stateBadge } from '../../src/canvas/renderer.ts';
+import { rasterEdge } from '../../src/canvas/sdf.ts';
 import { SpriteLayer, contrast, sceneToSprites, sgrToRgb } from '../../src/canvas/sprites.ts';
 import { Term } from '../../src/canvas/term.ts';
 import { connectDaemon } from '../../src/engine/ipcClient.ts';
@@ -52,9 +53,9 @@ const WF: Raw = {
 };
 const LOOP = 'ask.rejected->code';
 const came = (edgeId: string, o: Partial<EdgeDelivery> = {}): EdgeDelivery => ({ edgeId, fromIteration: 1, generation: 1, kind: 'forward', ...o });
-type O = { sent?: [string, DeliveryKind?][]; loops?: number; state?: string };
-function snap(nodes: Record<string, Partial<NodeView>>, { sent = [], loops = 0, state = 'running' }: O = {}): RunSnapshot {
-  const r = runOf(WF, 0, (n) => (nodes[n.id] ? { iter: 1, started_at: new Date(T0).toISOString(), ...nodes[n.id] } : {}));
+type O = { sent?: [string, DeliveryKind?][]; loops?: number; state?: string; wf?: Raw };
+function snap(nodes: Record<string, Partial<NodeView>>, { sent = [], loops = 0, state = 'running', wf = WF }: O = {}): RunSnapshot {
+  const r = runOf(wf, 0, (n) => (nodes[n.id] ? { iter: 1, started_at: new Date(T0).toISOString(), ...nodes[n.id] } : {}));
   return {
     ...r, run_id: 'r1', workflow: 'wf', state, detail: '', holds: [], overrides: [],
     edges: r.edges.map((e) => (e.loop ? { ...e, traversals: loops } : e)),
@@ -362,29 +363,45 @@ describe('badges in the colours of the terminal', () => {
   type Rgb = { r: number; g: number; b: number };
   const over = (top: Rgb, a: number, under: Rgb): Rgb => ({ r: top.r * a + under.r * (1 - a), g: top.g * a + under.g * (1 - a), b: top.b * a + under.b * (1 - a) });
 
+  const GATED = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '../fixtures/templates/gated.json'), 'utf8')) as Raw;
+  type Image = { x: number; y: number; w: number; h: number; rgba: Uint8Array };
+  const decoded = new Map<string, Uint8Array>();
+  /** Every image as it was sent, lines first, in screen pixels. */
+  function images(m: Monitor): Image[] {
+    const [layer, view] = [m.a.pixels.layer, m.a.view];
+    const image = (x: number, y: number, i: { width: number; height: number; payload: string }): Image => {
+      if (!decoded.has(i.payload)) decoded.set(i.payload, inflateSync(Buffer.from(i.payload, 'base64')));
+      return { x: (x - view.ox) * 8, y: (y - view.oy) * 16, w: i.width, h: i.height, rgba: decoded.get(i.payload)! };
+    };
+    const [edges, nodes] = [[...layer.edgeStates.values()], [...layer.nodeStates]] as [any[], [string, any][]];
+    return [...edges.map((e) => image(e.x, e.y, e)), ...nodes.map(([id, n]) => image(m.a.scene.boxes.get(id).x, m.a.scene.boxes.get(id).y, layer.nodeImages.get(n.key)))];
+  }
+
   /**
-   * The cells of a badge as Rex.app shows them: a sprite at z=-1 is over the background of a cell and under
-   * its text. `contrast` is the worst that the text has to any pixel behind it.
+   * The cells of a badge as Rex.app shows them: every sprite at z=-1, of a step or of a line, is over the
+   * background of a cell and under its text. `contrast` is the worst that the text has to any pixel behind it.
    */
   function badge(m: Monitor, id: string, words: string, look: (typeof LOOKS)['dark']) {
     const { a } = m;
     const lines = m.shown().split('\n');
-    const y = a.listView ? lines.findIndex((l) => l.includes(words)) : m.box(id).y + (id === 'ask' ? m.box(id).h - 1 : 2);
-    const x = lines[y]!.indexOf(words);
+    const y = a.listView ? lines.findIndex((l) => l.includes(words)) : m.box(id).y + (m.box(id).type === 'gate' ? m.box(id).h - 1 : 2);
+    const x = lines[y]!.indexOf(words, a.listView ? 0 : m.box(id).x);
     expect(x, `${words} in ${lines[y]}`).toBeGreaterThanOrEqual(0);
-    const node = !a.listView && a.pixels.on ? sceneToSprites(a.graph, a.scene, a.view, a.p, look, { cols: 150, rows: 27 }).nodes.find((n) => n.id === id)! : null;
-    const [cellW, cellH] = [8, 16];
-    const img = node && rasterNode({ type: node.type, cols: node.w, rows: node.h, cellW, cellH, scale: 1, stroke: node.stroke, fill: node.fill, bold: node.bold, notch: node.notch, window: node.window });
+    const covers = !a.listView && a.pixels.on ? images(m).filter((i) => i.y <= y * 16 && i.y + i.h >= (y + 1) * 16) : [];
     return Array.from({ length: words.length }, (_, i) => {
       const { sgr } = a.scr.shown(y * a.scr.cols + x + i) as { sgr: string };
       const m2 = /^(1;)?(38;[25];[\d;]+?)(?:;(48;[25];[\d;]+))?$/.exec(sgr);
       expect(m2, `style ${sgr}`).not.toBeNull(); // both colours by name, nothing inverse
       const [fg, bg] = [sgrToRgb(m2![2]!, look.fg), sgrToRgb(m2![3], look.bg)];
       let worst = contrast(fg, bg);
-      if (node && img) for (let py = 0; py < cellH; py++) for (let px = 0; px < cellW; px++) {
-        const k = ((y - m.box(id).y) * cellH + py) * img.width + (x + i - m.box(id).x) * cellW + px;
-        const at = k * 4;
-        if ((x + i - m.box(id).x) < node.w) worst = Math.min(worst, contrast(fg, over({ r: img.rgba[at]!, g: img.rgba[at + 1]!, b: img.rgba[at + 2]! }, img.rgba[at + 3]! / 255, bg)));
+      const seen = covers.filter((s) => s.x < (x + i + 1) * 8 && s.x + s.w > (x + i) * 8);
+      if (seen.length) for (let py = y * 16; py < (y + 1) * 16; py++) for (let px = (x + i) * 8; px < (x + i + 1) * 8; px++) {
+        let c = bg;
+        for (const s of seen) {
+          const at = ((py - s.y) * s.w + px - s.x) * 4;
+          if (px >= s.x && px < s.x + s.w && s.rgba[at + 3]) c = over({ r: s.rgba[at]!, g: s.rgba[at + 1]!, b: s.rgba[at + 2]! }, s.rgba[at + 3]! / 255, c);
+        }
+        if (c !== bg) worst = Math.min(worst, contrast(fg, c));
       }
       return { bold: !!m2![1], fg: m2![2]!, bg: m2![3] ?? null, contrast: worst };
     });
@@ -395,9 +412,12 @@ describe('badges in the colours of the terminal', () => {
   it.each(cases)('what calls for you is a plate that can be read in every phase of its pulse, selected or not (%s, %s)', (theme, tier) => {
     const look = LOOKS[theme];
     const p = palette(look.dark);
-    for (const [id, status, words, tone] of [['code', 'needs you', '⚠ needs you', p.needs], ['ask', 'waiting on you', '◆ your call', p.gate]] as const) for (const selected of [id, 'start']) {
-      const m = monitor(snap({ start: { status: 'done' } }), { light: theme === 'light', pixels: tier === 'pixels', list: tier === 'list' });
-      m.a.update(snap({ start: { status: 'done' }, [id]: { status } }));
+    for (const [id, status, words, tone, wf] of [
+      ['code', 'needs you', '⚠ needs you', p.needs, WF], ['ask', 'waiting on you', '◆ your call', p.gate, WF],
+      ['plan_gate', 'waiting on you', '◆ your call', p.gate, GATED], ['coder_1', 'needs you', '⚠ needs you', p.needs, GATED],
+    ] as const) for (const selected of [id, 'start']) {
+      const m = monitor(snap({ start: { status: 'done' } }, { wf }), { light: theme === 'light', pixels: tier === 'pixels', list: tier === 'list', ...(wf === GATED ? { cols: 213, rows: 45 } : {}) });
+      m.a.update(snap({ start: { status: 'done' }, [id]: { status } }, { wf }));
       m.a.view.selected = selected;
       m.a.render();
       const plates = new Set<string>();
@@ -435,6 +455,24 @@ describe('badges in the colours of the terminal', () => {
     expect(window('needs you')).toEqual({ x: 2, y: 2, w: '⚠ needs you'.length });
     for (const status of ['working', 'done', 'quiet', 'error']) expect(window(status)).toBeNull();
     expect(window('waiting on you', 'ask')).toBeNull(); // beside its diamond
+  });
+
+  it.each([['code', 'needs you'], ['ask', 'waiting on you']])('a line that crosses the plate of %s, or ends on it, is cut there, its arrow too', (id, status) => {
+    const m = monitor(snap({ [id]: { status } }), { pixels: true });
+    const b = m.a.scene.boxes.get(id);
+    const at = stateBadge(m.a.graph, m.a.graph.nodes.find((n: any) => n.id === id), b, m.a.p, true)!;
+    const row = (y: number, to: number) => ({ edge: { id: `${to},${y}`, from: 'x', port: 'out', to: 'y', loop: false }, style: 'solid', points: [[b.x - 5, y], [to, y]], head: { x: to, y, ch: '▶' }, label: null });
+    const scene = { ...m.a.scene, routes: [row(at.y, b.x + b.w + 5), row(at.y, at.x + 3), row(at.y - 1, b.x + b.w + 5)] };
+    const [through, ends, above] = sceneToSprites(m.a.graph, scene as never, m.a.view, m.a.p, LOOKS.dark, { cols: 150, rows: 27 }).edges;
+    const plate = { x: at.x, y: at.y, w: at.text.length };
+    expect([through!.clear, ends!.clear, above!.clear]).toEqual([[plate], [plate], []]);
+    for (const e of [through!, ends!]) {
+      const l = m.a.pixels.layer.edgeLayout(e);
+      const img = rasterEdge(l.spec());
+      const inked = (x: number) => x < l.x + l.cols && Array.from({ length: 8 * 16 }, (_, i) => img.rgba[(((at.y - l.y) * 16 + (i >> 3)) * img.width + (x - l.x) * 8 + (i & 7)) * 4 + 3]!).some((a) => a > 0);
+      expect(inked(b.x - 3)).toBe(true);
+      for (let i = 0; i < plate.w; i++) expect(inked(at.x + i), `cell ${i}`).toBe(false);
+    }
   });
 });
 

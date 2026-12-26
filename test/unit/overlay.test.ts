@@ -8,7 +8,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Screen } from '../../src/canvas/buffer.ts';
 import type { Handle, Rect } from '../../src/canvas/interaction.ts';
-import { type Box, type Route, boxSize, routeCells } from '../../src/canvas/layout.ts';
+import { type Box, type Route, boxSize, exitRun, routeCells } from '../../src/canvas/layout.ts';
 import { exitLead, midRow } from '../../src/canvas/shapes.ts';
 import { NO_INSERT, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand } from '../../src/canvas/overlay.ts';
 import { type Scene, type ViewState, buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
@@ -341,6 +341,32 @@ describe('drawHandles', () => {
     };
     expect(line(false)).toContain('◉ resolve_conflicts├●│');
     expect(line(true)).toContain('◉ resolve_conflicts ●');
+  });
+
+  it.each(['cells', 'pixels'])('the names of its ports keep off every line, whichever step is selected (%s)', (tier) => {
+    const pixels = tier === 'pixels';
+    const gated = variants().find(([name]) => name === 'gated.json')!;
+    let names = 0;
+    for (const [name, wf] of [gated, ...variants().filter(([n]) => TEMPLATE_NAMES.includes(n as never))]) for (const cols of [80, 213]) {
+      const graph = graphOf(wf);
+      const scene = buildScene(graph, { cols });
+      const all: Rect = { x: 0, y: 0, w: scene.width + 20, h: scene.height + 5 };
+      const lines = new Set(scene.routes.flatMap((r) => [...routeCells([...exitRun(r, scene.boxes), ...r.points]), [r.head.x, r.head.y]]).map(String));
+      const hs = handlesOf(scene, portsOf(wf));
+      for (const selected of scene.boxes.keys()) {
+        const scr = new Screen(all.w, all.h);
+        drawGraph(scr, { ...graph, selection: selected }, scene, v, p, all.h, { pixels });
+        const before = scr.dump().split('\n').map((l) => [...l]);
+        drawHandles(scr, p, hs, v, all, { pixels, selected, scene });
+        scr.dump().split('\n').forEach((l, y) => [...l].forEach((ch, x) => {
+          if (ch === (before[y]?.[x] ?? ' ') || !/\w/.test(ch)) return;
+          names++;
+          expect(lines.has(`${x},${y}`), `${name} at ${cols}, ${selected}: ${ch} at ${x},${y}`).toBe(false);
+        }));
+        if (selected === 'plan_gate') expect(scr.dump()).not.toContain('revise_plan'); // a line passes right beside its handle
+      }
+    }
+    expect(names).toBeGreaterThan(0);
   });
 
   it('drawHandles pixels: only ● at x+w and the dotted lead of a gate, no ─ │', () => {

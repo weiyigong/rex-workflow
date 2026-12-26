@@ -11,7 +11,9 @@ import { Canvas, type Raster, type RectPx, type ShapeStyle, drawShape, pixelScal
 import { boxSize, outlinePx, sdOutline, sdRoundRect } from '../../src/canvas/shapes.ts';
 import { MAX_SPRITE_PX, type SpriteEdge, type SpriteFrame, type SpriteNode, SpriteLayer, contrast, coveredCells, findCellSizeReports, oversizedEdges, parseCellSizeReport, parseCsiT, sceneToSprites, sgrToRgb, softFill, xterm256 } from '../../src/canvas/sprites.ts';
 import { graphOfRun } from '../../src/canvas/graphModel.ts';
+import { TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
+import { type Raw, graphOf } from './helpers/graph.ts';
 
 const WHITE = { r: 255, g: 255, b: 255, a: 1 };
 const alphaAt = (r: Raster | { width: number; rgba: Uint8Array }, x: number, y: number): number => r.rgba[(y * r.width + x) * 4 + 3]!;
@@ -631,6 +633,25 @@ describe('shapes and lines in pixels (3b.4)', () => {
 });
 
 describe('pixel tier review fixes', () => {
+  it('a line runs straight to the outline, also where it turns in its first or last cell', () => {
+    let turns = 0;
+    for (const name of TEMPLATE_NAMES) for (const cols of [80, 213]) for (const cell of [{ w: 8, h: 16 }, { w: 10, h: 21 }]) {
+      const g = graphOf(generateWorkflow(name, {}) as unknown as Raw);
+      const f = sceneToSprites(g, buildScene(g, { cols }), { ox: 0, oy: 0 }, palette(true), { dark: true }, { cols: 400, rows: 100 });
+      const L = new SpriteLayer({ enabled: true, cell }) as any;
+      const by = new Map(f.nodes.map((n) => [n.id, n]));
+      for (const e of f.edges) {
+        if (e.points[0]![0] === e.points[1]?.[0]) turns++; // down at once, right of its step
+        const path = L.edgeLayout(e, by.get(e.from), by.get(e.to)).spec().path as { x: number; y: number }[];
+        path.slice(1).forEach((q, i) => {
+          const [dx, dy] = [Math.abs(q.x - path[i]!.x), Math.abs(q.y - path[i]!.y)];
+          if (Math.hypot(dx, dy) > 6) expect(Math.min(dx, dy), `${name} at ${cols}: ${e.id}`).toBeLessThan(0.01); // else part of a round corner
+        });
+      }
+    }
+    expect(turns).toBeGreaterThan(0);
+  });
+
   it('the SpriteLayer constructor rounds a fractional cell size (Kitty needs whole pixels)', () => {
     const L = new SpriteLayer({ cell: { w: 16.125, h: 32.4 } });
     expect(L.cellSize).toEqual({ w: 16, h: 32 });
