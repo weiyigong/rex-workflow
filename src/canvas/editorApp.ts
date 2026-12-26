@@ -525,9 +525,11 @@ export class EditorApp {
       // The graph rect starts at (g.x, g.y): drawing with a shifted view puts it there; the chrome
       // painted afterwards covers any spill.
       const sv = screenView(this.view, g);
-      drawGraph(scr, graph, scene, sv, p, g.y + g.h, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(scene) });
+      // Under a box the sprites are hidden: the cells draw the shapes and lines meanwhile.
+      const pixels = this.pixels.on && !this.overlayOpen();
+      drawGraph(scr, graph, scene, sv, p, g.y + g.h, { pixels, glyphEdges: this.pixels.glyphEdges(scene) });
       if (live && (!d || d.kind === 'create' || (d.kind === 'order' && d.iso))) drawSlots(scr, p, this.slotsNow(), sv, g, (s) => this.slotTouches(s, this.view.selected));
-      if (live) drawHandles(scr, p, this.handlesNow(), sv, g, { pixels: this.pixels.on, selected: this.view.selected, scene });
+      if (live) drawHandles(scr, p, this.handlesNow(), sv, g, { pixels, selected: this.view.selected, scene });
       if (d?.kind === 'link') {
         const ok = !d.check || d.check.ok;
         drawRubberBand(scr, p, rubberBand({ x: d.ax, y: d.ay }, { x: d.x, y: d.y }), g, ok, { scene, sv });

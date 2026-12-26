@@ -477,7 +477,8 @@ export class CanvasApp {
         if (r.h) drawRunList(scr, p, r, this.list, this.listRows, now, this.openPanes);
       } else {
         clampView(this.view, this.scene, scr.cols, graphRows);
-        drawGraph(scr, this.graph, this.scene, this.view, p, graphRows, { pixels: this.pixels.on, glyphEdges: this.pixels.glyphEdges(this.scene), openPanes: this.openPanes });
+        // Under a box the sprites are hidden: the cells draw the shapes and lines meanwhile.
+        drawGraph(scr, this.graph, this.scene, this.view, p, graphRows, { pixels: this.pixels.on && !this.overlayOpen(), glyphEdges: this.pixels.glyphEdges(this.scene), openPanes: this.openPanes });
       }
       // Header (top-right): run state
       const schedPaused = s.state === 'running' && this.isPaused();

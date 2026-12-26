@@ -438,6 +438,35 @@ describe('badges in the colours of the terminal', () => {
   });
 });
 
+describe('a box over the graph', () => {
+  const RUN = snap({ start: { status: 'done' }, code: { status: 'needs you', holds: [{ id: 'h', reason: 'timeout', detail: 'x' }] as never }, ask: { status: 'waiting on you' } });
+  const key = (k: object) => ({ ctrl: false, alt: false, shift: false, ...k });
+
+  it.each([
+    ['the help', 'code', { kind: 'char', ch: '?' }],
+    ['the recovery menu', 'code', { kind: 'char', ch: 'r' }],
+    ['a decision card', 'ask', { kind: 'key', name: 'enter' }],
+  ])('%s hides every sprite, and the cells draw all shapes and lines around it', async (_name, node, open) => {
+    const [px, cells] = [monitor(RUN, { pixels: true }), monitor(RUN)];
+    for (const m of [px, cells]) {
+      m.a.view.selected = node;
+      m.a.render();
+    }
+    const [before, layer] = [px.shown(), px.a.pixels.layer as SpriteLayer];
+    const b = px.box('code');
+    expect(px.a.scr.get(b.x, b.y)).toBe(' '); // the sprite has it
+    for (const m of [px, cells]) await m.a.onKey(key(open));
+    expect(px.a.overlayOpen()).toBe(true);
+    expect(px.shown()).toBe(cells.shown());
+    expect(px.a.scr.get(b.x, b.y)).toBe('╭');
+    expect(px.shown()).toContain('▶'); // arrow heads too
+    expect([...(layer as any).nodeStates.values(), ...(layer as any).edgeStates.values()].every((s) => s.placed === null)).toBe(true);
+    await px.a.onKey(key({ kind: 'key', name: 'esc' }));
+    expect(px.shown()).toBe(before);
+    expect(layer.stats.placed.length).toBeGreaterThan(0);
+  });
+});
+
 describe('the list', () => {
   it.each([[30, false], [7, true]])('turns the spinner in the row of its node (%i rows)', (rows, scrolled) => {
     const m = monitor(null, { rows });

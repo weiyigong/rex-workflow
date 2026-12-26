@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { boxSize } from '../../src/canvas/layout.ts';
 import { type NodeType } from '../../src/schema/workflow.ts';
 import { type ToolAction } from '../../src/canvas/interaction.ts';
+import { SpriteLayer } from '../../src/canvas/sprites.ts';
 import { cellToPx, dropCell, fitView, toScene } from '../../src/canvas/viewport.ts';
 import { launcherArgv } from '../../src/cli/launch.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
@@ -667,6 +668,47 @@ describe('M6 gesture edges', () => {
     h.drag(toolCell(h, 'agent'), { x: 100, y: 30 });
     expect(h.a.doc.node('agent_2')).toBeTruthy();
     expect(ruleText(h)).not.toMatch(/[─│╭╮╰╯]/);
+  });
+});
+
+describe('pixel tier: a box over the graph', () => {
+  /** The same editor in cells and in pixels, with a graph that has every shape. */
+  const both = (cols: number) => {
+    const wf = generateWorkflow('gated', {});
+    const [cells, px] = [open(wf, { cols }), open(wf, { cols })];
+    const layer = (px.a.pixels.layer = new SpriteLayer({ enabled: true, cell: { w: 8, h: 16 } }));
+    for (const h of [cells, px]) {
+      h.a.view.selected = 'coder_1';
+      h.a.render();
+    }
+    const placed = () => [...(layer as any).nodeStates.values(), ...(layer as any).edgeStates.values()].filter((s) => s.placed).length;
+    return { cells, px, placed, keys: async (k: Parameters<Harness['key']>[0]) => { for (const h of [cells, px]) await h.key(k); } };
+  };
+
+  it.each([['the add list', 160, 'a'], ['the help', 160, '?'], ['a form with no room beside the graph', 70, 'e']])('%s hides every sprite, and the cells draw all shapes and lines around it', async (_name, cols, k) => {
+    const { cells, px, placed, keys } = both(cols);
+    const before = px.dump();
+    expect(ruleText(px)).not.toMatch(/[─│╭╮╰╯]/);
+    expect(placed()).toBeGreaterThan(0);
+    await keys(ch(k));
+    expect(px.a.overlayOpen()).toBe(true);
+    expect(placed()).toBe(0);
+    expect(px.dump()).toBe(cells.dump());
+    await keys(named('esc'));
+    expect(px.dump()).toBe(before);
+    expect(placed()).toBeGreaterThan(0);
+  });
+
+  it('a form in the drawer beside the graph leaves the sprites on, cropped to the graph', async () => {
+    const { px, placed, keys } = both(160);
+    await keys(ch('e'));
+    expect(px.a.layout().drawer).toBeTruthy();
+    expect(px.a.overlayOpen()).toBe(false);
+    expect(placed()).toBeGreaterThan(0);
+    const g = px.a.layout().graph;
+    const graph = px.dump().split('\n').slice(g.y, g.y + g.h).map((l) => l.slice(g.x, g.x + g.w)).join('\n');
+    expect(graph).toContain('coder_1');
+    expect(graph).not.toMatch(/[─│╭╮╰╯]/);
   });
 });
 
