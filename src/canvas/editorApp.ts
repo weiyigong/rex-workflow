@@ -1001,7 +1001,7 @@ export class EditorApp {
     if (t.kind === 'tool') this.drag = { kind: 'create', preset: presetOf(t.preset), x: x0, y: y0, inGraph: false, over: null, beside: null, reason: null };
     else if (t.kind === 'handle') {
       const h = t.port === null ? null : this.handlesNow().find((q) => q.node === t.node && q.port === t.port);
-      const a = h ? toScreen(this.view, g, h.x + (h.connected ? 0 : this.pixels.on ? 1 : 2), h.y) : { x: x0, y: y0 };
+      const a = h ? toScreen(this.view, g, h.x + (h.connected ? 0 : this.pixels.on || h.near ? 1 : 2), h.y) : { x: x0, y: y0 };
       this.drag = { kind: 'link', from: t.node, port: t.port, ax: a.x, ay: a.y, x: x0, y: y0, to: null, check: null };
     } else if (t.kind === 'node') {
       const b = scene.boxes.get(t.node);

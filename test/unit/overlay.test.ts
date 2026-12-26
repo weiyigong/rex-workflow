@@ -303,6 +303,46 @@ describe('drawHandles', () => {
     expect(n.scr.dump()).not.toContain('●');
   });
 
+  it.each(['cells', 'pixels'])('a handle keeps clear of the title it stands beside, in every template and at every width (%s)', (tier) => {
+    const pixels = tier === 'pixels';
+    let near = 0;
+    for (const [name, wf] of variants()) for (const cols of [80, 120, 213, 400]) {
+      const graph = graphOf(wf);
+      const scene = buildScene(graph, { cols });
+      const all: Rect = { x: 0, y: 0, w: scene.width + 5, h: scene.height + 5 };
+      const scr = new Screen(all.w, all.h);
+      drawGraph(scr, graph, scene, v, p, all.h, { pixels });
+      const hs = handlesOf(scene, portsOf(wf));
+      drawHandles(scr, p, hs, v, all, { pixels, selected: null, scene });
+      for (const h of hs) {
+        const b = box(scene, h.node);
+        if (h.connected || b.type === 'gate') continue;
+        if (scr.get(h.x, h.y) === '●') expect(scr.get(h.x - 1, h.y), `${name} at ${cols}: ${h.node}.${h.port}`).toBe(' ');
+        if (!h.near) continue;
+        near++;
+        expect(scr.get(h.x + 1, h.y), `${name} at ${cols}: ${h.node}.${h.port}`).toBe('●');
+        expect(handleAt(hs, h.x + 1, h.y)).toBe(h);
+        expect(handleAt(hs, h.x + 2, h.y)).not.toBe(h); // the line that passes there
+      }
+    }
+    expect(near).toBeGreaterThan(0);
+  });
+
+  it('the handle of resolve_conflicts in gated is a cell away from its title (17-gated)', () => {
+    const wf = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '../fixtures/templates/gated.json'), 'utf8')) as Raw;
+    const graph = graphOf(wf);
+    const scene = buildScene(graph, { cols: 213 });
+    const all: Rect = { x: 0, y: 0, w: scene.width + 5, h: scene.height + 5 };
+    const line = (pixels: boolean) => {
+      const scr = new Screen(all.w, all.h);
+      drawGraph(scr, graph, scene, v, p, all.h, { pixels });
+      drawHandles(scr, p, handlesOf(scene, portsOf(wf)), v, all, { pixels, selected: null, scene });
+      return row(scr, box(scene, 'resolve_conflicts').y + 1);
+    };
+    expect(line(false)).toContain('◉ resolve_conflicts├●│');
+    expect(line(true)).toContain('◉ resolve_conflicts ●');
+  });
+
   it('drawHandles pixels: only ● at x+w and the dotted lead of a gate, no ─ │', () => {
     for (const wf of [BASIC, HUB, LOOPED]) {
       const { scr, scene, sv, hs } = paint(wf, g, v, true);

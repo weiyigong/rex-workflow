@@ -82,30 +82,30 @@ export function handlesOf(scene: Scene, portsOf: (id: string) => string[]): Hand
       const i = first && free.includes(mid) ? free.indexOf(mid) : 0;
       first = false;
       const y = free.splice(i, 1)[0]!;
-      // A line, label or box right of the border: no room for `─●` (drawn as `●` on the border).
-      const blocked = !(clear(x + 1, y) && clear(x + 2, y));
-      out.push(blocked ? { node: b.id, port, x, y, connected: false, blocked } : { node: b.id, port, x, y, connected: false });
+      // A line, label or box right of the border: no room for `─●`. On the border, `●` would crowd a long title.
+      const room = !clear(x + 1, y) ? { blocked: true } : !clear(x + 2, y) ? { near: true } : {};
+      out.push({ node: b.id, port, x, y, connected: false, ...room });
     }
   }
   return out;
 }
 
 /**
- * The handle under a scene cell: a connected one spans x..x+1, an unconnected one x..x+2 (`├─●`),
- * a blocked one only its border cell x.
+ * The handle under a scene cell: a connected one spans x..x+1, an unconnected one x..x+2 (`├─●`) or
+ * x..x+1 (`├●`, near), a blocked one only its border cell x.
  */
 export function handleAt(hs: readonly Handle[], sceneX: number, sceneY: number): Handle | null {
-  for (const h of hs) if (h.y === sceneY && sceneX >= h.x && sceneX <= h.x + (h.blocked ? 0 : h.connected ? 1 : 2)) return h;
+  for (const h of hs) if (h.y === sceneY && sceneX >= h.x && sceneX <= h.x + (h.blocked ? 0 : h.connected || h.near ? 1 : 2)) return h;
   return null;
 }
 
 /**
  * Draw handles. Cells tier: `├` replaces the right border on the handle row (inner rows only, so
  * corners stay; a gate has no right border: its line leaves the diamond); an unconnected handle adds
- * `─●`. Pixel tier: sprites own the border and lines, so a connected handle draws nothing and an
- * unconnected one only `●` at x+w, with a dotted lead from a gate's diamond (no `─`/`│`, which m3b
- * forbids above the rule). `─●` and the selected node's port name are drawn only
- * on blank cells outside every box, and everything is clipped to `g`.
+ * `─●`, or just `●` where a line passes that close. Pixel tier: sprites own the border and lines, so a
+ * connected handle draws nothing and an unconnected one only `●` at x+w, with a dotted lead from a
+ * gate's diamond (no `─`/`│`, which m3b forbids above the rule). `─●` and the selected node's port name
+ * are drawn only on blank cells outside every box, and everything is clipped to `g`.
  */
 export function drawHandles(scr: Screen, p: Palette, hs: readonly Handle[], sv: ViewState, g: Rect, o: { pixels: boolean; selected: string | null; scene: Scene }): void {
   for (const h of hs) {
@@ -115,12 +115,15 @@ export function drawHandles(scr: Screen, p: Palette, hs: readonly Handle[], sv: 
     if (sy < g.y || sy >= g.y + g.h) continue;
     const st: Style = { fg: sel ? p.accent : p.dim, bold: sel };
     const free = (x: number) => inRect(g, x, sy) && scr.get(x, sy) === ' ' && !inAnyBox(o.scene, x + sv.ox, h.y);
-    const dot = o.pixels ? sx + 1 : sx + 2;
+    const lone = o.pixels || h.near; // no `─` before the `●`
+    const dot = lone ? sx + 1 : sx + 2;
     // An unconnected port whose `─●` cells hold something else: `●` on the border itself, so it never
     // reads as a connected exit (`├`). Cells merely clipped off the graph rect are not "held".
     const held = (x: number) => inRect(g, x, sy) && !free(x);
-    const onBorder = !h.connected && (h.blocked || (!o.pixels && held(sx + 1)) || held(dot));
+    const onBorder = !h.connected && (h.blocked || (!lone && held(sx + 1)) || held(dot));
     if (onBorder) {
+      // Against the last letter of a title it reads as part of it: shown there only while the node is selected.
+      if (!sel && inRect(g, sx - 1, sy) && scr.get(sx - 1, sy) !== ' ') continue;
       const cur = inRect(g, sx, sy) ? scr.get(sx, sy) : '';
       if (inRect(g, sx, sy) && (o.pixels || /[│> ]/.test(cur))) scr.put(sx, sy, '●', { ...st, bg: sel ? p.selBg : null });
       continue;
@@ -133,8 +136,8 @@ export function drawHandles(scr: Screen, p: Palette, hs: readonly Handle[], sv: 
     const b = o.scene.boxes.get(h.node);
     const lead = b && exitLead(b, h.y - b.y);
     if (b && lead) for (let x = b.x + lead[0]; x <= b.x + lead[1]; x++) putIn(scr, g, x - sv.ox, sy, o.pixels ? '┄' : '─', st);
-    if ((!o.pixels && !free(sx + 1)) || !free(dot)) continue; // clipped
-    if (!o.pixels) scr.put(sx + 1, sy, '─', st);
+    if ((!lone && !free(sx + 1)) || !free(dot)) continue; // clipped
+    if (!lone) scr.put(sx + 1, sy, '─', st);
     scr.put(dot, sy, '●', st);
     if (!sel) continue;
     const w = textWidth(h.port);

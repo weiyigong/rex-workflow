@@ -95,8 +95,10 @@ export function targetKey(t: Target): string {
 /** One output handle, in SCENE cells. x = box right border column (x+w-1). */
 export interface Handle {
   node: string; port: string; x: number; y: number; connected: boolean;
-  /** Unconnected, but a line (or a box) holds the cells right of the border: drawn as `●` on the border, hit there only. */
+  /** Unconnected, but a line (or a box) holds the cell right of the border: drawn as `●` on the border, hit there only. */
   blocked?: boolean;
+  /** Unconnected, with only that one cell free: its `●` is there, without a `─`. */
+  near?: boolean;
 }
 
 /** A clickable `+` (scene cell): puts a node on a line, or a branch beside a node. */
