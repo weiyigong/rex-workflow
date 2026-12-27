@@ -4,10 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunCore } from '../../src/engine/core.ts';
+import { Daemon, type DaemonOptions } from '../../src/engine/daemon.ts';
 import { readEvents } from '../../src/engine/eventLog.ts';
-import { RunHost, createRun } from '../../src/engine/reconciler.ts';
+import { type HostOptions, RunHost, createRun } from '../../src/engine/reconciler.ts';
 import { formatArrivals } from '../../src/engine/render.ts';
 import type { RexClient } from '../../src/engine/rexClient.ts';
+import { readRunsIndex } from '../../src/engine/runsIndex.ts';
 import { needsAttention } from '../../src/schema/attention.ts';
 import type { RunEvent } from '../../src/schema/events.ts';
 import { gitNeeds } from '../../src/schema/gitNeeds.ts';
@@ -92,7 +94,7 @@ describe('what the sender and the step agree on', () => {
     expect(isoTime(waitDeadline({ timeout_sec: Number.MAX_SAFE_INTEGER }, '2026-01-01T00:00:00.000Z'))).toBeNull();
   });
   it('the command to copy names the iteration and every field', () => {
-    expect(signalCommand('r1', WorkflowNodeSchema.parse(wait('w', { data_schema: DATA })) as never, 3)).toBe('rex-wf signal --run r1 --node w --iter 3 --signal-id w-3 --data build=<string> --data ms=<number> --data green=<boolean> --data by=<step>');
+    expect(signalCommand('r1', '2026-01-01T00:00:00.000Z', WorkflowNodeSchema.parse(wait('w', { data_schema: DATA })) as never, 3)).toBe('rex-wf signal --run r1 --started-at 2026-01-01T00:00:00.000Z --node w --iter 3 --signal-id w-3 --data build=<string> --data ms=<number> --data green=<boolean> --data by=<step>');
   });
 });
 
@@ -108,8 +110,8 @@ beforeEach(() => {
   process.env.REX_WF_STATE_DIR = path.join(tmp, 'state');
 });
 afterEach(async () => {
+  vi.restoreAllMocks(); // first: a spy on a fake timer would put that one back
   vi.useRealTimers();
-  vi.restoreAllMocks();
   for (const h of hosts.splice(0)) await gone(h);
   if (saved === undefined) delete process.env.REX_WF_STATE_DIR;
   else process.env.REX_WF_STATE_DIR = saved;
@@ -132,8 +134,8 @@ const rex = new Proxy(
 async function start(wf: object, runId = 'r1') {
   const repo = fs.mkdtempSync(path.join(tmp, 'plain-')); // no Git repository: a wait needs none
   await createRun({ repo, workspaceKind: 'non-git', runId, workflow: WorkflowSchema.parse(wf), agents: {}, source: null, input: '', params: {}, bindings: {}, worktreesRoot: tmp });
-  const open = () => {
-    const h = RunHost.open(repo, runId, { rex });
+  const open = (o: Partial<HostOptions> = {}) => {
+    const h = RunHost.open(repo, runId, { rex, ...o });
     hosts.push(h);
     return h;
   };
@@ -159,6 +161,13 @@ const TWICE = 'test -e once || { touch once; exit 1; }';
 /** w loops back to itself by way of `again`. */
 const LOOP = flow([wait('w'), sh('again', TWICE)], [['start.out', 'w'], ['w.received', 'again'], ['again.fail', 'w', { loop: true, max_traversals: 3 }], ['again.ok', 'done']]);
 
+/** Waits side by side, each way of theirs to an end of its own kind: `bad` (failed) or `good` (completed). */
+const RACE = (nodes: object[], ways: Record<string, 'good' | 'bad'>, o: object = {}) => ({
+  ...flow(nodes, []), ...o,
+  nodes: [{ id: 'start', type: 'start' }, ...nodes, { id: 'good', type: 'end' }, { id: 'bad', type: 'end', outcome: 'failed' }],
+  edges: [...nodes.map((n) => ({ from: 'start.out', to: (n as { id: string }).id })), ...Object.entries(ways).map(([from, to]) => ({ from, to }))],
+});
+
 describe('while it waits', () => {
   it('has no pane, does not stall the run, and calls for nobody', async () => {
     panes.length = 0;
@@ -169,7 +178,7 @@ describe('while it waits', () => {
     expect(s.state).toBe('running');
     expect(s.holds).toEqual([]);
     const n = view(h);
-    expect(n).toMatchObject({ status: 'waiting', detail: 'for signal w.done', manual_ports: ['received', 'timeout'], rerunnable: false, wait: { signal: 'w.done', command: expect.stringContaining('--run r1 --node w --iter 1 --signal-id w-1') } });
+    expect(n).toMatchObject({ status: 'waiting', detail: 'for signal w.done', manual_ports: ['received', 'timeout'], rerunnable: false, wait: { signal: 'w.done', command: expect.stringMatching(/--run r1 --started-at \S+Z --node w --iter 1 --signal-id w-1/) } });
     expect(Date.parse(n.wait!.deadline!)).toBe(Date.parse(n.started_at!) + 3_600_000);
     expect(n.block_id ?? null).toBeNull();
     expect(needsAttention(n)).toBe(false);
@@ -318,15 +327,98 @@ describe('its time limit', () => {
     expect([begun(next, 'late'), begun(next, 'use')]).toEqual([1, 0]);
   });
 
-  it('of many weeks sets a timer that Node can hold, and goes off when it is due', async () => {
-    const set = vi.spyOn(globalThis, 'setTimeout');
-    const { h } = await start(FLOW({ timeout_sec: 90 * 86_400 }));
+  it('of many weeks is waited for in several timers that Node can hold, to the millisecond', async () => {
+    const { h, open } = await start(flow([wait('w', { timeout_sec: 7_000_000 })], [['start.out', 'w'], ['w.received', 'done']]));
     await waits(h);
-    await h.kick();
-    const long = set.mock.calls.map((c) => Number(c[1])).filter((ms) => ms > 60_000);
-    expect(long.length).toBeGreaterThan(0);
-    expect(Math.max(...long)).toBe(2_000_000_000);
-    expect(view(h).status).toBe('waiting');
+    const from = Date.parse(h.core.node('w').history.at(-1)!.activatedAt);
+    await gone(h);
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now: from });
+    const idle = async (host: RunHost) => {
+      for (let i = 0; i < 20 || running(host); i++) {
+        if (i > 20_000) throw new Error('the engine does not come to rest');
+        await new Promise((r) => setImmediate(r));
+      }
+    };
+    const set = vi.spyOn(globalThis, 'setTimeout');
+    const next = open();
+    await next.kick();
+    await idle(next);
+    const armed = () => set.mock.calls.map((c) => Number(c[1])).filter((ms) => ms > 60_000);
+    // Nobody else wakes the engine here: each of these is its own timer going off, and setting the next one.
+    for (const [ms, sets] of [[2e9, [2e9, 2e9]], [2e9, [2e9, 2e9, 2e9]], [2e9, [2e9, 2e9, 2e9, 1e9]]] as const) {
+      vi.advanceTimersByTime(ms);
+      await idle(next);
+      expect([armed(), view(next).status, ends(next, 'w')]).toEqual([sets, 'waiting', []]);
+    }
+    vi.advanceTimersByTime(1e9 - 1);
+    await idle(next);
+    expect([view(next).status, ends(next, 'w')]).toEqual(['waiting', []]);
+    vi.advanceTimersByTime(1);
+    await idle(next);
+    expect(ends(next, 'w')).toMatchObject([{ iter: 1, verdicts: ['timeout'], at: new Date(from + 7e9).toISOString() }]);
+    expect(view(next).status).toBe('timeout');
+    expect(next.snapshot().holds).toMatchObject([{ node: 'w' }]); // one, as that leads nowhere
+  });
+
+  it('several that passed while no engine ran end in the order in which they passed, not in that of the file', async () => {
+    const two = [wait('slow', { timeout_sec: 60 }), wait('fast', { timeout_sec: 20 })];
+    for (const [i, nodes] of [two, [...two].reverse()].entries()) for (const by of ['pass', 'signal']) {
+      const { h, open } = await start(RACE(nodes, { 'slow.timeout': 'bad', 'fast.timeout': 'good', 'slow.received': 'bad', 'fast.received': 'bad' }), `order-${i}-${by}`);
+      await waits(h, 1, 'fast');
+      await waits(h, 1, 'slow');
+      await gone(h);
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 3_600_000 });
+      const next = open();
+      if (by === 'signal') expect(() => next.signal('slow', 1, 'late')).toThrow('iteration 1 of slow was cancelled'); // by the end that the other one led to
+      await over(next);
+      vi.useRealTimers();
+      const timedOut = log(next).flatMap((e) => (e.t === 'node_completed' && e.verdicts.includes('timeout') ? [e.node] : []));
+      expect(timedOut, `${i} ${by}`).toEqual(['fast']);
+      expect(next.core.state.ended!.outcome, `${i} ${by}`).toBe('completed');
+    }
+  });
+
+  it('two that pass at one moment end in the order of their names, whatever the file says', async () => {
+    const two = [wait('b', { timeout_sec: 60 }), wait('a', { timeout_sec: 60 })];
+    for (const [i, nodes] of [two, [...two].reverse()].entries()) {
+      const { h, open } = await start(RACE(nodes, { 'a.timeout': 'good', 'b.timeout': 'good', 'a.received': 'bad', 'b.received': 'bad' }), `tie-${i}`);
+      await waits(h, 1, 'a');
+      await waits(h, 1, 'b');
+      await gone(h);
+      // Begun at the very same time.
+      const lines = fs.readFileSync(h.paths.eventsFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      const { at } = lines.find((e) => e.t === 'node_activated' && ['a', 'b'].includes(e.node));
+      fs.writeFileSync(h.paths.eventsFile, `${lines.map((e) => JSON.stringify(e.t === 'node_activated' && ['a', 'b'].includes(e.node) ? { ...e, at } : e)).join('\n')}\n`);
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 3_600_000 });
+      const next = open();
+      await over(next);
+      vi.useRealTimers();
+      expect(log(next).find((e) => e.t === 'node_completed' && ['a', 'b'].includes(e.node))).toMatchObject({ node: 'a' });
+    }
+  });
+
+  it('does nothing to a run whose folder was moved away meanwhile, nor to the one in its place', async () => {
+    for (const instead of [false, true]) {
+      const { h } = await start(FLOW({ timeout_sec: 1 }), `moved-${instead}`);
+      await waits(h);
+      const dir = h.paths.runDir;
+      const old = path.join(`${dir}.old`, path.relative(dir, h.paths.eventsFile));
+      const before = fs.readFileSync(h.paths.eventsFile, 'utf8');
+      fs.renameSync(dir, `${dir}.old`);
+      if (instead) {
+        fs.mkdirSync(path.dirname(h.paths.eventsFile), { recursive: true });
+        fs.writeFileSync(h.paths.eventsFile, 'another run\n');
+      }
+      await sleep(1500);
+      expect(running(h)).toBe(false);
+      const files = (d: string) => fs.readdirSync(d, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => path.join(f.parentPath, f.name));
+      expect(fs.existsSync(dir) && files(dir)).toEqual(instead ? [h.paths.eventsFile] : false);
+      if (instead) expect(fs.readFileSync(h.paths.eventsFile, 'utf8')).toBe('another run\n');
+      expect(fs.readFileSync(old, 'utf8')).toBe(before);
+      expect(fs.existsSync(path.join(`${dir}.old`, 'nodes', 'late'))).toBe(false);
+      expect(readRunsIndex()[h.runId]).toMatchObject({ status: 'active' });
+      expect(h.core.node('w').phase).toBe('active');
+    }
   });
 });
 
@@ -358,6 +450,31 @@ describe('an engine that dies', () => {
     await over(next);
     expect(ends(next, 'w')).toMatchObject([{ verdicts: ['received'], data: GOOD, summary: 'built' }]);
     expect([begun(next, 'use'), begun(next, 'late')]).toEqual([1, 0]);
+  });
+
+  it('after it took a signal: that comes before another wait times out, wherever the two stand in the file', async () => {
+    const two = [wait('a', { timeout_sec: 1 }), wait('b')];
+    for (const [i, nodes] of [two, [...two].reverse()].entries()) {
+      const told = path.join(tmp, `told-${i}`);
+      const notifications = [{ id: 'ping', events: ['finish'], target: { type: 'command', argv: ['sh', '-c', `cat >> "${told}"`] } }];
+      const { h, open } = await start(RACE(nodes, { 'a.timeout': 'bad', 'a.received': 'bad', 'b.received': 'good' }, { notifications }), `receipt-${i}`);
+      await waits(h, 1, 'a');
+      await waits(h, 1, 'b');
+      await gone(h);
+      fs.appendFileSync(h.paths.eventsFile, `${JSON.stringify({ seq: log(h).length + 1, at: new Date().toISOString(), t: 'signal_received', node: 'b', iter: 1, signal_id: 'sig-1', data: { x: '1' }, summary: 'built' })}\n`);
+      await sleep(1100);
+      const next = open({ hooks: {} });
+      // Before anything of it could run, and before anyone could ask it.
+      expect(ends(next, 'b')).toMatchObject([{ verdicts: ['received'], data: { x: '1' }, summary: 'built' }]);
+      expect(next.signal('b', 1, 'sig-1')).toEqual({ status: 'duplicate', node: 'b', iter: 1, signal: 'b.done' });
+      await over(next);
+      expect(next.core.state.ended).toMatchObject({ outcome: 'completed' });
+      expect(next.signal('b', 1, 'sig-1').status).toBe('duplicate');
+      expect(ends(next, 'b')).toHaveLength(1);
+      await until(next, 'the hook', () => fs.existsSync(told) && fs.readFileSync(told, 'utf8').endsWith('\n'));
+      expect(fs.readFileSync(told, 'utf8').trim().split('\n').map((l) => JSON.parse(l))).toMatchObject([{ event: 'finish', outcome: 'completed' }]);
+      await next.drainHooks(1000);
+    }
   });
 
   it('a replay of the log knows every signal', async () => {
@@ -404,5 +521,57 @@ describe('by hand', () => {
     expect(() => h.signal('w', 1, 's')).toThrow('timed out at');
     h.signal('w', 2, 's');
     await over(h);
+  });
+
+  it('what was chosen for one iteration is not done to the next one', async () => {
+    const { h } = await start(LOOP);
+    await waits(h);
+    h.signal('w', 1, 'sig-1');
+    await waits(h, 2);
+    await expect(h.recover('w', 'complete', { port: 'received', expected_iter: 1 })).rejects.toThrow('w is in iteration 2 now, not 1: nothing was done');
+    expect([ends(h, 'w').length, view(h)]).toMatchObject([1, { status: 'waiting', iter: 2 }]);
+    await h.recover('w', 'complete', { port: 'received', expected_iter: 2 });
+    await over(h);
+  });
+});
+
+describe('what the daemon is asked', () => {
+  const daemons: any[] = [];
+  afterEach(() => {
+    for (const d of daemons.splice(0)) for (const [id, h] of [...d.hosts]) d.evict(id, h);
+  });
+  function daemon(): any {
+    const d = new Daemon({ idleExitMs: 0, notify: () => {} } as unknown as DaemonOptions) as any;
+    d.log = () => {};
+    d.rex = rex;
+    daemons.push(d);
+    return d;
+  }
+  const waiting = async (o: object = {}) => {
+    const { h } = await start(FLOW(o), 'asked');
+    await waits(h);
+    await gone(h);
+    const d = daemon();
+    const ask = (more: object = {}) => d.handle('signal', { run_id: 'asked', node: 'w', iter: 1, signal_id: 's', data: GOOD, ...more }, null);
+    return { d, ask, host: (): RunHost => d.host('asked') };
+  };
+
+  it('a signal for a run that began at another time is refused; one that does not say is taken', async () => {
+    const { ask, host } = await waiting();
+    const began = host().snapshot().started_at!;
+    expect(view(host()).wait!.command).toContain(`--run asked --started-at ${began} --node w`);
+    await expect(ask({ expected_started_at: '2020-01-01T00:00:00.000Z' })).rejects.toThrow(`a different run now has the id asked (it started at ${began}, not 2020-01-01T00:00:00.000Z): signal "s" was refused`);
+    expect([view(host()).status, host().core.state.signals.size]).toEqual(['waiting', 0]);
+    expect(await ask({ expected_started_at: began })).toMatchObject({ status: 'delivered' });
+    expect(await ask()).toMatchObject({ status: 'duplicate' });
+    expect(await ask({ expected_started_at: null })).toMatchObject({ status: 'duplicate' });
+  });
+
+  it('data that is no object is refused, and the id is still free; none at all is no data', async () => {
+    const { ask, host } = await waiting({ data_schema: undefined });
+    for (const data of [null, [], 'x', 7]) await expect(ask({ data }), JSON.stringify(data)).rejects.toThrow('data must be an object');
+    expect([view(host()).status, host().core.state.signals.size]).toEqual(['waiting', 0]);
+    expect(await ask({ data: undefined })).toMatchObject({ status: 'delivered' });
+    expect(ends(host(), 'w')).toMatchObject([{ data: {} }]);
   });
 });

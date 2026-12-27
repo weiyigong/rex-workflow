@@ -60,15 +60,19 @@ export type IpcMethods = {
     params: RunRef & { node: string; iter: number; choice: string; note?: string | null; confirm_sha?: string | null; ack_untested?: string | null; expected_repo?: string | null; expected_started_at?: string | null };
     result: { ok: true } | { ok: false; needs_confirm: ConfirmInfo };
   };
+  /** `expected_iter`: the iteration that the user saw. Refused when the step is in another one now. */
   recover: {
-    params: RunRef & { node: string; action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate'; port?: string; block_id?: string; hold?: string; provider?: string };
+    params: RunRef & { node: string; action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate'; port?: string; block_id?: string; hold?: string; provider?: string; expected_iter?: number | null };
     result: { ok: true; detail?: string };
   };
   /** Send notifications again that failed or whose outcome is unknown: `delivery_id`, or all of them. Answers once that is on disk. */
   hook_retry: { params: RunRef & { delivery_id?: string; all?: boolean }; result: { ok: true; queued: string[] } };
-  /** Something outside has happened that iteration `iter` of a wait step waits for. `duplicate`: it was told that before, by this very `signal_id`. */
+  /**
+   * Something outside has happened that iteration `iter` of a wait step waits for. `duplicate`: it was told that before, by this very `signal_id`.
+   * `expected_started_at`: when the run began that the sender means. Refused when another run has the id now.
+   */
   signal: {
-    params: RunRef & { node: string; iter: number; signal_id: string; data?: Record<string, string>; summary?: string | null };
+    params: RunRef & { node: string; iter: number; signal_id: string; data?: Record<string, string>; summary?: string | null; expected_started_at?: string | null };
     result: { status: 'delivered' | 'duplicate'; node: string; iter: number; signal: string };
   };
   subscribe: { params: { run_id?: string; canvas_id?: string }; result: { ok: true } };

@@ -214,6 +214,8 @@ export class RunHost {
     host.frozenInstructions = frozen.instructions ?? null;
     host.frozenScripts = frozen.scripts ?? {};
     if (opts.hooks && wf.notifications.length) host.startHooks(opts.hooks.retryMs);
+    // Before anybody can ask it something, and before any pass: see there.
+    host.takeReceipts();
     return host;
   }
 
@@ -381,7 +383,7 @@ export class RunHost {
 
   /** Request a pass; passes never overlap (a request during a pass schedules one more). */
   async kick(): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || !this.isCurrent()) return; // whatever woke it up, the run is no longer its own
     if (this.running) {
       this.again = true;
       return;
@@ -416,6 +418,7 @@ export class RunHost {
     await this.ensureSession();
     await this.finishHalfway();
     for (let guard = 0; guard < 200; guard++) {
+      if (!this.isCurrent()) return;
       const progressed = (await this.step()) || false;
       if (!progressed) break;
     }
@@ -424,6 +427,7 @@ export class RunHost {
       await this.pollAgents();
     }
     await this.ensureCanvas();
+    if (!this.isCurrent()) return;
     if (this.core.readyToEnd()) await this.finish();
     this.wakeForWaits();
   }
@@ -431,6 +435,7 @@ export class RunHost {
   /** One round of side effects; returns true if any event was emitted. */
   private async step(): Promise<boolean> {
     const before = this.core.state.eventCount;
+    this.settleWaits();
     // 1. Completions and in-flight side effects of active nodes.
     for (const n of [...this.core.state.nodes.values()]) {
       if (n.phase !== 'active') continue;
@@ -438,12 +443,11 @@ export class RunHost {
       if (def.type === 'agent') await this.driveAgent(def, n.iter);
       else if (def.type === 'shell') await this.driveShell(def, n.iter);
       else if (def.type === 'report') this.driveReport(n.id, n.iter);
-      else if (def.type === 'wait') this.driveWait(def);
       else if (def.type === 'gate' && !exists(path.join(this.paths.iterDir(n.id, n.iter), GATE_SHA_FILE))) {
         // Crash between activation and gate.md: write it now (never show a previous round's review).
         await this.prepareGate(def, n.iter, n.arrivals).catch((e: Error) => this.say(`gate ${n.id}: ${e.message}`));
       }
-      // gates wait for a decision (IPC), waits for a signal (IPC); joins/start/end complete synchronously in the core.
+      // gates wait for a decision (IPC), waits for a signal (IPC) or their deadline (settleWaits); joins/start/end complete synchronously in the core.
     }
     // 2. Activations.
     const { activate } = this.core.schedule();
@@ -2316,15 +2320,36 @@ export class RunHost {
     return at ? waitDeadline(def, at) : null;
   }
 
-  /** Whether wait step `def` can still be told anything. One whose time is up is ended here and now. */
-  private driveWait(def: WaitNode): void {
-    const n = this.core.node(def.id);
-    if (n.phase !== 'active' || this.core.state.ended) return;
-    // An engine died between taking the signal and going on with it: the signal counts, however late it is now.
-    const got = [...this.core.state.signals.values()].find((x) => x.node === def.id && x.iter === n.iter);
-    if (got) return this.completeWait(def, 'received', got.data, got.summary);
-    const deadline = this.deadlineOf(def);
-    if (deadline !== null && Date.now() >= deadline) this.completeWait(def, 'timeout', {}, `timed out after ${def.timeout_sec}s`);
+  /** Whether iteration `iter` of wait step `id` waits now. */
+  private waits(id: string, iter: number): boolean {
+    const n = this.core.node(id);
+    return n.phase === 'active' && n.iter === iter && !this.core.state.ended;
+  }
+
+  /**
+   * Go on with every signal that was taken, but whose step an engine that died did not complete. The signal
+   * counts, however late it is now: so this comes before anything else is done to the run, above all before
+   * another wait times out. That could end the run, and the signal, though accepted, would be lost.
+   */
+  private takeReceipts(): void {
+    for (const { node, iter, data, summary } of [...this.core.state.signals.values()]) {
+      const def = this.core.graph.nodes.get(node);
+      if (def?.type === 'wait' && this.waits(node, iter)) this.completeWait(def, 'received', data, summary);
+    }
+  }
+
+  /** End the waits whose time is up, in the order in which it was up: the first may end the run, and the others with it. */
+  private settleWaits(): void {
+    if (this.core.state.ended || !this.isCurrent()) return;
+    this.takeReceipts();
+    const now = Date.now();
+    const due = this.wf.nodes.flatMap((def) => {
+      if (def.type !== 'wait' || this.core.node(def.id).phase !== 'active') return [];
+      const deadline = this.deadlineOf(def);
+      return deadline !== null && now >= deadline ? [{ def, deadline, iter: this.core.node(def.id).iter }] : [];
+    });
+    due.sort((a, b) => a.deadline - b.deadline || (a.def.id < b.def.id ? -1 : 1));
+    for (const { def, iter } of due) if (this.waits(def.id, iter)) this.completeWait(def, 'timeout', {}, `timed out after ${def.timeout_sec}s`);
   }
 
   private completeWait(def: WaitNode, port: 'received' | 'timeout', data: Record<string, string>, summary: string | null): void {
@@ -2357,17 +2382,16 @@ export class RunHost {
     const def = this.core.graph.nodes.get(nodeId);
     if (!def) throw new Error(`run ${this.runId} has no step "${nodeId}"`);
     if (def.type !== 'wait') throw new Error(`${nodeId} is a ${def.type} step: only a wait step takes a signal`);
+    // Before anything else is asked of it: some time may be up, and no pass has seen that yet.
+    const before = this.core.state.eventCount;
+    this.settleWaits();
+    if (this.core.state.eventCount !== before) void this.kick();
     const answer = { node: nodeId, iter, signal: def.signal };
     const used = this.core.state.signals.get(signalId);
     if (used?.node === nodeId && used.iter === iter) return { status: 'duplicate', ...answer };
     if (used) throw new Error(`signal id "${signalId}" was already used for ${used.node} iteration ${used.iter}: it cannot count for ${nodeId} iteration ${iter} too. Give each signal an id of its own`);
-    // Before anything else is asked of it: its time may be up, and no pass has seen that yet.
-    this.driveWait(def);
     const over = this.notWaiting(nodeId, iter);
-    if (over) {
-      void this.kick();
-      throw new Error(`${over}: signal "${signalId}" was refused`);
-    }
+    if (over) throw new Error(`${over}: signal "${signalId}" was refused`);
     const problems = checkSignalData(def.data_schema, data, this.wf.nodes.map((n) => n.id));
     if (problems.length) throw new Error(`signal "${signalId}" was refused, and ${nodeId} still waits: ${problems.join('; ')}`);
     const given = { ...(data as Record<string, string>) };
@@ -2422,11 +2446,17 @@ export class RunHost {
     }
   }
 
-  async recover(nodeId: string, action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate', opts: { port?: string; hold?: string; block_id?: string }): Promise<string> {
+  async recover(nodeId: string, action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate', opts: { port?: string; hold?: string; block_id?: string; expected_iter?: number | null }): Promise<string> {
     const n = this.core.node(nodeId);
     const def = this.core.def(nodeId);
     // Every action is validated here, not only in the canvas menu: the CLI and IPC reach this directly.
     if (this.core.state.ended) throw new Error(`the run has ended (${this.core.state.ended.outcome}): nothing to recover`);
+    // What was chosen for one iteration must not be done to the next one. Asked again after everything that takes time.
+    const pinned = () => {
+      const want = opts.expected_iter ?? null;
+      if (want !== null && want !== n.iter) throw new Error(`${nodeId} is in iteration ${n.iter} now, not ${want}: nothing was done`);
+    };
+    pinned();
     const clearHolds = (why: string) => {
       for (const h of [...this.core.state.holds.values()]) if (h.node === nodeId && (!opts.hold || h.id === opts.hold)) this.emit({ t: 'hold_cleared', id: h.id, action: why });
     };
@@ -2451,7 +2481,10 @@ export class RunHost {
       case 'restart':
         this.assertRerunnable(nodeId, action);
         if (def.type === 'agent' && this.spawning.has(nodeId)) throw new Error(`${nodeId} is being spawned right now; try again in a moment`);
-        if (action === 'restart' && (await this.closeOld(nodeId))) this.assertRerunnable(nodeId, action); // it may have finished meanwhile
+        if (action === 'restart' && (await this.closeOld(nodeId))) {
+          pinned();
+          this.assertRerunnable(nodeId, action); // it may have finished meanwhile
+        }
         // From here on nothing is waited for: a log that ends in between is one of an engine that died (see `finishHalfway`).
         clearHolds(action);
         this.killShell(nodeId); // never two copies of a command in one checkout
@@ -2465,6 +2498,7 @@ export class RunHost {
         // A Restart fresh activation has its own pane: the reused session's pane is not its agent.
         const alive = (await this.livePane(nodeId)) ?? (this.freshStart(def, n.iter) ? null : await this.livePane(this.sessionRoot(def).id));
         if (alive) throw new Error(`the agent in pane ${alive} is still running: answer it there, or use Restart fresh`);
+        pinned();
         const session = this.core.state.rexSession;
         if (!session) throw new Error('run has no Rex session');
         const l = this.launchFor(nodeId, n.iter);
@@ -2560,6 +2594,7 @@ export class RunHost {
         if (!fg || isShellName(fg.name)) throw new Error(`pane ${opts.block_id} has no agent running (foreground: ${fg?.name ?? 'none'})`);
         // Again with no await before the event: a concurrent rebind of another slot may have taken it meanwhile.
         assertFree();
+        pinned();
         this.emit({ t: 'slot_bound', slot, block_id: opts.block_id });
         // Every node of this slot follows the new pane; undelivered work is re-sent there.
         for (const d of this.wf.nodes) {
@@ -2949,7 +2984,7 @@ export class RunHost {
           : {}),
         usage: lastUsage,
         ui: (def.ui as { x?: number; y?: number } | undefined) ?? null,
-        ...(def.type === 'wait' && n.phase === 'active' && !s.ended ? { wait: { signal: def.signal, deadline: isoTime(this.deadlineOf(def)), command: signalCommand(this.runId, def, n.iter) } } : {}),
+        ...(def.type === 'wait' && n.phase === 'active' && !s.ended ? { wait: { signal: def.signal, deadline: isoTime(this.deadlineOf(def)), command: signalCommand(this.runId, s.startedAt, def, n.iter) } } : {}),
         ...(def.type === 'end' ? { outcome: def.outcome } : {}),
         ...this.artifactsOf(def.id),
       };

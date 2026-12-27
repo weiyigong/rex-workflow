@@ -2,12 +2,16 @@
 import { parseArgs } from 'node:util';
 import { connectDaemon } from '../engine/ipcClient.ts';
 import { findRunRepo } from '../engine/runsIndex.ts';
+import { RUN_ID_RE } from '../schema/io.ts';
 import type { DaemonFeature } from '../schema/ipc.ts';
-import { signalIdProblem } from '../schema/signal.ts';
-import { DATA_KEY_RE } from '../schema/workflow.ts';
+import { isoTime, signalIdProblem } from '../schema/signal.ts';
+import { DATA_KEY_RE, NODE_ID_RE } from '../schema/workflow.ts';
 import { CliError } from './workflowFiles.ts';
 
-export const SIGNAL_USAGE = 'usage: rex-wf signal --run <id> --node <id> --iter <n> --signal-id <unique> [--data k=v]... [--summary <text>] [--json]';
+export const SIGNAL_USAGE = 'usage: rex-wf signal --run <id> [--started-at <iso>] --node <id> --iter <n> --signal-id <unique> [--data k=v]... [--summary <text>] [--json]';
+
+const MANY = { type: 'string', multiple: true } as const;
+const ISO_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/;
 
 export interface SignalRequest {
   run_id: string;
@@ -16,15 +20,18 @@ export interface SignalRequest {
   signal_id: string;
   data: Record<string, string>;
   summary: string | null;
+  /** When the run began that is meant; left out: whichever has the id now. */
+  expected_started_at?: string;
 }
 
 /**
  * What the arguments say, or a CliError. The run and the iteration are never guessed: whoever sends a signal
- * may be far away from the run, and one that reaches the wrong step cannot be taken back.
+ * may be far away from the run, and one that reaches the wrong step cannot be taken back. For the same reason
+ * two different values for one of them are refused, where the last one would win otherwise.
  */
 export function parseSignalArgs(args: readonly string[]): SignalRequest & { json: boolean } {
   const bad = (why: string) => new CliError(`${why}\n${SIGNAL_USAGE}`, 2);
-  const options = { run: { type: 'string' }, node: { type: 'string' }, iter: { type: 'string' }, 'signal-id': { type: 'string' }, data: { type: 'string', multiple: true }, summary: { type: 'string' }, json: { type: 'boolean' } } as const;
+  const options = { run: MANY, 'started-at': MANY, node: MANY, iter: MANY, 'signal-id': MANY, data: MANY, summary: MANY, json: { type: 'boolean' } } as const;
   const read = () => {
     try {
       return parseArgs({ args: [...args], options }).values;
@@ -32,14 +39,25 @@ export function parseSignalArgs(args: readonly string[]): SignalRequest & { json
       throw bad((e as Error).message);
     }
   };
-  const v = read();
+  const given = read();
+  const one = (k: 'run' | 'started-at' | 'node' | 'iter' | 'signal-id' | 'summary'): string | undefined => {
+    const values = new Set(given[k]);
+    if (values.size > 1) throw bad(`--${k} is given twice, with different values`);
+    return [...values][0];
+  };
+  const v = { run: one('run'), node: one('node'), iter: one('iter'), 'signal-id': one('signal-id'), summary: one('summary'), 'started-at': one('started-at') };
   for (const k of ['run', 'node', 'iter', 'signal-id'] as const) if (v[k] === undefined) throw bad(`--${k} is needed`);
+  if (!RUN_ID_RE.test(v.run!)) throw bad(`--run: "${v.run}" cannot be the id of a run`);
+  if (!NODE_ID_RE.test(v.node!)) throw bad(`--node: "${v.node}" cannot be the id of a step`);
   const iter = Number(v.iter);
   if (!/^[0-9]+$/.test(v.iter!) || !Number.isSafeInteger(iter) || iter < 1) throw bad(`--iter must be a positive integer (got "${v.iter}")`);
   const id = signalIdProblem(v['signal-id']);
   if (id) throw bad(`--signal-id: ${id}`);
+  const at = v['started-at'];
+  const started = at === undefined ? null : ISO_RE.test(at) ? isoTime(Date.parse(at)) : null;
+  if (at !== undefined && !started) throw bad(`--started-at must be the time at which the run began, as rex-wf status shows it (got "${at}")`);
   const data = new Map<string, string>();
-  for (const kv of v.data ?? []) {
+  for (const kv of given.data ?? []) {
     const eq = kv.indexOf('=');
     const key = kv.slice(0, eq);
     if (eq <= 0) throw bad(`--data expects KEY=VALUE (got "${kv}")`);
@@ -47,7 +65,7 @@ export function parseSignalArgs(args: readonly string[]): SignalRequest & { json
     if (data.has(key)) throw bad(`--data ${key} is given twice`);
     data.set(key, kv.slice(eq + 1));
   }
-  return { run_id: v.run!, node: v.node!, iter, signal_id: v['signal-id']!, data: Object.fromEntries(data), summary: v.summary ?? null, json: !!v.json };
+  return { run_id: v.run!, node: v.node!, iter, signal_id: v['signal-id']!, data: Object.fromEntries(data), summary: v.summary ?? null, ...(started ? { expected_started_at: started } : {}), json: !!given.json };
 }
 
 export async function runSignal(args: readonly string[], out: (s: string) => void = (s) => void process.stdout.write(s)): Promise<number> {

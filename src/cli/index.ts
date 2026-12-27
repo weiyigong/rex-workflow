@@ -68,9 +68,10 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
                              (no --run and not exactly one active run here: Home)
   rex-wf log <node> [--run <id>] [--iter <n>]   (follow a Command/Script/Test log; closing it stops nothing)
   rex-wf focus [--run <id>] [--canvas <id>] --node <id> --iter <n>  (navigation result as JSON)
-  rex-wf signal --run <id> --node <id> --iter <n> --signal-id <unique> [--data k=v]... [--summary "..."] [--json]
+  rex-wf signal --run <id> [--started-at <iso>] --node <id> --iter <n> --signal-id <unique> [--data k=v]... [--summary "..."] [--json]
                              (tell a waiting Wait step that what it waits for has happened; safe to send again
-                             with the same --signal-id; rex-wf status shows the exact command)
+                             with the same --signal-id; rex-wf status shows the exact command.
+                             --started-at: refuse a later run that has the same id)
   rex-wf pause|resume|stop [--run <id>]
   rex-wf recover --run <id> <node> <resume|restart|retry|complete|clear|reintegrate|rebind> [--port P] [--block B]
   rex-wf done <ticket> [--verdict V]... [--data K=V]... [--summary "..."] [--output-stdin] [--error "..."] [--amend]

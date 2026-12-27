@@ -381,12 +381,15 @@ export class Daemon {
       }
       case 'recover': {
         const p = params as IpcMethods['recover']['params'];
-        const detail = await this.host(p.run_id).recover(p.node, p.action, { port: p.port, hold: p.hold, block_id: p.block_id });
+        const detail = await this.host(p.run_id).recover(p.node, p.action, { port: p.port, hold: p.hold, block_id: p.block_id, expected_iter: p.expected_iter });
         return { ok: true, detail };
       }
       case 'signal': {
         const p = params as IpcMethods['signal']['params'];
-        return this.host(p.run_id).signal(p.node, p.iter, p.signal_id, p.data ?? {}, p.summary ?? null);
+        const h = this.host(p.run_id);
+        const want = p.expected_started_at ?? null;
+        if (want !== null && want !== h.core.state.startedAt) throw new Error(`a different run now has the id ${p.run_id} (it started at ${h.core.state.startedAt}, not ${want}): signal "${p.signal_id}" was refused`);
+        return h.signal(p.node, p.iter, p.signal_id, p.data, p.summary ?? null); // `data: null` is no data left out: it is refused
       }
       case 'hook_retry': {
         const p = params as IpcMethods['hook_retry']['params'];
