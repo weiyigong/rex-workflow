@@ -1,0 +1,290 @@
+/** The Home block: what it lists, what it opens, and that looking at it starts and writes nothing. */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { generateWorkflow } from '../../src/cli/new.ts';
+import { RunPaths } from '../../src/engine/paths.ts';
+import type { RunIndexEntry } from '../../src/engine/runsIndex.ts';
+import { Navigator } from '../../src/plugin/navigator.ts';
+import { stepToShow } from '../../src/plugin/home.ts';
+import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { type BlockSetup, run, settle, setupBlocks } from './helpers/plugin.ts';
+
+const choices = [{ id: 'approve', label: 'Approve', note: 'none', landing: false }] as NodeView['choices'];
+const GATE: Partial<NodeView> = { id: 'gate', type: 'gate', label: 'Plan gate', status: 'waiting on you', choices };
+const WORKING: Partial<NodeView> = { id: 'work', type: 'agent', label: 'Worker', status: 'working', provider: 'claude', block_id: 'block:work', started_at: '2026-01-01T00:00:00.000Z' };
+
+let tmp: string;
+let repo: string;
+let other: string;
+beforeEach(() => {
+  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-homeblock-')));
+  [repo, other] = [path.join(tmp, 'my-app'), path.join(tmp, 'other-app')];
+  for (const r of [repo, other]) fs.mkdirSync(path.join(r, '.rex-wf', 'workflows'), { recursive: true });
+});
+afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+const save = (name: string, content: string | object = generateWorkflow('solo'), where = repo): string => {
+  const file = path.join(where, '.rex-wf', 'workflows', `${name}.json`);
+  fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
+  return file;
+};
+const entry = (run_id: string, over: Partial<RunIndexEntry> = {}): RunIndexEntry => ({ run_id, repo, workflow: 'wf', status: 'ended', started_at: '2026-01-01T00:00:00.000Z', ...over });
+
+interface HomeSetup extends BlockSetup { runs?: RunSnapshot[]; index?: RunIndexEntry[]; options?: object; down?: boolean; rows?: number }
+async function home(o: HomeSetup = {}) {
+  const index: Record<string, RunIndexEntry> = Object.fromEntries((o.index ?? []).map((e) => [e.run_id, e]));
+  const t = await setupBlocks(o.runs ?? [], { ...o, discovery: { readIndex: () => index, pollMs: 20, ...o.discovery } });
+  if (o.down) t.daemon.up = false;
+  const b = await t.open('h', 'home', o.options ?? { repo }, 110, o.rows ?? 40);
+  const keys = async (): Promise<string[]> => (await b.list()).items.map((i: any) => i.key);
+  return { t, b, index, keys, select: (key: string) => b.call('select', { key }) };
+}
+
+describe('what Home lists', () => {
+  it('has everything in its sections, the most urgent first', async () => {
+    const plan = save('plan');
+    const { b, keys } = await home({
+      runs: [run('r1', [GATE, WORKING], { repo }), run('r2', [GATE], { repo: other, started_at: '2026-01-02T00:00:00.000Z' })],
+      index: [entry('old-1'), entry('old-2', { started_at: '2026-01-03T00:00:00.000Z' }), entry('elsewhere', { repo: other })],
+    });
+    const screen = b.screen();
+    const at = ['Needs You (2)', 'Active Runs (1)', 'Saved Workflows (1)', 'Create', 'Recent Runs (2)'].map((s) => screen.indexOf(s));
+    expect(at.every((x, i) => x > (at[i - 1] ?? 0)), screen).toBe(true);
+    // What needs you is of all repositories, and says of which. The rest is of this one.
+    expect(await keys()).toEqual(['r1/gate@1', 'r2/gate@1', 'run:r1', `wf:${plan}`, 'create:new', 'create:template', 'create:more', 'create:demo', 'recent:old-2', 'recent:old-1']);
+    expect(screen).toMatch(/DECISION Plan gate other-app · r2/);
+    expect(b.lines()[0]).toMatch(/Home +my-app · 2 waiting · 1 active run.*● live/);
+    expect(screen).toMatch(/● r1 +my-app · running · 0\/2 done · 1 needs you/);
+  });
+
+  it('without a repository, has the workflows of those used last', async () => {
+    const [a, z] = [save('a'), save('z', undefined, other)];
+    fs.mkdirSync(path.join(tmp, 'bare'));
+    const { b, keys, t } = await home({ options: {}, index: [entry('x1', { started_at: '2026-01-01T00:00:00.000Z' }), entry('x2', { repo: other, started_at: '2026-02-01T00:00:00.000Z' }), entry('x3', { repo: path.join(tmp, 'bare'), started_at: '2026-03-01T00:00:00.000Z' }), entry('x4', { repo: tmp, workspace_kind: 'non-git' })] });
+    expect((await keys()).filter((k) => k.startsWith('wf:'))).toEqual([`wf:${z}`, `wf:${a}`]);
+    await b.call('select', { key: 'create:template' });
+    await b.go('open_selected');
+    expect(t.started).toEqual([{ label: 'rex-wf home --template', args: ['home', '--template'], cwd: other }]);
+  });
+
+  it('says what is missing where there is nothing', async () => {
+    const { b } = await home();
+    for (const s of ['Nothing needs you.', 'No run is active.', 'my-app has no saved workflow yet.', 'No run has ended yet.']) expect(b.screen()).toContain(s);
+    const none = await home({ options: {} });
+    expect(none.b.screen()).toContain('{"repo":"<folder>"}');
+    expect((await none.b.list()).items.map((i: any) => i.key)).toEqual(['create:demo']);
+  });
+
+  it('follows runs that are pushed, and files as they change, without being asked', async () => {
+    const { t, b, index } = await home();
+    t.daemon.push(run('r1', [GATE], { repo }));
+    await settle();
+    expect(b.screen()).toContain('Plan gate');
+    save('later');
+    await vi.waitFor(() => expect(b.screen()).toMatch(/✓ later/));
+    save('later', '{"nodes": 5}');
+    await vi.waitFor(() => expect(b.screen()).toMatch(/✗ later/));
+    index.done = entry('done');
+    await vi.waitFor(() => expect(b.screen()).toMatch(/■ done/));
+    expect(t.daemon.asked('status')).toBe(1);
+  });
+
+  it('checks a workflow once per version, and starts no agent program for it', async () => {
+    save('plan');
+    const check = vi.fn(() => ({ ok: true }));
+    const { b } = await home({ discovery: { check } });
+    for (let i = 0; i < 5; i++) await b.call('refresh');
+    expect(check).toHaveBeenCalledTimes(1);
+    // An agent named by agy would be looked up by running agy. Here its name is taken as it is.
+    const bin = path.join(tmp, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'agy'), `#!/bin/sh\ntouch '${tmp}/started'\n`, { mode: 0o755 });
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+    const wf = generateWorkflow('solo') as any;
+    wf.agents[Object.keys(wf.agents)[0]!] = { provider: 'agy', native: 'reviewer' };
+    save('native', wf);
+    const real = await home();
+    vi.unstubAllEnvs();
+    expect(real.b.screen()).toMatch(/✓ native/);
+    expect(fs.existsSync(path.join(tmp, 'started'))).toBe(false);
+  });
+
+  it('draws at every size without going over the edge', async () => {
+    save('a-very-long-name-'.repeat(3));
+    const { t } = await home({ runs: [run('r1', [GATE, WORKING], { repo })], index: [entry('o')] });
+    for (const [cols, rows] of [[1, 1], [20, 4], [30, 9], [60, 12], [300, 90]] as const) {
+      const b = await t.open(`h${cols}`, 'home', { repo }, cols, rows);
+      expect(b.lines()).toHaveLength(rows);
+      await b.call('toggle_help');
+      await b.call('toggle_help');
+      await b.type('\x1b[F');
+    }
+    expect(t.rex.logs).toEqual([]);
+  });
+});
+
+describe('without a daemon', () => {
+  it('shows what the files say, starts nothing, and is live once there is one', async () => {
+    const file = save('plan');
+    const { t, b, keys } = await home({ down: true, index: [entry('r9', { status: 'active' })] });
+    expect(b.lines()[0]).toContain('○ daemon not running');
+    expect(b.screen()).toContain('It starts with the next run.');
+    expect(b.screen()).toMatch(/○ r9 +my-app · state unknown without the daemon/);
+    expect((await keys()).slice(0, 2)).toEqual(['run:r9', `wf:${file}`]);
+    expect(t.started).toEqual([]);
+    // Only an explicit opening starts the canvas, which starts the daemon.
+    await b.call('select', { key: 'run:r9' });
+    await b.go('open_selected');
+    expect(t.started).toEqual([{ label: 'rex-wf canvas', args: ['canvas', '--run', 'r9'], cwd: repo }]);
+    t.daemon.up = true;
+    await vi.waitFor(() => expect(b.lines()[0]).toContain('● live'));
+    expect(b.screen()).not.toContain('r9');
+  });
+});
+
+describe('what Home opens', () => {
+  it('the card of a decision, with enter or a second click, and its canvas with c', async () => {
+    const submit = vi.fn();
+    const { t, b, select } = await home({ runs: [run('r1', [GATE], { repo })], submit });
+    await select('r1/gate@1');
+    await b.press('\r', [{ method: 'open_selected' }]);
+    expect((await b.list()).deciding).toBe('r1/gate@1');
+    await b.press('\x1b[27u');
+    await b.press('c', [{ method: 'focus_selected' }]);
+    expect(t.went).toEqual([['canvas', 'h', 'r1/gate@1']]);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('the pane of an agent, and the canvas of a run at what waits there', async () => {
+    const asking = { ...WORKING, status: 'needs you' as const };
+    const { t, b, select } = await home({ runs: [run('r1', [{ id: 'start', type: 'start' }, WORKING, GATE], { repo }), run('r2', [asking], { repo })] });
+    await select('r2/work@1');
+    await b.go('open_selected');
+    await select('run:r1');
+    await b.go('open_selected');
+    await b.go('focus_selected');
+    expect(t.went).toEqual([['open', 'h', 'r2/work@1'], ['canvas', 'h', 'run:r1'], ['canvas', 'h', 'run:r1']]);
+    expect(stepToShow(t.feed.runs.get('r1')!)!.node.id).toBe('gate');
+    expect(stepToShow(run('x', [{ id: 'a', iter: 0 }]))).toBeNull();
+  });
+
+  it('launch, editor and demo, each in a tab of its own', async () => {
+    const file = save('plan');
+    const { t, b, select } = await home();
+    await select(`wf:${file}`);
+    await b.press('\r', [{ method: 'open_selected' }]);
+    await b.press('e', [{ method: 'edit_selected' }]);
+    await select('create:new');
+    await b.go('open_selected');
+    await select('create:demo');
+    await b.go('open_selected');
+    expect(t.started.map((p) => [p.args, p.cwd])).toEqual([[['home', '--run', file], repo], [['canvas', '--edit', file], repo], [['home', '--new'], repo], [['demo'], repo]]);
+    expect(await b.go('edit_selected')).toMatchObject({ status: 'failed', message: expect.stringContaining('only a saved workflow') });
+    expect(await b.go('focus_selected')).toMatchObject({ status: 'failed' });
+  });
+
+  it('never makes a method wait for Rex', async () => {
+    const file = save('plan');
+    const { t, b, select } = await home({ start: () => new Promise(() => {}) });
+    await select(`wf:${file}`);
+    expect(await b.call('open_selected')).toEqual({ status: 'opening', key: `wf:${file}` });
+    expect((await b.call('edit_selected')).status).toBe('busy');
+    expect(await b.list()).toMatchObject({ opening: `wf:${file}`, last: null });
+    expect(t.started).toHaveLength(1);
+  });
+
+  it('not a broken workflow, but its editor', async () => {
+    const file = save('bad', '{');
+    const { t, b, select } = await home();
+    await select(`wf:${file}`);
+    expect(await b.go('open_selected')).toMatchObject({ status: 'failed', message: expect.stringMatching(/bad is not valid: .*Edit it first/) });
+    expect(t.started).toEqual([]);
+    expect((await b.go('edit_selected')).status).toBe('focused');
+  });
+
+  it('the summary of a run that ended, in the block itself where there is no pane', async () => {
+    const { summaryFile } = new RunPaths(repo, 'old');
+    fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
+    const { t, b, select } = await home({ index: [entry('old'), entry('bare')], view: async () => { throw new Error('no tab'); } });
+    await select('recent:bare');
+    expect(await b.go('open_selected')).toMatchObject({ status: 'failed', message: 'bare left no summary' });
+    fs.writeFileSync(summaryFile, 'It went well.\n');
+    await select('recent:old');
+    await b.go('open_selected');
+    expect(t.viewed).toHaveLength(1);
+    expect(b.screen()).toContain('It went well.');
+    await b.press('\x1b[27u');
+    expect(b.screen()).toContain('Recent Runs');
+  });
+});
+
+describe('what Home saves', () => {
+  it('is the selection and the filter, each as soon as it is chosen', async () => {
+    const file = save('plan');
+    const { t, b, select, keys } = await home({ runs: [run('r1', [GATE], { repo })], index: [entry('old')] });
+    const before = b.checkpoints();
+    await select(`wf:${file}`);
+    expect(b.checkpoints()).toBe(before + 1);
+    expect(await b.call('toggle_filter')).toEqual({ filter: 'runs' });
+    expect(b.checkpoints()).toBe(before + 2);
+    expect(await keys()).toEqual(['r1/gate@1', 'run:r1']);
+    await t.rex.request({ type: 'block.snapshot', block_id: 'h', dir: t.rex.dir });
+    const text = fs.readFileSync(path.join(t.rex.dir, 'state.json'), 'utf8');
+    expect(JSON.parse(text)).toEqual({ selected: `wf:${file}`, filter: true });
+    await b.call('toggle_filter');
+    await t.rex.request({ type: 'block.snapshot', block_id: 'h', dir: t.rex.dir });
+    await t.rex.request({ type: 'block.restore', block_id: 'again', flavor: 'home', options: { repo }, dir: t.rex.dir });
+    await settle();
+    expect((await t.rex.call('again', 'list')).result).toMatchObject({ selected: `wf:${file}`, filter: 'all' });
+  });
+
+  it('shows the keys that work now, and names editing only here', async () => {
+    const { t, b } = await home();
+    expect(b.lines().at(-1)).toMatch(/enter open.*d decide.*e edit.*c canvas.*f filter.*r refresh.*\? help/);
+    t.rex.event('h', 'keys_changed', { keys: [{ key: 'x', action: 'edit_selected' }, { key: '?', action: 'toggle_help' }] });
+    await settle();
+    expect(b.lines().at(-1)).toMatch(/x edit.*\? help/);
+    await b.press('?', [{ method: 'toggle_help' }]);
+    expect(b.screen()).toMatch(/x +Edit the Selected Workflow/);
+    const n = await t.open('n', 'needs_you');
+    expect(n.lines().at(-1)).not.toContain('edit');
+  });
+
+  it('changes its colours with the theme', async () => {
+    const { b } = await home();
+    const dark = JSON.stringify(b.block.p);
+    await b.type('\x1b[?997;2n');
+    await b.type('\x1b]10;rgb:0000/0000/0000\x1b\\\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62c');
+    await vi.waitFor(() => expect(JSON.stringify(b.block.p)).not.toBe(dark));
+  });
+});
+
+describe('the way to a new tab', () => {
+  const rexOf = (over: object = {}) => ({ server: 'unix:///tmp/x.sock', jump: vi.fn(), sessionOf: vi.fn(async () => 's1'), listBlocks: vi.fn(async () => [{ block_id: 'h', window_id: 'w1' }]), newWindow: vi.fn(async (_s: string, _o: any) => ({ window_id: 'w2', block_ids: ['b2'] })), newFloating: vi.fn(async (_s: string, _w: string, _b: any) => ({})), ...over });
+
+  it('runs rex-wf in the session of the block, with the environment that it needs', async () => {
+    vi.stubEnv('REX_WF_STATE_DIR', '/state');
+    const rex = rexOf();
+    const r = await new Navigator(rex as never, {} as never, { bin: '/abs/rex-wf', path: '/opt/bin:/bin' }).start('h', { label: 'edit plan', args: ['canvas', '--edit', 'a b.json'], cwd: '/repo' });
+    vi.unstubAllEnvs();
+    expect(r).toEqual({ status: 'focused', message: 'opened edit plan', block_id: 'b2' });
+    const [session, o] = rex.newWindow.mock.calls[0]!;
+    expect([session, o.label, o.focus]).toEqual(['s1', 'edit plan', true]);
+    const { command, cwd, env } = o.layout.block.options;
+    expect(command.slice(3)).toEqual(['/abs/rex-wf', 'canvas', '--edit', 'a b.json']);
+    expect(cwd).toBe('/repo');
+    expect(env).toMatchObject({ PATH: '/opt/bin:/bin', REX_SERVER: 'unix:///tmp/x.sock', REX_WF_STATE_DIR: '/state' });
+    expect(env).not.toHaveProperty('REX_WF_RUN');
+  });
+
+  it('opens files over the tab of the block, and says when that tab is gone', async () => {
+    const rex = rexOf();
+    const nav = new Navigator(rex as never, {} as never, { bin: 'rex-wf' });
+    await nav.view('h', 'Review file', ['/run/gate.md']);
+    expect(rex.newFloating.mock.calls[0]!.slice(0, 2)).toEqual(['s1', 'w1']);
+    expect(rex.newFloating.mock.calls[0]![2]).toMatchObject({ label: 'view Review file', argv: ['/bin/sh', '-c', '${PAGER:-less -R} "$@"', 'sh', '/run/gate.md'], cwd: '/run' });
+    await expect(nav.view('gone', 'x', ['/run/gate.md'])).rejects.toThrow('gone');
+  });
+});

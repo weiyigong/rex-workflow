@@ -1,8 +1,13 @@
-/** Takes the user from a block to an agent's pane or to an exact step in a run's canvas. It decides nothing. */
+/**
+ * Takes the user from a block to an agent's pane, to an exact step in a run's canvas, or to a rex-wf program
+ * in a new tab. It decides nothing. All of it asks Rex, so no method of a block may wait for it.
+ */
+import path from 'node:path';
+import { openFloatingPane } from '../canvas/filePane.ts';
 import { needsAttention } from '../schema/attention.ts';
 import type { FocusTarget, NodeView, RunSnapshot } from '../schema/ipc.ts';
-import type { PresentationHost } from '../engine/presentationHost.ts';
-import type { PanePlace, RexClient } from '../engine/rexClient.ts';
+import { type PresentationHost, paneEnv } from '../engine/presentationHost.ts';
+import { type PanePlace, type RexClient, shellBlock } from '../engine/rexClient.ts';
 
 /** A step of a run, as a list shows it. */
 export interface Step {
@@ -34,12 +39,22 @@ export function focusTargetOf(n: NodeView): FocusTarget {
 
 const manual = (what: string, place: PanePlace, reason: string): string => `${what} is in session "${place.session}", tab ${place.tab}, pane "${place.pane}" (${reason})`;
 
+/** A rex-wf command that needs a terminal. */
+export interface Program {
+  /** For the tab and the pane. */
+  label: string;
+  args: string[];
+  cwd: string;
+}
+
+type NavigatorRex = Pick<RexClient, 'jump' | 'server' | 'sessionOf' | 'listBlocks' | 'newWindow' | 'newFloating'>;
+
 export class Navigator {
-  private readonly rex: Pick<RexClient, 'jump'>;
+  private readonly rex: NavigatorRex;
   private readonly host: Pick<PresentationHost, 'focus'>;
   private readonly launch: { bin: string; path?: string };
 
-  constructor(rex: Pick<RexClient, 'jump'>, host: Pick<PresentationHost, 'focus'>, launch: { bin: string; path?: string }) {
+  constructor(rex: NavigatorRex, host: Pick<PresentationHost, 'focus'>, launch: { bin: string; path?: string }) {
     this.rex = rex;
     this.host = host;
     this.launch = launch;
@@ -64,5 +79,19 @@ export class Navigator {
     if (r.status === 'stale') return { status: 'stale', message: `${stepName(s)} ${needsAttention(s.node) ? 'no longer needs you' : 'has moved on'}` };
     if (r.status === 'manual') return { status: 'manual', message: manual('the canvas', r.place, r.reason), block_id: r.block_id, place: r.place };
     return { status: 'focused', message: `showing ${stepName(s)} in ${r.opened ? 'a new' : 'its'} canvas`, block_id: r.block_id };
+  }
+
+  /** Run it in a new tab of the block's session, and go there. The tab closes when it ends well. */
+  async start(from: string, p: Program): Promise<Outcome> {
+    const session = await this.rex.sessionOf(from);
+    if (!session) throw new Error('the session of this block was not found');
+    const argv = ['/bin/sh', '-c', '"$0" "$@" || { printf "\\nPress Enter to close this tab. "; read -r _; }', this.launch.bin, ...p.args];
+    const w = await this.rex.newWindow(session, { label: p.label, layout: shellBlock({ label: p.label, argv, cwd: p.cwd, env: paneEnv(this.rex, this.launch.path) }), focus: true });
+    return { status: 'focused', message: `opened ${p.label}`, ...(w.block_ids[0] ? { block_id: w.block_ids[0] } : {}) };
+  }
+
+  /** Files to read, in a pager over the block. The pager is the one that the pane's own environment names. */
+  view(from: string, label: string, files: string[]): Promise<void> {
+    return openFloatingPane(this.rex, from, { label: `view ${label}`, argv: ['/bin/sh', '-c', '${PAGER:-less -R} "$@"', 'sh', ...files], cwd: path.dirname(files[0]!) });
   }
 }

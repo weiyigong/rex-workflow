@@ -1,10 +1,13 @@
-/** `rex-wf plugin`: the read-only rex-wf blocks for Rex 1.1. Rex starts it, from `rex.plugin{ command = … }`. */
+/** `rex-wf plugin`: the rex-wf blocks for Rex 1.1. Rex starts it, from `rex.plugin{ command = … }`. */
 import { binPath } from '../engine/ipcClient.ts';
 import { TerminalPresentationHost } from '../engine/presentationHost.ts';
 import { RexClient } from '../engine/rexClient.ts';
-import { CREATOR, MONITOR, NEEDS_YOU, PLUGIN_VERSION } from './contract.ts';
+import { CREATOR, HOME, MONITOR, NEEDS_YOU, PLUGIN_VERSION } from './contract.ts';
 import { DaemonFeed } from './daemonFeed.ts';
+import { cardDecider } from './decider.ts';
+import type { DiscoveryOptions } from './discovery.ts';
 import { scrubEnv } from './env.ts';
+import { HomeBlock } from './home.ts';
 import { ACTIONS, DEFAULT_KEYS } from './keymap.ts';
 import { MonitorBlock } from './monitor.ts';
 import { Navigator } from './navigator.ts';
@@ -12,12 +15,12 @@ import { NeedsYouBlock } from './needsYou.ts';
 import { PluginConnection, type PluginDef, pipeIO, pluginPipes } from './rexProtocol.ts';
 import type { BlockDeps } from './stepList.ts';
 
-export function pluginDef(deps: BlockDeps): PluginDef {
+export function pluginDef(deps: BlockDeps & { discovery?: DiscoveryOptions }): PluginDef {
   return {
     version: PLUGIN_VERSION,
     creator: CREATOR,
     title: 'rex-wf',
-    description: 'Shows rex-wf runs and goes to their panes. Read-only: decisions are made in the canvas.',
+    description: 'Shows rex-wf runs, goes to their panes, and opens the card on which you decide.',
     flavors: [
       {
         name: NEEDS_YOU,
@@ -32,9 +35,16 @@ export function pluginDef(deps: BlockDeps): PluginDef {
         options_schema: { type: 'object', properties: { run: { type: 'string', description: 'The run to show. Left out: all active runs.' } }, additionalProperties: false },
         create: (ctx, options, saved) => new MonitorBlock(ctx, deps, options, saved),
       },
+      {
+        name: HOME,
+        title: 'Workflow: Home',
+        description: 'What needs you, active runs, saved workflows, new ones, and recent runs.',
+        options_schema: { type: 'object', properties: { repo: { type: 'string', description: 'The repository whose runs and workflows to show. Left out: all runs, and the workflows of the repositories used last.' } }, additionalProperties: false },
+        create: (ctx, options, saved) => new HomeBlock(ctx, deps, options, saved),
+      },
     ],
     events: {
-      selection_changed: { type: 'object', properties: { key: { type: 'string', description: 'The key of the step, as list returns it.' } }, required: ['key'], additionalProperties: false },
+      selection_changed: { type: 'object', properties: { key: { type: 'string', description: 'The key of the item, as list returns it.' } }, required: ['key'], additionalProperties: false },
       opened: { type: 'object', properties: { status: { type: 'string', description: 'focused, manual, stale or failed.' }, message: { type: 'string' } }, required: ['status', 'message'], additionalProperties: false },
     },
     methods: Object.fromEntries(Object.entries(ACTIONS).map(([name, { hint: _, ...method }]) => [name, method])),
@@ -72,6 +82,6 @@ export function runPlugin(o: PluginOptions = {}): boolean {
   const feed = new DaemonFeed();
   const host = new TerminalPresentationHost({ rex, navigate: (p) => feed.focus(p) });
   const path = process.env.PATH;
-  new PluginConnection(pluginDef({ feed, navigator: new Navigator(rex, host, { bin: binPath(), ...(path ? { path } : {}) }) }), io);
+  new PluginConnection(pluginDef({ feed, navigator: new Navigator(rex, host, { bin: binPath(), ...(path ? { path } : {}) }), submit: cardDecider() }), io);
   return true;
 }

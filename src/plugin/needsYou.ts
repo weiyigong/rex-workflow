@@ -1,9 +1,10 @@
 /** The Needs You block: what waits for the user in all runs. */
-import { fit } from '../canvas/buffer.ts';
+import { type Screen, fit } from '../canvas/buffer.ts';
+import type { Palette } from '../canvas/renderer.ts';
 import { attentionReason, needsAttention } from '../schema/attention.ts';
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type Step, isPendingGate } from './navigator.ts';
-import { type Line, StepListBlock } from './stepList.ts';
+import { type Line, StepListBlock, stepEntry } from './stepList.ts';
 
 export type Need = 'decision' | 'agent' | 'hold';
 export const needOf = (n: NodeView): Need => (n.holds?.length ? 'hold' : isPendingGate(n) ? 'decision' : 'agent');
@@ -18,6 +19,34 @@ export function waitingSteps(runs: Iterable<RunSnapshot>, decisionsOnly = false)
 }
 
 const TAG: Record<Need, string> = { decision: 'DECISION', agent: 'AGENT', hold: 'HOLD' };
+
+/** What waits, where, and on the line below why. */
+export function needLines(step: Step, scr: Screen, p: Palette, repo?: string): Line[] {
+  const need = needOf(step.node);
+  const entry = stepEntry(step);
+  return [
+    {
+      selectable: true,
+      entry,
+      draw: (r, y, { selected }) => {
+        const bg = selected ? p.selBg : null;
+        const color = { decision: p.gate, agent: p.quiet, hold: p.needs }[need];
+        scr.text(r.x, y, selected ? '› ' : '  ', { fg: p.accent, bg });
+        let x = scr.text(r.x + 2, y, TAG[need], { fg: color, bold: true, bg }) + 1;
+        x = scr.text(x, y, fit(entry.name, r.w - x), { bold: true, bg }) + 1;
+        const where = [...(repo ? [repo] : []), step.run.run_id, ...(step.node.iter > 1 ? [`iter ${step.node.iter}`] : []), ...(step.node.provider ? [step.node.provider] : [])].join(' · ');
+        scr.text(x, y, fit(where, r.x + r.w - x), { fg: p.dim, bg });
+      },
+    },
+    {
+      selectable: false,
+      entry,
+      draw: (r, y, { selected }) => {
+        scr.text(r.x + 4, y, fit(attentionReason(step.node), r.w - 5), { fg: p.dim, bg: selected ? p.selBg : null });
+      },
+    },
+  ];
+}
 
 export class NeedsYouBlock extends StepListBlock {
   protected readonly name = 'Needs You';
@@ -41,31 +70,6 @@ export class NeedsYouBlock extends StepListBlock {
   }
 
   protected build(): Line[] {
-    return waitingSteps(this.feed.runs.values(), this.filter).flatMap((step): Line[] => {
-      const need = needOf(step.node);
-      return [
-        {
-          selectable: true,
-          step,
-          draw: (r, y, { selected }) => {
-            const { scr, p } = this;
-            const bg = selected ? p.selBg : null;
-            const color = { decision: p.gate, agent: p.quiet, hold: p.needs }[need];
-            scr.text(r.x, y, selected ? '› ' : '  ', { fg: p.accent, bg });
-            let x = scr.text(r.x + 2, y, TAG[need], { fg: color, bold: true, bg }) + 1;
-            x = scr.text(x, y, fit(step.node.label || step.node.id, r.w - x), { bold: true, bg }) + 1;
-            const where = [step.run.run_id, ...(step.node.iter > 1 ? [`iter ${step.node.iter}`] : []), ...(step.node.provider ? [step.node.provider] : [])].join(' · ');
-            scr.text(x, y, fit(where, r.x + r.w - x), { fg: p.dim, bg });
-          },
-        },
-        {
-          selectable: false,
-          step,
-          draw: (r, y, { selected }) => {
-            this.scr.text(r.x + 4, y, fit(attentionReason(step.node), r.w - 5), { fg: this.p.dim, bg: selected ? this.p.selBg : null });
-          },
-        },
-      ];
-    });
+    return waitingSteps(this.feed.runs.values(), this.filter).flatMap((step) => needLines(step, this.scr, this.p));
   }
 }

@@ -3,7 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Duplex, PassThrough } from 'node:stream';
-import type { ReadOnlyDaemon } from '../../../src/plugin/daemonFeed.ts';
+import { afterEach } from 'vitest';
+import type { Submit } from '../../../src/canvas/decisionDesk.ts';
+import { DaemonFeed, type ReadOnlyDaemon } from '../../../src/plugin/daemonFeed.ts';
+import type { DiscoveryOptions } from '../../../src/plugin/discovery.ts';
+import { pluginDef } from '../../../src/plugin/index.ts';
+import type { Outcome, Program, Step } from '../../../src/plugin/navigator.ts';
 import { PluginConnection, type PluginDef } from '../../../src/plugin/rexProtocol.ts';
 import type { CanvasFocus, CanvasFocusResult, IpcEvent, NodeView, RunSnapshot } from '../../../src/schema/ipc.ts';
 
@@ -118,4 +123,89 @@ export function fakeDaemon(runs: RunSnapshot[]) {
     asked: (method: string) => calls.filter((c) => c.method === method).length,
   };
   return d;
+}
+
+const cleanups: (() => void)[] = [];
+afterEach(() => cleanups.splice(0).forEach((fn) => fn()));
+
+export interface BlockSetup {
+  outcome?: (where: string, s: Step) => Promise<Outcome> | Outcome;
+  submit?: Submit;
+  view?: (label: string, files: string[]) => Promise<void>;
+  start?: (p: Program) => Promise<Outcome>;
+  discovery?: DiscoveryOptions;
+  now?: () => number;
+}
+
+/** The whole plugin on a fake Rex and a fake daemon, and what a person at a block can do. */
+export async function setupBlocks(runs: RunSnapshot[], o: BlockSetup | BlockSetup['outcome'] = {}) {
+  const s: BlockSetup = typeof o === 'function' ? { outcome: o } : o;
+  const outcome = s.outcome ?? ((): Outcome => ({ status: 'focused', message: 'there' }));
+  const daemon = fakeDaemon(runs);
+  const went: [string, string, string][] = [];
+  const started: Program[] = [];
+  const viewed: [string, string[]][] = [];
+  const feed = new DaemonFeed({ connect: daemon.connect, retryMs: 20, retryMaxMs: 40 });
+  const go = (where: string) => async (from: string, step: Step) => (went.push([where, from, step.key]), outcome(where, step));
+  const base = pluginDef({
+    feed,
+    navigator: {
+      open: go('open'), canvas: go('canvas'),
+      start: async (_, p) => (started.push(p), s.start?.(p) ?? { status: 'focused', message: `opened ${p.label}` }),
+      view: async (_, label, files) => (viewed.push([label, files]), s.view?.(label, files)),
+    },
+    submit: s.submit ?? (async () => { throw new Error('nothing may be decided here'); }),
+    discovery: { readIndex: () => ({}), ...s.discovery },
+    ...(s.now ? { now: s.now } : {}),
+  });
+  const made = new Map<string, any>();
+  const def: PluginDef = { ...base, flavors: base.flavors.map((f) => ({ ...f, create: (ctx, opts, saved) => { const b = f.create(ctx, opts, saved); made.set(ctx.id, b); return b; } })) };
+  const rex = fakeRex(def);
+  rex.hello();
+  const attach = async (id: string, cols = 100, rows = 20) => {
+    await rex.open(id, cols, rows);
+    await settle();
+    const stream = rex.streams.at(-1)!;
+    const screen = (): string => made.get(id).scr.dump();
+    const lines = () => screen().split('\n');
+    const at = (text: string): [number, number] => {
+      const y = lines().findIndex((l) => l.includes(text));
+      if (y < 0) throw new Error(`no "${text}" in\n${screen()}`);
+      return [lines()[y]!.indexOf(text) + 1, y + 1];
+    };
+    const type = async (d: string) => { stream.frame(1, d); await settle(); };
+    const click = (x: number, y: number) => type(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
+    return {
+      block: made.get(id), stream, screen, lines, type, click,
+      line: (what: string) => lines().findIndex((l) => l.includes(what)) + 1,
+      clickOn: async (text: string) => { const [x, y] = at(text); await click(x + 1, y); },
+      /** A key as Rex sends it: what it is bound to, the key, and later its release. */
+      press: async (key: string, actions: { method: string; args?: object }[] = [], code = key === '\r' ? 13 : key === '\x1b[27u' ? 27 : key.toLowerCase().codePointAt(0)!) => {
+        stream.frame(5, JSON.stringify(actions.length ? { actions } : {}));
+        stream.frame(1, key);
+        stream.frame(1, `\x1b[${code};1:3u`);
+        await settle();
+      },
+      list: async () => (await rex.call(id, 'list')).result,
+      call: async (m: string, a?: object) => (await rex.call(id, m, a)).result,
+      error: async (m: string, a?: object) => (await rex.call(id, m, a)).error,
+      /** Starts the action, and says how it ended. */
+      go: async (m: string) => {
+        const first = (await rex.call(id, m)).result;
+        if (first.status !== 'opening') return first;
+        await settle();
+        return (await rex.call(id, 'list')).result.last;
+      },
+      checkpoints: () => rex.sent.filter((m) => m.action?.type === 'checkpoint').length,
+    };
+  };
+  const open = async (id: string, flavor: string, options?: object, cols?: number, rows?: number) => {
+    await rex.create(id, flavor, options);
+    return attach(id, cols, rows);
+  };
+  cleanups.push(() => {
+    for (const b of made.values()) b.close();
+    rex.cleanup();
+  });
+  return { daemon, feed, rex, went, started, viewed, open, attach };
 }

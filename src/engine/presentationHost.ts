@@ -1,8 +1,8 @@
 /**
  * Where a run is shown in Rex: its canvas, and what may stand beside it.
  *
- * The canvas in a terminal pane is the default and the fallback, and the only place that can decide a
- * gate. On a Rex that runs the opt-in rex-wf plugin, a read-only Monitor block is added below it. The
+ * The canvas in a terminal pane is the default and the fallback, and can do everything. On a Rex that runs
+ * the opt-in rex-wf plugin, a Monitor block is added below it. The
  * engine opens and restores presentations; the plugin finds and focuses them. Both go through here.
  */
 import { CREATOR, MONITOR, PLUGIN_NAME, TESTED_API_REVISION, flavorName } from '../plugin/contract.ts';
@@ -77,14 +77,20 @@ const CANVAS_SHARE = 0.72;
 
 const reasonOf = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split('\n')[0]!;
 
-/** The canvas of `run`, started on `target` when one is given. */
-export function canvasLayout(rex: Pick<RexClient, 'server'>, run: PresentedRun, target?: FocusTarget): LayoutNode {
-  const env: Record<string, string> = { REX_WF_RUN: run.run_id, REX_WF_RUN_REPO: run.repo, REX_WF_NODE_BIN: process.execPath };
-  if (run.path) env.PATH = run.path;
+/** What a rex-wf program in a new pane needs of this process's environment, which Rex does not pass on. */
+export function paneEnv(rex: Pick<RexClient, 'server'>, path?: string): Record<string, string> {
+  const env: Record<string, string> = { REX_WF_NODE_BIN: process.execPath };
+  if (path) env.PATH = path;
   const server = rex.server ?? process.env.REX_SERVER;
   if (server) env.REX_SERVER = server;
-  // The canvas may be what starts the next daemon, so it gets the e2e hook too.
+  // The program may be what starts the next daemon, so it gets the e2e hook too.
   for (const k of ['REX_WF_STATE_DIR', 'REX_WF_REX_SERVER', 'REX_WF_FAKE_AGENT', 'REX_WF_REDUCE_MOTION']) if (process.env[k]) env[k] = process.env[k]!;
+  return env;
+}
+
+/** The canvas of `run`, started on `target` when one is given. */
+export function canvasLayout(rex: Pick<RexClient, 'server'>, run: PresentedRun, target?: FocusTarget): LayoutNode {
+  const env = { REX_WF_RUN: run.run_id, REX_WF_RUN_REPO: run.repo, ...paneEnv(rex, run.path) };
   if (target) {
     const flags = [...(target.pending_gate ? ['--pending-gate'] : []), ...(target.any_state ? ['--any-state'] : [])];
     const argv = [run.bin, 'canvas', '--run', run.run_id, '--node', target.node_id, '--iter', String(target.iter), ...flags];

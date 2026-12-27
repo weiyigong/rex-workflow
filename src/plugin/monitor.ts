@@ -8,7 +8,7 @@ import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type Step, isPendingGate } from './navigator.ts';
 import { byStart } from './needsYou.ts';
 import type { BlockContext } from './rexProtocol.ts';
-import { type BlockDeps, type Line, StepListBlock } from './stepList.ts';
+import { type BlockDeps, type Line, StepListBlock, stepEntry } from './stepList.ts';
 
 /** Under way, about to start, or waiting for the user. */
 export const isLive = (n: NodeView): boolean => needsAttention(n) || n.status === 'queued' || (!!n.started_at && !n.finished_at);
@@ -79,13 +79,13 @@ export class MonitorBlock extends StepListBlock {
     return this.shown().flatMap((run): Line[] => {
       const steps = monitorSteps(run, this.filter).map((step): Line => ({
         selectable: true,
-        step,
+        entry: stepEntry(step),
         draw: (r, y, { selected }) => drawRunRow(this.scr, this.p, r, step.node, y, selected, this.now()),
       }));
       if (this.runId) return steps;
       const header: Line = {
         selectable: false,
-        step: null,
+        entry: null,
         draw: (r, y) => {
           const x = this.scr.text(r.x + 1, y, fit(run.run_id, Math.floor(r.w / 2)), { bold: true });
           this.scr.text(x + 2, y, fit(runSummary(run, this.now()), r.x + r.w - x - 3), { fg: this.p.dim });

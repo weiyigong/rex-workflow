@@ -4,14 +4,14 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { scrubEnv } from '../../src/plugin/env.ts';
 import { Keymap, keyName } from '../../src/plugin/keymap.ts';
-import { type BlockContext, type KeyBinding, MethodError, type PluginBlock, type PluginDef, type Size, defaultKeys, pluginPipes, reportedKeys, welcome } from '../../src/plugin/rexProtocol.ts';
+import { type BoundAction, type BlockContext, type KeyBinding, MethodError, type PluginBlock, type PluginDef, type Size, defaultKeys, pluginPipes, reportedKeys, welcome } from '../../src/plugin/rexProtocol.ts';
 import { pluginDef, prepareEnv } from '../../src/plugin/index.ts';
 import { DaemonFeed } from '../../src/plugin/daemonFeed.ts';
 import { fakeRex, settle } from './helpers/plugin.ts';
 
 /** Records what Rex told it. */
 class Probe implements PluginBlock {
-  got: [string, unknown?][] = [];
+  got: [string, unknown?, unknown?][] = [];
   keys: KeyBinding[] = [];
   readonly ctx: BlockContext;
   readonly options: object;
@@ -23,7 +23,7 @@ class Probe implements PluginBlock {
   }
   open(s: Size) { this.got.push(['open', s]); this.ctx.write('hi'); }
   resize(s: Size) { this.got.push(['resize', s]); }
-  input(d: string) { this.got.push(['input', d]); if (d === 'boom') throw new Error('a bug'); }
+  input(d: string, actions?: BoundAction[]) { this.got.push(actions ? ['input', d, actions] : ['input', d]); if (d === 'boom') throw new Error('a bug'); }
   keysChanged(k: KeyBinding[]) { this.keys = k; }
   call(method: string, args: Record<string, unknown>) {
     if (args.fail) throw new MethodError('conflict', 'not now');
@@ -76,10 +76,15 @@ describe('hello', () => {
   });
 
   it('declares action, actions and default keys for every titled method of the real plugin', () => {
-    const real = pluginDef({ feed: new DaemonFeed(), navigator: {} as never });
+    const real = pluginDef({ feed: new DaemonFeed(), navigator: {} as never, submit: (async () => {}) as never });
     const [creator] = (welcome(real) as any).creators;
     expect(creator.name).toBe('com.rexwf');
-    expect(creator.flavors.map((f: any) => f.name)).toEqual(['needs_you', 'monitor']);
+    expect(creator.flavors.map((f: any) => f.name)).toEqual(['needs_you', 'monitor', 'home']);
+    for (const f of creator.flavors) expect(f).toMatchObject({ ui: ['terminal'], bound_actions: true });
+    expect(creator.flavors[2].options_schema.properties).toHaveProperty('repo');
+    // A card is opened by a method, and used by a person: no method carries a choice.
+    expect(Object.keys(creator.api.methods).filter((m) => /decide|gate|approve/.test(m))).toEqual(['decide_selected']);
+    expect(creator.api.methods.decide_selected.input_schema).toEqual({ type: 'object', additionalProperties: false });
     expect(Object.keys(creator.api.methods)).toEqual(expect.arrayContaining(['list', 'select', 'open_selected', 'focus_selected', 'refresh', 'toggle_help']));
     for (const [name, m] of Object.entries<any>(creator.api.methods)) {
       expect(m.action).toMatchObject({ title: expect.any(String), category: 'Workflow', description: expect.any(String) });
@@ -155,6 +160,23 @@ describe('requests', () => {
 });
 
 describe('a terminal', () => {
+  it('says what a key is bound to, for that key only', async () => {
+    const rex = rexWith();
+    rex.hello();
+    await rex.create('b1', 'probe');
+    await rex.open('b1');
+    const s = rex.streams[0]!;
+    s.frame(5, '{"actions":[{"method":"down","default":true},{"method":"go","args":{"n":1}},{"method":5}]}');
+    s.frame(1, 'j');
+    s.frame(1, '\x1b[106;1:3u');
+    s.frame(5, '{}');
+    s.frame(1, 'q');
+    s.frame(5, 'not json');
+    s.frame(1, 'z');
+    await settle();
+    expect(blocks[0]!.got.filter((g) => g[0] === 'input')).toEqual([['input', 'j', [{ method: 'down' }, { method: 'go', args: { n: 1 } }]], ['input', '\x1b[106;1:3u'], ['input', 'q', []], ['input', 'z']]);
+  });
+
   it('introduces itself with the token, and reads input and sizes from frames however they are cut', async () => {
     const rex = rexWith();
     await rex.create('b1', 'probe');

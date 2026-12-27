@@ -11,11 +11,13 @@ const category = 'Workflow';
 
 /** Fixed names: a block that is open while the plugin is updated keeps the old ones until the server restarts. */
 export const ACTIONS = {
-  open_selected: { hint: 'open', category, title: 'rex-wf: Open the Selected Step', description: "Go to the selected agent's pane, or to the selected decision in the run's canvas. Decides nothing. Answers before it is there: list then has the outcome in last.", keywords: 'needs you inbox gate agent pane jump' },
+  open_selected: { hint: 'open', category, title: 'rex-wf: Open the Selected Item', description: "Go to the selected agent's pane, or to the selected decision in the run's canvas. Home: open the card of a decision, the canvas of a run, the launch of a workflow, or what else is selected. Decides nothing. Answers before it is there: list then has the outcome in last.", keywords: 'needs you inbox gate agent pane jump' },
   focus_selected: { hint: 'canvas', category, title: 'rex-wf: Show the Selected Step in Its Canvas', description: "Select this exact step and iteration in the run's canvas, and go there. Decides nothing. Answers before it is there: list then has the outcome in last.", keywords: 'graph flowchart gate focus' },
+  decide_selected: { hint: 'decide', category, title: 'rex-wf: Decide Here', description: 'Open the card of the selected decision in this block. Decides nothing itself: only a person who uses the card does.', keywords: 'gate approve reject land review' },
+  edit_selected: { hint: 'edit', category, title: 'rex-wf: Edit the Selected Workflow', description: 'Home: open the selected workflow in the editor, in a new tab. Answers before it is there: list then has the outcome in last.', keywords: 'canvas draw author' },
   select_next: { hint: 'next', category, title: 'rex-wf: Select the Next Step', description: 'Select the next step in the list.', repeats: true },
   select_previous: { hint: 'previous', category, title: 'rex-wf: Select the Previous Step', description: 'Select the previous step in the list.', repeats: true },
-  toggle_filter: { hint: 'filter', category, title: 'rex-wf: Show More or Fewer Steps', description: 'Needs You: everything, or decisions only. Monitor: steps under way, or all steps.', keywords: 'all decisions running' },
+  toggle_filter: { hint: 'filter', category, title: 'rex-wf: Show More or Fewer Steps', description: 'Needs You: everything, or decisions only. Monitor: steps under way, or all steps. Home: everything, or runs only.', keywords: 'all decisions running' },
   refresh: { hint: 'refresh', category, title: 'rex-wf: Refresh', description: 'Read all runs again, or try to reach the rex-wf daemon now. Never starts it.', keywords: 'reload reconnect' },
   toggle_help: { hint: 'help', category, title: 'rex-wf: Show the Keys', description: 'Show or hide what each key does now.', keywords: 'shortcuts' },
   list: { hint: '', category, title: 'rex-wf: List the Steps Shown', description: 'What the block shows, as data. Changes nothing.', keywords: 'needs you inbox json' },
@@ -32,6 +34,8 @@ export const DEFAULT_KEYS: PluginDef['keys'] & { action: ActionName }[] = [
   { key: 'enter', action: 'open_selected' },
   { key: 'o', action: 'open_selected' },
   { key: 'c', action: 'focus_selected' },
+  { key: 'd', action: 'decide_selected' },
+  { key: 'e', action: 'edit_selected' },
   { key: 'down', action: 'select_next' },
   { key: 'j', action: 'select_next' },
   { key: 'up', action: 'select_previous' },
@@ -65,8 +69,8 @@ export class Keymap {
   }
 
   /**
-   * Rex turns the keys a person presses into method calls itself. This is for those that arrive as
-   * plain input all the same, such as from `rex send-key`: an unbound one does nothing there either.
+   * With a key a person presses, Rex says what it is bound to. This is for input without that, such as
+   * from `rex send-key`: an unbound key does nothing there either.
    */
   find(k: Key): KeyBinding | undefined {
     const name = canonical(keyName(k));

@@ -7,7 +7,7 @@ import { Navigator, type Outcome, type Step, focusTargetOf } from '../../src/plu
 import { readPreferences } from '../../src/plugin/stepList.ts';
 import type { PluginDef } from '../../src/plugin/rexProtocol.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
-import { fakeDaemon, fakeRex, run, settle } from './helpers/plugin.ts';
+import { run, settle, setupBlocks } from './helpers/plugin.ts';
 
 const choices = [{ id: 'approve', label: 'Approve', note: 'none', landing: false }, { id: 'stop', label: 'Stop', note: 'none', landing: false }] as NodeView['choices'];
 const GATE: Partial<NodeView> = { id: 'gate', type: 'gate', label: 'Plan gate', status: 'waiting on you', choices, iter: 2 };
@@ -18,52 +18,9 @@ const DONE: Partial<NodeView> = { id: 'plan', type: 'agent', label: 'Planner', s
 const r1 = (nodes = [DONE, GATE, BLOCKED]) => run('r1', nodes);
 const r2 = (nodes: Partial<NodeView>[] = [WORKING, HELD]) => run('r2', nodes, { started_at: '2026-01-02T00:00:00.000Z' });
 
-const cleanups: (() => void)[] = [];
-afterEach(() => {
-  cleanups.splice(0).forEach((fn) => fn());
-  vi.unstubAllEnvs();
-});
+afterEach(() => vi.unstubAllEnvs());
 
-async function setup(runs: RunSnapshot[], outcome: (where: string, s: Step) => Promise<Outcome> | Outcome = () => ({ status: 'focused', message: 'there' })) {
-  const daemon = fakeDaemon(runs);
-  const went: [string, string, string][] = [];
-  const feed = new DaemonFeed({ connect: daemon.connect, retryMs: 20, retryMaxMs: 40 });
-  const go = (where: string) => async (from: string, s: Step) => (went.push([where, from, s.key]), outcome(where, s));
-  const base = pluginDef({ feed, navigator: { open: go('open'), canvas: go('canvas') } });
-  const made = new Map<string, any>();
-  const def: PluginDef = { ...base, flavors: base.flavors.map((f) => ({ ...f, create: (ctx, o, s) => { const b = f.create(ctx, o, s); made.set(ctx.id, b); return b; } })) };
-  const rex = fakeRex(def);
-  rex.hello();
-  const open = async (id: string, flavor: string, options?: object, cols = 100, rows = 20) => {
-    await rex.create(id, flavor, options);
-    await rex.open(id, cols, rows);
-    await settle();
-    const stream = rex.streams.at(-1)!;
-    const screen = (): string => made.get(id).scr.dump();
-    const lines = () => screen().split('\n');
-    return {
-      block: made.get(id), stream, screen, lines,
-      line: (what: string) => lines().findIndex((l) => l.includes(what)) + 1,
-      list: async () => (await rex.call(id, 'list')).result,
-      call: async (m: string, a?: object) => (await rex.call(id, m, a)).result,
-      type: async (s: string) => { stream.frame(1, s); await settle(); },
-      click: async (x: number, y: number) => { stream.frame(1, `\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`); await settle(); },
-      /** Starts the action, and says how it ended. */
-      go: async (m: string) => {
-        const first = (await rex.call(id, m)).result;
-        if (first.status !== 'opening') return first;
-        await settle();
-        return (await rex.call(id, 'list')).result.last;
-      },
-      checkpoints: () => rex.sent.filter((m) => m.action?.type === 'checkpoint').length,
-    };
-  };
-  cleanups.push(() => {
-    for (const b of made.values()) b.close();
-    rex.cleanup();
-  });
-  return { daemon, feed, rex, went, open };
-}
+const setup = setupBlocks;
 
 describe('Needs You', () => {
   it('lists decisions, agents and holds of all runs, the oldest run first', async () => {
@@ -310,7 +267,7 @@ describe('keys', () => {
     await b.type('x');
     expect(t.went).toHaveLength(1);
     await b.type('?');
-    expect(b.screen()).toMatch(/x +Open the Selected Step/);
+    expect(b.screen()).toMatch(/x +Open the Selected Item/);
     expect(b.screen()).toMatch(/\(no key\) +Refresh/);
     await b.type('\x1b');
     await vi.waitFor(() => expect(b.screen()).not.toContain('(no key)'));
@@ -484,14 +441,19 @@ describe('navigation', () => {
   });
 });
 
-it('whatever is typed or clicked, the daemon is only ever asked to read or to focus', async () => {
-  const t = await setup([r1(), r2()]);
+// UX.4b: `d` and the button of a decision now open its card, on which a person can decide. That has tests of its
+// own (pluginCards.test.ts), so both are left out here. All else must still decide nothing in any block.
+it('whatever is typed or clicked in a list, nothing is decided, and the daemon is only asked to read or to focus', async () => {
+  const submit = vi.fn();
+  const t = await setup([r1(), r2()], { submit });
   for (const flavor of ['needs_you', 'monitor']) {
     const b = await t.open(flavor, flavor);
-    for (let c = 1; c < 127; c++) if (c !== 27) await t.rex.streams.at(-1)!.frame(1, String.fromCharCode(c));
-    for (let y = 1; y <= 20; y++) for (const x of [2, 30, 60, 98]) b.stream.frame(1, `\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
+    for (let c = 1; c < 127; c++) if (c !== 27 && c !== 100) await b.type(String.fromCharCode(c));
+    for (let y = 1; y <= 19; y++) for (const x of [2, 30, 60]) b.stream.frame(1, `\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
     await settle();
+    expect((await b.list()).deciding).toBeNull();
   }
+  expect(submit).not.toHaveBeenCalled();
   expect([...new Set(t.daemon.calls.map((c) => c.method))].filter((m) => !['hello', 'status', 'subscribe', 'canvas_focus'].includes(m))).toEqual([]);
   expect(t.rex.logs).toEqual([]);
 });

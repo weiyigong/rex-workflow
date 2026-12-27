@@ -1,7 +1,7 @@
 /**
  * The pipe protocol between Rex and an external block plugin (`rex.plugin{ command = … }`). Rex does not
  * document it: this file has all that rex-wf knows about it, measured on API revision 69
- * (docs/UX0_REX_BLOCK_SPIKE.md §4 and §8), and refuses every other revision.
+ * (docs/UX0_REX_BLOCK_SPIKE.md §4, §8 and §9), and refuses every other revision.
  *
  * Control messages are JSON lines on two inherited descriptors (`REX_PLUGIN_PIPES=in,out`). Each open
  * terminal is a Unix socket: the plugin sends 0x01 and a 16-byte token and then plain terminal output;
@@ -30,6 +30,12 @@ export interface KeyBinding {
   args?: Record<string, unknown>;
 }
 
+/** A method that a key the user pressed is bound to, whoever bound it. */
+export interface BoundAction {
+  method: string;
+  args?: Record<string, unknown>;
+}
+
 export interface MethodDef {
   title: string;
   description: string;
@@ -54,7 +60,11 @@ export interface PluginBlock {
   /** A terminal opened, possibly in place of an earlier one: start it from nothing. */
   open(size: Size): void;
   resize(size: Size): void;
-  input(data: string): void;
+  /**
+   * `actions`: what the key in `data` is bound to, for the block to do or to leave (in a text field it is
+   * text). Undefined when Rex does not say: a key release, or input that did not come from a keyboard.
+   */
+  input(data: string, actions?: BoundAction[]): void;
   /** The keys that work now, for whoever uses the block. Called before `open`, and when they change. */
   keysChanged(keys: KeyBinding[]): void;
   call(method: string, args: Record<string, unknown>): unknown;
@@ -95,7 +105,9 @@ export class MethodError extends Error {
 const NO_ARGS = { type: 'object', additionalProperties: false };
 
 /**
- * The answer to `hello`. Each titled method says what it is twice: without `actions` it is missing from
+ * The answer to `hello`. With `bound_actions`, a key that is bound to a method arrives as input, with a
+ * frame before it that names the method. Without, Rex calls the method for each key the user bound, and an
+ * open text field never sees that key. Each titled method says what it is twice: without `actions` it is missing from
  * the Command Palette, and without `action` Rex drops its shortcuts from `keys_changed`.
  */
 export function welcome(def: PluginDef): object {
@@ -111,7 +123,7 @@ export function welcome(def: PluginDef): object {
       name: def.creator,
       title: def.title,
       description: def.description,
-      flavors: def.flavors.map((f) => ({ name: f.name, title: f.title, description: f.description, options_schema: f.options_schema ?? NO_ARGS, ui: ['terminal'] })),
+      flavors: def.flavors.map((f) => ({ name: f.name, title: f.title, description: f.description, options_schema: f.options_schema ?? NO_ARGS, ui: ['terminal'], bound_actions: true })),
       api: { events: def.events, methods, keys: defaultKeys(def).map(({ key, action, title }) => ({ key, action, title })) },
     }],
   };
@@ -155,7 +167,9 @@ class TerminalStream {
   private readonly sock: Duplex;
   private buf: Buffer = Buffer.alloc(0);
   private readonly text = new StringDecoder('utf8');
-  private readonly on: { input(d: string): void; resize(s: Size): void };
+  /** From the frame before the next input. */
+  private actions: BoundAction[] | undefined;
+  private readonly on: { input(d: string, actions?: BoundAction[]): void; resize(s: Size): void };
 
   constructor(id: number, sock: Duplex, token: string, on: TerminalStream['on']) {
     const secret = Buffer.from(token, 'base64url');
@@ -179,7 +193,11 @@ class TerminalStream {
       const type = this.buf[0];
       const body = this.buf.subarray(5, 5 + len);
       this.buf = this.buf.subarray(5 + len);
-      if (type === 1) this.on.input(this.text.write(body));
+      if (type === 1) {
+        const { actions } = this;
+        this.actions = undefined;
+        this.on.input(this.text.write(body), actions);
+      } else if (type === 5) this.actions = boundActions(body.toString('utf8'));
       else if (type === 2 && len >= 16) this.on.resize({ cols: body.readUInt32BE(0), rows: body.readUInt32BE(4), cellW: body.readUInt32BE(8), cellH: body.readUInt32BE(12) });
       // 3 is a flag, and 4 names the client that the next input is from: not needed.
     }
@@ -193,6 +211,17 @@ class TerminalStream {
 
   end(): void {
     this.sock.end();
+  }
+}
+
+/** Of a frame like `{"actions":[{"method":"refresh","default":true}]}`; `{}` for a key that is bound to nothing. */
+function boundActions(json: string): BoundAction[] | undefined {
+  try {
+    const { actions } = JSON.parse(json) as { actions?: { method?: unknown; args?: unknown }[] };
+    return (Array.isArray(actions) ? actions : []).flatMap((a) =>
+      typeof a?.method === 'string' ? [{ method: a.method, ...(a.args && typeof a.args === 'object' ? { args: a.args as Record<string, unknown> } : {}) }] : []);
+  } catch {
+    return undefined;
   }
 }
 
@@ -380,7 +409,7 @@ export class PluginConnection {
   private async openTerminal(e: Entry, m: Msg): Promise<void> {
     const size: Size = { cols: m.size.columns, rows: m.size.rows, cellW: m.size.cell_width, cellH: m.size.cell_height };
     const stream = new TerminalStream(m.stream_id, this.io.connect(this.endpoint), String(m.token), {
-      input: (d) => e.stream === stream && this.guard(() => e.block.input(d)),
+      input: (d, actions) => e.stream === stream && this.guard(() => e.block.input(d, actions)),
       resize: (s) => e.stream === stream && this.guard(() => e.block.resize(s)),
     });
     e.stream?.end();
