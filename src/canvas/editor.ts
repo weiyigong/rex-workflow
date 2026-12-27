@@ -15,7 +15,7 @@ export { shellRefDiagnostics } from '../schema/validate.ts';
 import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, type AgentDefinitionInput, AgentDefinitionSchema, type AgentOverride, type AgentRef, type Provider, agentRefName, launchSignature, resolveAgent } from '../schema/agents.ts';
 import { Graph } from '../schema/graph.ts';
 import { type Reference, referencesFor } from '../schema/references.ts';
-import { shellTextAt } from '../schema/shell.ts';
+import { nodeArg, shellTextAt } from '../schema/shell.ts';
 import { type AgentNode, DEFAULT_GATE_CHOICES, FAILURE_PORT, NODE_ID_RE, type NodeType, PORT_ID_RE, type Workflow, WorkflowNodeSchema, WorkflowSchema, agentWorkspace, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
 import { toolProblem } from './agentLibrary.ts';
 import { isManualLayout } from './autoLayout.ts';
@@ -651,10 +651,11 @@ export class WorkflowDoc {
   /** The agent steps in whose worktree command `id` could run, those that come before it first. */
   worktreeChoices(id: string): { node: string; root: string; before: boolean }[] {
     const g = new Graph(this.wf as unknown as Workflow);
-    const own = (x: RawNode | undefined) => x?.type === 'agent' && x.target !== 'attach' && agentWorkspace(x as unknown as AgentNode) === 'worktree';
     return this.wf.nodes
-      .filter((n) => own(n) && own(this.node(g.sessionRoot(n.id))))
-      .map((n) => ({ node: n.id, root: g.sessionRoot(n.id), before: g.fullReach(g.sessionRoot(n.id)).has(id) }))
+      .flatMap((n) => {
+        const root = g.worktreeOwner(n.id);
+        return root && !g.waitsForever(id, root) ? [{ node: n.id, root, before: g.fullReach(root).has(id) }] : [];
+      })
       .sort((a, b) => Number(b.before) - Number(a.before));
   }
 
@@ -709,8 +710,10 @@ export class WorkflowDoc {
         const both = (t: string) => renameShellRefs(renameTemplateRefs(t, id, to), id, to, keys);
         for (const k of TEMPLATE_FIELDS) if (typeof x[k] === 'string') x[k] = both(x[k]);
         // Of `argv` a shell reads one element at most: only there is `$WF_REF_…` a reference.
-        const text = x.type === 'shell' && Array.isArray(x.argv) ? shellTextAt(x.argv.map(String)) : -1;
-        if (Array.isArray(x.argv)) x.argv = x.argv.map((a, i) => (typeof a !== 'string' ? a : i === text ? both(a) : renameTemplateRefs(a, id, to)));
+        const argv = x.type === 'shell' && Array.isArray(x.argv) ? x.argv.map(String) : [];
+        const text = shellTextAt(argv);
+        const named = nodeArg(argv)?.at;
+        if (Array.isArray(x.argv)) x.argv = x.argv.map((a, i) => (typeof a !== 'string' ? a : i === text ? both(a) : i === named ? node(a) : renameTemplateRefs(a, id, to)));
         if (typeof x.env === 'object' && x.env !== null) x.env = Object.fromEntries(Object.entries(x.env).map(([k, v]) => [k, typeof v === 'string' ? renameTemplateRefs(v, id, to) : v]));
         const schema = x.data_schema;
         if (typeof schema === 'object' && schema !== null)

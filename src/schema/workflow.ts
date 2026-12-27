@@ -246,9 +246,27 @@ export function parseSession(s: string | undefined): SessionMode {
 export type ShellCwd = { kind: 'repo' | 'integration' | 'run' | 'iteration' } | { kind: 'worktree'; node: string };
 
 /** Where a `shell` step runs: `worktree:<node>` names the agent step whose checkout it is. */
-export function parseCwd(cwd: string | undefined): ShellCwd {
-  if (cwd?.startsWith('worktree:')) return { kind: 'worktree', node: cwd.slice('worktree:'.length) };
-  return { kind: (cwd ?? 'repo') as 'repo' };
+export function parseCwd(cwd: unknown): ShellCwd {
+  // The editor also reads files that say something else here: that is then a kind which is none of these.
+  const s = cwd === undefined ? 'repo' : typeof cwd === 'string' ? cwd : JSON.stringify(cwd);
+  return s.startsWith('worktree:') ? { kind: 'worktree', node: s.slice('worktree:'.length) } : { kind: s as 'repo' };
+}
+
+/**
+ * The step whose pane and checkout `id` works in: the end of its `session: reuse:` chain, itself without
+ * one. The one rule for validation, scheduling and checkouts. A chain that leads to no agent ends before
+ * that; one that runs in a circle (validation refuses it) ends where it would close.
+ */
+export function sessionRootOf(id: string, node: (id: string) => WorkflowNode | undefined): string {
+  const seen = new Set<string>();
+  let cur = id;
+  for (;;) {
+    seen.add(cur);
+    const n = node(cur);
+    const s = n?.type === 'agent' ? parseSession(n.session) : null;
+    if (s?.kind !== 'reuse' || seen.has(s.target) || node(s.target)?.type !== 'agent') return cur;
+    cur = s.target;
+  }
 }
 
 /** Ports a node emits on its own (main + failure ports). */

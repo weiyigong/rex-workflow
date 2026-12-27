@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { RUN_ID_RE } from '../schema/io.ts';
 import type { HomeStart } from '../canvas/homeApp.ts';
 import type { DaemonFeature, FocusTarget, RunSnapshot } from '../schema/ipc.ts';
-import { formatDiagnostic } from '../schema/validate.ts';
+import { formatDiagnostic, usesRunField } from '../schema/validate.ts';
 import { replay } from '../engine/core.ts';
 import { readEvents } from '../engine/eventLog.ts';
 import { readJson } from '../engine/fsutil.ts';
@@ -230,9 +230,11 @@ async function main(argv: string[]): Promise<number> {
       }
       const argv: DaemonFeature = 'shell_argv';
       const newer = wf.nodes.find((n) => n.type === 'shell' && (n.argv || n.env || n.subdir !== undefined || !['repo', 'integration'].includes(n.cwd)));
-      if (newer && !c.daemon.features.includes(argv)) {
+      const repoVar = usesRunField(wf, 'repo'); // it would be left as it is written
+      if ((newer || repoVar) && !c.daemon.features.includes(argv)) {
         c.close();
-        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know how ${newer.id} is to be run (argv, env, subdir or its cwd). Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
+        const what = newer ? `how ${newer.id} is to be run (argv, env, subdir or its cwd)` : `{{run.repo}}, which ${repoVar} uses`;
+        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know ${what}. Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
       }
       // The base, instructions files and scripts were previewed (and confirmed) before the daemon was reached:
       // createRun refuses, registering nothing, when they changed in between.

@@ -9,10 +9,11 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type ShellSpec, groupAlive, killGroup, readShellExit, startShell } from '../../src/engine/shellRunner.ts';
 import { gitNeeds } from '../../src/schema/gitNeeds.ts';
+import { Graph } from '../../src/schema/graph.ts';
 import { referencesFor } from '../../src/schema/references.ts';
-import { type ShellCommand, argvOf, commandText, isScriptCall, plainWords, scriptArgv, scriptCall, scriptRefs, testCmdParam, testCommand } from '../../src/schema/shell.ts';
+import { type ShellCommand, argvOf, commandText, isScriptCall, plainWords, scriptArgv, runsNothing, scriptCall, scriptRefs, testCmdParam, testCommand } from '../../src/schema/shell.ts';
 import { validateWorkflow } from '../../src/schema/validate.ts';
-import { WorkflowSchema } from '../../src/schema/workflow.ts';
+import { type Workflow, WorkflowSchema } from '../../src/schema/workflow.ts';
 
 let tmp = '';
 beforeAll(() => {
@@ -70,6 +71,13 @@ describe('a shell step has either cmd or argv', () => {
     expect(codes({ argv: ['{{params.test_cmd}}'] })).toEqual(['argv_one_param']);
   });
 
+  it('`rex-wf ref <step>` as argv names a step too', () => {
+    for (const ok of [['rex-wf', 'ref', 'a'], ['env', 'A=b', '/x/rex-wf', 'branch', '--run', '{{run.id}}', 'a'], ['rex-wf', 'refs', 'gone', '--run', 'other'], ['rex-wf', 'ref', '--run=other', 'gone'], ['echo', 'rex-wf', 'ref', 'gone'], ['rex-wf', 'status', 'gone'], ['rex-wf', 'ref', '{{params.dir}}']])
+      expect(errors({ argv: ok }), ok.join(' ')).toEqual([]);
+    for (const bad of [['rex-wf', 'ref', 'gone'], ['nohup', 'rex-wf', 'refs', '--', 'gone'], ['rex-wf', 'branch', '--run={{run.id}}', 'gone'], ['rex-wf', 'ref', 'gone', '--run', '{{ run.id }}']])
+      expect(errors({ argv: bad })[0], bad.join(' ')).toMatchObject({ code: 'shell_ref_unknown', message: expect.stringMatching(/^argv uses rex-wf (ref|refs|branch) gone,/) });
+  });
+
   it('variables offered for argv and env are templates only', () => {
     const wf = WorkflowSchema.parse(flow({ cmd: 'x' }));
     const texts = (f?: string) => referencesFor(wf, 'sh', f).map((r) => r.text);
@@ -97,6 +105,22 @@ describe('where it runs', () => {
     for (const id of ['scratchy', 'merged', 'mine', 'pane']) expect(codes({ cmd: 'x', cwd: `worktree:${id}` }, others), id).toEqual(['cwd_no_worktree']);
     expect(codes({ cmd: 'x', cwd: 'worktree:c' }, [agent('c')])).toEqual(['cwd_not_after']);
     for (const bad of ['worktree:', 'worktree:A', 'worktree:a/b', '/tmp', 'scratch']) expect(errors({ cmd: 'x', cwd: bad })[0]!.at, bad).toBe('nodes.3.cwd');
+  });
+
+  it('a worktree that is only made after the step is an error: neither could ever run', () => {
+    const wf = (edges: [string, string][]) => validateWorkflow({ version: 1, name: 'f', nodes: [{ id: 'start', type: 'start' }, agent('a'), agent('b', { session: 'reuse:a' }), { id: 's', type: 'shell', cmd: 'x', cwd: 'worktree:b' }, { id: 'j', type: 'join' }, { id: 'done', type: 'end' }], edges: edges.map(([from, to]) => ({ from, to })) })
+      .diagnostics.filter((d) => d.code.startsWith('cwd_')).map((d) => `${d.level}:${d.code}`);
+    expect(wf([['start.out', 's'], ['s.ok', 'a'], ['s.fail', 'done'], ['a.done', 'b'], ['b.done', 'done']])).toEqual(['error:cwd_never']);
+    expect(wf([['start.out', 's'], ['start.out', 'a'], ['a.done', 'b'], ['s.ok', 'j'], ['b.done', 'j'], ['j.out', 'done']])).toEqual(['warning:cwd_not_after']);
+    expect(wf([['start.out', 'a'], ['a.done', 'b'], ['b.done', 's'], ['s.ok', 'done']])).toEqual([]);
+  });
+
+  it('a chain of reused sessions has one owner, however long; one in a circle ends', () => {
+    const chain = (n: number, last?: string) => ({ nodes: Array.from({ length: n }, (_, i) => agent(`n${i}`, i ? { session: `reuse:n${i - 1}` } : last ? { session: `reuse:${last}` } : {})), edges: [] }) as unknown as Workflow;
+    const g = new Graph(chain(100));
+    expect([g.sessionRoot('n99'), g.worktreeOwner('n99')]).toEqual(['n0', 'n0']);
+    expect(new Graph(chain(3, 'n2')).sessionRoot('n2')).toBe('n0');
+    expect(new Graph(chain(3, 'gone')).sessionRoot('n2')).toBe('n0');
   });
 
   it('a reuse of a step without a worktree has none either', () => {
@@ -147,6 +171,20 @@ describe('test commands', () => {
     expect(testCommand({ argv: ['{{nodes.a.path}}'] }, {})).toBeNull(); // only a run can tell
     expect(testCommand({ argv: ['make', 'a b', ''] }, {})).toEqual({ text: "make 'a b' ''", noop: false });
   });
+
+  it('what else is passed along, and what starts it, does not hide that it does nothing', () => {
+    const noop = (n: ShellCommand, params = { t: 'true' }) => testCommand(n, params)?.noop;
+    for (const argv of [['sh', '-c', '{{params.t}}', '_', '{{run.input}}'], ['true', '{{run.input}}'], ['env', 'true'], ['env', 'A={{run.input}}', 'nice', '-n', '5', '/usr/bin/true'], ['timeout', '60', 'sh', '-c', ': # later'], ['sh', '-c', 'env true x'], ['bash', '-c', "sh -c 'true'"]])
+      expect(noop({ argv }), argv.join(' ')).toBe(true);
+    for (const cmd of ['env true', 'true "$HOME"', 'sh -c true']) expect(noop({ cmd }), cmd).toBe(true);
+    // Only a run can tell; or something is done after all.
+    for (const argv of [['{{run.input}}', 'true'], ['sh', '-c', '{{run.input}}'], ['sh', '-c', 'true {{run.input}}'], ['env', '-S', 'true', '{{run.input}}']]) expect(testCommand({ argv }, {}), argv.join(' ')).toBeNull();
+    for (const argv of [['env', 'npm', 'test'], ['sh', '-c', 'true && npm test'], ['sh', '-c', 'true $(npm test)'], ['sh', '-c', 'true `x`'], ['sh', 'true']]) expect(noop({ argv }), argv.join(' ')).toBe(false);
+    expect(runsNothing({ argv: ['sh', '-c', 'true', '_', 'x'] })).toBe(true);
+    expect(runsNothing({ cmd: 'true with the task' })).toBe(true);
+    // A value that is not there makes it fail; that is not "no test command".
+    for (const n of [{ cmd: '(none)' }, { argv: ['(none)'] }, { argv: ['sh', '-c', '(none)'] }, { cmd: 'npm test' }]) expect(runsNothing(n), JSON.stringify(n)).toBe(false);
+  });
 });
 
 describe('which script files a step names', () => {
@@ -173,6 +211,11 @@ describe('which script files a step names', () => {
     [['bash', '{{run.repo}}/scripts/x.sh'], ['repo:scripts/x.sh']],
     [['bash', '{{nodes.a.dir}}/x.sh'], []],
     [['{{params.s}}'], ['./p.sh!']],
+    [['sh', '-c', 'bash scripts/x.sh "{{run.input}}"; ./{{nodes.a.path}}; ./y.sh'], ['scripts/x.sh', './y.sh!']],
+    [['sh', '-c', "bash '{{run.repo}}/scripts/x.sh' $1", '_', '{{run.input}}'], ['repo:scripts/x.sh']],
+    [['env', 'A={{run.input}}', 'bash', 'x.sh'], ['x.sh']],
+    [['sh', '{{run.input}}', '-c', './x.sh'], []],
+    [['bash', 'pre{{run.repo}}/x.sh'], []],
   ])('argv %j', (argv, want) => expect(refs({ argv }, { s: './p.sh' })).toEqual(want));
 
   it.each<[string, string[]]>([
@@ -186,6 +229,7 @@ describe('which script files a step names', () => {
     ['cat <<EOF\n./x.sh\nEOF', []],
     ['./*.sh; echo ./x.sh; npm test', []],
     ['./a.sh; ./a.sh', ['./a.sh!']],
+    [`bash '{{run.repo}}/x.sh'; bash "{{run.repo}}/y z.sh"; bash '{{run.input}}.sh'; A=$(date) ./b.sh`, ['repo:x.sh', 'repo:y z.sh', './b.sh!']],
   ])('cmd %j', (cmd, want) => expect(refs({ cmd }, { s: './p.sh' })).toEqual(want));
 
   it('a script with what runs it, there and back', () => {
@@ -202,8 +246,7 @@ describe('which script files a step names', () => {
     expect(plainWords(' a b\\  \n')).toEqual(['a', 'b ']);
     expect(plainWords('a "~" x~ \\~')).toEqual(['a', '~', 'x~', '~']);
     expect(plainWords('find . -exec ls {} +')).toEqual(['find', '.', '-exec', 'ls', '{}', '+']);
-    expect(plainWords('bash x.sh {{nodes.a.path}}')).toEqual(['bash', 'x.sh', '{{nodes.a.path}}']);
-    for (const c of ['a && b', 'a | b', 'a > b', 'A=1 b', 'echo $X', 'ls *.ts', 'a\nb', 'cd x', 'a {{params.x}}.txt', '{{params.x}}', 'cat ~/x', 'cat ~', 'cat ~bob/x', 'ls {a,b}', 'ls x{,y}', 'a \\', 'a \\\n', '  ', '', "a 'b", 'a & b', '`x`']) expect(plainWords(c), c).toBeNull();
+    for (const c of ['a && b', 'a | b', 'a > b', 'A=1 b', 'echo $X', 'ls *.ts', 'a\nb', 'cd x', 'a {{params.x}}.txt', '{{params.x}}', 'bash x.sh {{nodes.a.path}}', 'make {{params.flags}}', 'cat ~/x', 'cat ~', 'cat ~bob/x', 'ls {a,b}', 'ls x{,y}', 'a \\', 'a \\\n', '  ', '', "a 'b", 'a & b', '`x`']) expect(plainWords(c), c).toBeNull();
     for (const argv of [['a', "it's", '', '$x `y`', 'p\nq'], ['npm', 'test']]) if (!argv.some((a) => a.includes('\n'))) expect(plainWords(commandText({ argv }))).toEqual(argv);
     expect(argvOf({ cmd: 'x' })).toBeNull();
   });

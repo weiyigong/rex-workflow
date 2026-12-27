@@ -347,6 +347,13 @@ export type RunIn = 'new' | 'pane' | 'reuse';
 
 /** How a command is written: `inline` is its `cmd`, the others are two ways to read its `argv`. */
 export type RunMode = 'inline' | 'script' | 'args';
+const MODES: readonly { value: RunMode; label: string }[] = [
+  { value: 'inline', label: 'Inline script' },
+  { value: 'script', label: 'Script file' },
+  { value: 'args', label: 'Command + arguments' },
+];
+/** The two fields a command can be in. */
+type Written = { cmd: unknown; argv: unknown };
 
 /** `s`, or, where a line cannot show it as it is, a JSON string of it. */
 function lineOf(s: string, plain = s !== '' && s === s.trim()): string {
@@ -450,9 +457,11 @@ export class NodeFormModel extends FormModel {
   private preview: string | null = null;
   /** How the command is shown: as its fields have it, until another way is chosen here. */
   private how: RunMode;
-  /** What each way of writing the command had when it was left (`from`: what the next one made of it). */
-  private readonly wrote = new Map<RunMode, { cmd: unknown; argv: unknown }>();
-  private entered: { cmd: unknown; argv: unknown } | null = null;
+  /**
+   * The command as each way of writing it had it when it was left, with what stands for it now: it comes
+   * back only while the step still has just that, and is made anew of what was changed since.
+   */
+  private readonly wrote = new Map<RunMode, { had: Written; now: Written }>();
   /** What runs the script, as it was or as chosen here: `auto` and what it comes to look the same in the step. */
   private via = 'auto';
   /** Arguments and variables as they were typed, while they still say what the step has. */
@@ -599,7 +608,7 @@ export class NodeFormModel extends FormModel {
 
   private commandRows(n: RawNode): FormRow[] {
     const mode = this.runMode;
-    const rows = [row('Run', pills('how', mode, opts(['inline', 'Inline script'], ['script', 'Script file'], ['args', 'Command + arguments'])))];
+    const rows = [row('Run', pills('how', mode, MODES)), ...this.notTaken(n)];
     if (mode === 'inline') return [...rows, ...this.area('Command', 'cmd', n.cmd)];
     const argv = argvOf(n)!;
     if (mode === 'args') rows.push(row('Program', text('prog', argv[0], { placeholder: 'npm', width: 34 }), button('var:prog', '+ Insert variable')));
@@ -633,7 +642,7 @@ export class NodeFormModel extends FormModel {
     const sub = row('Subfolder', text('subdir', n.subdir, { placeholder: '(none)', width: 34 }));
     if (n.role === 'test') return [{ ...row('Runs in', info('the merged results: its exit code decides whether they can land')), about: ['cwd'] }, sub];
     if (n.role === 'land') return [{ ...row('Runs in', info('your repository, once a gate approved it')), about: ['cwd', 'subdir'] }];
-    const cwd = parseCwd(n.cwd as string | undefined);
+    const cwd = parseCwd(n.cwd);
     return [
       row('Runs in', pills('cwd', cwd.kind, CWDS)),
       ...(cwd.kind === 'worktree' ? [row('', info('the worktree of'), { kind: 'pick', key: 'tree', value: cwd.node }, info('(never while it works there)'))] : []),
@@ -651,22 +660,44 @@ export class NodeFormModel extends FormModel {
     const from = this.runMode;
     if (from === to) return;
     const n = d.node(this.node)!;
-    const now = { cmd: structuredClone(n.cmd), argv: structuredClone(n.argv) };
-    const argv = argvOf(n) ?? plainWords(String(n.cmd ?? ''));
-    const back = this.wrote.get(to);
-    let made: { cmd?: unknown; argv?: unknown } | null;
-    if (to === 'inline') made = argv?.[0] ? { cmd: commandText({ argv }) } : null;
-    else made = argv?.[0] && (to === 'args' || isScriptCall(argv)) ? { argv } : null;
-    if (back && (!made || isDeepStrictEqual(now, this.entered))) made = back;
-    made ??= to === 'inline' ? { cmd: '' } : { argv: [''] };
-    this.wrote.set(from, now);
+    const was: Written = structuredClone({ cmd: n.cmd, argv: n.argv });
+    const still = (w: { had: Written; now: Written } | undefined) => (w && isDeepStrictEqual(w.now, was) ? w.had : undefined);
+    // A script file is a command with arguments too.
+    const had = still(this.wrote.get(to)) ?? (to === 'args' ? still(this.wrote.get('script')) : undefined);
+    const made = had ?? this.rewritten(n, to);
+    // Ways left earlier that this one stood for are what the new one stands for as well.
+    for (const w of this.wrote.values()) if (isDeepStrictEqual(w.now, was)) w.now = made;
+    this.wrote.set(from, { had: was, now: made });
     d.setNodeField(this.node, 'cmd', made.cmd);
     d.setNodeField(this.node, 'argv', structuredClone(made.argv));
-    this.entered = { cmd: structuredClone(made.cmd), argv: structuredClone(made.argv) };
     this.how = to;
     this.via = 'auto';
     if (d === this.draft) this.via = this.viaNow();
     this.lines.delete('args');
+  }
+
+  /**
+   * The command of `n` written the way `to`; an empty one where it would not be the same command. That is so
+   * for one with variables: in an inline script their values are read by a shell, as arguments they never are.
+   */
+  private rewritten(n: RawNode, to: RunMode): Written {
+    const argv = argvOf(n);
+    if (to === 'inline') return { cmd: argv?.[0] && !argv.some((a) => a.includes('{{')) ? commandText({ argv }) : '', argv: undefined };
+    const words = argv ?? plainWords(String(n.cmd ?? ''));
+    return { cmd: undefined, argv: words?.[0] && (to === 'args' || isScriptCall(words)) ? words : [''] };
+  }
+
+  /** Why the command is empty now, while the one that it was before can still come back. */
+  private notTaken(n: RawNode): FormRow[] {
+    const now = { cmd: n.cmd, argv: n.argv };
+    if (String(argvOf(n)?.[0] ?? n.cmd ?? '') !== '') return [];
+    const old = [...this.wrote].find(([, w]) => isDeepStrictEqual(w.now, now) && !!(argvOf(w.had)?.[0] ?? w.had.cmd));
+    if (!old) return [];
+    const [from, { had }] = old;
+    const back = `${MODES.find((o) => o.value === from)!.label} still has it`;
+    const vars = (argvOf(had) ?? [String(had.cmd ?? '')]).some((t) => t.includes('{{'));
+    const why = !vars || (from !== 'inline' && this.runMode !== 'inline') ? 'the command as it was cannot be written this way' : from === 'inline' ? 'not taken over: each variable would be one argument here, whatever is in it' : 'not taken over: a shell would read the values of its variables as part of the command';
+    return [row('', info(`${why} · ${back}`))];
   }
 
   /** The parts of `argv`: the program, the script, what runs it, the arguments. */
@@ -983,7 +1014,7 @@ export class NodeFormModel extends FormModel {
       case 'subdir':
         return field(key, value.trim().replace(/^\.\/+/, '').replace(/\/+$/, '') || (value.trim().startsWith('/') ? '/' : ''));
       case 'cwd': {
-        const was = parseCwd(n.cwd as string | undefined);
+        const was = parseCwd(n.cwd);
         if (was.kind === value) return;
         if (was.kind === 'worktree') this.tree = was.node;
         if (value !== 'worktree') return field(key, value, 'repo');

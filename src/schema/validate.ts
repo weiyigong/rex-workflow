@@ -11,7 +11,7 @@ import {
   resolveAgent,
 } from './agents.ts';
 import { Graph } from './graph.ts';
-import { argvOf, shellTexts, testCmdParam } from './shell.ts';
+import { argvOf, nodeArg, shellTexts, testCmdParam } from './shell.ts';
 import { type NodeField, type TemplateRef, parseTemplate } from './template.ts';
 import {
   type AgentNode,
@@ -291,6 +291,9 @@ export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
         if (!ids.has(id) && cliNodeArgIsLocal(run, text.slice(m.index + m[0].length))) bad.add(`${head.trim()} ${id}`);
       }
     }
+    const argv = argvOf(n) ?? [];
+    const named = nodeArg(argv);
+    if (named && !argv[named.at]!.includes('{{') && !ids.has(argv[named.at]!)) bad.add(named.call);
     for (const ref of bad)
       out.push({
         level: 'error',
@@ -319,14 +322,15 @@ function validateShellNode(n: ShellNode, g: Graph, err: Report, warn: Report) {
   if (cwd.kind === 'worktree') {
     const t = g.nodes.get(cwd.node);
     // A step that reuses a session works in the worktree of the step that owns it.
-    const root = t && g.nodes.get(g.sessionRoot(t.id));
-    const own = (x: WorkflowNode | undefined) => x?.type === 'agent' && x.target !== 'attach' && agentWorkspace(x) === 'worktree';
+    const root = t && g.worktreeOwner(t.id);
     if (!t) err('cwd_unknown_node', `cwd: "${n.cwd}" names an unknown node`, n.id);
     else if (t.type !== 'agent') err('cwd_not_agent', `cwd: "${n.cwd}": "${t.id}" is a ${t.type} node; only agents work in a worktree`, n.id);
-    else if (!own(t) || !own(root)) {
-      const where = t.target === 'attach' ? 'in a pane that is already open' : `with workspace: "${agentWorkspace(own(t) && root?.type === 'agent' ? root : t)}"`;
+    else if (!root) {
+      const at = t.target !== 'attach' && agentWorkspace(t) === 'worktree' ? (g.node(g.sessionRoot(t.id)) as AgentNode) : t;
+      const where = at.target === 'attach' ? 'in a pane that is already open' : `with workspace: "${agentWorkspace(at)}"`;
       err('cwd_no_worktree', `cwd: "${n.cwd}": "${t.id}" runs ${where}, so it has no worktree of its own`, n.id);
-    } else if (!g.fullReach(root!.id).has(n.id)) warn('cwd_not_after', `"${n.id}" runs in the worktree of "${root!.id}", but does not come after it: there may be no worktree yet`, n.id);
+    } else if (g.waitsForever(n.id, root)) err('cwd_never', `"${n.id}" runs in the worktree of "${root}", which only starts after "${n.id}": neither could ever run`, n.id);
+    else if (!g.fullReach(root).has(n.id)) warn('cwd_not_after', `"${n.id}" runs in the worktree of "${root}", but does not come after it: there may be no worktree yet`, n.id);
   }
   for (const [name, v] of Object.entries(n.env ?? {})) {
     const ref = /\$(\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)/.exec(v)?.[0];
@@ -609,6 +613,11 @@ function templateFields(n: WorkflowNode): [string, string][] {
     if (typeof v === 'object' && v !== null) return Object.entries(v).flatMap(([k, x]): [string, string][] => (typeof x === 'string' && x ? [[`${f}.${k}`, x]] : []));
     return typeof v === 'string' && v ? [[f, v]] : [];
   });
+}
+
+/** The first step that uses `{{run.<field>}}` in any of its texts, or null. */
+export function usesRunField(wf: Pick<Workflow, 'nodes'>, field: string): string | null {
+  return wf.nodes.find((n) => templateFields(n).some(([, t]) => parseTemplate(t).some((r) => r.ok && r.ref.kind === 'run' && r.ref.field === field)))?.id ?? null;
 }
 
 /** What `{{nodes.<id>.<field>}}` can name for this node: the files and Git state its type leaves behind (engine nodeInfo). */

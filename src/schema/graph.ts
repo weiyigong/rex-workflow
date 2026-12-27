@@ -3,10 +3,11 @@ import {
   type WorkflowEdge,
   type WorkflowNode,
   type GateNode,
+  agentWorkspace,
   edgeId,
   gateChoices,
   parseEdgeFrom,
-  parseSession,
+  sessionRootOf,
 } from './workflow.ts';
 
 export interface GraphEdge {
@@ -97,14 +98,23 @@ export class Graph {
 
   /** The node whose pane and checkout `id` works in: the end of its `session: reuse:` chain, itself without one. */
   sessionRoot(id: string): string {
-    let cur = id;
-    for (let i = 0; i <= 64; i++) {
-      const n = this.nodes.get(cur);
-      const s = n?.type === 'agent' ? parseSession(n.session) : null;
-      if (s?.kind !== 'reuse') return cur;
-      cur = s.target;
-    }
-    return cur;
+    return sessionRootOf(id, (x) => this.nodes.get(x));
+  }
+
+  /** The agent step whose own worktree `id` works in; null when it has none (another workspace, or an open pane). */
+  worktreeOwner(id: string): string | null {
+    const own = (n: WorkflowNode | undefined) => n?.type === 'agent' && n.target !== 'attach' && agentWorkspace(n) === 'worktree';
+    const root = this.sessionRoot(id);
+    return own(this.nodes.get(id)) && own(this.nodes.get(root)) ? root : null;
+  }
+
+  /**
+   * Whether `id`, which waits for the worktree of `root`, can come before `root` ever started while `root`
+   * is only reached through `id`: then neither goes on.
+   */
+  waitsForever(id: string, root: string): boolean {
+    const start = this.start?.id;
+    return !!start && this.fullReach(start, new Set([root])).has(id) && !this.fullReach(start, new Set([id])).has(root);
   }
 
   /** Nodes reachable from `from` (inclusive) following `adj`, never expanding through `stop` nodes. */

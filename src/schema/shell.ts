@@ -18,6 +18,20 @@ export function argvOf(n: ShellCommand): string[] | null {
 
 const baseName = (p: string): string => p.slice(p.lastIndexOf('/') + 1);
 
+/** Marks, in a word, a part that only a run knows. No argument can hold a NUL, so it is never one of its own. */
+const UNKNOWN = '\0?';
+/** Stands for the repository (`{{run.repo}}`, `$REX_WF_RUN_REPO`) in a word, and for the home folder. */
+const REPO = '\0repo';
+const HOME = '\0home';
+const unknown = (w: string): boolean => w.includes(UNKNOWN);
+
+/**
+ * A text with its params filled in, and the other variables as marks: they are replaced before any shell
+ * reads the text, so quotes around them make no difference.
+ */
+const marked = (text: string, params: Record<string, string>): string =>
+  text.replace(/\{\{[^{}]*\}\}/g, (v) => (/^\{\{\s*run\.repo\s*\}\}$/.test(v) ? REPO : (renderParamsOnly(v, params) ?? UNKNOWN)));
+
 /** One argument as a POSIX shell would have to read it. */
 export function shellQuote(s: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
@@ -113,6 +127,27 @@ export function shellTexts(n: ShellCommand): string[] {
   return i >= 0 && argv[i] !== undefined ? [argv[i]] : [];
 }
 
+/**
+ * The step of this run that `argv` names when it is itself `rex-wf ref|refs|branch <node>`: the place of
+ * that argument, and the call. Null when it is not, or (`--run <other>`) means a step of another run.
+ */
+export function nodeArg(argv: readonly string[]): { at: number; call: string } | null {
+  const p = programAt(argv);
+  if (p < 0 || baseName(argv[p]!) !== 'rex-wf' || !/^(ref|refs|branch)$/.test(argv[p + 1] ?? '')) return null;
+  const here = (run: string | undefined) => /^\{\{\s*run\.id\s*\}\}$/.test(run ?? '');
+  let at = -1;
+  let local = true;
+  let words = false; // after `--`
+  for (let i = p + 2; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (!words && a === '--') words = true;
+    else if (!words && a === '--run') local = here(argv[++i]);
+    else if (!words && a.startsWith('--run=')) local = here(a.slice('--run='.length));
+    else if (at < 0 && (words || !a.startsWith('-'))) at = i;
+  }
+  return local && at >= 0 ? { at, call: `rex-wf ${argv[p + 1]} ${argv[at]}` } : null;
+}
+
 // -----------------------------------------------------------------------------
 // Test steps
 // -----------------------------------------------------------------------------
@@ -136,25 +171,48 @@ export function testCmdParam(command: string | ShellCommand): string | null {
 /** Programs that do nothing, whatever their arguments. */
 const NOOP_PROGRAMS = new Set(['', NONE, ':', 'true', '/bin/true', '/usr/bin/true']);
 
+/** Whether a program call provably does nothing; words that only a run knows count for nothing. */
+function idleCall(argv: readonly string[]): boolean {
+  const p = programAt(argv);
+  if (p < 0 || argv.slice(0, p + 1).some((w) => unknown(w) && !ASSIGNMENT.test(w))) return false;
+  if (NOOP_PROGRAMS.has(argv[p]!.trim())) return true;
+  const text = argv[shellTextAt(argv)];
+  return text !== undefined && idleText(text);
+}
+
+/** The same of a command line: nothing but no-ops, or one plain call of a program that does nothing. */
+function idleText(text: string): boolean {
+  // What a variable brings in, or a command inside this one, may do anything.
+  if (text.includes('\0') || /\$\(|`/.test(text)) return false;
+  if (isNoopTestCmd(text)) return true;
+  const ts = tokens(text.trim());
+  const words = ts.flatMap((t) => ('word' in t ? [t.word] : []));
+  return words.length > 0 && words.length === ts.length && idleCall(words);
+}
+
 /**
- * A test step's command with the params filled in, and whether it provably tests nothing; null when it
- * needs more than params (an unresolved `{{nodes…}}` would render `(none)` and be misread as "no test command").
+ * Whether the command as it is about to run, with every variable filled in, does nothing. One that is
+ * `(none)` lacks a value it was to have, which is no way to leave tests out: it is run, and fails.
+ */
+export function runsNothing(n: ShellCommand): boolean {
+  const argv = argvOf(n);
+  const text = argv ? (argv[shellTextAt(argv)] ?? argv[programAt(argv)] ?? '') : String(n.cmd ?? '');
+  return text.trim() !== NONE && (argv ? idleCall(argv) : idleText(text));
+}
+
+/**
+ * A test step's command with the params filled in, and whether it provably tests nothing; null when only a
+ * run can tell. A variable that is no part of what makes it do nothing (`true {{run.input}}`) does not matter.
  */
 export function testCommand(n: ShellCommand, params: Record<string, string>): { text: string; noop: boolean } | null {
   const argv = argvOf(n);
-  if (!argv) {
-    const text = renderParamsOnly(String(n.cmd ?? ''), params);
-    return text === null ? null : { text, noop: isNoopTestCmd(text) };
-  }
-  const rendered: string[] = [];
-  for (const a of argv) {
-    const r = renderParamsOnly(a, params);
-    if (r === null) return null;
-    rendered.push(r);
-  }
-  const at = shellTextAt(rendered);
-  const noop = NOOP_PROGRAMS.has(rendered[0]!.trim()) || (at >= 0 && isNoopTestCmd(rendered[at] ?? ''));
-  return { text: commandText({ argv: rendered }), noop };
+  const parts = argv ?? [String(n.cmd ?? '')];
+  const rendered = parts.map((a) => renderParamsOnly(a, params));
+  const marks = parts.map((a) => marked(a, params));
+  const noop = argv ? idleCall(marks) : idleText(marks[0]!);
+  if (!noop && rendered.includes(null)) return null;
+  const shown = rendered.map((r, i) => r ?? parts[i]!);
+  return { text: argv ? commandText({ argv: shown }) : shown[0]!, noop };
 }
 
 // -----------------------------------------------------------------------------
@@ -204,27 +262,22 @@ export function interpreterFor(script: string): string | null {
   return ext && ['js', 'mjs', 'cjs', 'ts', 'mts'].includes(ext) ? 'node' : null;
 }
 
-/** A word of a command, or null when only a run can tell what it is. */
-type Word = string | null;
-/** Stands for `$REX_WF_RUN_REPO` in a word (it cannot be part of one). */
-const REPO = '\0repo';
-const HOME = '\0home';
-
 function refOf(path: string, o: Omit<ScriptRef, 'path' | 'in'> = {}): ScriptRef {
   for (const [at, mark] of [['repo', REPO], ['home', HOME]] as const) if (path.startsWith(`${mark}/`)) return { path: path.slice(mark.length + 1), in: at, ...o };
   return { path, ...o };
 }
 
 /** The script files one program call names. */
-function refsOfCall(words: readonly Word[]): ScriptRef[] {
+function refsOfCall(words: readonly string[]): ScriptRef[] {
   // An unknown word cannot be told from an option or a file: what is before it still can.
-  const cut = words.indexOf(null);
-  const argv = (cut < 0 ? words : words.slice(0, cut)) as string[];
+  const cut = words.findIndex((w) => unknown(w) && !ASSIGNMENT.test(w));
+  const argv = cut < 0 ? words : words.slice(0, cut);
   const p = programAt(argv);
   if (p < 0) return [];
   const prog = argv[p]!;
-  const text = shellTextAt(argv);
-  if (text >= 0) return argv[text] === undefined ? [] : refsOfText(argv[text]);
+  // A command line can be read around what is unknown in it.
+  const text = shellTextAt(cut < 0 ? words : words.slice(0, cut + 1));
+  if (text >= 0) return words[text] === undefined ? [] : refsOfText(words[text]);
   if (prog === '.' || prog === 'source') return argv[p + 1] ? [refOf(argv[p + 1]!)] : [];
   const it = interpreterOf(prog);
   if (!it) return prog.includes('/') ? [refOf(prog, { direct: true })] : [];
@@ -260,7 +313,7 @@ function refsOfCall(words: readonly Word[]): ScriptRef[] {
   return out;
 }
 
-type Token = { word: Word } | { op: string };
+type Token = { word: string } | { op: string };
 /** There is more, which was not read. */
 const CUT: Token = { op: '…' };
 
@@ -268,11 +321,11 @@ const CUT: Token = { op: '…' };
 function tokens(text: string): Token[] {
   const out: Token[] = [];
   let word: string | null = null;
-  /** The word has a part only a run knows. */
+  /** The word is a pattern: which files it means only a run knows. */
   let open = false;
   let skip = false; // the target of a redirection
   const end = () => {
-    if (word !== null && !skip) out.push({ word: open ? null : word });
+    if (word !== null && !skip) out.push({ word: open ? word + UNKNOWN : word });
     if (word !== null) skip = false;
     word = null;
     open = false;
@@ -282,8 +335,7 @@ function tokens(text: string): Token[] {
   const dollar = (i: number): number => {
     const repo = /^\$(?:REX_WF_RUN_REPO(?![A-Za-z0-9_])|\{REX_WF_RUN_REPO\})/.exec(text.slice(i));
     if (repo) return add(REPO), i + repo[0].length - 1;
-    add('');
-    open = true;
+    add(UNKNOWN);
     if (text[i] === '`') return Math.max(i, text.indexOf('`', i + 1));
     if (text[i + 1] === '(' || text[i + 1] === '{') {
       const [a, z] = text[i + 1] === '(' ? ['(', ')'] : ['{', '}'];
@@ -354,15 +406,15 @@ function refsOfText(text: string): ScriptRef[] {
   /** Where the command has gone with `cd`; null: somewhere only a run knows. */
   let dir: string | null = '';
   const outer: (string | null)[] = [];
-  let words: Word[] = [];
+  let words: string[] = [];
   const call = () => {
     let i = 0;
-    while (typeof words[i] === 'string' && (KEYWORDS.has(words[i]!) || ASSIGNMENT.test(words[i]!))) i++;
+    while (i < words.length && (KEYWORDS.has(words[i]!) || ASSIGNMENT.test(words[i]!))) i++;
     const w = words.slice(i);
     words = [];
     if (w[0] === 'cd') {
       const to = w[1];
-      dir = typeof to !== 'string' || to === '-' ? null : isAbsolute(to) ? to : dir === null ? null : joined(dir, to);
+      dir = to === undefined || to === '-' || unknown(to) ? null : isAbsolute(to) ? to : dir === null ? null : joined(dir, to);
       return;
     }
     for (const r of refsOfCall(w)) {
@@ -385,40 +437,32 @@ function refsOfText(text: string): ScriptRef[] {
   return out;
 }
 
-const RUN_REPO = /^\{\{\s*run\.repo\s*\}\}(?=\/)/;
-
 /**
  * The script files a step names, in order: the program, or what an interpreter is given. Params are filled
  * in; a file whose name takes more than them (a step's result, a shell variable) is left out.
  */
 export function scriptRefs(n: ShellCommand, params: Record<string, string>): ScriptRef[] {
   const argv = argvOf(n);
-  let refs: ScriptRef[];
-  if (argv) refs = refsOfCall(argv.map((a) => renderParamsOnly(a.replace(RUN_REPO, REPO), params)));
-  else {
-    // Another variable is a word of its own that only a run knows, as a shell's is.
-    const cmd = String(n.cmd ?? '').replace(/\{\{\s*run\.repo\s*\}\}/g, '${REX_WF_RUN_REPO}').replace(/\{\{[^{}]*\}\}/g, (v) => renderParamsOnly(v, params) ?? '$_');
-    refs = refsOfText(cmd);
-  }
+  const refs = argv ? refsOfCall(argv.map((a) => marked(a, params))) : refsOfText(marked(String(n.cmd ?? ''), params));
   const seen = new Set<string>();
   return refs.filter((r) => {
+    if (r.path.includes('\0')) return false; // the repository's path in the middle of a name
     const key = `${r.in ?? ''}:${r.path}`;
     return !seen.has(key) && !!seen.add(key);
   });
 }
 
-/** The words of a command that is one plain program call, which `argv` can hold as it is; else null. */
+/**
+ * The words of a command that is one plain program call, which `argv` can hold as it is; else null. Never one
+ * with a variable: its value is text that a shell reads here, and would be one argument there.
+ */
 export function plainWords(cmd: string): string[] | null {
   const t = cmd.replace(/\n+$/, ''); // the spaces at its end may be escaped
-  // A variable is one argument there, and text of the command here: only one that is a word by itself is the same.
-  const vars: string[] = [];
-  const held = t.replace(/(?<=^|\s)\{\{[^{}]*\}\}(?=\s|$)/g, (v) => `\x01${vars.push(v) - 1}\x01`);
-  if (held.trim() === '' || held.includes('{{') || /[<>\n#]/.test(held)) return null;
-  const ts = tokens(held);
-  if (ts.some((x) => !('word' in x) || x.word === null || x.word.includes('\0'))) return null;
-  const words = ts.map((x) => (x as { word: string }).word.replace(/\x01(\d+)\x01/g, (_, i) => vars[Number(i)]!));
-  // The value of a variable in the first place may be a whole command line.
-  if (!words.length || words[0]!.includes('{{') || KEYWORDS.has(words[0]!) || ASSIGNMENT.test(words[0]!)) return null;
+  if (t.trim() === '' || t.includes('{{') || /[<>\n#]/.test(t)) return null;
+  const ts = tokens(t);
+  if (ts.some((x) => !('word' in x) || x.word.includes('\0'))) return null;
+  const words = ts.map((x) => (x as { word: string }).word);
+  if (!words.length || KEYWORDS.has(words[0]!) || ASSIGNMENT.test(words[0]!)) return null;
   return BUILTINS.has(words[0]!) ? null : words;
 }
 

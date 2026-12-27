@@ -181,6 +181,69 @@ describe('how a command is written', () => {
     expect(n.dirty).toBe(false);
   });
 
+  it('an edit made any other way is what each way then has: the old text never comes back over it', () => {
+    const start = () => {
+      const m = form({ cmd: 'bash   old.sh a' });
+      m.set('how', 'script');
+      return m;
+    };
+    const edits: [string, (m: NodeFormModel) => void, string][] = [
+      ['file', (m) => put(m, 'script', 'new.sh'), 'bash new.sh a'],
+      ['interpreter', (m) => m.set('via', 'sh'), 'sh old.sh a'],
+      ['arguments', (m) => put(m, 'args', 'b c'), "bash old.sh 'b c'"],
+    ];
+    for (const [what, edit, cmd] of edits) {
+      const m = start();
+      edit(m);
+      m.set('how', 'args');
+      m.set('how', 'inline');
+      expect(node(m).cmd, what).toBe(cmd);
+      m.set('how', 'script');
+      m.set('how', 'args');
+      m.set('how', 'inline');
+      expect(node(m).cmd, what).toBe(cmd);
+    }
+    const same = start();
+    same.set('how', 'args');
+    same.set('how', 'inline');
+    expect(node(same).cmd).toBe('bash   old.sh a'); // nothing changed: as it was written
+    // A program that is no script waits, over any number of steps, while nothing is written in its place.
+    const p = form({ argv: ['npm', 'run', 'x y'] });
+    p.set('how', 'script');
+    p.set('how', 'inline');
+    p.set('how', 'args');
+    expect(node(p).argv).toEqual(['npm', 'run', 'x y']);
+  });
+
+  it('a command with variables is never turned from arguments into shell text, or back', () => {
+    const shown = (m: NodeFormModel) => items(m).flatMap((i) => (i.kind === 'info' ? [i.text] : [])).join('\n');
+    // With the task `a b; echo extra` the same words would run a second command.
+    const argv = ['python3', 'scripts/bench.py', '--name', '{{run.input}}'];
+    const m = form({ argv });
+    m.set('how', 'inline');
+    expect(node(m)).toMatchObject({ cmd: '' });
+    expect(node(m)).not.toHaveProperty('argv');
+    expect(shown(m)).toMatch(/a shell would read the values of its variables .* Script file still has it/);
+    expect(rowOf(m, 'cmd').problem).toMatchObject({ level: 'error' }); // it cannot be saved by mistake
+    m.set('how', 'args');
+    expect(node(m).argv).toEqual(argv);
+    m.set('how', 'script');
+    expect(node(m).argv).toEqual(argv);
+    expect(m.dirty).toBe(false);
+
+    const make = form({ cmd: 'make {{params.p}}' }); // `-j 4` is two words here
+    make.set('how', 'args');
+    expect(node(make).argv).toEqual(['']);
+    expect(shown(make)).toMatch(/each variable would be one argument .* Inline script still has it/);
+    make.set('how', 'inline');
+    expect(node(make).cmd).toBe('make {{params.p}}');
+    expect(shown(make)).not.toMatch(/still has it/);
+
+    const plain = form({ argv: ['echo', 'a b; echo extra', "it's"] });
+    plain.set('how', 'inline');
+    expect(node(plain).cmd).toBe("echo 'a b; echo extra' 'it'\\''s'");
+  });
+
   it('variables: templates for argv and env, shell names for cmd; one goes in at the cursor, also on a new line', () => {
     const m = form({ argv: ['npm', 'test'] });
     const offered = (k: string) => m.choices(`var:${k}`)!.list.map((c) => c.value);
@@ -226,7 +289,7 @@ describe('where it runs', () => {
     m.set('cwd', 'worktree');
     expect(node(m).cwd).toBe('worktree:code');
     expect(val(m, 'cwd')).toBe('worktree');
-    expect(m.choices('tree')!.list.map((c) => c.value)).toEqual(['code', 'more', 'late']);
+    expect(m.choices('tree')!.list.map((c) => c.value)).toEqual(['code', 'more']); // `late` only starts after this step
     m.set('tree', 'more');
     m.set('cwd', 'repo');
     expect(node(m)).not.toHaveProperty('cwd');
@@ -234,7 +297,18 @@ describe('where it runs', () => {
     m.set('cwd', 'worktree'); // back to the one it had
     expect(node(m).cwd).toBe('worktree:more');
     m.set('tree', 'late');
-    expect(rowOf(m, 'cwd').problem).toMatchObject({ level: 'warning', text: expect.stringMatching(/does not come after/) });
+    expect(rowOf(m, 'cwd').problem).toMatchObject({ level: 'error', text: expect.stringMatching(/neither could ever run/) });
+  });
+
+  it('a file that says something else there is shown as wrong, and can be put right', () => {
+    for (const cwd of [123, null, ['repo'], 'nowhere']) {
+      const m = form({ cmd: 'x', cwd });
+      expect(val(m, 'cwd'), String(cwd)).not.toBe('repo');
+      expect(rowOf(m, 'cwd').problem, String(cwd)).toMatchObject({ level: 'error' });
+      m.set('cwd', 'repo');
+      expect(node(m)).not.toHaveProperty('cwd');
+      expect(rowOf(m, 'cwd').problem).toBeUndefined();
+    }
   });
 
   it('a subfolder of it, relative and inside', () => {
@@ -297,6 +371,16 @@ describe('steps it refers to', () => {
     expect(doc.node('sh')).toMatchObject({ argv: ['sh', '-c', 'cat "$WF_REF_CODER"', '$WF_REF_CODE', '{{nodes.coder.path}}'], env: { P: '{{nodes.coder.diff}}' }, cwd: 'worktree:coder' });
     doc.undo();
     expect(doc.node('sh')).toMatchObject(sh);
+  });
+  it('a rename goes into `rex-wf ref <step>` as argv, of this run only', () => {
+    const argv = (a: string[]) => {
+      const doc = load({ argv: a });
+      doc.renameNode('code', 'coder');
+      return doc.node('sh')!.argv;
+    };
+    expect(argv(['rex-wf', 'ref', 'code'])).toEqual(['rex-wf', 'ref', 'coder']);
+    expect(argv(['env', 'code=1', 'rex-wf', 'refs', '--run', '{{run.id}}', 'code', 'code'])).toEqual(['env', 'code=1', 'rex-wf', 'refs', '--run', '{{run.id}}', 'coder', 'code']);
+    for (const a of [['rex-wf', 'ref', 'code', '--run', 'other'], ['echo', 'ref', 'code'], ['rex-wf', 'status', 'code']]) expect(argv(a)).toEqual(a);
   });
   it('a deleted worktree is reported, and never becomes the repository', () => {
     const doc = load({ cmd: 'rm -rf build', cwd: 'worktree:late' });
