@@ -45,6 +45,7 @@ export const stepEntry = (step: Step): Entry => {
     data: {
       kind: 'step', run_id: run.run_id, workflow: run.workflow, node_id: n.id, iter: n.iter, label: name, type: n.type, status: n.status,
       provider: n.provider ?? null, reason: attentionReason(n), pending_gate: isPendingGate(n), block_id: n.block_id ?? null, started_at: n.started_at ?? null,
+      ...(n.wait ? { wait: n.wait } : {}),
     },
   };
 };
@@ -252,6 +253,7 @@ export abstract class StepListBlock implements PluginBlock {
     if (cols === this.scr.cols && rows === this.scr.rows) return;
     this.scr.resize(cols, rows);
     this.panel.blur();
+    this.arrange(); // what is written over several lines fits another number of them now
     this.draw();
   }
 
@@ -576,6 +578,12 @@ export abstract class StepListBlock implements PluginBlock {
     if (this.selected === null && all.length && (this.feed.link === 'live' || (this.worksOffline && this.feed.link === 'offline'))) this.mark(all[0]!);
     this.follow();
     this.draw();
+  }
+
+  /** The same list in lines for the size it has now. */
+  private arrange(): void {
+    this.lines = this.build();
+    this.follow();
   }
 
   protected draw(): void {

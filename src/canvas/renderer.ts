@@ -3,9 +3,8 @@
  * its type or provider); its badge says how it is doing (an icon and words, then colour).
  * Solid / dashed (loop) / dotted (on_exhausted) edges, scrollable viewport.
  */
-import type { NodeView } from '../schema/ipc.ts';
 import { type Screen, type Style, fit, textWidth } from './buffer.ts';
-import { type BadgeTone, type GraphNode, type GraphViewModel, badgeText, edgeText, runBadge } from './graphModel.ts';
+import { type BadgeTone, type GraphNode, type GraphViewModel, type RunState, badgeText, edgeText, runBadge } from './graphModel.ts';
 import { type Box, type LEdge, type LNode, LineGrid, type Placement, type Route, exitRun, extent, placeNodes, routeEdges } from './layout.ts';
 import { figureSpan, hits, outlineGlyphs, textSpots } from './shapes.ts';
 
@@ -58,7 +57,7 @@ export function palette(dark: boolean): Palette {
         onTone: '38;5;16',
         barBg: '48;5;236',
         selBg: '48;5;238',
-        type: { start: rgb('#6FCF9F'), end: rgb('#94A3B8'), agent: rgb('#A3ACBA'), shell: rgb('#7F9DBC'), gate: rgb('#E0A83A'), join: rgb('#A98BE8'), report: rgb('#4FB8AC') },
+        type: { start: rgb('#6FCF9F'), end: rgb('#94A3B8'), agent: rgb('#A3ACBA'), shell: rgb('#7F9DBC'), gate: rgb('#E0A83A'), join: rgb('#A98BE8'), report: rgb('#4FB8AC'), wait: rgb('#4CC3F0') },
         provider: PROVIDER,
       }
     : {
@@ -79,7 +78,7 @@ export function palette(dark: boolean): Palette {
         onTone: '38;5;231',
         barBg: '48;5;254',
         selBg: '48;5;252',
-        type: { start: rgb('#2C9468'), end: rgb('#64748B'), agent: rgb('#6B7685'), shell: rgb('#55718F'), gate: rgb('#A9720C'), join: rgb('#7A5AC8'), report: rgb('#1B857A') },
+        type: { start: rgb('#2C9468'), end: rgb('#64748B'), agent: rgb('#6B7685'), shell: rgb('#55718F'), gate: rgb('#A9720C'), join: rgb('#7A5AC8'), report: rgb('#1B857A'), wait: rgb('#0B7FAE') },
         provider: PROVIDER,
       };
 }
@@ -200,7 +199,7 @@ export function badgeStyle(b: { tone: BadgeTone; calls?: boolean }, p: Palette, 
 }
 
 /** A run node's badge as one string, for the views that list nodes. */
-export function statusStyle(n: Pick<NodeView, 'status' | 'iter'>, p: Palette): { color: string; badge: string } {
+export function statusStyle(n: RunState, p: Palette): { color: string; badge: string } {
   const b = runBadge(n);
   return { color: toneColor(b.tone, p), badge: `${b.icon} ${b.text}` };
 }
@@ -233,6 +232,7 @@ export const ICON: Record<string, string> = {
   gate: '◇',
   report: '≡',
   join: '⊕',
+  wait: '◷',
   start: '▶',
   end: '■',
 };

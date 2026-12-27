@@ -90,7 +90,7 @@ describe('sdf rasterizer', () => {
         const size = boxSize({ type, label: type });
         return { ...size, type, r: rasterNode({ type, cols: size.w, rows: size.h, cellW: cell.w, cellH: cell.h, scale: s, stroke: WHITE, fill: null }) };
       };
-      for (const type of ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report']) {
+      for (const type of ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report', 'wait']) {
         const { r, ...b } = raster(type);
         expect([r.width, r.height]).toEqual([b.w * cell.w, b.h * cell.h]);
         const o = outlinePx(b, cell, s);
@@ -557,7 +557,7 @@ describe('scene integration helpers', () => {
 
 describe('shapes and lines in pixels (3b.4)', () => {
   it('lines end on the outline: no arrow floats before a shape or runs into it', () => {
-    for (const cell of [{ w: 8, h: 16 }, { w: 16, h: 32 }, { w: 9, h: 21 }]) for (const to of ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report'])
+    for (const cell of [{ w: 8, h: 16 }, { w: 16, h: 32 }, { w: 9, h: 21 }]) for (const to of ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report', 'wait'])
       for (const loop of to === 'end' || to === 'start' ? [false] : [false, true]) {
         const s = pixelScale(cell.h);
         const size = boxSize({ type: to, label: to });

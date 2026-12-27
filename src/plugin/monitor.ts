@@ -1,6 +1,6 @@
 /** The compact Monitor block: the steps under way in one run, or in all of them. */
 import { fit } from '../canvas/buffer.ts';
-import { duration } from '../canvas/graphModel.ts';
+import { commandLines, duration } from '../canvas/graphModel.ts';
 import { drawRunRow } from '../canvas/listView.ts';
 import { finishedWell } from '../canvas/motion.ts';
 import { needsAttention } from '../schema/attention.ts';
@@ -74,11 +74,15 @@ export class MonitorBlock extends StepListBlock {
 
   protected build(): Line[] {
     return this.shown().flatMap((run): Line[] => {
-      const steps = monitorSteps(run, this.filter).map((step): Line => ({
-        selectable: true,
-        entry: stepEntry(step),
-        draw: (r, y, { selected }) => drawRunRow(this.scr, this.p, r, step.node, y, selected, this.now()),
-      }));
+      const steps = monitorSteps(run, this.filter).flatMap((step): Line[] => {
+        const entry = stepEntry(step);
+        // Under a step that waits for a signal, the command that sends it: nothing else tells what to do there.
+        const how = step.node.wait ? commandLines(step.node.wait.command, this.scr.cols - 6) : [];
+        return [
+          { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, this.p, r, step.node, y, selected, this.now()) },
+          ...how.map((text): Line => ({ selectable: false, entry, draw: (r, y) => void this.scr.text(r.x + 4, y, fit(text, r.w - 5), { fg: this.p.dim }) })),
+        ];
+      });
       if (this.runId) return steps;
       const header: Line = {
         selectable: false,

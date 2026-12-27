@@ -37,7 +37,7 @@ export interface MotionFrame {
 }
 
 /** Statuses of a node that has not finished well; any other names the verdicts of one that has. */
-const NOT_GOOD = new Set(['working', 'needs you', 'waiting on you', 'quiet', 'idle', 'queued', 'not reached', 'error', 'fail', 'cancelled', 'superseded']);
+const NOT_GOOD = new Set(['working', 'needs you', 'waiting on you', 'quiet', 'idle', 'queued', 'waiting', 'not reached', 'error', 'fail', 'timeout', 'cancelled', 'superseded']);
 export const finishedWell = (status: string): boolean => !NOT_GOOD.has(status);
 const calls = (status: string) => status === 'needs you' || status === 'waiting on you';
 

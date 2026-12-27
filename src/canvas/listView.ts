@@ -1,7 +1,7 @@
 import { attentionReason, needsAttention } from '../schema/attention.ts';
 import type { NodeView } from '../schema/ipc.ts';
 import { type Screen, type Style, fit } from './buffer.ts';
-import { duration, runBadge } from './graphModel.ts';
+import { duration, runBadge, waitText } from './graphModel.ts';
 import { type Palette, badgeStyle, statusStyle } from './renderer.ts';
 import { type ListRow, type ListState, type Rect, drawList } from './widgets.ts';
 
@@ -19,7 +19,7 @@ export function drawRunRow(scr: Screen, p: Palette, r: Rect, n: NodeView, y: num
   const { color, badge } = statusStyle(n, p);
   const bg = selected ? p.selBg : undefined;
   const label = n.label || n.id;
-  const reason = attentionReason(n);
+  const reason = (needsAttention(n) ? null : waitText(n, now)) ?? attentionReason(n);
   const text = reason || (r.w < 72 ? badge.slice(2) : '');
   const labelWidth = text ? Math.max(4, Math.floor(r.w / 4)) : Math.max(4, r.w - 20);
   const state = rowBadge(n, r, p, selected);

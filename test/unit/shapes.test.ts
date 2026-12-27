@@ -6,7 +6,7 @@ import { type Box, type ShapeBox, anchorPx, bottomSpan, boxSize, exitLead, figur
 import { type GraphViewModel, graphOfRun } from '../../src/canvas/graphModel.ts';
 import type { NodeView } from '../../src/schema/ipc.ts';
 
-const TYPES = ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report'];
+const TYPES = ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report', 'wait'];
 const CELLS = [{ w: 8, h: 16 }, { w: 16, h: 32 }, { w: 9, h: 21 }, { w: 14, h: 28 }];
 const box = (type: string, label = type, ports = 1): ShapeBox => ({ type, ...boxSize({ type, label }, { above: 0, below: ports - 1 }) });
 const all = TYPES.flatMap((t) => [box(t), box(t, 'a rather long label here'), ...(t === 'gate' || t === 'agent' ? [box(t, t, 3), box(t, t, 5)] : [])]);
@@ -28,7 +28,7 @@ const draw = (graph: GraphViewModel, scene: Scene, dark = true, pixels = false) 
 
 describe('shape geometry', () => {
   it('each type has its shape', () => {
-    expect(TYPES.map(shapeOf)).toEqual(['circle', 'double-circle', 'card', 'chamfer', 'diamond', 'hexagon', 'document']);
+    expect(TYPES.map(shapeOf)).toEqual(['circle', 'double-circle', 'card', 'chamfer', 'diamond', 'hexagon', 'document', 'pill']);
     expect(shapeOf(undefined)).toBe('card');
   });
 

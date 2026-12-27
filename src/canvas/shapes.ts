@@ -2,13 +2,14 @@
  * Node shapes, defined once for the cells renderer, the Kitty SDF renderer, the router and hit testing.
  *
  * A node owns a rectangle of cells (its box, which lines never enter) and draws a figure in it: start and
- * end are circles over their label, a gate is a diamond left of its label, every other type fills its box.
+ * end are circles over their label, a gate is a diamond left of its label, every other type fills its box: a
+ * wait is a pill, its sides round as the others' are not.
  * All coordinates here are local to the box: cells for the first half of the file, device pixels for the
  * second, both read off the same figure.
  */
 import { textWidth } from './buffer.ts';
 
-export type ShapeKind = 'circle' | 'double-circle' | 'card' | 'chamfer' | 'diamond' | 'hexagon' | 'document';
+export type ShapeKind = 'circle' | 'double-circle' | 'card' | 'chamfer' | 'diamond' | 'hexagon' | 'document' | 'pill';
 
 export interface Box {
   id: string;
@@ -37,6 +38,8 @@ export function shapeOf(type?: string): ShapeKind {
       return 'hexagon';
     case 'report':
       return 'document';
+    case 'wait':
+      return 'pill';
     default:
       return 'card';
   }
@@ -75,6 +78,7 @@ export function boxSize(n: { id?: string; type: string; label: string }, exits: 
       return { w: w(DIAMOND_TEXT + min - 3, DIAMOND_TEXT), h };
     case 'chamfer':
     case 'document':
+    case 'pill':
       return { w: w(min, 6), h };
     case 'card':
       return { w: w(min, 5), h };
@@ -112,6 +116,8 @@ export function figureSpan(b: ShapeBox, row: number): [number, number] | null {
       return row === 0 || row === b.h - 1 ? [1, DIAMOND_W - 2] : [0, DIAMOND_W - 1];
     case 'hexagon':
       return row === 1 ? [0, b.w - 1] : [1, b.w - 2];
+    case 'pill':
+      return row > 0 && row < b.h - 1 ? [0, b.w - 1] : [1, b.w - 2];
     default:
       return [0, b.w - 1];
   }
@@ -140,6 +146,7 @@ export function bottomSpan(b: ShapeBox, n = 1): [number, number] {
     case 'diamond':
       return n > 2 ? [0, DIAMOND_W - 1] : [1, DIAMOND_W - 2];
     case 'hexagon':
+    case 'pill':
       return [2, b.w - 3];
     default:
       return [1, b.w - 2];
@@ -202,6 +209,11 @@ export function outlineGlyphs(b: ShapeBox): Glyph[] {
       row(0, 1, `╭${'─'.repeat(w - 4)}╮`);
       row(1, 0, `<${' '.repeat(w - 2)}>`);
       row(2, 1, `╰${'─'.repeat(w - 4)}╯`);
+      break;
+    case 'pill':
+      row(0, 1, `╭${'─'.repeat(w - 4)}╮`);
+      for (let y = 1; y < h - 1; y++) row(y, 0, `(${' '.repeat(w - 2)})`);
+      row(h - 1, 1, `╰${'─'.repeat(w - 4)}╯`);
       break;
     case 'chamfer':
       box(0, w, h, ['╱', '╲', '╲', '╱', '─', '│']);
@@ -279,6 +291,9 @@ export function outlinePx(b: ShapeBox, cell: { w: number; h: number }, s: number
       const c = Math.min(1.25 * cw, 0.7 * ch);
       return { kind: 'poly', pts: [{ x: x0, y: y0 }, { x: x1 - c, y: y0 }, { x: x1, y: y0 + c }, { x: x1, y: y1 }, { x: x0, y: y1 }], fold: [{ x: x1 - c, y: y0 }, { x: x1 - c, y: y0 + c }, { x: x1, y: y0 + c }] };
     }
+    case 'pill':
+      // Half circles at the height that a pill usually has; a higher one keeps these corners, clear of its text.
+      return { kind: 'round', x: x0, y: y0, w: x1 - x0, h: y1 - y0, r: Math.min(1.5 * ch, (y1 - y0) / 2, (x1 - x0) / 2) };
     case 'card':
       return { kind: 'round', x: x0, y: y0, w: x1 - x0, h: y1 - y0, r: Math.min(ch / 2, (y1 - y0) / 2) };
   }

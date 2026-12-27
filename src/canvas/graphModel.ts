@@ -169,13 +169,16 @@ export function badgeText(b: GraphBadge, w: number): string {
   return [...timed, full + times, short + times, full].find((s) => textWidth(s) <= w) ?? fit(short, w);
 }
 
+/** What a node's badge is told from. */
+export type RunState = Pick<NodeView, 'status' | 'iter' | 'finished_at'>;
+
 /** The badge of a run's node. */
-export function runBadge(n: Pick<NodeView, 'status' | 'iter'>): GraphBadge {
+export function runBadge(n: RunState): GraphBadge {
   const badge = statusBadge(n);
   return n.iter > 1 ? { ...badge, times: n.iter } : badge;
 }
 
-function statusBadge(n: Pick<NodeView, 'status' | 'iter'>): GraphBadge {
+function statusBadge(n: RunState): GraphBadge {
   const s = n.status;
   switch (s) {
     case 'needs you':
@@ -193,17 +196,45 @@ function statusBadge(n: Pick<NodeView, 'status' | 'iter'>): GraphBadge {
     case 'error':
     case 'fail':
       return { icon: '✗', text: s, tone: 'error' };
+    case 'timeout':
+      return { icon: '◷', text: s, tone: 'quiet' };
     case 'cancelled':
       return { icon: '⊘', text: s, short: 'cancel', tone: 'dim' };
     case 'superseded':
       return { icon: '↷', text: s, short: 'skipped', tone: 'dim' };
   }
+  if (awaitsSignal(n)) return { icon: '◷', text: s, tone: 'working' };
   if (s === 'idle' && n.iter) return { icon: '○', text: s, tone: 'working' };
   return { icon: '✓', text: s, tone: 'ok' }; // done, with its verdicts
 }
 
 /** Is its iteration under way? The status of one that is over names its verdicts, and a port may be called `working` too. */
 export const atWork = (n: Pick<NodeView, 'status' | 'finished_at'>): boolean => n.status === 'working' && !n.finished_at;
+
+/** Is it waiting for a signal now? Nothing of the run is at work there, and nobody has to do anything in it. */
+export const awaitsSignal = (n: Pick<NodeView, 'status' | 'finished_at'>): boolean => n.status === 'waiting' && !n.finished_at;
+
+/** What a waiting step waits for, and for how much longer; null for any other step. */
+export function waitText(n: Pick<NodeView, 'wait'>, now: number): string | null {
+  const { wait } = n;
+  if (!wait) return null;
+  if (!wait.deadline) return `for signal ${wait.signal} · no time limit`;
+  const left = Date.parse(wait.deadline) - now;
+  return `for signal ${wait.signal} · ${left > 0 ? `${duration({ started_at: new Date(now).toISOString(), finished_at: wait.deadline }, now)} left` : 'its time is up'}`;
+}
+
+/** `cmd` in lines of `w` columns that a shell still reads as one command, to be copied from a screen. */
+export function commandLines(cmd: string, w: number): string[] {
+  const out: string[] = [];
+  let line = '';
+  for (const word of cmd.split(' ')) {
+    if (line && textWidth(line) + 1 + textWidth(word) + 2 > w) {
+      out.push(`${line} \\`);
+      line = word;
+    } else line = line ? `${line} ${word}` : word;
+  }
+  return [...out, line];
+}
 
 /** Time from start to finish (or now), as "12s", "3m05s", "1h02m". */
 export function duration(n: Pick<NodeView, 'started_at' | 'finished_at'>, now: number): string {
@@ -213,10 +244,11 @@ export function duration(n: Pick<NodeView, 'started_at' | 'finished_at'>, now: n
   const seconds = Math.max(0, Math.floor(ms / 1000));
   if (seconds < 60) return `${seconds}s`;
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, '0')}s`;
+  if (seconds >= 172_800) return `${Math.floor(seconds / 86_400)}d${String(Math.floor(seconds / 3600) % 24).padStart(2, '0')}h`; // a signal may take weeks
   return `${Math.floor(seconds / 3600)}h${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}m`;
 }
 
-/** The live monitor's graph. `now`: nodes at work say for how long. */
+/** The live monitor's graph. `now`: nodes at work, and those that wait for a signal, say for how long. */
 export function graphOfRun(snap: Pick<RunSnapshot, 'nodes' | 'edges'>, selection: string | null = null, now?: number): GraphViewModel {
   const kinds = new Map(snap.nodes.map((n) => [n.id, n.type]));
   return {
@@ -226,7 +258,7 @@ export function graphOfRun(snap: Pick<RunSnapshot, 'nodes' | 'edges'>, selection
       title: n.label,
       subtitle: null,
       provider: n.provider ?? null,
-      badge: now !== undefined && atWork(n) && n.started_at ? { ...runBadge(n), elapsed: duration(n, now) } : runBadge(n),
+      badge: now !== undefined && (atWork(n) || awaitsSignal(n)) && n.started_at ? { ...runBadge(n), elapsed: duration(n, now) } : runBadge(n),
       muted: n.status === 'not reached',
       diagnostics: [],
       outcome: n.outcome ?? null,

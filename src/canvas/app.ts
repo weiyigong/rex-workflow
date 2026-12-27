@@ -21,7 +21,7 @@ import { DecisionDesk } from './decisionDesk.ts';
 import { choiceFor } from './decisionModel.ts';
 import { openFloatingPane } from './filePane.ts';
 import { FileView } from './fileView.ts';
-import { type GraphViewModel, atWork, graphOfRun } from './graphModel.ts';
+import { type GraphViewModel, atWork, awaitsSignal, commandLines, duration, graphOfRun, waitText } from './graphModel.ts';
 import { type Palette, type Scene, SceneCache, type ViewState, clampView, drawGraph, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
 import { GestureTracker } from './gesture.ts';
 import { drawRunList } from './listView.ts';
@@ -552,7 +552,7 @@ export class CanvasApp {
 
   /** Does the view show a time that goes on? The list also times what waits. */
   private ticking(): boolean {
-    return !!this.snap && this.snap.state !== 'ended' && this.snap.nodes.some((n) => atWork(n) || (this.listView && n.started_at && !n.finished_at));
+    return !!this.snap && this.snap.state !== 'ended' && this.snap.nodes.some((n) => atWork(n) || awaitsSignal(n) || (this.listView && n.started_at && !n.finished_at));
   }
 
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */
@@ -575,8 +575,14 @@ export class CanvasApp {
     if (n.iter) x = scr.text(x, row + 1, `  iter ${n.iter}`, { fg: p.dim });
     if (n.provider) x = scr.text(x, row + 1, `  ${n.provider}`, { fg: p.dim });
     if (n.usage) x = scr.text(x, row + 1, `  in ${k(n.usage.input)} · cache ${k(n.usage.cache_read)} · out ${k(n.usage.output)}`, { fg: p.dim });
-    const detail = n.holds?.[0] ? `${n.holds[0].reason.replace(/_/g, ' ')}: ${n.holds[0].detail}` : (n.detail ?? '');
+    const detail = n.holds?.[0] ? `${n.holds[0].reason.replace(/_/g, ' ')}: ${n.holds[0].detail}` : (this.waitLine(n) ?? n.detail ?? '');
     if (detail) scr.text(x + 2, row + 1, fit(detail.split('\n')[0]!, scr.cols - x - 3), { fg: n.holds?.length ? p.needs : p.dim });
+  }
+
+  /** What a waiting step waits for, since when and for how much longer; null for any other step. */
+  private waitLine(n: NodeView): string | null {
+    const text = waitText(n, Date.now());
+    return text && `${text} · waiting ${duration(n, Date.now())}`;
   }
 
   private drawBar(): void {
@@ -614,10 +620,10 @@ export class CanvasApp {
       style = { ...bar, fg: p.needs, bold: true };
     } else {
       const n = this.selected();
-      const hints = ['L Graph/List', this.listView ? '↑↓ select' : '←↑↓→ select', n?.status === 'waiting on you' ? 'Enter decide' : 'Enter open', 'v view'];
+      const hints = ['L Graph/List', this.listView ? '↑↓ select' : '←↑↓→ select', n?.status === 'waiting on you' ? 'Enter decide' : n?.wait ? 'Enter how to signal' : 'Enter open', 'v view'];
       const pending = this.pendingUrgent ? this.node(this.pendingUrgent) : undefined;
       if (pending) hints.splice(1, 0, `new: ${pending.label} ${pending.status}`);
-      if (n && (n.holds?.length || n.status === 'needs you' || isQuiet(n) || n.status === 'working' || n.status === 'idle')) hints.push('r recover');
+      if (n && (n.holds?.length || n.status === 'needs you' || isQuiet(n) || n.status === 'working' || n.status === 'idle' || n.wait || (n.type === 'wait' && n.rerunnable))) hints.push('r recover');
       hints.push(this.isPaused() ? 'p resume' : 'p pause', 'S stop', '? help', 'q quit');
       text = hints.join('  ·  ');
       style = { ...bar, fg: p.dim };
@@ -635,6 +641,7 @@ export class CanvasApp {
       'Enter / click        agent: go to its pane (↗ = open) · report: open',
       '                     shell: its log, live while it runs',
       '                     gate: open its card (opening it never decides)',
+      '                     wait: the command that sends its signal',
       'on the card          1-9 or a letter picks a choice; landing asks to confirm the commit',
       '                     y confirms · n / Esc go back · Ctrl-S sends feedback · v reads',
       'A                    on the card: accept untested code (tests SKIPPED at that commit)',
@@ -887,8 +894,17 @@ export class CanvasApp {
       return this.render();
     }
     if (n.type === 'agent' && n.block_id) return this.enterPane(n, n.block_id);
+    if (n.wait) return this.showWait(n, n.wait);
     if (n.type === 'shell' && n.status === 'working' && !this.simulated) return this.openLog(n);
     return this.view_(n);
+  }
+
+  /** What a waiting step waits for, and the command that tells it so, to be copied. Showing it sends nothing. */
+  private showWait(n: NodeView, wait: NonNullable<NodeView['wait']>): void {
+    const w = Math.max(10, this.scr.cols - 8);
+    const until = wait.deadline ? `It gives up at ${new Date(wait.deadline).toLocaleString()} and goes on over "timeout".` : 'It has no time limit.';
+    this.mode = { kind: 'help', lines: [`${n.label} waits for signal ${wait.signal}`, '', ...wrap(`Iteration ${n.iter}, waiting ${duration(n, Date.now())}. ${until}`, w), '', 'Whatever it waits for sends it with:', '', ...commandLines(wait.command, w), '', ...wrap('Sent again with the same --signal-id it changes nothing.', w), '', 'Esc to close'] };
+    this.render();
   }
 
   /**
@@ -1086,6 +1102,7 @@ export class CanvasApp {
       items.push({ label: 'Restart fresh from disk (new session)', run: call('restart') });
     }
     if (n.type === 'shell' && (running || stopped)) items.push({ label: 'Retry the command', run: call('retry') });
+    if (n.type === 'wait' && stopped) items.push({ label: 'Wait again (for a new signal)', run: call('retry') });
     if (n.type !== 'gate') for (const port of n.manual_ports ?? []) items.push({ label: `Complete manually → fire "${port}" (logged as an override)`, run: call('complete', port) });
     if (n.holds?.some((h) => h.reason === 'base_moved')) {
       items.push({ label: 'Re-integrate on the new base', run: call('reintegrate') });
