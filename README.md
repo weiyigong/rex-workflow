@@ -164,6 +164,7 @@ rex-wf status [--run <id>] [--json]      # runs, node states, holds, token usage
 rex-wf canvas [--run <id>]               # open the canvas (text mode with --once / --text); Home unless exactly one run is active
 rex-wf canvas --run <id> --node <id> --iter <n>  # select an exact pending item
 rex-wf canvas --edit <workflow>          # author a workflow on the canvas (created if missing)
+rex-wf signal --run <id> --node <id> --iter <n> --signal-id <unique> [--data k=v]...   # tell a Wait step to go on
 rex-wf pause|resume|stop [--run <id>]    # stop never kills running agents
 rex-wf clean [--run <id>] [--yes]        # close the run's spawned panes; keeps branches, worktrees, attached panes
 rex-wf ref <node> | refs <join> | branch <node>   # snapshot SHAs and branches (inside a run)
@@ -373,7 +374,7 @@ drawn, to suit the width of the pane, and are not saved: opening or resizing nev
   |---|---|
   | AI | **Agent** · **Custom Agent** (pick or create one) · **Existing Agent** (a pane you already have open) |
   | Automation | **Command** · **Script** (several lines) · **Test** (its result shows at the land gate) |
-  | Control | **Human Gate** · **Join** |
+  | Control | **Human Gate** · **Join** · **Wait / Signal** |
   | Output | **Report** · **End** |
 - **Connect**: drag a node's `├─●` handle onto another node. Each handle is one output port (`●`
   on the border when a line runs right next to it). A connection that closes a cycle becomes a loop
@@ -486,6 +487,37 @@ os.replace(out + ".tmp", out)
   hold**, which reads it again; or complete the step by hand with one of its verdicts.
 - Test and landing steps always go by their exit code.
 
+### Waiting for something outside
+
+A **Wait / Signal** step (`"type": "wait"`) stops its path until something outside the run has happened: a cluster
+job, a CI pipeline, a deployment. It has no pane and no process, so it can wait for weeks, and it does not call
+for you.
+
+```json
+{ "id": "job", "type": "wait", "signal": "cluster.finished", "timeout_sec": 604800,
+  "data_schema": { "energy": { "type": "number" } } }
+```
+
+Whatever it waits for says so with one command, for example at the end of the job script:
+
+```sh
+rex-wf signal --run <id> --node job --iter 1 --signal-id "$JOB_ID" --data energy=-12.4 --summary "converged"
+```
+
+`rex-wf status`, the canvas (`Enter` on the step) and the Monitor block show that command for the step that waits.
+It starts the daemon if none runs, and has to be run on the same machine.
+
+- **Two ways on**: `received`, and `timeout` once `timeout_sec` seconds have passed (`0`, the default: no limit).
+  The time counts from the start of the step, also while no daemon runs.
+- **Once**: give each signal an id of its own. The same id for the same iteration again answers `duplicate`,
+  exits 0 and changes nothing, so a sender may repeat it. The same id for another step or iteration is refused.
+- **Never the wrong round**: a signal for an iteration that does not wait now (not reached yet, over, timed out)
+  is refused with the reason and a nonzero exit. It is not kept for later.
+- **Data** is checked against `data_schema`; without one, any key goes. Bad data is refused and the step waits on.
+  A field that the signal leaves out is not an error. Later steps read `{{nodes.job.data.energy}}` or
+  `$WF_DATA_JOB_ENERGY`, and those with `{{arrivals}}` are told the summary.
+- **By hand**: `r` on the step completes it on either way.
+
 ### Custom agents
 
 Wherever you choose an agent, in the editor or for a role on Home, the same list opens. Type to
@@ -509,6 +541,7 @@ colour.
 | command, script, test | blue-gray box with cut corners, `>_` |
 | gate | amber diamond beside its label |
 | join | violet hexagon `⊕` |
+| wait | sky-blue pill `◷` |
 | report | teal page with a folded corner |
 
 `g` switches between text characters (**cells**) and drawn shapes (**pixels**), in terminals with
