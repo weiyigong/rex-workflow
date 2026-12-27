@@ -141,6 +141,26 @@ export interface RunState {
   lastSuperseded: { node: string; iter: number }[];
   startedAt: string | null;
   eventCount: number;
+  /** What a notification hook may tell of, in the order it happened. */
+  lifecycle: Lifecycle[];
+}
+
+/** One thing that happened to the run and is worth telling. Derived from the log alone: the same on every replay. */
+export interface Lifecycle {
+  /** `gate/<node>/<iter>#<seq>`, `hold/<hold id>#<seq>`, `stalled#<seq>` or `ended#<seq>`; `seq` is the event's number. */
+  id: string;
+  seq: number;
+  event: 'gate' | 'hold' | 'finish';
+  at: string;
+  node?: string;
+  iter?: number;
+  /** Of a hold; `stalled` when nothing is left that could go on by itself. */
+  reason?: HoldReason | 'stalled';
+  detail?: string;
+  edge?: string;
+  /** Of the end, and the end node that was reached (null: it was stopped). */
+  outcome?: 'completed' | 'stopped' | 'failed';
+  end_node?: string | null;
 }
 
 export type DerivedRunState =
@@ -186,6 +206,8 @@ export class RunCore {
   readonly wf: Workflow;
   readonly state: RunState;
   private readonly rank: Map<string, number>;
+  /** Nothing can go on by itself any more, and that has been told. */
+  private stalled = false;
   /** Timestamp of the event being applied (for derived records). */
   private now = '';
 
@@ -219,6 +241,7 @@ export class RunCore {
       lastSuperseded: [],
       startedAt: null,
       eventCount: 0,
+      lifecycle: [],
     };
   }
 
@@ -243,6 +266,40 @@ export class RunCore {
   // ---------------------------------------------------------------------------
 
   apply(ev: RunEvent): void {
+    const { holds, ended } = this.state;
+    const held = new Set(holds.keys());
+    this.advance(ev);
+    this.tell(ev, held, !!ended);
+  }
+
+  /** Notes what this event brought about that is worth telling, holds that routing raised included. */
+  private tell(ev: RunEvent, held: ReadonlySet<string>, wasOver: boolean): void {
+    const s = this.state;
+    const seq = s.eventCount;
+    const add = (id: string, event: Lifecycle['event'], o: Partial<Lifecycle> = {}) => void s.lifecycle.push({ id: `${id}#${seq}`, seq, event, at: ev.at, ...o });
+    if (ev.t === 'node_activated' && this.node(ev.node).type === 'gate') add(`gate/${ev.node}/${ev.iter}`, 'gate', { node: ev.node, iter: ev.iter });
+    for (const h of s.holds.values()) {
+      if (!held.has(h.id)) add(`hold/${h.id}`, 'hold', { node: h.node, iter: h.iter, reason: h.reason, detail: h.detail, ...(h.edge ? { edge: h.edge } : {}) });
+    }
+    if (s.ended) {
+      if (!wasOver) add('ended', 'finish', { outcome: s.ended.outcome, end_node: s.ended.node });
+      return;
+    }
+    // Between these and the event that the engine logs right after them, nothing is under way.
+    const halfway = (ev.t === 'hold_cleared' && (ev.action === 'retry' || ev.action === 'restart')) || (ev.t === 'node_cancelled' && ev.reason === 'reintegrate');
+    if (halfway || s.endReached || !s.meta) return;
+    const d = this.derived();
+    // A pause hides a stall; it neither ends one nor makes one.
+    if (d.state === 'paused' && d.reason === 'you paused') {
+      if (this.readyNodes().length || s.holds.size || this.pendingGates().length) this.stalled = false;
+      return;
+    }
+    const now = d.state === 'paused' && d.reason === 'stalled';
+    if (now && !this.stalled) add('stalled', 'hold', { reason: 'stalled', detail: 'nothing is running and nothing can start' });
+    this.stalled = now;
+  }
+
+  private advance(ev: RunEvent): void {
     const s = this.state;
     s.eventCount++;
     s.lastSuperseded = [];

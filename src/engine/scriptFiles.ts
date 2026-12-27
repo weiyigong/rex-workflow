@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { type ScriptRef, scriptRefs } from '../schema/shell.ts';
-import { type ShellNode, type Workflow, parseCwd } from '../schema/workflow.ts';
+import { type NotificationHook, type ShellNode, type Workflow, parseCwd } from '../schema/workflow.ts';
 
 /** Where the files that a step names are looked for. */
 export interface ScriptPlaces {
@@ -184,7 +184,10 @@ function fromCommit(tree: Tree, ref: ScriptRef, start: string, at: ScriptPlaces)
   return { path: link?.path ?? (dir.join('/') || '.'), status: 'not_a_file', sha256: null };
 }
 
-function inspect(n: ShellNode, ref: ScriptRef, at: ScriptPlaces, tree: Tree | null): ScriptDigest | null {
+/** What says where a command runs and what it is. */
+type Step = Pick<ShellNode, 'cwd' | 'subdir' | 'cmd' | 'argv'>;
+
+function inspect(n: Step, ref: ScriptRef, at: ScriptPlaces, tree: Tree | null): ScriptDigest | null {
   const cwd = parseCwd(n.cwd).kind;
   const fixed = path.isAbsolute(ref.path) || !!ref.in;
   // The run's own folders are empty now: only the run can put a file there.
@@ -237,13 +240,22 @@ function isScript(file: string): boolean {
 export function stepScripts(n: ShellNode, params: Record<string, string>, at: ScriptPlaces): ScriptDigest[] {
   return stepFiles(n, params, at, at.base ? new Tree(at.repo, at.base) : null);
 }
-const stepFiles = (n: ShellNode, params: Record<string, string>, at: ScriptPlaces, tree: Tree | null) => scriptRefs(n, params).flatMap((r) => inspect(n, r, at, tree) ?? []);
+const stepFiles = (n: Step, params: Record<string, string>, at: ScriptPlaces, tree: Tree | null) => scriptRefs({ ...n }, params).flatMap((r) => inspect(n, r, at, tree) ?? []);
+
+/** Where the scripts of a notification hook are kept among those of the steps: no step's id has a colon. */
+export const hookKey = (id: string): string => `hook:${id}`;
+export const hookOfKey = (key: string): string | null => (key.startsWith('hook:') ? key.slice('hook:'.length) : null);
+
+/** The script files that a hook's command names. It runs in the repository, and nothing is filled into it. */
+export function hookScripts(h: NotificationHook, repo: string): ScriptDigest[] {
+  return h.enabled && h.target.type === 'command' ? stepFiles({ cwd: 'repo', argv: h.target.argv }, {}, { repo }, null) : [];
+}
 
 /**
- * The script files of every shell step that names any, by node id. `base`: the commit the run starts from,
+ * The script files of every shell step that names any, by node id, and of every hook, by `hookKey`. `base`: the commit the run starts from,
  * whose files are the ones in its checkouts; those of a step in the repository are read there.
  */
-export function scriptDigests(wf: Pick<Workflow, 'nodes' | 'workspace_setup'>, params: Record<string, string>, repo: string, base: string | null = null): Record<string, ScriptDigest[]> {
+export function scriptDigests(wf: Pick<Workflow, 'nodes' | 'workspace_setup'> & Partial<Pick<Workflow, 'notifications'>>, params: Record<string, string>, repo: string, base: string | null = null): Record<string, ScriptDigest[]> {
   const at = { repo, base, copied: wf.workspace_setup.copy_untracked };
   const tree = base ? new Tree(repo, base) : null;
   const out: Record<string, ScriptDigest[]> = {};
@@ -252,12 +264,16 @@ export function scriptDigests(wf: Pick<Workflow, 'nodes' | 'workspace_setup'>, p
     const found = stepFiles(n, params, at, tree);
     if (found.length) out[n.id] = found;
   }
+  for (const h of wf.notifications ?? []) {
+    const found = hookScripts(h, repo);
+    if (found.length) out[hookKey(h.id)] = found;
+  }
   return out;
 }
 
 /** Scripts of steps in a checkout that are otherwise in the repository's folder, whose edits do not get there. */
 export function uncommittedScripts(wf: Pick<Workflow, 'nodes' | 'workspace_setup'>, params: Record<string, string>, repo: string, digests: Record<string, ScriptDigest[]>): { node: string; path: string; committed: boolean }[] {
-  const mine = scriptDigests({ ...wf, nodes: wf.nodes.filter((n) => n.type === 'shell' && Object.hasOwn(digests, n.id) && ['integration', 'worktree'].includes(parseCwd(n.cwd).kind)) }, params, repo);
+  const mine = scriptDigests({ workspace_setup: wf.workspace_setup, nodes: wf.nodes.filter((n) => n.type === 'shell' && Object.hasOwn(digests, n.id) && ['integration', 'worktree'].includes(parseCwd(n.cwd).kind)) }, params, repo);
   return Object.entries(mine).flatMap(([node, ds]) =>
     ds.flatMap((d) => {
       const base = digests[node]!.find((x) => x.path === d.path);
@@ -279,7 +295,8 @@ export function scriptDrift(was: readonly ScriptDigest[], now: readonly ScriptDi
 /** One script file for a preview: `bench: scripts/bench.py · 1234567890ab`. */
 export function scriptLine(node: string, d: ScriptDigest): string {
   const what = { file: d.sha256?.slice(0, 12) ?? '', missing: 'does not exist', later: 'not there yet: the run creates it', not_a_file: 'not a file', unreadable: 'cannot be read' }[d.status];
-  return `${node}: ${d.path}${d.target ? ` → ${d.target}` : ''} · ${what}`;
+  const hook = hookOfKey(node);
+  return `${hook === null ? node : `hook ${hook}`}: ${d.path}${d.target ? ` → ${d.target}` : ''} · ${what}`;
 }
 
 const SCRIPT_NAME = /\.(sh|bash|zsh|py|js|mjs|cjs|ts|mts|rb|pl|R|r|jl|lua)$/;

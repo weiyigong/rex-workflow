@@ -208,6 +208,97 @@ export const ContextConfigSchema = z.strictObject({
     .default({ budget_kb: 24, instruction_bridge: true, repo_map: true }),
 });
 
+// -----------------------------------------------------------------------------
+// Notification hooks: what a run tells the outside. No part of the graph: nothing in it waits for one.
+// -----------------------------------------------------------------------------
+
+/** `gate`: one waits on you. `hold`: any hold was raised, or the run stalled. `finish`: the run ended. */
+export const HOOK_EVENTS = ['gate', 'hold', 'finish'] as const;
+export type HookEvent = (typeof HOOK_EVENTS)[number];
+export const HOOK_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+export const DEFAULT_IDEMPOTENCY_HEADER = 'Idempotency-Key';
+/** Seconds a hook may take. */
+export const HOOK_TIMEOUT = { command: 30, webhook: 15 } as const;
+const HookTimeout = z.number().int().min(1).max(300);
+
+const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+/** What the HTTP client writes itself; a second one breaks the request. */
+const OWN_HEADERS = /^(host|connection|keep-alive|content-length|transfer-encoding|te|trailer|upgrade|expect)$/i;
+
+/** Why a webhook may not send a header of this name, or null. */
+export function headerNameProblem(name: string): string | null {
+  if (!HEADER_NAME_RE.test(name)) return `${JSON.stringify(name)} is not an HTTP header name`;
+  return OWN_HEADERS.test(name) ? `${name} is set by the HTTP client` : null;
+}
+
+/** Why `url` cannot be a webhook's, or null. */
+export function hookUrlProblem(url: string): string | null {
+  if (!/^https?:\/\//i.test(url)) return 'url must start with http:// or https://';
+  try {
+    const u = new URL(url);
+    return u.username || u.password ? 'url cannot hold a user name or password: send them in a header' : null;
+  } catch {
+    return 'url is not a valid address';
+  }
+}
+
+const CommandTargetSchema = z
+  .strictObject({
+    type: z.literal('command'),
+    /** Run as it is, in the repository: no shell reads it, and nothing of the run is put into it. */
+    argv: z.array(z.string().refine(noNul, 'must not contain NUL')).min(1, 'argv needs at least the program to run'),
+    env: noProto(z.record(z.string(), z.string().refine(noNul, 'must not contain NUL'))).optional(),
+    timeout_sec: HookTimeout.default(HOOK_TIMEOUT.command),
+  })
+  .superRefine((t, ctx) => {
+    const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: 'custom', path, message });
+    if (t.argv[0] !== undefined && !t.argv[0].trim()) issue(['argv', 0], 'argv[0] is the program to run: it cannot be empty');
+    else if (t.argv[0]?.startsWith('-')) issue(['argv', 0], 'argv[0] is the program to run: it cannot start with "-"');
+    for (const name of Object.keys(t.env ?? {})) {
+      const bad = envNameProblem(name);
+      if (bad) issue(['env', name], bad);
+    }
+  });
+
+const WebhookTargetSchema = z
+  .strictObject({
+    type: z.literal('webhook'),
+    url: z.string(),
+    headers: noProto(z.record(z.string(), z.string().regex(/^[\t\x20-\x7e\x80-\xff]*$/, 'a header value is one line of Latin-1 text'))).optional(),
+    timeout_sec: HookTimeout.default(HOOK_TIMEOUT.webhook),
+    /** The header with the delivery id. Always sent when the hook is idempotent, else only when it is named here. */
+    idempotency_header: z.string().optional(),
+  })
+  .superRefine((t, ctx) => {
+    const issue = (path: string[], message: string) => ctx.addIssue({ code: 'custom', path, message });
+    const url = hookUrlProblem(t.url);
+    if (url) issue(['url'], url);
+    const seen = new Set<string>();
+    for (const name of Object.keys(t.headers ?? {})) {
+      const bad = headerNameProblem(name) ?? (seen.has(name.toLowerCase()) ? `${name} is there twice` : null);
+      if (bad) issue(['headers', name], bad);
+      seen.add(name.toLowerCase());
+    }
+    const key = t.idempotency_header;
+    const bad = key === undefined ? null : (headerNameProblem(key) ?? (/^content-type$/i.test(key) ? `${key} says what the body is` : null));
+    if (bad) issue(['idempotency_header'], bad);
+    if (seen.has((key ?? DEFAULT_IDEMPOTENCY_HEADER).toLowerCase())) issue(['headers'], `${key ?? DEFAULT_IDEMPOTENCY_HEADER} holds the delivery id: it cannot be a header of your own`);
+  });
+
+export const NotificationHookSchema = z
+  .strictObject({
+    id: z.string().regex(HOOK_ID_RE, 'hook id must match ^[a-z][a-z0-9_-]{0,31}$'),
+    label: z.string().optional(),
+    enabled: z.boolean().default(true),
+    events: z.array(z.enum(HOOK_EVENTS)).min(1, 'choose at least one event'),
+    target: z.discriminatedUnion('type', [CommandTargetSchema, WebhookTargetSchema]),
+    /** The receiver takes the same delivery id twice as one. Only then is anything sent again without being asked. */
+    idempotent: z.boolean().default(false),
+    max_retries: z.number().int().min(0).max(5).default(0),
+  })
+  .refine((h) => h.idempotent || !h.max_retries, { path: ['max_retries'], message: 'max_retries needs idempotent: true, else a retry could do the same thing twice' });
+export type NotificationHook = z.infer<typeof NotificationHookSchema>;
+
 export const WorkflowSchema = z.strictObject({
   $schema: z.string().optional(),
   version: z.literal(1),
@@ -222,6 +313,7 @@ export const WorkflowSchema = z.strictObject({
   agents: z.record(z.string().min(1), AgentDefinitionSchema).default({}),
   nodes: z.array(WorkflowNodeSchema).min(1),
   edges: z.array(WorkflowEdgeSchema),
+  notifications: z.array(NotificationHookSchema).default([]),
   ui: Ui,
 });
 

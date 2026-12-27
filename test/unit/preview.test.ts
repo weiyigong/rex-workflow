@@ -415,6 +415,7 @@ describe('run starts exactly the preview', () => {
     // Without a default that an older daemon would not know.
     const older = JSON.parse(JSON.stringify(v.workflow)) as { nodes: { type: string; result_mode?: string }[] };
     for (const n of older.nodes) if (n.type === 'shell') delete n.result_mode;
+    delete (older as { notifications?: unknown }).notifications;
     expect(frozen.workflow).toStrictEqual(older);
     expect(WorkflowSchema.parse(frozen.workflow)).toStrictEqual(v.workflow);
     expect(frozen.source).toBeNull();

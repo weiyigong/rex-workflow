@@ -56,6 +56,10 @@ export class RunPaths {
   get bindingsFile() {
     return path.join(this.engineDir, 'bindings.json');
   }
+  /** What became of the run's notification hooks. Apart from the event log, which only says what the run did. */
+  get hookDeliveriesFile() {
+    return path.join(this.engineDir, 'hook-deliveries.json');
+  }
   get refsFile() {
     return path.join(this.engineDir, 'refs.json');
   }

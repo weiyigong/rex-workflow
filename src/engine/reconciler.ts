@@ -23,6 +23,7 @@ import { ROUTING_HOLDS, RunCore, deliveryOf } from './core.ts';
 import { discussionText } from './discussion.ts';
 import { EventLog, readEvents } from './eventLog.ts';
 import { exists, nowIso, readJson, sha256, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
+import { HookRunner, createDeliveryFile } from './hooks.ts';
 import { commitCount, currentBranch, diffRange, git, gitOut, headSha, revParse, snapshot, workingTree } from './git.ts';
 import { binPath, daemonEnv } from './ipcClient.ts';
 import { ITER_FILES, RunPaths, nonGitRunDir } from './paths.ts';
@@ -38,7 +39,7 @@ import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClie
 import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
 import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { type HostCheck, checkHost } from './sameHost.ts';
-import { type ScriptDigest, scriptDigests, scriptDrift, stepScripts } from './scriptFiles.ts';
+import { type ScriptDigest, hookKey, hookOfKey, hookScripts, scriptDigests, scriptDrift, stepScripts } from './scriptFiles.ts';
 import { readShellResult } from './shellResult.ts';
 import { type ShellCommandSpec, groupAlive, groupGone, killGroup, readShellExit, readShellPid, recordTimeout, shellToken, startShell, voidShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
@@ -54,6 +55,8 @@ export interface HostOptions {
   log?: (msg: string) => void;
   /** Liveness timings (tests shrink them). */
   timing?: Partial<Timing>;
+  /** Send the workflow's notifications. Only the daemon does: whoever opens a run for a moment leaves them to it. */
+  hooks?: { /** Pause before the first automatic retry. */ retryMs?: number };
   /** Process inspection (default: `ps` / `lsof`; unit tests inject stand-ins so they never need either). */
   procs?: ProcInspector;
 }
@@ -181,6 +184,7 @@ export class RunHost {
   }
 
   private firstEventAt: string | null;
+  private hooks: HookRunner | null = null;
 
   static open(repo: string, runId: string, opts: HostOptions): RunHost {
     const probe = runPathsOf(repo, runId);
@@ -206,7 +210,45 @@ export class RunHost {
     host.logIdentity = fileIdentity(paths.eventsFile);
     host.frozenInstructions = frozen.instructions ?? null;
     host.frozenScripts = frozen.scripts ?? {};
+    if (opts.hooks && wf.notifications.length) host.startHooks(opts.hooks.retryMs);
     return host;
+  }
+
+  private startHooks(retryMs?: number): void {
+    this.hooks = new HookRunner({
+      file: this.paths.hookDeliveriesFile,
+      core: this.core,
+      cwd: this.paths.repo,
+      env: () => {
+        const PATH = this.runPath();
+        return Object.fromEntries(Object.entries({ ...daemonEnv(process.env), ...(PATH ? { PATH } : {}) }).flatMap(([k, v]) => (v === undefined ? [] : [[k, v]])));
+      },
+      current: () => this.isCurrent(),
+      log: (m) => this.say(m),
+      onChange: () => this.publish(),
+      onCommand: (h) => {
+        const was = this.frozenScripts[hookKey(h.id)];
+        const drift = was && scriptDrift(was, hookScripts(h, this.paths.repo));
+        if (drift) this.warn([`hook ${h.id}: ${drift.path} changed since the run was started (was ${drift.was}, now ${drift.now})`]);
+      },
+      ...(retryMs === undefined ? {} : { retryMs }),
+    });
+  }
+
+  /** Notifications are being sent, or will be without anybody asking: the engine has to stay for them. */
+  get hooksBusy(): boolean {
+    return !!this.hooks?.busy;
+  }
+
+  /** Send notifications again that failed or are unknown. Works on an ended run too. */
+  retryHooks(which: { delivery_id?: string; all?: boolean }): string[] {
+    if (!this.hooks) throw new Error(`run ${this.runId} has no notification hooks`);
+    return this.hooks.retry(which);
+  }
+
+  /** Before the engine exits: wait a moment for what is being sent, begin nothing more. */
+  async drainHooks(ms: number): Promise<void> {
+    await this.hooks?.drain(ms);
   }
 
   /** Identity (device, inode, birth time) of the event log this host replayed and appends to. */
@@ -293,6 +335,7 @@ export class RunHost {
   emit(ev: NewEvent): RunEvent {
     const full = this.log.append(ev);
     this.applyLocal(full);
+    this.hooks?.note();
     return full;
   }
 
@@ -352,6 +395,7 @@ export class RunHost {
   /** Release the event-log fd (daemon eviction/shutdown); deferred while a pass runs. */
   dispose(): void {
     this.disposed = true;
+    this.hooks?.close();
     if (!this.running) this.log.close();
   }
 
@@ -2798,6 +2842,7 @@ export class RunHost {
       transitions: [...s.transitions],
       warnings: [...this.warnings],
       paused: s.paused,
+      ...(this.hooks ? { hooks: this.hooks.summary() } : {}),
       ...(s.bindings.size ? { bindings: Object.fromEntries(s.bindings) } : {}),
       overrides: s.overrides.map((o) => `${o.kind} ${o.node}${o.note ? `: ${o.note}` : ''}`),
       generation: s.generation,
@@ -2908,10 +2953,10 @@ function pidAliveSafe(pid: number): boolean {
   }
 }
 
-/** `wf` without a default that a daemon older than `shell_result_json` would refuse as an unknown field. */
-function frozenForm(wf: Workflow): unknown {
+/** `wf` without the defaults that a daemon older than `shell_result_json` or `notify_hooks` would refuse as unknown fields. */
+function frozenForm({ notifications, ...wf }: Workflow): unknown {
   const plain = ({ result_mode, ...n }: ShellNode) => (result_mode === 'json' ? { ...n, result_mode } : n);
-  return { ...wf, nodes: wf.nodes.map((n) => (n.type === 'shell' ? plain(n) : n)) };
+  return { ...wf, nodes: wf.nodes.map((n) => (n.type === 'shell' ? plain(n) : n)), ...(notifications.length ? { notifications } : {}) };
 }
 
 /** What createRun freezes into the run (`engine/workflow.json`). */
@@ -2922,7 +2967,7 @@ interface FrozenWorkflow {
   source_sha256?: string | null;
   /** Agent node → its instructions file's content at createRun (null: missing). Absent in older runs. */
   instructions?: Record<string, string | null>;
-  /** Shell node → the script files it names, as they were at createRun. Absent in older runs. */
+  /** Shell node (or `hook:<id>`) → the script files it names, as they were at createRun. Absent in older runs. */
   scripts?: Record<string, ScriptDigest[]>;
 }
 
@@ -2940,7 +2985,7 @@ export interface ExpectedPlan {
   base?: { branch: string | null; sha: string | null };
   /** Agent node → sha256 (hex) of its instructions file's bytes; a node left out had none (or an unreadable one). */
   instructions?: Record<string, string>;
-  /** Shell node → the script files it names. */
+  /** Shell node (or `hook:<id>`) → the script files it names. */
   scripts?: Record<string, ScriptDigest[]>;
 }
 
@@ -3008,7 +3053,8 @@ export async function createRun(o: {
     if (o.expect?.scripts) {
       for (const id of new Set([...Object.keys(o.expect.scripts), ...Object.keys(scripts)])) {
         const d = scriptDrift(o.expect.scripts[id] ?? [], scripts[id] ?? []);
-        if (d) throw new PlanDriftError(`script ${d.path} of node "${id}"`, d.was, d.now);
+        const hook = hookOfKey(id);
+        if (d) throw new PlanDriftError(`script ${d.path} of ${hook === null ? `node "${id}"` : `hook "${hook}"`}`, d.was, d.now);
       }
     }
     fs.mkdirSync(paths.engineDir, { recursive: true });
@@ -3018,6 +3064,7 @@ export async function createRun(o: {
     writeJsonAtomic(paths.frozenWorkflow, frozen);
     writeJsonAtomic(paths.bindingsFile, o.bindings);
     writeRunInputs(paths, o.inputs ?? []);
+    if (o.workflow.notifications.length) createDeliveryFile(paths.hookDeliveriesFile, o.runId);
     const log = EventLog.open(paths.eventsFile);
     try {
       log.append({

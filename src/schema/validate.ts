@@ -89,6 +89,17 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): Va
     err('no_completed_end', 'workflow needs at least one end node with outcome "completed"');
   }
 
+  // ---- notification hooks (no part of the graph) ------------------------------
+  const hooks = new Set<string>();
+  wf.notifications.forEach((h, i) => {
+    if (hooks.has(h.id)) err('duplicate_hook', `duplicate notification hook id "${h.id}"`, `notifications.${i}.id`);
+    hooks.add(h.id);
+    const texts = h.target.type === 'command' ? [...h.target.argv, ...Object.values(h.target.env ?? {})] : [h.target.url, ...Object.values(h.target.headers ?? {})];
+    if (texts.some((t) => /\{\{[^{}]*\}\}/.test(t))) {
+      warn('hook_template', `hook "${h.id}" has a {{…}}, which is sent as it is written: what happened is in the JSON a hook gets (${h.target.type === 'command' ? 'on stdin' : 'as the body'})`, `notifications.${i}.target`);
+    }
+  });
+
   const g = new Graph(wf);
   // Before the edges, whose ports depend on it.
   for (const n of wf.nodes) if (n.type === 'shell') validateShellResult(n, g, err);

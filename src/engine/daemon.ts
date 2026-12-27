@@ -10,12 +10,13 @@ import path from 'node:path';
 import { attentionNode } from '../schema/attention.ts';
 import { type CanvasFocus, type CanvasFocusEvent, type CanvasFocusResult, DAEMON_FEATURES, type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
 import { tryLock } from './fsutil.ts';
+import { hooksUnsettled } from './hooks.ts';
 import { Notifier, type NotifySender } from './notify.ts';
 import { ITER_FILES, daemonLogFile, daemonPidFile, daemonSocket, stateDir } from './paths.ts';
 import { BlockPresentationHost } from './presentationHost.ts';
 import { RunHost, type Timing } from './reconciler.ts';
 import { RexClient, RexEventStream } from './rexClient.ts';
-import { indexedRunRepo, readRunsIndex, sameDir } from './runsIndex.ts';
+import { entryPaths, indexedRunRepo, readRunsIndex, sameDir } from './runsIndex.ts';
 
 const VERSION = '0.1.0';
 
@@ -27,7 +28,14 @@ export interface DaemonOptions {
   startTimeoutMs?: number;
   /** Sends macOS notifications and sounds (tests pass their own; the default runs osascript / afplay). */
   notify?: NotifySender;
+  /** Pause before the first automatic retry of a notification hook (each later one is twice as long). */
+  hookRetryMs?: number;
 }
+
+/** How long the notifications of ended runs may keep an otherwise idle daemon. What is left then waits on disk. */
+const HOOKS_KEEP_MS = 10 * 60_000;
+/** How long an exit waits for notifications that are being sent. */
+const HOOKS_DRAIN_MS = 3000;
 
 /** After a restart of the daemon, open canvases come back by themselves within this time (their heartbeat is 5 s). */
 const RECONNECT_MS = 8000;
@@ -74,6 +82,9 @@ export class Daemon {
   private readonly opening = new Map<string, number>();
   private tick: NodeJS.Timeout | null = null;
   private lastBusy = Date.now();
+  /** Ended runs that are kept until their notifications are sent, and since when (ms). */
+  private readonly telling = new Map<RunHost, number>();
+  private stopping = false;
   private readonly opts: DaemonOptions;
   private readonly notifier: Notifier;
 
@@ -111,8 +122,9 @@ export class Daemon {
     this.log(`daemon ${process.pid} listening on ${sock}`);
     this.startedAt = Date.now();
     for (const [id, e] of Object.entries(readRunsIndex())) {
-      if (e.status !== 'active') continue;
       try {
+        // One that ended is taken up again only for what its hooks were not told yet.
+        if (e.status !== 'active' && !hooksUnsettled(entryPaths(e).hookDeliveriesFile)) continue;
         this.attach(e.repo, id);
       } catch (err) {
         this.log(`cannot replay run ${id}: ${(err as Error).message}`);
@@ -152,6 +164,7 @@ export class Daemon {
         log: (m) => this.log(m),
         timing: this.opts.timing,
         hasCanvas: () => this.hasCanvas(runId),
+        hooks: { ...(this.opts.hookRetryMs === undefined ? {} : { retryMs: this.opts.hookRetryMs }) },
         onUpdate: (snap) => {
           if (isStale(host)) return; // clients were told, or will be, that it is gone
           this.broadcast(snap);
@@ -183,14 +196,19 @@ export class Daemon {
 
   private onTick(): void {
     for (const [id, h] of this.hosts) {
-      if (h.ended || isStale(h)) {
+      if (isStale(h) || (h.ended && !h.hooksBusy)) {
         this.evict(id, h);
+        continue;
+      }
+      if (h.ended) {
+        if (!this.telling.has(h)) this.telling.set(h, Date.now());
         continue;
       }
       void h.kick();
       if (h.core.state.rexSession) this.events.sessions.add(h.core.state.rexSession);
     }
-    if (this.hosts.size || this.subs.size) this.lastBusy = Date.now();
+    const wanted = (h: RunHost) => !h.ended || Date.now() - (this.telling.get(h) ?? Date.now()) < HOOKS_KEEP_MS;
+    if ([...this.hosts.values()].some(wanted) || this.subs.size) this.lastBusy = Date.now();
     const idle = this.opts.idleExitMs ?? 10 * 60_000;
     if (idle > 0 && Date.now() - this.lastBusy > idle) {
       this.log('idle; exiting');
@@ -214,6 +232,7 @@ export class Daemon {
     this.watchers.get(id)?.close();
     this.watchers.delete(id);
     this.hosts.delete(id);
+    this.telling.delete(h);
     if (h.paths) this.notifier.forget(h.paths.engineDir);
     disposeHost(h);
   }
@@ -365,6 +384,10 @@ export class Daemon {
         const detail = await this.host(p.run_id).recover(p.node, p.action, { port: p.port, hold: p.hold, block_id: p.block_id });
         return { ok: true, detail };
       }
+      case 'hook_retry': {
+        const p = params as IpcMethods['hook_retry']['params'];
+        return { ok: true, queued: this.host(p.run_id).retryHooks({ delivery_id: p.delivery_id, all: p.all === true }) };
+      }
       case 'canvas_focus':
         return this.focusCanvas(params as CanvasFocus);
       case 'canvas_focus_ack': {
@@ -446,8 +469,17 @@ export class Daemon {
   }
 
   shutdown(): void {
-    this.events.stop();
+    if (this.stopping) return;
+    this.stopping = true;
     if (this.tick) clearInterval(this.tick);
+    const sending = [...this.hosts.values()].filter((h) => h.hooksBusy);
+    if (!sending.length) return this.exit();
+    // Until then it still answers: a client would find no other daemon while this one holds the lock.
+    void Promise.all(sending.map((h) => h.drainHooks(HOOKS_DRAIN_MS).catch((e: Error) => this.log(`hooks of ${h.runId}: ${e.message}`)))).finally(() => this.exit());
+  }
+
+  private exit(): void {
+    this.events.stop();
     for (const w of this.watchers.values()) w.close();
     for (const h of this.hosts.values()) disposeHost(h);
     this.server?.close();
