@@ -40,7 +40,7 @@ import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.
 import { type HostCheck, checkHost } from './sameHost.ts';
 import { type ScriptDigest, scriptDigests, scriptDrift, stepScripts } from './scriptFiles.ts';
 import { readShellResult } from './shellResult.ts';
-import { type ShellCommandSpec, groupAlive, groupGone, killGroup, readShellExit, readShellPid, shellToken, startShell, voidShell } from './shellRunner.ts';
+import { type ShellCommandSpec, groupAlive, groupGone, killGroup, readShellExit, readShellPid, recordTimeout, shellToken, startShell, voidShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
 
 export interface HostOptions {
@@ -1869,7 +1869,8 @@ export class RunHost {
       const pid = this.shells.get(key) ?? n.shellPid;
       const own = this.ownShells.has(key);
       if (!exit && (!pid || (pid < 0 && own))) return; // it could not be started: that is about to be recorded
-      // Started by an earlier daemon: its timeout timer died with it, so enforce timeout_sec here.
+      // Started by an earlier daemon, whose timer died with it. Its own watchdog ends it in time, but may be
+      // gone too, or be missing (an older version started it).
       const since = this.shellStartedAt.get(key);
       const due = !exit && !own && node.timeout_sec > 0 && !!since && Date.now() - since > node.timeout_sec * 1000;
       const goesOn = !exit && !due && !!pid && pid > 0 && pidAliveSafe(pid);
@@ -1882,11 +1883,8 @@ export class RunHost {
         if (c.is === 'unsure') this.hold(node.id, iter, 'shell_unknown', `${exit || due ? `the command timed out after ${node.timeout_sec}s, but ` : ''}${this.unsure(node.id, iter, c.pid)}. End it if it is, then Retry`);
         else if (this.ending.get(key) === 'stuck') this.hold(node.id, iter, 'shell_unknown', `the command (process group ${c.pid}) could not be ended: end it, then Retry`);
         else {
+          if (due && !recordTimeout(iterDir, node.timeout_sec)) return void this.kick(); // it ended just now
           this.endLater(key, c.pid, !(own && exit)); // its own timer has done that
-          if (due) {
-            fs.appendFileSync(path.join(iterDir, ITER_FILES.shellLog), `\n[rex-wf] timed out after ${node.timeout_sec}s; process group killed\n`);
-            writeFileAtomic(path.join(iterDir, ITER_FILES.shellExit), 'timeout\n');
-          }
         }
         return;
       }

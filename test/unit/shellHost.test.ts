@@ -753,4 +753,52 @@ describe('a command that reports its verdict in $WF_RESULT_FILE', () => {
     const nodes = JSON.parse(fs.readFileSync(path.join(host.paths.engineDir, 'workflow.json'), 'utf8')).workflow.nodes as { id: string; result_mode?: string }[];
     expect(nodes.filter((n) => 'result_mode' in n).map((n) => n.id)).toEqual(['bench']);
   });
+
+  /** `bench` runs, started by an engine that is gone at once: none of its timers is left. */
+  const orphaned = async (cmd: string, o: object = {}) => {
+    const c = await run(bench(cmd, o));
+    const h = c.host as unknown as { emit(e: object): void; driveShell(): Promise<void> };
+    h.driveShell = async () => {};
+    await until(c.host, 'active', () => c.host.core.node('bench').phase === 'active');
+    const f = path.join(tmp, `gone-${++seq}.ts`);
+    const spec = { cmd, cwd: c.repo, iterDir: c.host.paths.iterDir('bench', 1), env: { PATH: process.env.PATH, WF_RESULT_FILE: resultOf(c.host) }, timeoutSec: (o as { timeout_sec?: number }).timeout_sec ?? 600 };
+    fs.writeFileSync(f, `import { startShell } from ${JSON.stringify(path.resolve('src/engine/shellRunner.ts'))};
+console.log(startShell(${JSON.stringify(spec)}).pid);
+process.exit(0);`);
+    const pid = Number(spawnSync(process.execPath, [f], { encoding: 'utf8' }).stdout);
+    pids.push(pid);
+    h.emit({ t: 'shell_intent', node: 'bench', iter: 1 });
+    h.emit({ t: 'shell_started', node: 'bench', iter: 1, pid });
+    c.host.dispose();
+    return { ...c, pid };
+  };
+  const ended = (h: Host) => readEvents(h.paths.eventsFile).filter((x) => x.t === 'shell_done' && x.node === 'bench');
+
+  it('its time limit holds while no engine runs: one that says `pass` too late has failed', async () => {
+    await Promise.all(
+      [`sleep 2; ${say(PASS)}; exit 0`, `trap '' TERM; sleep 2; ${say(PASS)}; exit 0`].map(async (cmd) => {
+        const c = await orphaned(cmd, { timeout_sec: 1 });
+        await expect.poll(() => groupAlive(c.pid), { timeout: 12_000 }).toBe(false);
+        expect(fs.existsSync(resultOf(c.host)), cmd).toBe(cmd.startsWith('trap')); // that one went on, and it did not help
+        const host = c.open();
+        await over(host, 'broken');
+        expect(ended(host)).toMatchObject([{ exit_code: null, timed_out: true }]);
+        expect(completions(host), cmd).toMatchObject([{ verdicts: ['fail'], data: {}, summary: 'timed out after 1s' }]);
+        expect(log(host, 'bench').match(/timed out after 1s/g)).toHaveLength(1);
+        expect(host.core.node('good').iter).toBe(0);
+      }),
+    );
+  }, 30_000);
+
+  it('one that ended in time has not timed out, however long no engine ran after it', async () => {
+    const c = await orphaned(say(PASS), { timeout_sec: 1 });
+    await expect.poll(() => fs.existsSync(path.join(c.host.paths.iterDir('bench', 1), 'shell.exit'))).toBe(true);
+    await expect.poll(() => groupAlive(c.pid)).toBe(false); // nothing waits for the limit any more
+    await sleep(1600);
+    const host = c.open();
+    await over(host, 'good');
+    expect(ended(host)).toMatchObject([{ exit_code: 0, timed_out: false }]);
+    expect(completions(host)).toMatchObject([{ verdicts: ['pass'], data: { ms: '12.4', passed: 'true' } }]);
+    expect(log(host, 'bench')).toBe('');
+  }, 20_000);
 });

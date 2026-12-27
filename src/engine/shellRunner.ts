@@ -39,11 +39,35 @@ const RC = '_rex_wf_rc';
  */
 const claim = (token: string) =>
   `: ${token}; { set -C; printf "%s %s\\n" "$$" ${token} > "\${REX_WF_SHELL_EXIT%/*}/${ITER_FILES.shellPid}"; } 2>/dev/null || { echo "[rex-wf] not started: ${ITER_FILES.shellPid} could not be made" >&2; exit 126; }; set +C`;
+/**
+ * Makes `value` the outcome, whole and only if there is none yet (a second link of one name fails): the end of
+ * the command, the watchdog and the engine may all come at once, and the first is right. True when this one was.
+ * On a disk without links, looking first has to do.
+ */
+const put = (value: string, tmp: string) =>
+  `printf "%s\\n" "${value}" > "${tmp}" && { /bin/ln "${tmp}" "$REX_WF_SHELL_EXIT" 2>/dev/null || { [ ! -e "$REX_WF_SHELL_EXIT" ] && /bin/mv -f "${tmp}" "$REX_WF_SHELL_EXIT"; }; }`;
+const TMP = '$REX_WF_SHELL_EXIT.tmp';
 /** Records the command's status even if the daemon is gone. */
-const RECORD = `printf "%s\\n" "$${RC}" > "$REX_WF_SHELL_EXIT.tmp" && /bin/mv -f "$REX_WF_SHELL_EXIT.tmp" "$REX_WF_SHELL_EXIT"`;
+const RECORD = `${put(`$${RC}`, TMP)}; /bin/rm -f "${TMP}"`;
+const TIMEOUT = 'timeout';
+const LATE = '$REX_WF_SHELL_EXIT.late';
+const timedOutText = (sec: number) => `[rex-wf] timed out after ${sec}s; process group killed`;
+/** Between SIGTERM and SIGKILL. */
+const GRACE_SEC = 3;
+/**
+ * The time limit, kept by the command's own process group: it holds while no engine runs. The outcome comes
+ * before the signals, so whatever the command still does then, it is too late. It is part of the group so that
+ * whoever ends the group ends it too, and the group's number stays the command's for as long as it is there.
+ * Only a `sleep` that ended by itself means that the time is up.
+ */
+const watchdog = (sec: number) =>
+  `( trap 'kill "$!"; wait "$!"; exit 0' TERM; /bin/sleep ${sec} & wait "$!" && { trap "" TERM; if ${put(TIMEOUT, LATE)}; then printf "\\n%s\\n" "${timedOutText(sec)}"; /bin/rm -f "${LATE}"; kill -s TERM -- "-$$"; /bin/sleep ${GRACE_SEC}; kill -s KILL -- "-$$"; fi; /bin/rm -f "${LATE}"; } ) 2>/dev/null &`;
+/** Its number is only in `$!`: a variable could be one of the step's. */
+const CALL_OFF = '{ kill "$!"; wait "$!"; } 2>/dev/null || :';
 const OUTSIDE = 'outside';
 const CHECK = `case "$(pwd -P)/" in "$REX_WF_SHELL_ROOT"/*) ;; *) ${RC}=${OUTSIDE}; ${RECORD}; exit 126;; esac; unset REX_WF_SHELL_ROOT`;
-const wrapper = (token: string, run: string) => `${claim(token)}; ${CHECK}; if ${run}; then ${RC}=0; else ${RC}=$?; fi; ${RECORD}; exit $${RC}`;
+const wrapper = (token: string, run: string, sec: number) =>
+  `${claim(token)}; ${CHECK}; ${sec > 0 ? watchdog(sec) : ''} if ${run}; then ${RC}=0; else ${RC}=$?; fi; ${RECORD}; ${sec > 0 ? `${CALL_OFF}; ` : ''}exit $${RC}`;
 const RUN_CMD = '/bin/sh -c "$REX_WF_SHELL_CMD"';
 /**
  * `"$@"` is the argument list as it is: the shell neither splits nor expands it. `exec`, because a bare
@@ -57,7 +81,8 @@ const NO_PROGRAM = ['/bin/sh', '-c', 'printf "%s: not a program\\n" "$1" >&2; ex
 /**
  * Run a `shell` node as a daemon child (no pane): `cmd` with `sh -c`, `argv` directly. stdout+stderr go to
  * `shell.log`. The exit code is ALSO written atomically to `shell.exit` by the wrapper shell itself, so a
- * daemon that crashed mid-run can still learn the outcome on replay (the child survives in its own group).
+ * daemon that crashed mid-run can still learn the outcome on replay (the child survives in its own group), and
+ * it also ends the command after `timeoutSec` when nobody else does.
  * Never throws: a command that cannot be started has exit code 127, like one that is not found.
  */
 export function startShell(spec: ShellSpec): ShellHandle {
@@ -74,10 +99,11 @@ export function startShell(spec: ShellSpec): ShellHandle {
   const argv = spec.argv && (spec.argv[0]?.startsWith('-') ? [...NO_PROGRAM, spec.argv[0]] : spec.argv);
   const { REX_WF_SHELL_CMD: _, ...env } = spec.env;
   const token = shellToken(spec.iterDir);
-  const out = fs.openSync(log, 'w', 0o644);
+  // To append: several write to it, and none may write over what another one said.
+  const out = fs.openSync(log, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_APPEND, 0o644);
   let child: ChildProcess;
   try {
-    child = spawn('/bin/sh', argv ? ['-c', wrapper(token, RUN_ARGV), 'rex-wf', ...argv] : ['-c', wrapper(token, RUN_CMD)], {
+    child = spawn('/bin/sh', argv ? ['-c', wrapper(token, RUN_ARGV, spec.timeoutSec), 'rex-wf', ...argv] : ['-c', wrapper(token, RUN_CMD, spec.timeoutSec)], {
       cwd: spec.cwd,
       env: { ...env, ...(argv ? {} : { REX_WF_SHELL_CMD: spec.cmd }), REX_WF_SHELL_EXIT: exitFile, REX_WF_SHELL_ROOT: spec.within?.replace(/\/+$/, '') ?? '' },
       stdio: ['ignore', out, out],
@@ -89,24 +115,24 @@ export function startShell(spec: ShellSpec): ShellHandle {
     fs.closeSync(out);
   }
   let timedOut = false;
+  // The watchdog does the same. This one is usually first, and then nothing is left of the group to wait for.
+  const ms = spec.timeoutSec * 1000;
   const timer =
-    spec.timeoutSec > 0
+    ms > 0 && ms < 2 ** 31 // a longer one would fire at once
       ? setTimeout(() => {
-          timedOut = true;
-          if (child.pid) killGroup(child.pid);
-        }, spec.timeoutSec * 1000)
+          timedOut = recordTimeout(spec.iterDir, spec.timeoutSec);
+          if (timedOut && child.pid) killGroup(child.pid);
+        }, ms)
       : null;
   const done = new Promise<{ exitCode: number | null; timedOut: boolean }>((resolve) => {
     child.on('exit', (code) => {
       if (timer) clearTimeout(timer);
-      if (timedOut) {
-        fs.appendFileSync(log, `\n[rex-wf] timed out after ${spec.timeoutSec}s; process group killed\n`);
-        writeFileAtomic(exitFile, 'timeout\n');
+      if (timedOut || readShellExit(spec.iterDir)?.timedOut) {
         // What it started may take until the SIGKILL to go.
-        void groupGone(child.pid!, 10_000).then(() => resolve({ exitCode: null, timedOut }));
+        void groupGone(child.pid!, 10_000).then(() => resolve({ exitCode: null, timedOut: true }));
         return;
       }
-      resolve({ exitCode: code, timedOut });
+      resolve({ exitCode: code, timedOut: false });
     });
     child.on('error', (e) => {
       if (timer) clearTimeout(timer);
@@ -114,6 +140,30 @@ export function startShell(spec: ShellSpec): ShellHandle {
     });
   });
   return { pid: child.pid ?? -1, done };
+}
+
+/**
+ * Records that the command of `iterDir` ran out of time, unless its outcome is there already. False when it
+ * ended by itself before: then there is nothing to end, and its status counts.
+ */
+export function recordTimeout(iterDir: string, sec: number): boolean {
+  const file = path.join(iterDir, ITER_FILES.shellExit);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${TIMEOUT}\n`);
+    try {
+      fs.linkSync(tmp, file);
+    } catch {
+      if (fs.existsSync(file)) return readShellExit(iterDir)?.timedOut ?? true;
+      fs.renameSync(tmp, file);
+    }
+    fs.appendFileSync(path.join(iterDir, ITER_FILES.shellLog), `\n${timedOutText(sec)}\n`);
+  } catch {
+    /* its folder is gone: it is to end all the same */
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  return true;
 }
 
 /** Whether any process of the group that `startShell` began is still there. */
@@ -178,7 +228,7 @@ export function killGroup(pid: number): void {
     } catch {
       /* gone */
     }
-  }, 3000).unref();
+  }, GRACE_SEC * 1000).unref();
 }
 
 export interface ShellExit {
@@ -192,7 +242,7 @@ export interface ShellExit {
 export function readShellExit(iterDir: string): ShellExit | null {
   try {
     const s = fs.readFileSync(path.join(iterDir, ITER_FILES.shellExit), 'utf8').trim();
-    if (s === 'timeout') return { exitCode: null, timedOut: true };
+    if (s === TIMEOUT) return { exitCode: null, timedOut: true };
     if (s === OUTSIDE) return { exitCode: 126, timedOut: false, outside: true };
     if (!/^-?\d+$/.test(s)) return null;
     const n = Number(s);

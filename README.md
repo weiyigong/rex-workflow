@@ -437,7 +437,7 @@ os.replace(out + ".tmp", out)
   `$WF_DATA_BENCH_LATENCY_MS` in shell text.
 - As with agents, a verdict may need `requires_data` and `requires_files` (files in `$WF_NODE_ITER_DIR`).
 - Nothing is read before the command has ended. A nonzero exit or a timeout is always `fail`, whatever the
-  file says.
+  file says. The time limit holds also while no daemon runs: a command that goes on past it is ended all the same.
 - After exit 0, a file that is missing, larger than 256 KiB, not such an object, or not what the step declares
   holds the step, and the hold says why. Fix the command and **Retry**; or correct the file and **Clear the
   hold**, which reads it again; or complete the step by hand with one of its verdicts.
