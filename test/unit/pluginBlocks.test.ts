@@ -1,0 +1,417 @@
+/** Needs You and the Monitor as a person uses them: drawn, selected, opened, and never deciding anything. */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DaemonFeed } from '../../src/plugin/daemonFeed.ts';
+import { pluginDef } from '../../src/plugin/index.ts';
+import { runSummary } from '../../src/plugin/monitor.ts';
+import { Navigator, type Outcome, type Step, focusTargetOf } from '../../src/plugin/navigator.ts';
+import { readPreferences } from '../../src/plugin/stepList.ts';
+import type { PluginDef } from '../../src/plugin/rexProtocol.ts';
+import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { fakeDaemon, fakeRex, run, settle } from './helpers/plugin.ts';
+
+const choices = [{ id: 'approve', label: 'Approve', note: 'none', landing: false }, { id: 'stop', label: 'Stop', note: 'none', landing: false }] as NodeView['choices'];
+const GATE: Partial<NodeView> = { id: 'gate', type: 'gate', label: 'Plan gate', status: 'waiting on you', choices, iter: 2 };
+const BLOCKED: Partial<NodeView> = { id: 'coder', type: 'agent', label: 'Coder', status: 'needs you', detail: 'Run npm install?', provider: 'codex', block_id: 'block:coder' };
+const HELD: Partial<NodeView> = { id: 'loop', type: 'shell', label: 'Tests', status: 'fail', holds: [{ id: 'h', reason: 'loop_exhausted', detail: '3 of 3' }] };
+const WORKING: Partial<NodeView> = { id: 'work', type: 'agent', label: 'Worker', status: 'working', provider: 'claude', block_id: 'block:work', started_at: '2026-01-01T00:00:00.000Z' };
+const DONE: Partial<NodeView> = { id: 'plan', type: 'agent', label: 'Planner', status: 'done', started_at: '2026-01-01T00:00:00.000Z', finished_at: '2026-01-01T00:01:00.000Z' };
+const r1 = (nodes = [DONE, GATE, BLOCKED]) => run('r1', nodes);
+const r2 = (nodes: Partial<NodeView>[] = [WORKING, HELD]) => run('r2', nodes, { started_at: '2026-01-02T00:00:00.000Z' });
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  cleanups.splice(0).forEach((fn) => fn());
+  vi.unstubAllEnvs();
+});
+
+async function setup(runs: RunSnapshot[], outcome: (where: string, s: Step) => Promise<Outcome> | Outcome = () => ({ status: 'focused', message: 'there' })) {
+  const daemon = fakeDaemon(runs);
+  const went: [string, string, string][] = [];
+  const feed = new DaemonFeed({ connect: daemon.connect, retryMs: 20, retryMaxMs: 40 });
+  const go = (where: string) => async (from: string, s: Step) => (went.push([where, from, s.key]), outcome(where, s));
+  const base = pluginDef({ feed, navigator: { open: go('open'), canvas: go('canvas') } });
+  const made = new Map<string, any>();
+  const def: PluginDef = { ...base, flavors: base.flavors.map((f) => ({ ...f, create: (ctx, o, s) => { const b = f.create(ctx, o, s); made.set(ctx.id, b); return b; } })) };
+  const rex = fakeRex(def);
+  rex.hello();
+  const open = async (id: string, flavor: string, options?: object, cols = 100, rows = 20) => {
+    await rex.create(id, flavor, options);
+    await rex.open(id, cols, rows);
+    await settle();
+    const stream = rex.streams.at(-1)!;
+    const screen = (): string => made.get(id).scr.dump();
+    const lines = () => screen().split('\n');
+    return {
+      block: made.get(id), stream, screen, lines,
+      line: (what: string) => lines().findIndex((l) => l.includes(what)) + 1,
+      list: async () => (await rex.call(id, 'list')).result,
+      call: async (m: string, a?: object) => (await rex.call(id, m, a)).result,
+      type: async (s: string) => { stream.frame(1, s); await settle(); },
+      click: async (x: number, y: number) => { stream.frame(1, `\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`); await settle(); },
+      /** Starts the action, and says how it ended. */
+      go: async (m: string) => {
+        const first = (await rex.call(id, m)).result;
+        if (first.status !== 'opening') return first;
+        await settle();
+        return (await rex.call(id, 'list')).result.last;
+      },
+      checkpoints: () => rex.sent.filter((m) => m.action?.type === 'checkpoint').length,
+    };
+  };
+  cleanups.push(() => {
+    for (const b of made.values()) b.close();
+    rex.cleanup();
+  });
+  return { daemon, feed, rex, went, open };
+}
+
+describe('Needs You', () => {
+  it('lists decisions, agents and holds of all runs, the oldest run first', async () => {
+    const t = await setup([r2(), r1()]);
+    const b = await t.open('b', 'needs_you');
+    const l = await b.list();
+    expect(l).toMatchObject({ link: 'live', filter: 'all', selected: 'r1/gate@2' });
+    expect(l.items.map((i: any) => [i.key, i.status, i.pending_gate, i.reason])).toEqual([
+      ['r1/gate@2', 'waiting on you', true, 'Approve / Stop'],
+      ['r1/coder@1', 'needs you', false, 'Run npm install?'],
+      ['r2/loop@1', 'fail', false, 'loop exhausted: 3 of 3'],
+    ]);
+    expect(b.lines()[0]).toMatch(/Needs You +3 waiting · 2 runs.*● live/);
+    expect(b.screen()).toMatch(/› DECISION Plan gate r1 · iter 2/);
+    expect(b.screen()).toMatch(/AGENT Coder r1 · codex/);
+    expect(b.screen()).toContain('HOLD Tests');
+    expect(b.stream.text()).toContain('\x1b[?1003h');
+  });
+
+  it('shows a pushed change on its own', async () => {
+    const t = await setup([r1()]);
+    const b = await t.open('b', 'needs_you');
+    t.daemon.push(r2());
+    await settle();
+    expect(b.screen()).toContain('HOLD Tests');
+    t.daemon.push(run('r2', [HELD], { state: 'ended' }));
+    await settle();
+    expect(b.screen()).not.toContain('HOLD Tests');
+    expect(t.daemon.asked('status')).toBe(1);
+  });
+
+  it('draws at every size without going over the edge', async () => {
+    const t = await setup([r1([{ ...GATE, label: 'A very long label with 漢字 in it that goes on and on' }, BLOCKED]), r2()]);
+    for (const [cols, rows] of [[20, 4], [1, 1], [40, 8], [200, 60]] as const) {
+      const b = await t.open(`b${cols}`, 'needs_you', undefined, cols, rows);
+      await b.call('toggle_help');
+      expect(b.lines()).toHaveLength(rows);
+    }
+  });
+
+  it('moves with keys, clicks and the wheel, and saves each choice', async () => {
+    const t = await setup([r1(), r2()]);
+    const b = await t.open('b', 'needs_you');
+    const selected = async () => (await b.list()).selected;
+    expect(b.checkpoints()).toBe(0);
+    await b.type('j');
+    expect(await selected()).toBe('r1/coder@1');
+    await b.type('\x1b[B\x1b[B\x1b[B');
+    expect(await selected()).toBe('r2/loop@1');
+    await b.type('k');
+    await b.click(6, b.line('DECISION'));
+    expect(await selected()).toBe('r1/gate@2');
+    await b.type('\x1b[F');
+    expect(await selected()).toBe('r2/loop@1');
+    expect(b.checkpoints()).toBeGreaterThanOrEqual(5);
+    expect(t.rex.sent.find((m) => m.action?.type === 'event').action.payload).toEqual({ name: 'selection_changed', payload: { key: 'r1/coder@1' } });
+    expect(t.went).toEqual([]);
+  });
+
+  it('the wheel scrolls a list that is longer than the block, and takes the selection along', async () => {
+    const t = await setup([r1(), r2()]);
+    const b = await t.open('b', 'needs_you', undefined, 100, 4);
+    await b.type('\x1b[<65;6;2M\x1b[<65;6;2M');
+    expect((await b.list()).selected).toBe('r2/loop@1');
+    await b.type('\x1b[<64;6;2M\x1b[<64;6;2M');
+    expect((await b.list()).selected).toBe('r1/gate@2');
+  });
+
+  it('opens with enter, a second click or the button, and only then', async () => {
+    const t = await setup([r1(), r2()]);
+    const b = await t.open('b', 'needs_you');
+    await b.type('\r');
+    expect(t.went).toEqual([['open', 'b', 'r1/gate@2']]);
+    const y = b.line('AGENT Coder');
+    await b.click(6, y);
+    expect(t.went).toHaveLength(1);
+    await b.click(6, y);
+    expect(t.went.at(-1)).toEqual(['open', 'b', 'r1/coder@1']);
+    await b.type('c');
+    expect(t.went.at(-1)).toEqual(['canvas', 'b', 'r1/coder@1']);
+    const other = b.line('HOLD Tests');
+    await b.type(`\x1b[<35;6;${other}M`);
+    expect(b.lines()[other - 1]).toContain('go to canvas');
+    await b.click(98, other);
+    expect(t.went.at(-1)).toEqual(['open', 'b', 'r2/loop@1']);
+  });
+
+  it('refuses a step that is gone, marks the nearest, and opens that only when asked again', async () => {
+    const t = await setup([r1(), r2()]);
+    const b = await t.open('b', 'needs_you');
+    await b.call('select', { key: 'r1/gate@2' });
+    t.daemon.push(r1([DONE, BLOCKED]));
+    await settle();
+    expect((await b.list()).selected).toBeNull();
+    expect(b.screen()).not.toContain('›');
+    expect(await b.go('open_selected')).toMatchObject({ status: 'stale', message: expect.stringContaining('r1/gate@2') });
+    expect(t.went).toEqual([]);
+    expect((await b.list()).selected).toBe('r1/coder@1');
+    await b.go('open_selected');
+    expect(t.went).toEqual([['open', 'b', 'r1/coder@1']]);
+  });
+
+  it('a gate that waits again is another decision', async () => {
+    const t = await setup([r1()]);
+    const b = await t.open('b', 'needs_you');
+    await b.call('select', { key: 'r1/gate@2' });
+    t.daemon.push(r1([{ ...GATE, iter: 3 }]));
+    await settle();
+    expect((await b.go('open_selected')).status).toBe('stale');
+    expect(t.went).toEqual([]);
+  });
+
+  it('reads the runs again when the daemon calls the step stale', async () => {
+    const t = await setup([r1()], () => ({ status: 'stale', message: 'Plan gate no longer needs you' }));
+    const b = await t.open('b', 'needs_you');
+    t.daemon.runs = [r1([DONE, BLOCKED])];
+    expect((await b.go('open_selected')).status).toBe('stale');
+    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/coder@1']);
+    expect(b.screen()).toContain('no longer needs you');
+  });
+
+  it('answers before it is there, does one thing at a time, and then says how it ended', async () => {
+    let done = (_: Outcome) => {};
+    const t = await setup([r1()], () => new Promise((r) => (done = r)));
+    const b = await t.open('b', 'needs_you');
+    // Rex answers nothing about a session while a method of a block in it is running.
+    expect(await b.call('open_selected')).toEqual({ status: 'opening', key: 'r1/gate@2' });
+    expect(await b.list()).toMatchObject({ opening: 'r1/gate@2', last: null });
+    expect((await b.call('focus_selected')).status).toBe('busy');
+    done({ status: 'focused', message: 'ok' });
+    await settle();
+    expect(await b.list()).toMatchObject({ opening: null, last: { status: 'focused', message: 'ok' } });
+    expect(t.rex.sent.find((m) => m.action?.payload?.name === 'opened').action.payload.payload).toEqual({ status: 'focused', message: 'ok' });
+    expect(t.went).toHaveLength(1);
+  });
+
+  it('reports a failure in the block', async () => {
+    const t = await setup([r1()], () => { throw new Error('Rex is gone\nstack'); });
+    const b = await t.open('b', 'needs_you');
+    expect(await b.go('open_selected')).toEqual({ status: 'failed', message: 'could not open it: Rex is gone' });
+    expect(b.screen()).toContain('Rex is gone');
+  });
+
+  it('shows only decisions when asked, and remembers it', async () => {
+    const t = await setup([r1(), r2()]);
+    const b = await t.open('b', 'needs_you');
+    expect(await b.call('toggle_filter')).toEqual({ filter: 'decisions' });
+    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/gate@2']);
+    expect(b.block.save()).toEqual({ selected: null, filter: true });
+  });
+
+  it('refuses to select what is not listed, and bad arguments', async () => {
+    const t = await setup([r1()]);
+    await t.open('b', 'needs_you');
+    for (const key of ['nope', 5, undefined]) expect((await t.rex.call('b', 'select', { key })).error.code).toBe('not_found');
+  });
+
+  it('says that the daemon is gone, keeps the last list, and is live again by itself', async () => {
+    const t = await setup([r1()]);
+    const b = await t.open('b', 'needs_you');
+    t.daemon.up = false;
+    t.daemon.conns[0]!.drop();
+    await settle();
+    expect(b.lines()[0]).toMatch(/○ .*as of \d\d:\d\d/);
+    expect(b.screen()).toContain('Plan gate');
+    t.daemon.up = true;
+    await vi.waitFor(() => expect(b.lines()[0]).toContain('● live'));
+  });
+
+  it('says so when there never was a daemon, and when nothing waits', async () => {
+    const t = await setup([]);
+    t.daemon.up = false;
+    const b = await t.open('b', 'needs_you');
+    expect(b.screen()).toContain('daemon is not running');
+    t.daemon.up = true;
+    await vi.waitFor(() => expect(b.screen()).toContain('Nothing needs you.'));
+  });
+});
+
+describe('keys', () => {
+  it('footer and help show the keys that work, and an unbound one does nothing', async () => {
+    const t = await setup([r1()]);
+    const b = await t.open('b', 'needs_you');
+    expect(b.lines().at(-1)).toMatch(/enter open.*c canvas.*f filter.*r refresh.*\? help/);
+    t.rex.event('b', 'keys_changed', { keys: [{ key: 'x', action: 'open_selected' }, { key: '?', action: 'toggle_help' }] });
+    await settle();
+    expect(b.lines().at(-1)).toMatch(/x open/);
+    expect(b.lines().at(-1)).not.toMatch(/enter|canvas|refresh/);
+    await b.type('\rc');
+    expect(t.went).toEqual([]);
+    await b.type('x');
+    expect(t.went).toHaveLength(1);
+    await b.type('?');
+    expect(b.screen()).toMatch(/x +Open the Selected Step/);
+    expect(b.screen()).toMatch(/\(no key\) +Refresh/);
+    await b.type('\x1b');
+    await vi.waitFor(() => expect(b.screen()).not.toContain('(no key)'));
+    t.rex.event('b', 'keys_changed', {});
+    await settle();
+    expect(b.lines().at(-1)).toMatch(/enter open.*c canvas/);
+  });
+
+  it('a click on the footer runs what it names', async () => {
+    const t = await setup([r1(), r2()]);
+    const b = await t.open('b', 'needs_you');
+    const footer = b.lines().at(-1)!;
+    await b.click(footer.indexOf('f filter') + 2, 20);
+    expect((await b.list()).filter).toBe('decisions');
+  });
+});
+
+describe('what is saved', () => {
+  it('is the selection and the filter, and nothing about the runs', async () => {
+    const t = await setup([r1(), r2()]);
+    const b = await t.open('b', 'needs_you');
+    t.rex.event('b', 'keys_changed', { keys: [{ key: 'x', action: 'refresh' }] });
+    await b.call('select', { key: 'r2/loop@1' });
+    await t.rex.request({ type: 'block.snapshot', block_id: 'b', dir: t.rex.dir });
+    const { default: fs } = await import('node:fs');
+    expect(JSON.parse(fs.readFileSync(`${t.rex.dir}/state.json`, 'utf8'))).toEqual({ selected: 'r2/loop@1', filter: false });
+    await t.rex.request({ type: 'block.restore', block_id: 'again', flavor: 'needs_you', dir: t.rex.dir });
+    await settle();
+    expect((await t.rex.call('again', 'list')).result.selected).toBe('r2/loop@1');
+  });
+
+  it('a restored step that no longer waits is not replaced by another', async () => {
+    const t = await setup([r1()]);
+    const { default: fs } = await import('node:fs');
+    fs.writeFileSync(`${t.rex.dir}/state.json`, '{"selected":"r0/gone@1","filter":false}');
+    await t.rex.request({ type: 'block.restore', block_id: 'b', flavor: 'needs_you', dir: t.rex.dir });
+    await settle();
+    expect((await t.rex.call('b', 'list')).result.selected).toBeNull();
+    expect((await t.rex.call('b', 'open_selected')).result.status).toBe('stale');
+    expect(t.went).toEqual([]);
+  });
+
+  it('takes nothing on trust', () => {
+    for (const bad of [null, 5, 'x', [], { selected: 5, filter: 'yes', draft: 'x' }, { selected: 'x'.repeat(513) }]) expect(readPreferences(bad)).toEqual({ selected: null, filter: false });
+  });
+});
+
+describe('the Monitor', () => {
+  it('shows the live steps of one run with provider, time and reason', async () => {
+    const t = await setup([r1([DONE, GATE, { ...WORKING, status: 'needs you', detail: 'Drop the table?' }]), r2()]);
+    const b = await t.open('m', 'monitor', { run: 'r1' });
+    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/gate', 'r1/work']);
+    expect(b.lines()[0]).toMatch(/r1 +running · 1\/3 done · 2 need you/);
+    expect(b.screen()).toMatch(/claude.*Worker.*Drop the table\?/);
+    expect(await b.call('toggle_filter')).toEqual({ filter: 'all' });
+    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/plan', 'r1/gate', 'r1/work']);
+  });
+
+  it('without a run, shows all active ones under their names, and headers cannot be selected', async () => {
+    const t = await setup([r1(), r2()]);
+    const b = await t.open('m', 'monitor');
+    expect(b.lines()[0]).toContain('2 active runs');
+    const before = (await b.list()).selected;
+    await b.click(4, b.line('r2'));
+    expect((await b.list()).selected).toBe(before);
+    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/gate', 'r1/coder', 'r2/work', 'r2/loop']);
+  });
+
+  it('follows a step into its next iteration', async () => {
+    const t = await setup([r1([WORKING])]);
+    const b = await t.open('m', 'monitor', { run: 'r1' });
+    await b.call('select', { key: 'r1/work' });
+    t.daemon.push(r1([{ ...WORKING, iter: 2 }]));
+    await settle();
+    expect(await b.list()).toMatchObject({ selected: 'r1/work', items: [{ iter: 2 }] });
+  });
+
+  it('reads an ended run once, and says when there is none of that name', async () => {
+    const t = await setup([run('old', [DONE], { state: 'ended', detail: 'completed' })]);
+    const b = await t.open('m', 'monitor', { run: 'old' });
+    expect(b.lines()[0]).toContain('ended: completed · 1/1 done');
+    expect(b.screen()).toContain('The run has ended.');
+    const none = await t.open('n', 'monitor', { run: 'nope' });
+    expect(none.screen()).toContain('does not know a run nope');
+    expect(t.daemon.asked('status')).toBe(3);
+  });
+
+  it('shares one connection with every other block', async () => {
+    const t = await setup([r1(), r2()]);
+    for (const id of ['a', 'b', 'c']) await t.open(id, 'monitor');
+    await t.open('d', 'needs_you');
+    expect(t.daemon.connects).toBe(1);
+    expect(t.daemon.asked('subscribe')).toBe(1);
+    expect(t.daemon.asked('status')).toBe(1);
+  });
+
+  it('sums a run up', () => {
+    const at = Date.parse('2026-01-01T00:02:00.000Z');
+    expect(runSummary(run('r', [{ id: 's', type: 'start', status: 'done' }, DONE, WORKING]), at)).toMatch(/^running · 1\/2 done · 2m/);
+    expect(runSummary(run('r', [HELD], { paused: true } as never), at)).toContain('paused · 0/1 done · 1 needs you');
+  });
+});
+
+describe('navigation', () => {
+  const place = { session: 'other', tab: '2: work', pane: 'coder' };
+  const step = (n: Partial<NodeView>, over: Partial<RunSnapshot> = {}): Step => {
+    const s = run('r1', [n], over);
+    return { key: 'k', run: s, node: s.nodes[0]! };
+  };
+  const navigator = (jump: object, focus: object = { status: 'focused', block_id: 'block:canvas', opened: false }) => {
+    const calls: unknown[][] = [];
+    return { calls, nav: new Navigator({ jump: async (...a: unknown[]) => (calls.push(['jump', ...a]), jump) } as never, { focus: async (...a: unknown[]) => (calls.push(['focus', ...a]), focus) } as never, { bin: '/bin/rex-wf' }) };
+  };
+
+  it('an agent: its pane, or where that is', async () => {
+    const a = navigator({ status: 'focused' });
+    expect(await a.nav.open('b', step(BLOCKED))).toMatchObject({ status: 'focused', block_id: 'block:coder' });
+    expect(a.calls).toEqual([['jump', 'b', 'block:coder']]);
+    const m = navigator({ status: 'manual', reason: 'Remote Control is off', place });
+    expect(await m.nav.open('b', step(BLOCKED))).toMatchObject({ status: 'manual', place, message: 'Coder is in session "other", tab 2: work, pane "coder" (Remote Control is off)' });
+  });
+
+  it('a decision, or an agent whose pane is closed: exactly this step in the canvas', async () => {
+    const g = navigator({});
+    expect((await g.nav.open('b', step(GATE))).status).toBe('focused');
+    expect(g.calls).toEqual([['focus', 'b', { run_id: 'r1', repo: '/repo', session: 'session:s', canvas: 'block:canvas', bin: '/bin/rex-wf' }, { node_id: 'gate', iter: 2, pending_gate: true }]]);
+    const c = navigator({ status: 'closed' });
+    await c.nav.open('b', step(BLOCKED));
+    expect(c.calls.map((x) => x[0])).toEqual(['jump', 'focus']);
+    expect((await navigator({}, { status: 'stale' }).nav.open('b', step(GATE)))).toMatchObject({ status: 'stale', message: 'Plan gate · iter 2 of r1 no longer needs you' });
+  });
+
+  it('does not ask for what cannot be shown', async () => {
+    const n = navigator({});
+    expect((await n.nav.canvas('b', step(DONE, { state: 'ended' }))).message).toContain('rex-wf canvas --run r1');
+    expect((await n.nav.canvas('b', step({ id: 'x', iter: 0, status: 'not reached' }))).status).toBe('stale');
+    expect(n.calls).toEqual([]);
+  });
+
+  it('names the state it expects', () => {
+    expect(focusTargetOf(step(GATE).node)).toEqual({ node_id: 'gate', iter: 2, pending_gate: true });
+    expect(focusTargetOf(step(BLOCKED).node)).toEqual({ node_id: 'coder', iter: 1 });
+    expect(focusTargetOf(step(WORKING).node)).toEqual({ node_id: 'work', iter: 1, any_state: true });
+  });
+});
+
+it('whatever is typed or clicked, the daemon is only ever asked to read or to focus', async () => {
+  const t = await setup([r1(), r2()]);
+  for (const flavor of ['needs_you', 'monitor']) {
+    const b = await t.open(flavor, flavor);
+    for (let c = 1; c < 127; c++) if (c !== 27) await t.rex.streams.at(-1)!.frame(1, String.fromCharCode(c));
+    for (let y = 1; y <= 20; y++) for (const x of [2, 30, 60, 98]) b.stream.frame(1, `\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
+    await settle();
+  }
+  expect([...new Set(t.daemon.calls.map((c) => c.method))].filter((m) => !['hello', 'status', 'subscribe', 'canvas_focus'].includes(m))).toEqual([]);
+  expect(t.rex.logs).toEqual([]);
+});

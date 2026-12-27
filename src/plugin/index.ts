@@ -1,0 +1,59 @@
+/** `rex-wf plugin`: the read-only rex-wf blocks for Rex 1.1. Rex starts it, from `rex.plugin{ command = … }`. */
+import { binPath } from '../engine/ipcClient.ts';
+import { TerminalPresentationHost } from '../engine/presentationHost.ts';
+import { RexClient } from '../engine/rexClient.ts';
+import { CREATOR, MONITOR, NEEDS_YOU, PLUGIN_VERSION } from './contract.ts';
+import { DaemonFeed } from './daemonFeed.ts';
+import { scrubEnv } from './env.ts';
+import { ACTIONS, DEFAULT_KEYS } from './keymap.ts';
+import { MonitorBlock } from './monitor.ts';
+import { Navigator } from './navigator.ts';
+import { NeedsYouBlock } from './needsYou.ts';
+import { PluginConnection, type PluginDef, pipeIO, pluginPipes } from './rexProtocol.ts';
+import type { BlockDeps } from './stepList.ts';
+
+export function pluginDef(deps: BlockDeps): PluginDef {
+  return {
+    version: PLUGIN_VERSION,
+    creator: CREATOR,
+    title: 'rex-wf',
+    description: 'Shows rex-wf runs and goes to their panes. Read-only: decisions are made in the canvas.',
+    flavors: [
+      {
+        name: NEEDS_YOU,
+        title: 'Workflow: Needs You',
+        description: 'Decisions, blocked or quiet agents, and holds in all rex-wf runs.',
+        create: (ctx, _options, saved) => new NeedsYouBlock(ctx, deps, saved),
+      },
+      {
+        name: MONITOR,
+        title: 'Workflow: Monitor',
+        description: 'The steps under way in one rex-wf run, or in all of them.',
+        options_schema: { type: 'object', properties: { run: { type: 'string', description: 'The run to show. Left out: all active runs.' } }, additionalProperties: false },
+        create: (ctx, options, saved) => new MonitorBlock(ctx, deps, options, saved),
+      },
+    ],
+    events: {
+      selection_changed: { type: 'object', properties: { key: { type: 'string', description: 'The key of the step, as list returns it.' } }, required: ['key'], additionalProperties: false },
+      opened: { type: 'object', properties: { status: { type: 'string', description: 'focused, manual, stale or failed.' }, message: { type: 'string' } }, required: ['status', 'message'], additionalProperties: false },
+    },
+    methods: Object.fromEntries(Object.entries(ACTIONS).map(([name, { hint: _, ...method }]) => [name, method])),
+    keys: DEFAULT_KEYS,
+  };
+}
+
+/** False when Rex did not start this process. `dirs`: put in front of PATH, which a Rex server may have bare. */
+export function runPlugin(o: { dirs?: string } = {}): boolean {
+  const pipes = pluginPipes();
+  if (!pipes) return false;
+  scrubEnv();
+  if (o.dirs) process.env.PATH = [o.dirs, process.env.PATH].filter(Boolean).join(':');
+  const io = pipeIO(pipes);
+  // The server that runs the plugin is the one its blocks are in.
+  const rex = new RexClient({ server: process.env.REX_SERVER ?? process.env.REX_WF_REX_SERVER ?? null, autostart: false });
+  const feed = new DaemonFeed();
+  const host = new TerminalPresentationHost({ rex, navigate: (p) => feed.focus(p) });
+  const path = process.env.PATH;
+  new PluginConnection(pluginDef({ feed, navigator: new Navigator(rex, host, { bin: binPath(), ...(path ? { path } : {}) }) }), io);
+  return true;
+}
