@@ -24,7 +24,6 @@ function fakeRex(over: Partial<Record<keyof HostRexClient, unknown>> = {}) {
     sendSubmit: () => undefined,
     sessionExists: () => true,
     sessionOf: () => 'session:from',
-    listBlocks: () => [],
     view: () => ({ windows: [{ window_id: 'window:first' }] }),
     jump: (_from: string, to: string) => ({ status: blocks.has(to) ? 'focused' : 'closed' }),
     serverStatus: () => healthy,
@@ -94,6 +93,15 @@ describe('the terminal host', () => {
     expect(await new TerminalPresentationHost({ rex: f.rex, navigate }).focus('block:me', run, gate)).toEqual({ status: 'stale' });
     expect(f.calls).toContainEqual(['closeBlock', 'block:new']);
     expect(f.names()).not.toContain('jump');
+  });
+
+  it('does not claim that a new canvas shows the step before the canvas says so', async () => {
+    const f = fakeRex();
+    f.blocks.clear();
+    const host = new TerminalPresentationHost({ rex: f.rex, navigate: async () => current(), registerMs: 250 });
+    await expect(host.focus('block:me', run, gate)).rejects.toThrow('did not show the step in time');
+    expect(f.names()).not.toContain('jump');
+    expect(f.blocks.size).toBe(0); // not one more with each try
   });
 
   it('opens it in the session of the caller when the run has none left', async () => {
@@ -181,10 +189,27 @@ describe('the block host', () => {
     expect(await host.restore(run, { key: 'k' })).toBeNull();
   });
 
-  it('closes the Monitor with the canvas', async () => {
-    const f = fakeRex({ listBlocks: () => [{ block_id: 'block:m', flavor: 'com.rexwf.monitor' }, { block_id: 'block:agent', flavor: 'com.superlogical.terminal.shell' }] });
-    await new BlockPresentationHost({ rex: f.rex }).close(run);
-    expect(f.calls.filter((c) => c[0] === 'closeBlock').map((c) => c[1])).toEqual(['block:m', 'block:canvas']);
+  it('closes the Monitor that it added with the canvas, and no other', async () => {
+    const f = fakeRex();
+    f.blocks.add('block:monitor').add('block:mine'); // `mine`: a Monitor that the user opened
+    const host = new BlockPresentationHost({ rex: f.rex });
+    await host.open(run, { title: 't', key: 'k' });
+    await settle();
+    await host.close(run);
+    expect(f.calls.filter((c) => c[0] === 'closeBlock').map((c) => c[1])).toEqual(['block:monitor', 'block:canvas']);
+    expect([...f.blocks]).toEqual(['block:mine']);
+  });
+
+  it('closes a Monitor that is ready only after the run was closed', async () => {
+    let ready = (_: object) => {};
+    const f = fakeRex({ newBlockSplit: () => new Promise((r) => (ready = r)) });
+    const host = new BlockPresentationHost({ rex: f.rex });
+    await host.open(run, { title: 't', key: 'k' });
+    await settle();
+    await host.close(run);
+    ready({ block_ids: ['block:monitor'] });
+    await settle();
+    expect(f.calls).toContainEqual(['closeBlock', 'block:monitor']);
   });
 });
 

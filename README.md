@@ -683,7 +683,7 @@ the folders holding `rex`, `claude`, `codex` and `agy` on your `PATH` are record
   `"direct"` (`ctrl+alt+shift+o` home, `ctrl+alt+shift+w` canvas, `ctrl+alt+shift+r/g/b`), or a
   table that maps each action to a key.
 - `leader`: the leader key, `ctrl+alt+shift+w` by default.
-- `state_dir`: the rex-wf state folder.
+- `state_dir`: the rex-wf state folder. `rex-wf init-lua --state-dir <dir>` writes it.
 - `server`: a Rex server address, for an isolated server only. rex-wf and the panes the actions
   open get it as `REX_SERVER` and `REX_WF_REX_SERVER`. `rex-wf init-lua --server <addr>` writes it.
 - `env`: extra environment (string values) for rex-wf and the panes the actions open, for example
@@ -749,7 +749,10 @@ rex block call -b <block> list '{}'               # the same as data
 - **The blocks decide nothing.** They can read runs and move the focus. Decide in the canvas.
 - They never start the daemon. Without one they show the last list as offline, and reconnect.
 - A block keeps its selection and filter when Rex or the plugin restarts. Nothing else is saved.
-- The plugin drops provider and other tokens from its environment when it starts.
+- The plugin keeps only a short list of environment variables, such as `PATH` and `HOME`. Tokens and
+  passwords are not on it.
+- `--server` and `--state-dir` (or `$REX_WF_STATE_DIR` in the shell that runs `init-lua --plugin`) are
+  written into the plugin's command, so it finds them however Rex was started.
 - For a pane in another session, turn on Remote Control. Otherwise the block says where the pane is.
 - An open block keeps the daemon running, also when no run is active.
 

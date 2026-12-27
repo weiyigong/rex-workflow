@@ -44,6 +44,8 @@ export interface HostOptions {
   rex: RexClient;
   /** Where the run is shown (default: a canvas in a terminal pane). */
   presentation?: PresentationHost;
+  /** Whether some canvas shows this run, or is about to, also one that the engine did not open. */
+  hasCanvas?: () => boolean;
   /** Called after every state change (canvas / status subscribers). */
   onUpdate?: (snap: RunSnapshot) => void;
   log?: (msg: string) => void;
@@ -2337,6 +2339,7 @@ export class RunHost {
 
   private async createRexSession(): Promise<void> {
     const p = await this.presentation.open(this.presented(), { title: `${this.wf.name} ${this.runId}`, key: `${this.keyBase}:session` });
+    this.canvasOpenedAt = Date.now();
     this.emit({ t: 'rex_session', session_id: p.session, canvas_block: p.canvas });
     updateRunsIndex((runs) => {
       const e = runs[this.runId];
@@ -2351,6 +2354,13 @@ export class RunHost {
   }
 
   private lastCanvasCheck = 0;
+  private canvasBusy = false;
+  private canvasOpenedAt = -Infinity;
+
+  /** The engine is opening a canvas, or has just done so: it may not have connected yet. */
+  canvasComing(): boolean {
+    return this.canvasBusy || Date.now() - this.canvasOpenedAt < 5000;
+  }
 
   /** Bring the canvas back when a gate or finished report needs it (ARCH §8). */
   private async ensureCanvas(): Promise<void> {
@@ -2359,14 +2369,22 @@ export class RunHost {
     const reportDone = this.wf.nodes.some((n) => n.type === 'report' && this.core.node(n.id).phase === 'done');
     if (!this.core.pendingGates().length && !reportDone) return;
     this.lastCanvasCheck = Date.now();
+    this.canvasBusy = true;
     try {
-      const p = await this.presentation.restore(this.presented(), { key: `${this.keyBase}:canvas:${s.eventCount}:${this.reopenCount}` });
+      const run = this.presented();
+      // The recorded canvas is gone, but the user has another one. It is not recorded in its place: it may
+      // run in a shell of the user's, which the engine must never type into.
+      if (this.opts.hasCanvas?.() && !(await this.presentation.find(run))) return;
+      const p = await this.presentation.restore(run, { key: `${this.keyBase}:canvas:${s.eventCount}:${this.reopenCount}` });
       if (!p) return;
       this.reopenCount++;
+      this.canvasOpenedAt = Date.now();
       this.emit({ t: 'rex_session', session_id: p.session, canvas_block: p.canvas });
     } catch (e) {
       this.reopenCount++;
       this.say(`reopening canvas failed: ${(e as Error).message}`);
+    } finally {
+      this.canvasBusy = false;
     }
   }
 

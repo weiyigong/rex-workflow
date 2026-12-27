@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { scrubEnv } from '../../src/plugin/env.ts';
 import { Keymap, keyName } from '../../src/plugin/keymap.ts';
 import { type BlockContext, type KeyBinding, MethodError, type PluginBlock, type PluginDef, type Size, defaultKeys, pluginPipes, reportedKeys, welcome } from '../../src/plugin/rexProtocol.ts';
-import { pluginDef } from '../../src/plugin/index.ts';
+import { pluginDef, prepareEnv } from '../../src/plugin/index.ts';
 import { DaemonFeed } from '../../src/plugin/daemonFeed.ts';
 import { fakeRex, settle } from './helpers/plugin.ts';
 
@@ -261,15 +261,29 @@ describe('the end', () => {
 
 describe('the environment', () => {
   it('loses every token, provider setting and caller identity, and keeps what the plugin needs', () => {
-    const keep = { PATH: '/bin', HOME: '/h', REX_SERVER: 'unix:///s', REX_BIN_DIR: '/r', REX_WF_STATE_DIR: '/w', REX_WF_REX_BIN: '/r/rex', LANG: 'C', KEYBOARD: 'us' };
+    const keep = {
+      PATH: '/bin', HOME: '/h', USER: 'u', SHELL: '/bin/sh', TERM: 'xterm', LANG: 'C', LC_ALL: 'C', TMPDIR: '/t', TZ: 'UTC', XDG_CONFIG_HOME: '/c', XDG_RUNTIME_DIR: '/x',
+      REX_SERVER: 'unix:///s', REX_CONFIG: '/i', REX_BIN_DIR: '/r', REX_WF_STATE_DIR: '/w', REX_WF_REX_BIN: '/r/rex', REX_WF_REX_SERVER: 'unix:///s', REX_WF_NODE_BIN: '/n',
+    };
     const gone = {
-      ANTHROPIC_API_KEY: 'x', ANTHROPIC_BASE_URL: 'x', OPENAI_API_KEY: 'x', OPENAI_ORG: 'x', GEMINI_API_KEY: 'x', GOOGLE_APPLICATION_CREDENTIALS: 'x', CLAUDECODE: '1',
-      CLAUDE_CODE_SESSION_ID: 'x', CODEX_HOME: 'x', ANTIGRAVITY_X: 'x', AGY_TOKEN: 'x', AWS_SECRET_ACCESS_KEY: 'x', GITHUB_TOKEN: 'x', NPM_TOKEN: 'x', DB_PASSWORD: 'x',
-      OSC7577_TOKEN: 'x', REX_BLOCK: 'x', REX_SESSION: 'x', REX_WF_NODE: 'x', REX_WF_TICKET: 'x', REX_WF_RUN: 'x',
+      ANTHROPIC_API_KEY: 'x', ANTHROPIC_BASE_URL: 'x', OPENAI_API_KEY: 'x', GEMINI_API_KEY: 'x', GOOGLE_APPLICATION_CREDENTIALS: 'x', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'x',
+      CODEX_HOME: 'x', ANTIGRAVITY_X: 'x', AWS_SECRET_ACCESS_KEY: 'x', GITHUB_TOKEN: 'x', OSC7577_TOKEN: 'x',
+      // Names that no list of what to drop would have.
+      GITHUB_PAT: 'x', PGPASSWORD: 'x', DOCKER_AUTH_CONFIG: 'x', NPM_CONFIG__AUTH: 'x', XDG_TOKEN: 'x', LC_TOKEN_X: 'x', REX_WF_TOKEN: 'x', DATABASE_URL: 'x', NODE_OPTIONS: 'x',
+      REX_BLOCK: 'x', REX_SESSION: 'x', REX_CLIENT: 'x', REX_WF_NODE: 'x', REX_WF_TICKET: 'x', REX_WF_RUN: 'x', REX_WF_RUN_REPO: 'x',
     };
     const env: NodeJS.ProcessEnv = { ...keep, ...gone };
     expect(scrubEnv(env).sort()).toEqual(Object.keys(gone).sort());
     expect(env).toEqual(keep);
+  });
+
+  it('follows the command line, for itself and for what it starts, whatever Rex was started with', () => {
+    const env: NodeJS.ProcessEnv = { PATH: '/bin', REX_SERVER: 'unix:///other', GITHUB_PAT: 'x' };
+    prepareEnv({ dirs: '/tools', server: 'unix:///iso', stateDir: '/iso/wf' }, env);
+    expect(env).toEqual({ PATH: '/tools:/bin', REX_SERVER: 'unix:///iso', REX_WF_REX_SERVER: 'unix:///iso', REX_WF_STATE_DIR: '/iso/wf' });
+    const plain: NodeJS.ProcessEnv = { REX_SERVER: 'unix:///s' };
+    prepareEnv({}, plain);
+    expect(plain).toEqual({ REX_SERVER: 'unix:///s' });
   });
 
   it('takes the pipes from REX_PLUGIN_PIPES once', () => {

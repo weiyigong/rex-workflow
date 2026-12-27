@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import { attentionNode } from '../schema/attention.ts';
-import { type CanvasFocus, type CanvasFocusEvent, type CanvasFocusResult, DAEMON_FEATURES, type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
+import { type CanvasFocus, type CanvasFocusEvent, type CanvasFocusResult, DAEMON_FEATURES, type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
 import { tryLock } from './fsutil.ts';
 import { Notifier, type NotifySender } from './notify.ts';
 import { daemonLogFile, daemonPidFile, daemonSocket, stateDir } from './paths.ts';
@@ -27,6 +27,13 @@ export interface DaemonOptions {
   /** Sends macOS notifications and sounds (tests pass their own; the default runs osascript / afplay). */
   notify?: NotifySender;
 }
+
+/** After a restart of the daemon, open canvases come back by themselves within this time (their heartbeat is 5 s). */
+const RECONNECT_MS = 8000;
+/** How long a client that found no canvas may take to open one. Each time it asks again starts this anew. */
+const OPENING_MS = 5000;
+/** How long `canvas_focus` waits for a canvas that the engine itself is opening. */
+const COMING_MS = 3000;
 
 type Sub = {
   sock: net.Socket;
@@ -61,6 +68,9 @@ export class Daemon {
   private watchers = new Map<string, fs.FSWatcher>();
   private subs = new Map<net.Socket, Sub>();
   private nextFocus = 1;
+  private startedAt = -Infinity;
+  /** Runs for which a client is opening a canvas, and until when that counts (ms). */
+  private readonly opening = new Map<string, number>();
   private tick: NodeJS.Timeout | null = null;
   private lastBusy = Date.now();
   private readonly opts: DaemonOptions;
@@ -98,6 +108,7 @@ export class Daemon {
     });
     fs.chmodSync(sock, 0o600);
     this.log(`daemon ${process.pid} listening on ${sock}`);
+    this.startedAt = Date.now();
     for (const [id, e] of Object.entries(readRunsIndex())) {
       if (e.status !== 'active') continue;
       try {
@@ -139,9 +150,11 @@ export class Daemon {
         presentation: new BlockPresentationHost({ rex: this.rex, navigate: (p) => this.focusCanvas(p), log: (m) => this.log(m) }),
         log: (m) => this.log(m),
         timing: this.opts.timing,
+        hasCanvas: () => this.hasCanvas(runId),
         onUpdate: (snap) => {
+          if (isStale(host)) return; // clients were told, or will be, that it is gone
           this.broadcast(snap);
-          if (!isStale(host)) this.notifier.update(host.paths.engineDir, snap);
+          this.notifier.update(host.paths.engineDir, snap);
         },
       });
     } catch (e) {
@@ -195,6 +208,8 @@ export class Daemon {
   }
 
   private evict(id: string, h: RunHost): void {
+    this.opening.delete(id);
+    if (isStale(h)) this.publish({ event: 'run_removed', run_id: id });
     this.watchers.get(id)?.close();
     this.watchers.delete(id);
     this.hosts.delete(id);
@@ -223,8 +238,22 @@ export class Daemon {
   }
 
   private broadcast(snap: RunSnapshot): void {
-    const line = JSON.stringify({ event: 'run_update', run_id: snap.run_id, snapshot: snap }) + '\n';
-    for (const s of this.subs.values()) if (!s.runId || s.runId === snap.run_id) s.sock.write(line);
+    this.publish({ event: 'run_update', run_id: snap.run_id, snapshot: snap });
+  }
+
+  private publish(e: Extract<IpcEvent, { event: 'run_update' | 'run_removed' }>): void {
+    const line = JSON.stringify(e) + '\n';
+    for (const s of this.subs.values()) if (!s.runId || s.runId === e.run_id) s.sock.write(line);
+  }
+
+  private canvases(runId: string | undefined, canvasId?: string): Sub[] {
+    return [...this.subs.values()].filter((s) => s.runId && s.canvasId && s.sock.writable && (!canvasId || s.canvasId === canvasId) && (!runId || s.runId === runId));
+  }
+
+  /** Some canvas shows the run, or is about to: the engine need not open another one. */
+  private hasCanvas(runId: string): boolean {
+    const now = Date.now();
+    return now - this.startedAt < RECONNECT_MS || (this.opening.get(runId) ?? 0) > now || this.canvases(runId).length > 0;
   }
 
   private onConnection(sock: net.Socket): void {
@@ -367,8 +396,13 @@ export class Daemon {
     if ((!p.run_id && !p.canvas_id) || typeof p.node_id !== 'string' || !p.node_id || !Number.isSafeInteger(p.iter) || p.iter < 1) {
       throw new Error('canvas_focus needs a run or canvas, a node, and a positive iteration');
     }
-    const targets = [...this.subs.values()].filter((s) => s.runId && s.canvasId && s.sock.writable &&
-      (!p.canvas_id || s.canvasId === p.canvas_id) && (!p.run_id || s.runId === p.run_id));
+    let targets = this.canvases(p.run_id, p.canvas_id);
+    // The engine is opening a canvas: it is the one to show this in, so do not let the client open another.
+    const opener = p.run_id && !p.canvas_id ? this.hosts.get(p.run_id) : undefined;
+    for (const end = Date.now() + COMING_MS; opener && !targets.length && Date.now() < end && opener.canvasComing?.() && !isStale(opener) && attentionNode(opener.snapshot(), p); ) {
+      await new Promise((r) => setTimeout(r, 100));
+      targets = this.canvases(p.run_id);
+    }
     const runId = p.run_id ?? targets[0]?.runId;
     if (!runId) return { status: 'stale', handled: [] };
     // A missing run is a stale picker choice, distinct from an unreadable run.
@@ -376,6 +410,8 @@ export class Daemon {
     const h = host && !isStale(host) ? host : indexedRunRepo(runId) ? this.host(runId) : null;
     const snap = h?.snapshot() ?? null;
     const current = !!attentionNode(snap, p);
+    // No canvas shows it, so whoever asked opens one, and asks again until that one answers.
+    if (current && !targets.length) this.opening.set(runId, Date.now() + OPENING_MS);
     const request_id = this.nextFocus++;
     const handled = await Promise.all(targets.filter((s) => s.runId === runId).map(async (s) => {
       const canvas_id = s.canvasId!;

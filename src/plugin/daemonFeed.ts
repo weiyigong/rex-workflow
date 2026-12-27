@@ -43,6 +43,12 @@ export interface FeedOptions {
 }
 
 const CALL_MS = 5000;
+/** The daemon may first wait for a canvas that it is opening. */
+const FOCUS_MS = 8000;
+
+/** Whether a pushed snapshot was made before one that was read. */
+const isOlder = (push: RunSnapshot, read: RunSnapshot): boolean =>
+  push.started_at === read.started_at && (push.generation < read.generation || (read.state === 'ended' && push.state !== 'ended'));
 
 export class DaemonFeed {
   link: Link = 'connecting';
@@ -61,6 +67,10 @@ export class DaemonFeed {
   private heard = 0;
   /** Runs that this connection was already asked for by name. */
   private readonly asked = new Set<string>();
+  /** How many blocks show a run also after it ended. The others are forgotten then. */
+  private readonly pins = new Map<string, number>();
+  /** What was pushed during each `status` call under way (null: removed). */
+  private readonly inFlight = new Set<Map<string, RunSnapshot | null>>();
 
   constructor(o: FeedOptions = {}) {
     this.o = { connect: async () => readOnly(await connectDaemon({ autostart: false })), retryMs: 1000, retryMaxMs: 15_000, heartbeatMs: 20_000, ...o };
@@ -82,6 +92,21 @@ export class DaemonFeed {
     };
   }
 
+  /** Keep `runId` when it ends, until the returned function is called. */
+  pin(runId: string): () => void {
+    this.pins.set(runId, (this.pins.get(runId) ?? 0) + 1);
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      const n = this.pins.get(runId)! - 1;
+      if (n) return void this.pins.set(runId, n);
+      this.pins.delete(runId);
+      this.asked.delete(runId);
+      if (this.runs.get(runId)?.state === 'ended') this.runs.delete(runId);
+    };
+  }
+
   /** Read everything again. While offline: try to connect now instead of after the wait. */
   async refresh(): Promise<void> {
     if (!this.daemon || this.link !== 'live') return void this.wake?.();
@@ -93,40 +118,70 @@ export class DaemonFeed {
   async lookup(runId: string): Promise<void> {
     if (!this.daemon || this.link !== 'live' || this.runs.has(runId) || this.asked.has(runId)) return;
     this.asked.add(runId);
-    const r = await this.daemon.call('status', { run_id: runId }, CALL_MS).catch(() => null);
-    if (r?.runs[0] && !this.runs.has(runId)) {
-      this.runs.set(runId, r.runs[0]);
-      this.changed();
-    }
+    const d = this.daemon;
+    const read = await this.readStatus(d, { run_id: runId }).catch(() => null);
+    const run = read?.runs[0];
+    if (!run || d !== this.daemon || read.pushed.has(runId) || this.runs.has(runId)) return;
+    this.put(run);
+    this.changed();
   }
 
   async focus(p: CanvasFocus): Promise<CanvasFocusResult> {
     if (!this.daemon || this.link !== 'live') throw new Error('the rex-wf daemon is not running');
-    return this.daemon.call('canvas_focus', p, CALL_MS);
+    return this.daemon.call('canvas_focus', p, FOCUS_MS);
   }
 
   private changed(): void {
     for (const fn of [...this.watchers]) fn();
   }
 
-  private pause(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      const done = () => {
+  /** `end` ends this pause, and never another one. */
+  private pause(ms: number): { over: Promise<void>; end: () => void } {
+    let end = () => {};
+    const over = new Promise<void>((resolve) => {
+      const t = setTimeout(() => end(), ms);
+      end = () => {
         clearTimeout(t);
-        this.wake = null;
+        if (this.wake === end) this.wake = null;
         resolve();
       };
-      const t = setTimeout(done, ms);
-      this.wake = done;
     });
+    this.wake = end;
+    return { over, end };
+  }
+
+  private put(run: RunSnapshot): void {
+    if (run.state === 'ended' && !this.pins.has(run.run_id)) this.runs.delete(run.run_id);
+    else this.runs.set(run.run_id, run);
+  }
+
+  /**
+   * The answer to `status`, and what was pushed since it was asked. A push can come in the same chunk as
+   * the answer, and is then handled before whoever awaits the answer goes on.
+   */
+  private async readStatus(d: ReadOnlyDaemon, params: IpcMethods['status']['params']): Promise<{ runs: RunSnapshot[]; pushed: Map<string, RunSnapshot | null> }> {
+    const pushed = new Map<string, RunSnapshot | null>();
+    this.inFlight.add(pushed);
+    try {
+      return { runs: (await d.call('status', params, CALL_MS)).runs, pushed };
+    } finally {
+      this.inFlight.delete(pushed);
+    }
   }
 
   private async readAll(d: ReadOnlyDaemon): Promise<void> {
-    const { runs } = await d.call('status', {}, CALL_MS);
+    const { runs, pushed } = await this.readStatus(d, {});
     if (d !== this.daemon) return;
+    // The daemon forgets a run soon after it ended. A block that shows it does not.
+    const kept = [...this.runs.values()].filter((r) => r.state === 'ended');
     this.runs.clear();
     this.asked.clear();
-    for (const r of runs) this.runs.set(r.run_id, r);
+    for (const r of [...kept, ...runs]) this.put(r);
+    for (const [id, push] of pushed) {
+      const read = runs.find((r) => r.run_id === id);
+      if (!push) this.runs.delete(id);
+      else if (!read || !isOlder(push, read)) this.put(push);
+    }
     this.seenAt = Date.now();
   }
 
@@ -149,7 +204,7 @@ export class DaemonFeed {
       this.daemon = null;
       this.link = 'offline';
       this.changed();
-      await this.pause(wait);
+      await this.pause(wait).over;
       wait = Math.min(this.o.retryMaxMs, wait * 2);
     }
   }
@@ -157,16 +212,19 @@ export class DaemonFeed {
   /** Until the feed stops. Throws when the connection is lost. */
   private async follow(d: ReadOnlyDaemon, session: object, connected: () => void): Promise<void> {
     let lost = false;
+    let beat = () => {};
     d.onClose(() => {
       lost = true;
-      this.wake?.();
+      beat(); // only this connection's own wait: by now the feed may be waiting to retry
     });
     this.daemon = d;
     d.onEvent((e) => {
       if (d !== this.daemon) return;
       this.heard = this.seenAt = Date.now();
-      if (e.event !== 'run_update') return;
-      this.runs.set(e.run_id, e.snapshot);
+      if (e.event === 'run_update') this.put(e.snapshot);
+      else if (e.event === 'run_removed') this.runs.delete(e.run_id);
+      else return;
+      for (const pushed of this.inFlight) pushed.set(e.run_id, e.event === 'run_update' ? e.snapshot : null);
       if (this.link === 'live') this.changed();
     });
     await d.call('subscribe', {}, CALL_MS); // before `status`, so that no change falls between them
@@ -178,7 +236,9 @@ export class DaemonFeed {
     this.changed();
     this.heard = Date.now();
     while (!lost && session === this.session) {
-      await this.pause(Math.max(1, this.heard + this.o.heartbeatMs - Date.now()));
+      const rest = this.pause(Math.max(1, this.heard + this.o.heartbeatMs - Date.now()));
+      beat = rest.end;
+      await rest.over;
       if (lost || session !== this.session) break;
       if (Date.now() - this.heard < this.o.heartbeatMs) continue;
       await d.call('hello', { protocol: PROTOCOL_VERSION, client: 'plugin' }, CALL_MS);

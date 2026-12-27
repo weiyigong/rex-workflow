@@ -83,6 +83,15 @@ describe('Needs You', () => {
     expect(b.stream.text()).toContain('\x1b[?1003h');
   });
 
+  it('drops the decision of a run whose folder was deleted', async () => {
+    const t = await setup([r1(), r2()]);
+    const b = await t.open('b', 'needs_you');
+    t.daemon.remove('r1');
+    await settle();
+    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r2/loop@1']);
+    expect(t.daemon.asked('status')).toBe(1);
+  });
+
   it('shows a pushed change on its own', async () => {
     const t = await setup([r1()]);
     const b = await t.open('b', 'needs_you');
@@ -151,17 +160,61 @@ describe('Needs You', () => {
     expect(t.went.at(-1)).toEqual(['open', 'b', 'r2/loop@1']);
   });
 
+  it('selects, and does not open, on the first click where an unselected row shows no button', async () => {
+    const t = await setup([r1(), r2()]);
+    const b = await t.open('b', 'needs_you');
+    const y = b.line('HOLD Tests');
+    expect(b.lines()[y - 1]).not.toContain('go to');
+    for (const x of [100, 90]) {
+      await b.call('select', { key: 'r1/gate@2' });
+      await b.click(x, y);
+      expect((await b.list()).selected).toBe('r2/loop@1');
+    }
+    expect(t.went).toEqual([]);
+    await b.click(98, y); // now it shows
+    expect(t.went).toEqual([['open', 'b', 'r2/loop@1']]);
+  });
+
+  it('survives any terminal size', async () => {
+    const t = await setup([r1()]);
+    const b = await t.open('b', 'needs_you', undefined, 4_000_000_000, 4_000_000_000);
+    const other = await t.open('c', 'needs_you');
+    const resize = async (cols: number, rows: number) => {
+      const body = Buffer.alloc(16);
+      [cols, rows, 9, 18].forEach((n, i) => body.writeUInt32BE(n, i * 4));
+      b.stream.frame(2, body);
+      await settle();
+      return [b.block.scr.cols, b.block.scr.rows];
+    };
+    expect([b.block.scr.cols, b.block.scr.rows]).toEqual([512, 128]);
+    expect(await resize(0, 0)).toEqual([1, 1]);
+    expect(await resize(0xffffffff, 1)).toEqual([512, 1]);
+    expect(await resize(1, 0xffffffff)).toEqual([1, 256]);
+    expect(await resize(120, 40)).toEqual([120, 40]);
+    await b.type('\x1b[48;999999999;999999999;0;0t'); // the terminal's own report
+    expect(b.block.scr.cols * b.block.scr.rows).toBeLessThanOrEqual(65_536);
+    expect(await resize(100, 20)).toEqual([100, 20]);
+    expect(b.screen()).toContain('Plan gate');
+    expect(other.screen()).toContain('Plan gate');
+    expect(t.rex.logs).toEqual([]);
+  });
+
   it('refuses a step that is gone, marks the nearest, and opens that only when asked again', async () => {
     const t = await setup([r1(), r2()]);
     const b = await t.open('b', 'needs_you');
     await b.call('select', { key: 'r1/gate@2' });
+    const checkpoints = b.checkpoints();
     t.daemon.push(r1([DONE, BLOCKED]));
     await settle();
+    expect(b.checkpoints()).toBe(checkpoints);
     expect((await b.list()).selected).toBeNull();
     expect(b.screen()).not.toContain('›');
     expect(await b.go('open_selected')).toMatchObject({ status: 'stale', message: expect.stringContaining('r1/gate@2') });
     expect(t.went).toEqual([]);
     expect((await b.list()).selected).toBe('r1/coder@1');
+    // The old choice is not what a restart may bring back.
+    expect(b.checkpoints()).toBe(checkpoints + 1);
+    expect(b.block.save()).toEqual({ selected: null, filter: false });
     await b.go('open_selected');
     expect(t.went).toEqual([['open', 'b', 'r1/coder@1']]);
   });
@@ -309,11 +362,11 @@ describe('the Monitor', () => {
   it('shows the live steps of one run with provider, time and reason', async () => {
     const t = await setup([r1([DONE, GATE, { ...WORKING, status: 'needs you', detail: 'Drop the table?' }]), r2()]);
     const b = await t.open('m', 'monitor', { run: 'r1' });
-    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/gate', 'r1/work']);
+    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/gate@2', 'r1/work']);
     expect(b.lines()[0]).toMatch(/r1 +running · 1\/3 done · 2 need you/);
     expect(b.screen()).toMatch(/claude.*Worker.*Drop the table\?/);
     expect(await b.call('toggle_filter')).toEqual({ filter: 'all' });
-    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/plan', 'r1/gate', 'r1/work']);
+    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/plan', 'r1/gate@2', 'r1/work']);
   });
 
   it('without a run, shows all active ones under their names, and headers cannot be selected', async () => {
@@ -323,7 +376,7 @@ describe('the Monitor', () => {
     const before = (await b.list()).selected;
     await b.click(4, b.line('r2'));
     expect((await b.list()).selected).toBe(before);
-    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/gate', 'r1/coder', 'r2/work', 'r2/loop']);
+    expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/gate@2', 'r1/coder', 'r2/work', 'r2/loop']);
   });
 
   it('follows a step into its next iteration', async () => {
@@ -333,6 +386,28 @@ describe('the Monitor', () => {
     t.daemon.push(r1([{ ...WORKING, iter: 2 }]));
     await settle();
     expect(await b.list()).toMatchObject({ selected: 'r1/work', items: [{ iter: 2 }] });
+  });
+
+  it('does not follow a decision into its next iteration', async () => {
+    const t = await setup([r1([{ ...GATE, iter: 1 }])]);
+    const b = await t.open('m', 'monitor', { run: 'r1' });
+    await b.call('select', { key: 'r1/gate@1' });
+    t.daemon.push(r1([GATE]));
+    await settle();
+    expect(await b.list()).toMatchObject({ selected: null, items: [{ key: 'r1/gate@2' }] });
+    expect((await b.go('open_selected')).status).toBe('stale');
+    expect(t.went).toEqual([]);
+  });
+
+  it('keeps showing its run after the end, until the block is closed', async () => {
+    const t = await setup([r1([WORKING])]);
+    const b = await t.open('m', 'monitor', { run: 'r1' });
+    await t.open('n', 'needs_you');
+    t.daemon.push(run('r1', [DONE], { state: 'ended', detail: 'completed' }));
+    await settle();
+    expect(b.lines()[0]).toContain('ended: completed');
+    await t.rex.request({ type: 'block.close', block_id: 'm' });
+    expect(t.feed.runs.size).toBe(0);
   });
 
   it('reads an ended run once, and says when there is none of that name', async () => {
@@ -358,6 +433,11 @@ describe('the Monitor', () => {
     const at = Date.parse('2026-01-01T00:02:00.000Z');
     expect(runSummary(run('r', [{ id: 's', type: 'start', status: 'done' }, DONE, WORKING]), at)).toMatch(/^running · 1\/2 done · 2m/);
     expect(runSummary(run('r', [HELD], { paused: true } as never), at)).toContain('paused · 0/1 done · 1 needs you');
+    // Stopping a run gives its unfinished steps an end time, but does not finish them.
+    const cut = { started_at: WORKING.started_at, finished_at: '2026-01-01T00:01:30.000Z' };
+    const stopped = run('r', [DONE, { ...cut, id: 'a', status: 'cancelled' }, { ...cut, id: 'b', status: 'error' }, { ...cut, id: 'c', status: 'fail' }], { state: 'ended', detail: 'stopped' });
+    expect(runSummary(stopped, at)).toContain('ended: stopped · 1/4 done');
+    expect(runSummary(run('r', [{ ...cut, id: 'a', status: 'cancelled' }], { state: 'ended', detail: 'stopped' }), at)).toContain('0/1 done');
   });
 });
 

@@ -42,6 +42,17 @@ const FOOTER: ActionName[] = ['open_selected', 'focus_selected', 'toggle_filter'
 /** Pointer moves without a button (hover), which Term does not ask for. */
 const HOVER = { on: '\x1b[?1003h', off: '\x1b[?1003l' };
 
+/** All blocks share one process, so no terminal may ask for more than this. A larger one is drawn in part. */
+const MAX_COLS = 512;
+const MAX_ROWS = 256;
+const MAX_CELLS = 65_536;
+
+export function boundedSize(cols: number, rows: number): { cols: number; rows: number } {
+  const within = (n: number, max: number) => (Number.isNaN(n) ? 1 : Math.max(1, Math.min(max, Math.floor(n))));
+  const c = within(cols, MAX_COLS);
+  return { cols: c, rows: Math.min(within(rows, MAX_ROWS), Math.floor(MAX_CELLS / c)) };
+}
+
 export function readPreferences(saved: unknown): Preferences {
   const s = (saved && typeof saved === 'object' ? saved : {}) as Partial<Record<keyof Preferences, unknown>>;
   return { selected: typeof s.selected === 'string' && s.selected.length <= 512 ? s.selected : null, filter: s.filter === true };
@@ -125,7 +136,8 @@ export abstract class StepListBlock implements PluginBlock {
     term.on('resize', ({ cols, rows }) => this.setSize(cols, rows));
     term.enter();
     term.write(HOVER.on);
-    this.scr.resize(size.cols, size.rows);
+    const { cols, rows } = boundedSize(size.cols, size.rows);
+    this.scr.resize(cols, rows);
     this.update();
     void theme(null);
   }
@@ -134,7 +146,8 @@ export abstract class StepListBlock implements PluginBlock {
     this.setSize(size.cols, size.rows);
   }
 
-  private setSize(cols: number, rows: number): void {
+  private setSize(w: number, h: number): void {
+    const { cols, rows } = boundedSize(w, h);
     if (cols === this.scr.cols && rows === this.scr.rows) return;
     this.scr.resize(cols, rows);
     this.draw();
@@ -291,7 +304,11 @@ export abstract class StepListBlock implements PluginBlock {
     if (r.status === 'stale') {
       // Show what is true now. The next step is only marked: opening it takes another key.
       await this.feed.refresh().catch(() => undefined);
-      if (!this.current()) this.mark(this.nearest());
+      if (!this.current()) {
+        const saved = this.chosen;
+        this.mark(this.nearest());
+        if (saved) this.ctx.checkpoint(); // or a restart would bring the old choice back
+      }
     }
     this.busy = null;
     this.last = r;
@@ -340,7 +357,8 @@ export abstract class StepListBlock implements PluginBlock {
     if (step) this.select(step.key);
   }
 
-  private at(m: Pick<Mouse, 'x' | 'y'>): Hover {
+  /** What is under the pointer. A row has its button while it is selected or the pointer is on it (`moving`). */
+  private at(m: Pick<Mouse, 'x' | 'y'>, moving: boolean): Hover {
     if (m.y === this.scr.rows - 1) {
       const hint = this.hints.find((h) => m.x >= h.x && m.x < h.x + h.w);
       return hint ? { kind: 'hint', action: hint.action } : null;
@@ -349,7 +367,9 @@ export abstract class StepListBlock implements PluginBlock {
     const i = listHit(this.list, this.lines, r, m);
     const line = i === null ? null : this.lines[i];
     if (!line?.step) return null;
-    return { kind: line.selectable && m.x >= r.x + r.w - buttonText(line.step).length ? 'button' : 'step', key: line.step.key };
+    const { key } = line.step;
+    const button = moving || key === this.selected || (!!this.hover && 'key' in this.hover && this.hover.key === key);
+    return { kind: button && line.selectable && m.x >= r.x + r.w - buttonText(line.step).length ? 'button' : 'step', key };
   }
 
   private onMouse(m: Mouse): void {
@@ -364,7 +384,7 @@ export abstract class StepListBlock implements PluginBlock {
       if (this.list.cursor !== cursor) return this.selectCursor();
       return this.draw();
     }
-    const at = this.at(m);
+    const at = this.at(m, m.drag);
     if (m.drag) {
       if (JSON.stringify(at) === JSON.stringify(this.hover)) return;
       this.hover = at;

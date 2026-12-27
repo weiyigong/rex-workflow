@@ -56,7 +56,7 @@ export interface PresentationHost {
 
 export type HostRexClient = Pick<
   RexClient,
-  'server' | 'createSession' | 'newWindow' | 'newBlockSplit' | 'moveWindowFirst' | 'blockExists' | 'closeBlock' | 'process' | 'sendSubmit' | 'sessionExists' | 'sessionOf' | 'listBlocks' | 'view' | 'jump' | 'serverStatus'
+  'server' | 'createSession' | 'newWindow' | 'newBlockSplit' | 'moveWindowFirst' | 'blockExists' | 'closeBlock' | 'process' | 'sendSubmit' | 'sessionExists' | 'sessionOf' | 'view' | 'jump' | 'serverStatus'
 >;
 
 export interface HostDeps {
@@ -66,9 +66,10 @@ export interface HostDeps {
   /** All processes; null when they cannot be listed. */
   processes?: () => Promise<Map<number, ProcRow> | null>;
   log?: (msg: string) => void;
+  /** How long a canvas that was just opened may take to say that it shows the target. */
+  registerMs?: number;
 }
 
-/** How long a canvas that was just opened may take to say that it shows the target. */
 const REGISTER_MS = 10_000;
 const REGISTER_POLL_MS = 200;
 /** Of the window's height; the Monitor block gets the rest. */
@@ -154,13 +155,19 @@ export class TerminalPresentationHost implements PresentationHost {
     const w = await this.rex.newWindow(session, { label: 'workflow', layout: canvasLayout(this.rex, run, target), focus: false });
     const canvas = w.block_ids[0];
     if (!canvas) throw new Error('Rex opened no canvas pane');
-    for (const end = Date.now() + REGISTER_MS; Date.now() < end; await new Promise((r) => setTimeout(r, REGISTER_POLL_MS))) {
+    let shown = false;
+    for (const end = Date.now() + (this.deps.registerMs ?? REGISTER_MS); !shown && Date.now() < end; ) {
       const r = await navigate({ run_id: run.run_id, canvas_id: canvas, ...target });
       if (r.status !== 'current') {
         await this.rex.closeBlock(canvas).catch(() => undefined); // decided meanwhile: nobody asked for this canvas
         return { status: 'stale' };
       }
-      if (r.handled.includes(canvas)) break;
+      shown = r.handled.includes(canvas);
+      if (!shown) await new Promise((done) => setTimeout(done, REGISTER_POLL_MS));
+    }
+    if (!shown) {
+      await this.rex.closeBlock(canvas).catch(() => undefined); // each try would leave another one behind
+      throw new Error('the new canvas did not show the step in time');
     }
     const there = await this.go(from, canvas, true);
     if (!there) throw new Error('the canvas closed right after it was opened');
@@ -224,6 +231,8 @@ export class BlockPresentationHost implements PresentationHost {
   private readonly terminal: PresentationHost;
   private readonly rex: HostRexClient;
   private readonly log: (msg: string) => void;
+  /** The Monitor that `open` added, by run. Any other one in the session is the user's. */
+  private readonly monitors = new Map<string, { block: string | null; closed: boolean }>();
 
   constructor(deps: HostDeps, terminal: PresentationHost = new TerminalPresentationHost(deps)) {
     this.terminal = terminal;
@@ -251,7 +260,11 @@ export class BlockPresentationHost implements PresentationHost {
     const can = await this.probe();
     if (!can.ok) return;
     const layout: LayoutNode = { block: { flavor: flavorName(MONITOR), label: 'rex-wf monitor', options: { run: run.run_id } } };
-    await this.rex.newBlockSplit(made.session, made.canvas, layout, { direction: 'below', ratio: CANVAS_SHARE, idempotencyKey: `${key}:monitor` });
+    const own = { block: null as string | null, closed: false };
+    this.monitors.set(run.run_id, own);
+    const r = await this.rex.newBlockSplit(made.session, made.canvas, layout, { direction: 'below', ratio: CANVAS_SHARE, idempotencyKey: `${key}:monitor` });
+    own.block = r.block_ids[0] ?? null;
+    if (own.closed && own.block) await this.rex.closeBlock(own.block);
   }
 
   find(run: PresentedRun): Promise<string | null> {
@@ -263,8 +276,10 @@ export class BlockPresentationHost implements PresentationHost {
   }
 
   async close(run: PresentedRun): Promise<void> {
-    const blocks = run.session ? await this.rex.listBlocks(run.session).catch(() => []) : [];
-    for (const b of blocks) if (b.flavor === flavorName(MONITOR)) await this.rex.closeBlock(b.block_id).catch(() => undefined);
+    const own = this.monitors.get(run.run_id);
+    this.monitors.delete(run.run_id);
+    if (own) own.closed = true; // one that is still being opened closes itself
+    if (own?.block) await this.rex.closeBlock(own.block).catch(() => undefined);
     await this.terminal.close(run);
   }
 

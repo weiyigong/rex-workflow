@@ -2,9 +2,10 @@
 import { fit } from '../canvas/buffer.ts';
 import { duration } from '../canvas/graphModel.ts';
 import { drawRunRow } from '../canvas/listView.ts';
+import { finishedWell } from '../canvas/motion.ts';
 import { needsAttention } from '../schema/attention.ts';
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
-import type { Step } from './navigator.ts';
+import { type Step, isPendingGate } from './navigator.ts';
 import { byStart } from './needsYou.ts';
 import type { BlockContext } from './rexProtocol.ts';
 import { type BlockDeps, type Line, StepListBlock } from './stepList.ts';
@@ -13,13 +14,13 @@ import { type BlockDeps, type Line, StepListBlock } from './stepList.ts';
 export const isLive = (n: NodeView): boolean => needsAttention(n) || n.status === 'queued' || (!!n.started_at && !n.finished_at);
 
 export function monitorSteps(run: RunSnapshot, all: boolean): Step[] {
-  // Follows a step through its iterations: unlike a decision, it stays the same step.
-  return run.nodes.filter((n) => all || isLive(n)).map((node) => ({ key: `${run.run_id}/${node.id}`, run, node }));
+  // Follows a step through its iterations. Not a decision: the next one is another, as in Needs You.
+  return run.nodes.filter((n) => all || isLive(n)).map((node) => ({ key: `${run.run_id}/${node.id}${isPendingGate(node) ? `@${node.iter}` : ''}`, run, node }));
 }
 
 export function runSummary(run: RunSnapshot, now: number): string {
   const steps = run.nodes.filter((n) => n.type !== 'start' && n.type !== 'end');
-  const done = steps.filter((n) => n.finished_at && !isLive(n)).length;
+  const done = steps.filter((n) => n.finished_at && !isLive(n) && finishedWell(n.status)).length;
   const waiting = run.nodes.filter(needsAttention).length;
   const state = run.state === 'ended' ? `ended: ${run.detail}` : run.paused ? 'paused' : run.state;
   // The snapshot has no end time of the run: the last step to finish has it.
@@ -31,11 +32,18 @@ export function runSummary(run: RunSnapshot, now: number): string {
 export class MonitorBlock extends StepListBlock {
   protected readonly name: string;
   private readonly runId: string | null;
+  private readonly unpin: () => void;
 
   constructor(ctx: BlockContext, deps: BlockDeps, options: Record<string, unknown>, saved: unknown) {
     super(ctx, deps, saved);
     this.runId = typeof options.run === 'string' && options.run ? options.run : null;
     this.name = this.runId ?? 'Monitor';
+    this.unpin = this.runId ? deps.feed.pin(this.runId) : () => {};
+  }
+
+  override close(): void {
+    this.unpin();
+    super.close();
   }
 
   private shown(): RunSnapshot[] {

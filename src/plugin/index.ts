@@ -42,12 +42,30 @@ export function pluginDef(deps: BlockDeps): PluginDef {
   };
 }
 
-/** False when Rex did not start this process. `dirs`: put in front of PATH, which a Rex server may have bare. */
-export function runPlugin(o: { dirs?: string } = {}): boolean {
+export interface PluginOptions {
+  /** Put in front of PATH, which a Rex server may have bare. */
+  dirs?: string;
+  /** The Rex server and the rex-wf state folder to use, whatever the environment says. */
+  server?: string;
+  stateDir?: string;
+}
+
+/**
+ * The plugin's own environment: little of what Rex gave it, and what the command line says. The latter is
+ * set here and not passed around, because the canvases that the plugin opens have to get it as well.
+ */
+export function prepareEnv(o: PluginOptions, env: NodeJS.ProcessEnv = process.env): void {
+  scrubEnv(env);
+  if (o.dirs) env.PATH = [o.dirs, env.PATH].filter(Boolean).join(':');
+  if (o.server) env.REX_SERVER = env.REX_WF_REX_SERVER = o.server;
+  if (o.stateDir) env.REX_WF_STATE_DIR = o.stateDir;
+}
+
+/** False when Rex did not start this process. */
+export function runPlugin(o: PluginOptions = {}): boolean {
   const pipes = pluginPipes();
   if (!pipes) return false;
-  scrubEnv();
-  if (o.dirs) process.env.PATH = [o.dirs, process.env.PATH].filter(Boolean).join(':');
+  prepareEnv(o);
   const io = pipeIO(pipes);
   // The server that runs the plugin is the one its blocks are in.
   const rex = new RexClient({ server: process.env.REX_SERVER ?? process.env.REX_WF_REX_SERVER ?? null, autostart: false });

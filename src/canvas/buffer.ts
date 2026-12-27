@@ -202,10 +202,13 @@ export class Screen {
   }
 
   resize(cols: number, rows: number): void {
+    // Both first: when one cannot be allocated, the old size and buffers still belong together.
+    const front = new Array(cols * rows).fill(null).map(() => ({ ...BLANK, ch: '\0' }));
+    const back = new Array(cols * rows).fill(null).map(() => ({ ...BLANK }));
     this.cols = cols;
     this.rows = rows;
-    this.front = new Array(cols * rows).fill(null).map(() => ({ ...BLANK, ch: '\0' }));
-    this.back = new Array(cols * rows).fill(null).map(() => ({ ...BLANK }));
+    this.front = front;
+    this.back = back;
     this.over.clear();
     this.forceFull = true;
   }

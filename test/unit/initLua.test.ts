@@ -41,13 +41,13 @@ interface Ran {
   err: string;
 }
 
-async function run(args: string[], extra: { isTTY?: boolean; confirm?: (q: string) => Promise<boolean>; now?: () => Date; rex?: string } = {}): Promise<Ran> {
+async function run(args: string[], extra: { isTTY?: boolean; confirm?: (q: string) => Promise<boolean>; now?: () => Date; rex?: string; stateDir?: string } = {}): Promise<Ran> {
   let out = '';
   let err = '';
   const code = await runInitLua(args, {
     out: (s) => void (out += s),
     err: (s) => void (err += s),
-    env: { HOME: home, REX_WF_REX_BIN: extra.rex },
+    env: { HOME: home, REX_WF_REX_BIN: extra.rex, ...(extra.stateDir ? { REX_WF_STATE_DIR: extra.stateDir } : {}) },
     isTTY: extra.isTTY ?? false,
     confirm: extra.confirm,
     now: extra.now,
@@ -252,6 +252,19 @@ describe('rex-wf init-lua', () => {
     fs.unlinkSync(config);
     expect((await run(['--yes', '--plugin', '--config', config])).out).toContain('add these 3 lines');
     expect((await run(['--rollback', '--plugin', '--config', config])).code).toBe(2);
+  });
+
+  it('--server and --state-dir reach the plugin, which may be started without either in its environment', async () => {
+    const o = { root: ROOT, bin: '/b', node: NODE, keys: 'none' as const, plugin: true };
+    expect(renderBlock({ ...o, server: 'unix:///iso/rex.sock', stateDir: '/iso/wf' })).toContain('"plugin", "--server", "unix:///iso/rex.sock", "--state-dir", "/iso/wf" } } end');
+    const r = await run(['--print', '--plugin', '--server', 'unix:///iso/rex.sock', '--state-dir', '/iso/wf']);
+    expect(r.out).toContain('server = "unix:///iso/rex.sock", state_dir = "/iso/wf" })');
+    expect(r.out).toContain('"--server", "unix:///iso/rex.sock", "--state-dir", "/iso/wf"');
+    expect((await run(['--print', '--plugin', '--state-dir', path.join(home, '.local', 'state', 'rex-wf')])).out).not.toContain('state');
+    expect((await run(['--print', '--state-dir', ' '])).code).toBe(2);
+    // This shell's folder, but only for the plugin: without it nothing changes.
+    expect((await run(['--print', '--plugin'], { stateDir: '/mine' })).out).toContain('"--state-dir", "/mine"');
+    expect((await run(['--print'], { stateDir: '/mine' })).out).not.toContain('/mine');
   });
 
   it('--uninstall restores the original file (after a backup)', async () => {

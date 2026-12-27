@@ -3,8 +3,10 @@ import path from 'node:path';
 
 /** Per-user daemon state (SPEC §2.1). Overridable for tests via REX_WF_STATE_DIR. */
 export function stateDir(): string {
-  return process.env.REX_WF_STATE_DIR ?? path.join(os.homedir(), '.local', 'state', 'rex-wf');
+  return process.env.REX_WF_STATE_DIR ?? defaultStateDir();
 }
+
+export const defaultStateDir = (env: NodeJS.ProcessEnv = process.env): string => path.join(env.HOME || os.homedir(), '.local', 'state', 'rex-wf');
 
 export const daemonSocket = () => path.join(stateDir(), 'daemon.sock');
 export const daemonPidFile = () => path.join(stateDir(), 'daemon.pid');

@@ -1,18 +1,20 @@
 /**
- * Rex starts a plugin with the server's environment, which can hold the tokens of whoever started it.
- * The plugin runs `rex` only, so it keeps none of them.
+ * Rex starts a plugin with the server's environment, which can hold the secrets of whoever started it.
+ * The plugin needs little of it, so it keeps only the names below. A list of what to drop would always
+ * miss some.
  */
-const PROVIDERS = /^(ANTHROPIC|OPENAI|GEMINI|GOOGLE|CLAUDE|CODEX|ANTIGRAVITY|AGY|AZURE|AWS|MISTRAL|GROQ|XAI|DEEPSEEK|OPENROUTER|HF|HUGGINGFACE)(_|$)|^(CLAUDECODE|AI_AGENT)$/;
-const SECRETS = /(^|_)(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE_KEY|ACCESS_KEY)(_|$)/;
-/** Which pane or workflow step the server was started from. The plugin is in neither. */
-const PLACE = /^(REX_BLOCK|REX_SESSION|REX_CLIENT|REX_WF_(NODE|TICKET|RUN|RUN_REPO))$/;
+const KEEP = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'COLORTERM', 'LANG', 'LANGUAGE', 'TMPDIR', 'TZ',
+  // Which Rex, and which rex-wf daemon. Not REX_BLOCK and the like: the plugin is in no pane.
+  'REX_SERVER', 'REX_CONFIG', 'REX_BIN_DIR', 'REX_WF_REX_BIN', 'REX_WF_REX_SERVER', 'REX_WF_STATE_DIR', 'REX_WF_NODE_BIN',
+  // A canvas that the plugin opens gets these (see canvasLayout); the fake agent is the hook of the e2e tests.
+  'REX_WF_REDUCE_MOTION', 'REX_WF_PIXELS', 'REX_WF_FAKE_AGENT',
+]);
+const KEEP_LIKE = /^(LC_[A-Z]+|XDG_[A-Z]+_(HOME|DIR|DIRS))$/;
 
-/** Deletes them from `env` itself, so that no child gets them either. Returns the names. */
+/** Deletes everything else from `env` itself, so that no child gets it either. Returns the names. */
 export function scrubEnv(env: NodeJS.ProcessEnv = process.env): string[] {
-  const gone = Object.keys(env).filter((k) => {
-    const name = k.toUpperCase();
-    return PROVIDERS.test(name) || SECRETS.test(name) || PLACE.test(name);
-  });
+  const gone = Object.keys(env).filter((k) => !KEEP.has(k) && !KEEP_LIKE.test(k));
   for (const k of gone) delete env[k];
   return gone;
 }

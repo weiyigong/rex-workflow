@@ -28,6 +28,13 @@ const env: NodeJS.ProcessEnv = {
   XDG_RUNTIME_DIR: base, REX_SERVER: address, REX_WF_REX_SERVER: address, REX_CONFIG: at('init.lua'), REX_WF_STATE_DIR: at('wf'),
 };
 
+/**
+ * Rex gets none of what makes this setup isolated, as when launchd starts it: the plugin has to learn the
+ * server and the state folder from its command line. With them wrong it would find no run in this empty home.
+ */
+const serverEnv: NodeJS.ProcessEnv = { ...env, HOME: at('home'), GITHUB_PAT: 'not-for-the-plugin' };
+for (const k of ['REX_SERVER', 'REX_WF_REX_SERVER', 'REX_WF_STATE_DIR']) delete serverEnv[k];
+
 const rex = (...args: string[]): Promise<string> => new Promise((resolve, reject) =>
   execFile('rex', ['-S', address, '--autostart=false', ...args], { env, cwd: base, encoding: 'utf8', timeout: 20_000, maxBuffer: 1 << 26 }, (e, out, err) => (e ? reject(new Error(err.trim() || e.message)) : resolve(out))));
 const api = async (method: string, params: object) => JSON.parse((await rex('api', 'call', method, JSON.stringify(params))) || 'null');
@@ -40,7 +47,7 @@ const click = (block: string, x: number, y: number) => type(block, `\x1b[<0;${x}
 let server: ChildProcess | null = null;
 async function startServer(): Promise<void> {
   const log = fs.openSync(at('server.log'), 'a');
-  server = spawn('rex', ['server', 'run', '--config', at('init.lua'), '--restore=true', '--no-fs', '--listen', address, '--state-dir', at('server')], { env, cwd: base, stdio: ['ignore', log, log] });
+  server = spawn('rex', ['server', 'run', '--config', at('init.lua'), '--restore=true', '--no-fs', '--listen', address, '--state-dir', at('server')], { env: serverEnv, cwd: base, stdio: ['ignore', log, log] });
   fs.closeSync(log);
   await waitFor('the isolated server', () => rex('ls').then(() => true), 15_000, 100);
 }
@@ -79,6 +86,8 @@ async function go(block: string, method: 'open_selected' | 'focus_selected'): Pr
   if (first.status !== 'opening') return first;
   return waitFor(`${method} to end`, async () => (await call(block, 'list')).last, 20_000, 100);
 }
+const canvases = async (session: string): Promise<string[]> =>
+  (await api('session.list_blocks', { session_id: session })).blocks.filter((b: { label: string }) => b.label === 'rex-wf canvas').map((b: { block_id: string }) => b.block_id);
 const live = (block: string, n: number) => waitFor(`${n} live items`, async () => {
   const l = await list(block);
   return l.link === 'live' && l.items.length === n ? l : null;
@@ -91,7 +100,8 @@ let needs: string;
 
 describe.skipIf(!ok)('UX.4a: the read-only blocks in Rex 1.1', { timeout: 90_000 }, () => {
   beforeAll(async () => {
-    installed = execFileSync(BIN, ['init-lua', '--print', '--plugin', '--server', address], { env, encoding: 'utf8' });
+    fs.mkdirSync(at('home'));
+    installed = execFileSync(BIN, ['init-lua', '--print', '--plugin', '--server', address, '--state-dir', at('wf')], { env: serverEnv, encoding: 'utf8' });
     fs.writeFileSync(at('init.lua'), installed);
     await startServer();
     const agent = (id: string) => JSON.stringify(JSON.parse(JSON.stringify(linear()).replaceAll('worker', id)));
@@ -239,6 +249,8 @@ rex.sleep(tonumber(a.t) * 1000)
     expect(r.block_id).not.toBe(canvas_block);
     expect(await focusedBlock(plan)).toBe(r.block_id);
     await waitFor('the decision', async () => /approve/i.test(await rex('capture', '-s', plan, '-b', r.block_id)));
+    // The engine looks for the canvas that it recorded every 3 s. This one is enough for it.
+    for (const end = Date.now() + 9000; Date.now() < end; await sleep(500)) expect(await canvases(plan)).toEqual([r.block_id]);
     await api('block.close', { session_id: plan, block_id: inPlan });
   });
 
@@ -255,6 +267,7 @@ rex.sleep(tonumber(a.t) * 1000)
       expect((await go(inPlan, 'open_selected')).status).toBe('focused');
       expect(Date.now() - at).toBeLessThan(8000);
     }
+    expect(await canvases(plan)).toHaveLength(1);
     await api('block.close', { session_id: plan, block_id: inPlan });
   });
 

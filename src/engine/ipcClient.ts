@@ -118,7 +118,7 @@ export class IpcClient {
     this.onEvent((e) => {
       if (e.run_id !== run_id) return;
       if (e.event === 'run_update') onUpdate(e.snapshot);
-      else if (e.canvas_id === canvas_id) {
+      else if (e.event === 'canvas_focus' && e.canvas_id === canvas_id) {
         const selected = onFocus(e);
         void this.call('canvas_focus_ack', { request_id: e.request_id, selected }, 2000).catch(() => {});
       }

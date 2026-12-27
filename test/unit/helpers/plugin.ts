@@ -105,6 +105,11 @@ export function fakeDaemon(runs: RunSnapshot[]) {
         close: () => conn.drop(),
       } as ReadOnlyDaemon;
     },
+    /** The run's folder is gone. */
+    remove: (run_id: string) => {
+      d.runs = d.runs.filter((r) => r.run_id !== run_id);
+      conns.at(-1)!.push({ event: 'run_removed', run_id });
+    },
     /** A pushed update of a run. */
     push: (r: RunSnapshot) => {
       d.runs = [...d.runs.filter((x) => x.run_id !== r.run_id), r];

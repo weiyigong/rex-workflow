@@ -115,12 +115,76 @@ describe('the shared feed', () => {
   it('looks a run that is not listed up once per connection', async () => {
     const d = fakeDaemon([run('old', [], { state: 'ended' })]);
     const { feed } = start(d);
+    feed.pin('old');
     await tick();
     expect(feed.runs.size).toBe(0);
     for (let i = 0; i < 5; i++) await feed.lookup('old');
     for (let i = 0; i < 5; i++) await feed.lookup('none');
     expect(feed.runs.get('old')!.state).toBe('ended');
     expect(d.asked('status')).toBe(3);
+  });
+
+  it('waits between tries also when the failed connection closes late', async () => {
+    let connects = 0;
+    const feed = new DaemonFeed({
+      retryMs: 1000,
+      connect: async () => {
+        connects++;
+        const closers: (() => void)[] = [];
+        return {
+          call: async (method: string) => {
+            if (method === 'status') throw new Error('status failed');
+            return { ok: true };
+          },
+          onEvent() {},
+          onClose: (fn: () => void) => void closers.push(fn),
+          close: () => void setTimeout(() => closers.forEach((fn) => fn()), 5), // as a socket does
+        } as never;
+      },
+    });
+    feeds.push(feed.watch(() => {}));
+    await tick(900);
+    expect(connects).toBe(1);
+    await tick(200); // 1.1 s: after 1 s
+    expect(connects).toBe(2);
+    await tick(1800); // 2.9 s: not before 3 s
+    expect(connects).toBe(2);
+    await tick(300);
+    expect(connects).toBe(3);
+  });
+
+  it('forgets a run that was removed, and one that ended unless a block shows it', async () => {
+    const d = fakeDaemon([run('gone', [gate()]), run('r1', [gate()]), run('r2', [gate()])]);
+    const { feed } = start(d);
+    const unpin = [feed.pin('r2'), feed.pin('r2')];
+    await tick();
+    d.remove('gone');
+    d.push(run('r1', [], { state: 'ended' }));
+    d.push(run('r2', [], { state: 'ended' }));
+    expect([...feed.runs.keys()]).toEqual(['r2']);
+    await feed.refresh(); // the daemon does not list it any more
+    expect(feed.runs.get('r2')!.state).toBe('ended');
+    unpin[0]!();
+    unpin[0]!();
+    expect(feed.runs.size).toBe(1);
+    unpin[1]!();
+    expect(feed.runs.size).toBe(0);
+    // Another block for it, on the same connection.
+    feed.pin('r2');
+    await feed.lookup('r2');
+    expect(feed.runs.get('r2')!.state).toBe('ended');
+    expect(d.asked('status')).toBe(3);
+  });
+
+  it('does not grow with the runs that ended', async () => {
+    const d = fakeDaemon([]);
+    const { feed } = start(d);
+    await tick();
+    for (let i = 0; i < 200; i++) {
+      d.push(run(`r${i}`, [gate()]));
+      d.push(run(`r${i}`, [], { state: 'ended' }));
+    }
+    expect(feed.runs.size).toBe(0);
   });
 
   it('does not focus through a lost connection', async () => {
@@ -172,6 +236,57 @@ describe('without a daemon', () => {
     await vi.waitFor(() => expect(feed.link).toBe('offline'));
     stop();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('a push in the same chunk as the answer to status', () => {
+  /** A real client on a real socket. `answer` gives all that is written, at once, for a `status`. */
+  async function live(answer: (status: (runs: object[]) => string, push: (e: object) => string, n: number) => string) {
+    vi.useRealTimers();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rwf-'));
+    vi.stubEnv('REX_WF_STATE_DIR', dir);
+    const { daemonSocket } = await import('../../src/engine/paths.ts');
+    const { PROTOCOL_VERSION } = await import('../../src/schema/ipc.ts');
+    let n = 0;
+    const srv = net.createServer((s) => s.on('error', () => {}).on('data', (data) => {
+      for (const line of data.toString().split('\n').filter(Boolean)) {
+        const { id, method } = JSON.parse(line);
+        const reply = (result: object) => JSON.stringify({ id, ok: true, result }) + '\n';
+        s.write(method === 'status' ? answer((runs) => reply({ runs }), (e) => JSON.stringify(e) + '\n', ++n) : reply(method === 'hello' ? { protocol: PROTOCOL_VERSION, pid: 1, version: '0' } : { ok: true }));
+      }
+    }));
+    await new Promise<void>((r) => srv.listen(daemonSocket(), r));
+    const feed = new DaemonFeed();
+    feed.pin('r1');
+    const stop = feed.watch(() => {});
+    feeds.push(() => {
+      stop();
+      srv.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    await vi.waitFor(() => expect(feed.link).toBe('live'));
+    return feed;
+  }
+  const at = (state: string, generation: number) => ({ ...run('r1', [gate()], { state }), generation });
+  const update = (r: object) => ({ event: 'run_update', run_id: 'r1', snapshot: r });
+
+  it('is not lost: the run has ended', async () => {
+    const feed = await live((status, push) => status([at('running', 3)]) + push(update(at('ended', 3))));
+    expect(feed.runs.get('r1')!.state).toBe('ended');
+  });
+
+  it('is not lost on a refresh or for a removed run either', async () => {
+    const feed = await live((status, push, n) => status([at('running', 1)]) + (n === 1 ? push(update(at('running', 2))) : push({ event: 'run_removed', run_id: 'r1' })));
+    expect((feed.runs.get('r1') as unknown as { generation: number }).generation).toBe(2);
+    await feed.refresh();
+    expect(feed.runs.has('r1')).toBe(false);
+  });
+
+  it('does not bring back what is older than the answer', async () => {
+    const feed = await live((status, push) => push(update(at('running', 2))) + status([at('ended', 2)]));
+    expect(feed.runs.get('r1')!.state).toBe('ended');
+    const other = await live((status, push) => push(update(at('running', 2))) + status([at('running', 5)]));
+    expect((other.runs.get('r1') as unknown as { generation: number }).generation).toBe(5);
   });
 });
 

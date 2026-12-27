@@ -2,6 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { defaultStateDir } from '../engine/paths.ts';
 import { PLUGIN_NAME, RESTART_COMMAND, TESTED_API_REVISION } from '../plugin/contract.ts';
 import { checkConfig, rexBinary } from './rexCheck.ts';
 
@@ -24,7 +25,7 @@ const BEGIN_RE = /^-- >>> rex-wf\b/;
 const END_RE = /^-- <<< rex-wf <<<\s*$/;
 const MANUAL_RE = /require\s*\(?\s*["']rex_workflow["']/;
 
-export const INIT_LUA_USAGE = `usage: rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--plugin] [--update | --uninstall | --rollback [backup-path]]
+export const INIT_LUA_USAGE = `usage: rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--state-dir <dir>] [--plugin] [--update | --uninstall | --rollback [backup-path]]
 
 Adds 2 lines to Rex's init.lua so the Workflow palette actions load (workflow_open, the
 "Workflow: Open" home screen; workflow_canvas, workflow_run, workflow_gates, workflow_needs_you,
@@ -41,6 +42,8 @@ workflow_focus_blocked, workflow_return_canvas). Shows the lines and asks first.
                Rex may have been started without your shell's PATH, so it is recorded
   --server     a Rex server address (e.g. unix:///tmp/iso/rex.sock) that rex-wf and its panes
                must use; only for a non-default (isolated) server
+  --state-dir  the rex-wf state folder to use instead of ~/.local/state/rex-wf (with --plugin,
+               the default is $REX_WF_STATE_DIR if that is set)
   --plugin     add a third line that registers the rex-wf blocks (Needs You and Monitor, both
                read-only) with Rex 1.1; tested with API revision ${TESTED_API_REVISION} only, and any other Rex
                works as without it
@@ -158,6 +161,8 @@ export interface BlockOptions {
   server?: string;
   /** Folders put on PATH for rex-wf and its panes (after node's), `:`-separated. */
   path?: string;
+  /** The rex-wf state folder, when it is not the default one. */
+  stateDir?: string;
   /** Register the Rex 1.1 blocks. */
   plugin?: boolean;
 }
@@ -172,13 +177,14 @@ export function renderLines(o: BlockOptions): string[] {
   if (o.keys !== 'none') fields.push(`keys = ${luaString(o.keys)}`);
   if (o.keys === 'leader' && o.leader) fields.push(`leader = ${luaString(o.leader)}`);
   if (o.server) fields.push(`server = ${luaString(o.server)}`);
+  if (o.stateDir) fields.push(`state_dir = ${luaString(o.stateDir)}`);
   return [pkg, `require("rex_workflow").setup({ ${fields.join(', ')} })`, ...(o.plugin ? [pluginLine(o)] : [])];
 }
 
 /** Rex 1.0 has no `rex.plugin`: the same init.lua still loads there. */
 function pluginLine(o: BlockOptions): string {
   // Node directly, not bin/rex-wf: Rex talks to this process over descriptors that it inherits.
-  const command = [o.node, '--no-warnings=ExperimentalWarning', path.join(o.root, 'src', 'cli', 'index.ts'), 'plugin', ...(o.path ? ['--path', o.path] : [])];
+  const command = [o.node, '--no-warnings=ExperimentalWarning', path.join(o.root, 'src', 'cli', 'index.ts'), 'plugin', ...(o.path ? ['--path', o.path] : []), ...(o.server ? ['--server', o.server] : []), ...(o.stateDir ? ['--state-dir', o.stateDir] : [])];
   return `if rex.plugin then rex.plugin{ name = ${luaString(PLUGIN_NAME)}, command = { ${command.map(luaString).join(', ')} } } end`;
 }
 
@@ -349,7 +355,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
     return code;
   };
 
-  let values: { print?: boolean; yes?: boolean; config?: string; keys?: string; leader?: string; node?: string; server?: string; plugin?: boolean; update?: boolean; uninstall?: boolean; rollback?: boolean; help?: boolean };
+  let values: { print?: boolean; yes?: boolean; config?: string; keys?: string; leader?: string; node?: string; server?: string; 'state-dir'?: string; plugin?: boolean; update?: boolean; uninstall?: boolean; rollback?: boolean; help?: boolean };
   let source: string | undefined;
   try {
     const parsed = parseArgs({
@@ -364,6 +370,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
         leader: { type: 'string' },
         node: { type: 'string' },
         server: { type: 'string' },
+        'state-dir': { type: 'string' },
         plugin: { type: 'boolean' },
         update: { type: 'boolean' },
         uninstall: { type: 'boolean' },
@@ -383,12 +390,14 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
   }
   if (values.config !== undefined && !values.config.trim()) return fail('--config needs a file path', 2);
   if ([values.update, values.uninstall, values.rollback].filter(Boolean).length > 1) return fail('choose one of --update, --uninstall or --rollback', 2);
-  if (values.rollback && [values.keys, values.leader, values.node, values.server, values.plugin].some((v) => v !== undefined)) return fail('installation options do not apply to --rollback', 2);
+  if (values.rollback && [values.keys, values.leader, values.node, values.server, values['state-dir'], values.plugin].some((v) => v !== undefined)) return fail('installation options do not apply to --rollback', 2);
   const keys = (values.keys ?? 'none') as KeysMode;
   if (!['none', 'leader', 'direct'].includes(keys)) return fail(`--keys must be none, leader or direct (got "${values.keys}")`, 2);
   if (values.leader !== undefined && keys !== 'leader') return fail('--leader only applies with --keys leader', 2);
   if (values.leader !== undefined && !values.leader.trim()) return fail('--leader needs a key, e.g. ctrl+alt+shift+w', 2);
   if (values.server !== undefined && !values.server.trim()) return fail('--server needs an address, e.g. unix:///tmp/iso/rex.sock', 2);
+
+  if (values['state-dir'] !== undefined && !values['state-dir'].trim()) return fail('--state-dir needs a folder', 2);
 
   let block = '';
   if (!values.uninstall && !values.rollback) {
@@ -405,7 +414,10 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
     try {
       const node = values.node ? path.resolve(values.node) : (io.nodePath ?? stableNodePath(env));
       const extra = toolPath(env);
-      block = renderBlock({ root, bin, node, keys, leader: values.leader, server: values.server?.trim(), ...(extra ? { path: extra } : {}), ...(values.plugin ? { plugin: true } : {}) });
+      // The plugin must find the daemon of this shell, and Rex may run without its environment.
+      const dir = values['state-dir'] ?? (values.plugin ? env.REX_WF_STATE_DIR : undefined);
+      const stateDir = dir && path.resolve(dir);
+      block = renderBlock({ root, bin, node, keys, leader: values.leader, server: values.server?.trim(), ...(extra ? { path: extra } : {}), ...(stateDir && stateDir !== defaultStateDir(env) ? { stateDir } : {}), ...(values.plugin ? { plugin: true } : {}) });
     } catch (e) {
       return fail((e as Error).message, 1);
     }

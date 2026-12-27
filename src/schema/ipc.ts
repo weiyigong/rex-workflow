@@ -187,4 +187,6 @@ export type CanvasFocusEvent = FocusTarget & {
   canvas_id: string;
   snapshot: RunSnapshot | null;
 };
-export type IpcEvent = { event: 'run_update'; run_id: string; snapshot: RunSnapshot } | CanvasFocusEvent;
+/** The run's folder was deleted: there will be no more updates of it. Older clients ignore this. */
+export type RunRemovedEvent = { event: 'run_removed'; run_id: string };
+export type IpcEvent = { event: 'run_update'; run_id: string; snapshot: RunSnapshot } | RunRemovedEvent | CanvasFocusEvent;

@@ -65,7 +65,7 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf done <ticket> [--verdict V]... [--data K=V]... [--summary "..."] [--output-stdin] [--error "..."] [--amend]
   rex-wf ref <node> | refs <join> | branch <node>   (inside a run: REX_WF_RUN or --run)
   rex-wf clean [--run <id>] [--yes]
-  rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--plugin] [--update | --uninstall | --rollback [backup-path]]
+  rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--state-dir <dir>] [--plugin] [--update | --uninstall | --rollback [backup-path]]
   rex-wf plugin              (the read-only Rex 1.1 blocks; Rex starts it, see init-lua --plugin)
   rex-wf daemon
 `;
@@ -500,9 +500,9 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case 'plugin': {
-      const { values } = parseArgs({ args: rest, options: { path: { type: 'string' } } });
+      const { values } = parseArgs({ args: rest, options: { path: { type: 'string' }, server: { type: 'string' }, 'state-dir': { type: 'string' } } });
       const { runPlugin } = await import('../plugin/index.ts');
-      if (!runPlugin(values.path ? { dirs: values.path } : {})) throw new CliError('rex-wf plugin is started by Rex, from the line that rex-wf init-lua --plugin adds', 2);
+      if (!runPlugin({ dirs: values.path, server: values.server, stateDir: values['state-dir'] })) throw new CliError('rex-wf plugin is started by Rex, from the line that rex-wf init-lua --plugin adds', 2);
       await new Promise(() => {});
       return 0;
     }
