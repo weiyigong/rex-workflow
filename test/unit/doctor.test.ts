@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runDoctor } from '../../src/cli/doctor.ts';
 import { renderBlock } from '../../src/cli/initLua.ts';
 import { collisions, luaBindings } from '../../src/cli/luaBindings.ts';
+import { PLUGIN_NAME, PLUGIN_VERSION } from '../../src/plugin/contract.ts';
 
 vi.mock('node:child_process', async (original) => ({ ...await original<typeof import('node:child_process')>(), spawnSync: vi.fn() }));
 
@@ -157,5 +158,43 @@ describe('offline shortcuts', () => {
       require("rex_workflow").setup({ keys = false, env = { keys = "direct" } })
       rex.bind("ctrl+alt+shift+w", "other.action")`;
     expect(luaBindings(lua).bindings).toHaveLength(1);
+  });
+});
+
+describe('the opt-in plugin', () => {
+  const installed = () => fs.writeFileSync(config, renderBlock({ root: dir, bin: process.execPath, node: process.execPath, keys: 'none', plugin: true }));
+  const answering = (status: object | null) => {
+    const normal = response;
+    response = (args) => (args[0] === 'api' ? status && JSON.stringify(status) : normal(args));
+  };
+  const plugin = (more: object = {}) => ({ api_revision: 69, plugins: [{ name: PLUGIN_NAME, pid: 77, version: PLUGIN_VERSION, creators: ['com.rexwf'], ...more }] });
+
+  it('is not mentioned, and not asked about, when it is not configured', async () => {
+    answering(plugin());
+    expect((await doctor('--json')).check('plugin')).toBeUndefined();
+    expect(vi.mocked(spawnSync).mock.calls.some(([, argv]) => (argv as string[]).includes('server.status'))).toBe(false);
+  });
+
+  it('passes when Rex runs this version', async () => {
+    installed();
+    answering(plugin({ restarts: 2 }));
+    expect((await doctor('--json')).check('plugin')).toMatchObject({ status: 'pass', message: `Version ${PLUGIN_VERSION}, pid 77, restarted 2 times` });
+    const asked = vi.mocked(spawnSync).mock.calls.map(([, argv]) => argv as string[]).filter((a) => a.includes('api'));
+    expect(asked.map((a) => a.slice(a.indexOf('api')))).toEqual([['api', 'call', 'server.status']]);
+  });
+
+  it.each([
+    ['an old version after an update', plugin({ version: '0.0.1' }), /version 0\.0\.1/, /plugin_restart/],
+    ['a crash', plugin({ creators: [], availability: { state: 'unavailable', message: 'the plugin crashed' } }), /the plugin crashed/, /plugin_restart/],
+    ['a bye', plugin({ creators: [], last_error: { plugin_message: 'tested with 69 only' } }), /tested with 69 only/, /plugin_restart/],
+    ['another revision', { ...plugin(), api_revision: 80 }, /revision 80 was not tested/, /terminal canvas/],
+    ['a config that was not reloaded', { api_revision: 69, plugins: [] }, /no "rex-wf" plugin/, /config reload/],
+    ['Rex offline', null, /unknown/, /Open Rex/],
+  ])('warns, and never fails, on %s', async (_name, status, message, hint) => {
+    installed();
+    answering(status);
+    const r = await doctor('--json');
+    expect(r.check('plugin')).toMatchObject({ status: 'warn', message: expect.stringMatching(message), hint: expect.stringMatching(hint) });
+    expect(r.code).toBe(0);
   });
 });

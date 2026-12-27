@@ -5,6 +5,9 @@ import { IpcClient } from '../engine/ipcClient.ts';
 import { daemonSocket, runsIndexFile, stateDir } from '../engine/paths.ts';
 import { detectProviders } from '../engine/providers/detect.ts';
 import { PROTOCOL_VERSION } from '../schema/ipc.ts';
+import { pluginCapability } from '../engine/presentationHost.ts';
+import type { ServerStatus } from '../engine/rexClient.ts';
+import { PLUGIN_NAME, PLUGIN_VERSION, RESTART_COMMAND } from '../plugin/contract.ts';
 import { defaultConfigPath, findBlock } from './initLua.ts';
 import { collisions, luaBindings, type Binding } from './luaBindings.ts';
 import { checkConfig, executable, readOnlyRex, rexBinary } from './rexCheck.ts';
@@ -136,6 +139,7 @@ function luaChecks(checks: Check[], bin: string | null, env: NodeJS.ProcessEnv) 
       message: !result ? 'Rex unavailable' : `rex config check: ${result.detail || 'OK'}`,
       hint: !result ? 'Install Rex to validate Lua.' : result.ok && !result.detail ? undefined : fix });
     bindingCheck(checks, 'init.lua shortcuts', config.bindings);
+    if (config.plugins.includes(PLUGIN_NAME)) pluginCheck(checks, bin, env);
     const managed = findBlock(text);
     if (managed) {
       for (const { name, file } of luaBindings(managed.text).paths) {
@@ -145,6 +149,32 @@ function luaChecks(checks: Check[], bin: string | null, env: NodeJS.ProcessEnv) 
     }
   } catch (e) {
     checks.push({ name: 'init.lua', status: 'fail', message: `${file}: ${reason(e)}`, hint: fix });
+  }
+}
+
+/** The opt-in Rex 1.1 blocks. Everything else works without them, so nothing here is a failure. */
+function pluginCheck(checks: Check[], bin: string | null, env: NodeJS.ProcessEnv): void {
+  const name = 'plugin';
+  let status: ServerStatus | null;
+  try {
+    if (!bin) throw new Error('Rex CLI not found');
+    const r = readOnlyRex(bin, ['api', 'call', 'server.status'], env);
+    if (r.error) throw r.error;
+    if (r.status !== 0) throw new Error(r.stderr.trim() || 'server.status failed');
+    status = JSON.parse(r.stdout) as ServerStatus | null;
+  } catch (e) {
+    checks.push({ name, status: 'warn', message: `Configured, but its state is unknown: ${reason(e)}`, hint: 'Open Rex and retry.' });
+    return;
+  }
+  const details = status?.plugins?.find((p) => p.name === PLUGIN_NAME);
+  const can = pluginCapability(status);
+  if (!can.ok) {
+    const hint = details ? `Runs use the terminal canvas meanwhile. To try again: ${RESTART_COMMAND}` : 'Run rex config reload. Rex 1.0 has no block plugins: runs use the terminal canvas there.';
+    checks.push({ name, status: 'warn', message: `Configured, but not available: ${can.why}`, hint, details });
+  } else if (can.version !== PLUGIN_VERSION) {
+    checks.push({ name, status: 'warn', message: `Rex runs version ${can.version ?? '?'}, and this rex-wf has ${PLUGIN_VERSION}`, hint: `Restart it: ${RESTART_COMMAND}`, details });
+  } else {
+    checks.push({ name, status: 'pass', message: `Version ${can.version}, pid ${details?.pid ?? '?'}${details?.restarts ? `, restarted ${details.restarts} times` : ''}`, details });
   }
 }
 

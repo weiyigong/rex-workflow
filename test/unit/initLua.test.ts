@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { luaBindings } from '../../src/cli/luaBindings.ts';
 import * as rexCheck from '../../src/cli/rexCheck.ts';
 import { MARK_BEGIN, MARK_END, defaultConfigPath, findBlock, luaString, renderBlock, runInitLua, stableNodePath, toolPath } from '../../src/cli/initLua.ts';
 
@@ -73,6 +74,17 @@ describe('rendering', () => {
   it('adds keys and leader only when asked', () => {
     const block = renderBlock({ root: ROOT, bin: '/b', node: NODE, keys: 'leader', leader: 'ctrl+b' });
     expect(block).toContain('setup({ bin = "/b", node = "/opt/node/bin/node", keys = "leader", leader = "ctrl+b" })');
+  });
+
+  it('registers the plugin only when asked, on one line that Rex 1.0 skips', () => {
+    const o = { root: ROOT, bin: '/b', node: NODE, keys: 'none' as const, path: '/opt/a:/opt/b' };
+    expect(renderBlock(o)).not.toContain('rex.plugin');
+    const lines = renderBlock({ ...o, plugin: true }).trimEnd().split('\n');
+    expect(lines).toHaveLength(5);
+    expect(lines[3]).toBe(`if rex.plugin then rex.plugin{ name = "rex-wf", command = { "${NODE}", "--no-warnings=ExperimentalWarning", "${ROOT}/src/cli/index.ts", "plugin", "--path", "/opt/a:/opt/b" } } end`);
+    expect(renderBlock({ ...o, path: undefined, plugin: true })).toContain('"plugin" } } end');
+    expect(luaBindings(lines[3]!).plugins).toEqual(['rex-wf']);
+    expect(luaBindings(`-- ${lines[3]}`).plugins).toEqual([]);
   });
 
   it('adds server only when asked', () => {
@@ -224,6 +236,22 @@ describe('rex-wf init-lua', () => {
     expect(text.startsWith('-- before\n\n' + MARK_BEGIN)).toBe(true);
     expect(text.endsWith(MARK_END + '\n-- after\n')).toBe(true);
     expect(text.split(MARK_BEGIN)).toHaveLength(2);
+  });
+
+  it('--plugin adds a third line, and says how to restart the plugin after an update', async () => {
+    const plain = await run(['--yes', '--config', config]);
+    expect(plain.out).toContain('add these 2 lines');
+    expect(plain.out).not.toContain('plugin_restart');
+    expect((await run(['--yes', '--plugin', '--config', config])).code).toBe(1); // a change needs --update
+    const r = await run(['--yes', '--plugin', '--update', '--config', config]);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`rex api call server.plugin_restart '{"name":"rex-wf"}'`);
+    expect(findBlock(read(config))!.text).toContain('rex.plugin{ name = "rex-wf"');
+    await run(['--yes', '--update', '--config', config]);
+    expect(read(config)).not.toContain('rex.plugin');
+    fs.unlinkSync(config);
+    expect((await run(['--yes', '--plugin', '--config', config])).out).toContain('add these 3 lines');
+    expect((await run(['--rollback', '--plugin', '--config', config])).code).toBe(2);
   });
 
   it('--uninstall restores the original file (after a backup)', async () => {

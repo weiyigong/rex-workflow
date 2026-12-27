@@ -642,6 +642,7 @@ your `init.lua` first:
 ```sh
 rex-wf init-lua --print            # show the lines only
 rex-wf init-lua                    # show them, then ask y/N (refuses without a TTY unless --yes)
+rex-wf init-lua --plugin           # also register the blocks for Rex 1.1 (see below)
 rex-wf init-lua --yes --keys leader            # also bind ctrl+alt+shift+w then o / c / r / g / b
 rex-wf init-lua --update           # replace the block after moving the checkout or node
 rex-wf init-lua --uninstall        # remove the block (backup kept as init.lua.bak-<timestamp>)
@@ -708,6 +709,62 @@ Limits of the Rex Lua API (Rex 1.0.2-preview.3):
   They open an exact-target canvas when needed and refresh the picker if the choice becomes stale.
 - The actions read `runs.json` first. They run `rex-wf status --all --json` only when a run is
   active, so a palette action never starts the daemon for nothing.
+
+## Optional: read-only blocks for Rex 1.1
+
+`rex-wf init-lua --plugin` adds a third line, which registers the rex-wf plugin with Rex:
+
+```lua
+if rex.plugin then rex.plugin{ name = "rex-wf", command = { "/opt/homebrew/bin/node", …, "plugin" } } end
+```
+
+After `rex config reload` Rex has two more block types:
+
+| Block | What it shows |
+|---|---|
+| **Workflow: Needs You** (`com.rexwf.needs_you`) | Decisions, blocked or quiet agents and holds in all runs. |
+| **Workflow: Monitor** (`com.rexwf.monitor`) | The live steps of one run (`{"run":"<id>"}`), or of all active runs: state, time, provider and what each waits for. A new run gets one below its canvas. |
+
+```sh
+rex block new com.rexwf.needs_you
+rex block new com.rexwf.monitor '{"run":"my-run"}'
+rex block call -b <block> list '{}'               # the same as data
+```
+
+| Key | Action |
+|---|---|
+| `Enter`, `o` | Go to the agent's pane, or to the decision in the run's canvas |
+| `c` | Show the step in the canvas |
+| `↑` `↓` `k` `j` | Select |
+| `f` | Needs You: decisions only. Monitor: all steps |
+| `r` | Read all runs again |
+| `?` | Show the keys |
+
+- Click to select. Click again, or on the button, to open.
+- All actions are in the Command Palette and `rex actions` as `com.rexwf.<name>`. Change a key with
+  `rex.bind("x", "com.rexwf.open_selected")` or `rex.unbind("c", "com.rexwf.focus_selected")`. The
+  footer and the help follow.
+- Called from a script, `open_selected` and `focus_selected` answer `opening` at once. The outcome is
+  then in `last` of `list`, and in the block's `opened` event.
+- **The blocks decide nothing.** They can read runs and move the focus. Decide in the canvas.
+- They never start the daemon. Without one they show the last list as offline, and reconnect.
+- A block keeps its selection and filter when Rex or the plugin restarts. Nothing else is saved.
+- The plugin drops provider and other tokens from its environment when it starts.
+- For a pane in another session, turn on Remote Control. Otherwise the block says where the pane is.
+- An open block keeps the daemon running, also when no run is active.
+
+Rex does not document this plugin protocol, so the plugin works with the tested API revision only
+(69, Rex 1.1.0-preview.4). With any other Rex, or when the plugin is not running, runs have their
+canvas in a terminal pane as before.
+
+After you update rex-wf, restart the plugin. `rex config reload` keeps the old one running:
+
+```sh
+rex api call server.plugin_restart '{"name":"rex-wf"}'
+```
+
+`rex-wf doctor` reports the state of the plugin once it is configured. To remove it, run
+`rex-wf init-lua --update` without `--plugin`, and with the other options you use.
 
 ## Optional: agent skill for attached panes
 

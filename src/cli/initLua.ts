@@ -2,14 +2,16 @@ import { isUtf8 } from 'node:buffer';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { PLUGIN_NAME, RESTART_COMMAND, TESTED_API_REVISION } from '../plugin/contract.ts';
 import { checkConfig, rexBinary } from './rexCheck.ts';
 
 /**
  * `rex-wf init-lua`: consent-gated installer for the plain-Lua Rex integration (SPEC §5).
  *
- * It adds exactly two Lua lines (between marker comments) to Rex's init.lua:
+ * It adds two Lua lines (between marker comments) to Rex's init.lua:
  *   package.path = "<checkout>/rex/lua/?.lua;<checkout>/rex/lua/?/init.lua;" .. package.path
  *   require("rex_workflow").setup({ bin = "<checkout>/bin/rex-wf", node = "<node>", path = "<dirs>" })
+ * With --plugin, a third line registers the opt-in read-only blocks for Rex 1.1 (`rex.plugin`).
  * `path` holds the folders of `rex` and the agent CLIs on the installer's PATH: a Rex server
  * started by launchd has a bare PATH, so rex-wf launched from the palette would find neither.
  * Nothing is written without --yes or a y/N confirmation on a TTY. The file is backed up first.
@@ -22,7 +24,7 @@ const BEGIN_RE = /^-- >>> rex-wf\b/;
 const END_RE = /^-- <<< rex-wf <<<\s*$/;
 const MANUAL_RE = /require\s*\(?\s*["']rex_workflow["']/;
 
-export const INIT_LUA_USAGE = `usage: rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--update | --uninstall | --rollback [backup-path]]
+export const INIT_LUA_USAGE = `usage: rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--plugin] [--update | --uninstall | --rollback [backup-path]]
 
 Adds 2 lines to Rex's init.lua so the Workflow palette actions load (workflow_open, the
 "Workflow: Open" home screen; workflow_canvas, workflow_run, workflow_gates, workflow_needs_you,
@@ -39,10 +41,14 @@ workflow_focus_blocked, workflow_return_canvas). Shows the lines and asks first.
                Rex may have been started without your shell's PATH, so it is recorded
   --server     a Rex server address (e.g. unix:///tmp/iso/rex.sock) that rex-wf and its panes
                must use; only for a non-default (isolated) server
+  --plugin     add a third line that registers the rex-wf blocks (Needs You and Monitor, both
+               read-only) with Rex 1.1; tested with API revision ${TESTED_API_REVISION} only, and any other Rex
+               works as without it
 
 The folders of rex, claude, codex and agy on your PATH are recorded too (Rex may run with a bare
 PATH); after installing another agent CLI elsewhere, run init-lua --update.
-  --update     replace an existing rex-wf block with the current lines
+  --update     replace an existing rex-wf block with the current lines; pass --keys, --plugin and
+               the other options again to keep them
   --uninstall  remove the rex-wf block
   --rollback [backup-path]  restore the whole file from the newest backup or the given file
 
@@ -152,10 +158,12 @@ export interface BlockOptions {
   server?: string;
   /** Folders put on PATH for rex-wf and its panes (after node's), `:`-separated. */
   path?: string;
+  /** Register the Rex 1.1 blocks. */
+  plugin?: boolean;
 }
 
-/** The two Lua lines (without markers). */
-export function renderLines(o: BlockOptions): [string, string] {
+/** The Lua lines (without markers): two, and a third for the plugin. */
+export function renderLines(o: BlockOptions): string[] {
   if (/[;?]/.test(o.root)) throw new Error(`the checkout path ${o.root} contains ";" or "?", which package.path cannot hold`);
   const lua = path.join(o.root, 'rex', 'lua');
   const pkg = `package.path = ${luaString(`${lua}/?.lua;${lua}/?/init.lua;`)} .. package.path`;
@@ -164,7 +172,14 @@ export function renderLines(o: BlockOptions): [string, string] {
   if (o.keys !== 'none') fields.push(`keys = ${luaString(o.keys)}`);
   if (o.keys === 'leader' && o.leader) fields.push(`leader = ${luaString(o.leader)}`);
   if (o.server) fields.push(`server = ${luaString(o.server)}`);
-  return [pkg, `require("rex_workflow").setup({ ${fields.join(', ')} })`];
+  return [pkg, `require("rex_workflow").setup({ ${fields.join(', ')} })`, ...(o.plugin ? [pluginLine(o)] : [])];
+}
+
+/** Rex 1.0 has no `rex.plugin`: the same init.lua still loads there. */
+function pluginLine(o: BlockOptions): string {
+  // Node directly, not bin/rex-wf: Rex talks to this process over descriptors that it inherits.
+  const command = [o.node, '--no-warnings=ExperimentalWarning', path.join(o.root, 'src', 'cli', 'index.ts'), 'plugin', ...(o.path ? ['--path', o.path] : [])];
+  return `if rex.plugin then rex.plugin{ name = ${luaString(PLUGIN_NAME)}, command = { ${command.map(luaString).join(', ')} } } end`;
 }
 
 export function renderBlock(o: BlockOptions): string {
@@ -334,7 +349,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
     return code;
   };
 
-  let values: { print?: boolean; yes?: boolean; config?: string; keys?: string; leader?: string; node?: string; server?: string; update?: boolean; uninstall?: boolean; rollback?: boolean; help?: boolean };
+  let values: { print?: boolean; yes?: boolean; config?: string; keys?: string; leader?: string; node?: string; server?: string; plugin?: boolean; update?: boolean; uninstall?: boolean; rollback?: boolean; help?: boolean };
   let source: string | undefined;
   try {
     const parsed = parseArgs({
@@ -349,6 +364,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
         leader: { type: 'string' },
         node: { type: 'string' },
         server: { type: 'string' },
+        plugin: { type: 'boolean' },
         update: { type: 'boolean' },
         uninstall: { type: 'boolean' },
         rollback: { type: 'boolean' },
@@ -367,7 +383,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
   }
   if (values.config !== undefined && !values.config.trim()) return fail('--config needs a file path', 2);
   if ([values.update, values.uninstall, values.rollback].filter(Boolean).length > 1) return fail('choose one of --update, --uninstall or --rollback', 2);
-  if (values.rollback && [values.keys, values.leader, values.node, values.server].some((v) => v !== undefined)) return fail('installation options do not apply to --rollback', 2);
+  if (values.rollback && [values.keys, values.leader, values.node, values.server, values.plugin].some((v) => v !== undefined)) return fail('installation options do not apply to --rollback', 2);
   const keys = (values.keys ?? 'none') as KeysMode;
   if (!['none', 'leader', 'direct'].includes(keys)) return fail(`--keys must be none, leader or direct (got "${values.keys}")`, 2);
   if (values.leader !== undefined && keys !== 'leader') return fail('--leader only applies with --keys leader', 2);
@@ -389,7 +405,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
     try {
       const node = values.node ? path.resolve(values.node) : (io.nodePath ?? stableNodePath(env));
       const extra = toolPath(env);
-      block = renderBlock({ root, bin, node, keys, leader: values.leader, server: values.server?.trim(), ...(extra ? { path: extra } : {}) });
+      block = renderBlock({ root, bin, node, keys, leader: values.leader, server: values.server?.trim(), ...(extra ? { path: extra } : {}), ...(values.plugin ? { plugin: true } : {}) });
     } catch (e) {
       return fail((e as Error).message, 1);
     }
@@ -432,7 +448,7 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
         description = `remove the rex-wf block from ${file}`;
       } else {
         next = found ? content.slice(0, found.start) + block + content.slice(found.end) : insertBlock(content, block);
-        description = found ? `replace the rex-wf block in ${file}` : `add these 2 lines (between marker comments) to ${file}`;
+        description = found ? `replace the rex-wf block in ${file}` : `add these ${values.plugin ? 3 : 2} lines (between marker comments) to ${file}`;
         if (found && next !== content && !values.update) {
           out(`${file} has a different rex-wf block:\n${preview(content, next)}`);
           return fail('nothing written; re-run with --update to replace it', 1);
@@ -494,5 +510,6 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
     out(`rex config check passed${check.detail ? ': ' + check.detail : ''}.\n`);
   } else out('Rex is unavailable. Run "rex config check" after installing it.\n');
   out('Rex was not reloaded. Run "rex config reload" when ready.\n');
+  if (values.plugin) out(`After each update of rex-wf, restart its plugin too (a reload does not): ${RESTART_COMMAND}\n`);
   return 0;
 }
