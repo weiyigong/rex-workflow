@@ -1,6 +1,7 @@
 /**
- * Phase 4a in the editor: the form of a command. Its three ways to write one, that no argument is lost
- * between them, where it runs, its environment, and references to steps that are renamed or deleted.
+ * Phases 4a and 4b in the editor: the form of a command. Its three ways to write one, that no argument is lost
+ * between them, where it runs, its environment, references to steps that are renamed or deleted, and the
+ * verdicts and data it may report.
  */
 import { describe, expect, it } from 'vitest';
 import { FormView } from '../../src/canvas/formView.ts';
@@ -390,5 +391,158 @@ describe('steps it refers to', () => {
     expect(rowOf(m, 'cwd').problem).toMatchObject({ level: 'error', text: expect.stringMatching(/unknown node/) });
     m.set('tree', 'code');
     expect(rowOf(m, 'cwd').problem).toBeUndefined();
+  });
+});
+
+describe('what a command reports', () => {
+  const VERDICTS = { pass: { requires_data: ['ms'] }, regress: {} };
+  const DATA = { ms: { type: 'number' }, who: { type: 'node_ref', of: ['code'] } };
+  /** `sh` reports; its verdicts lead on, and `late` reads its data. */
+  const reporting = (o: object = {}, more?: (w: RawWorkflow) => void) => {
+    const w = wf({ cmd: 'x', result_mode: 'json', verdicts: VERDICTS, data_schema: DATA, ...o }) as unknown as RawWorkflow;
+    w.edges = w.edges.flatMap((e) => (e.from === 'sh.ok' ? [{ from: 'sh.pass', to: 'done' }, { from: 'sh.regress', to: 'late' }] : [e]));
+    w.nodes.find((n) => n.id === 'late')!.prompt = '{{nodes.sh.data.ms}} {{ nodes.sh.data.ms }} {{nodes.sh.data.who}} {{nodes.sh.path}}';
+    more?.(w);
+    return WorkflowDoc.load(savedFile(w), { ...opts });
+  };
+  const from = (m: NodeFormModel) => m.draft.json.edges.filter((e) => e.from.startsWith('sh.')).map((e) => `${e.from}>${e.to}`);
+  const errs = (m: NodeFormModel) => m.rows().flatMap((r) => (r.problem?.level === 'error' ? [r.problem.text] : []));
+  const shown = (m: NodeFormModel) => items(m).flatMap((i) => (i.kind === 'info' ? [i.text] : [])).join('\n');
+
+  it('its exit code, or its own verdicts and data; all of it one undo step', () => {
+    const doc = load({ cmd: 'x' });
+    const before = doc.text();
+    const m = form(doc);
+    expect(val(m, 'result_mode')).toBe('exit_code');
+    expect(keys(m)).not.toContain('add:out');
+    m.set('result_mode', 'json');
+    expect(node(m)).toEqual({ id: 'sh', type: 'shell', cmd: 'x', result_mode: 'json' });
+    expect(shown(m)).toMatch(/"verdict".*"data".*"summary".*\$WF_RESULT_FILE/);
+    expect(from(m)).toEqual(['sh.ok>done', 'sh.fail>late']); // `ok` is its verdict until it has others
+    put(m, 'name:ok', 'pass');
+    m.press('add:out');
+    put(m, 'name:verdict_1', 'regress');
+    m.set('new:regress', 'late');
+    expect(node(m).verdicts).toEqual(['pass', 'regress']);
+    expect(from(m).sort()).toEqual(['sh.fail>late', 'sh.pass>done', 'sh.regress>late']);
+    expect(keys(m)).toEqual(expect.arrayContaining(['to:sh.pass->done', 'to:sh.regress->late', 'to:sh.fail->late']));
+    m.press('add:data');
+    put(m, 'data:value_1', 'latency_ms');
+    m.set('dtype:latency_ms', 'number');
+    m.press('add:data');
+    put(m, 'data:value_1', 'passed');
+    m.set('dtype:passed', 'boolean');
+    expect(node(m).data_schema).toEqual({ latency_ms: { type: 'number' }, passed: { type: 'boolean' } });
+    expect(errs(m)).toEqual([]);
+    expect(doc.text()).toBe(before);
+    expect(m.apply(doc)).toBeNull();
+    const texts = doc.references('late').map((r) => r.text);
+    expect(texts).toEqual(expect.arrayContaining(['{{nodes.sh.data.latency_ms}}', '{{nodes.sh.data.passed}}']));
+    const after = new NodeFormModel(doc, 'late', { natives: () => [] });
+    expect(after.choices('var:prompt')!.list.map((c) => c.value)).toContain('{{nodes.sh.data.latency_ms}}');
+    expect(form(doc).choices('var:cmd')!.list.map((c) => c.value)).toContain('$WF_RESULT_FILE');
+    doc.undo();
+    expect(doc.text()).toBe(before);
+  });
+
+  it('back to its exit code none of that is left; what it had returns with the way it reports', () => {
+    const doc = reporting();
+    const before = structuredClone(doc.json);
+    const m = form(doc);
+    m.set('result_mode', 'exit_code');
+    expect(node(m)).toEqual({ id: 'sh', type: 'shell', cmd: 'x' });
+    expect(from(m)).toEqual(['sh.ok>done', 'sh.fail>late']);
+    m.set('result_mode', 'json');
+    expect(m.draft.json).toEqual(before);
+    m.set('result_mode', 'exit_code');
+    m.set('to:sh.ok->done', 'late'); // a line changed since: only the data returns
+    m.set('result_mode', 'json');
+    expect(node(m)).toEqual({ id: 'sh', type: 'shell', cmd: 'x', result_mode: 'json', data_schema: DATA });
+    expect(from(m)).toContain('sh.ok>late');
+    m.set('result_mode', 'exit_code');
+    expect(m.apply(doc)).toBeNull();
+    expect(doc.node('sh')).toEqual({ id: 'sh', type: 'shell', cmd: 'x' });
+    doc.undo();
+    expect(doc.json).toEqual(before);
+  });
+
+  it('a test and a landing go by their exit code', () => {
+    for (const role of ['test', 'land']) {
+      const m = form(reporting());
+      m.set('role', role);
+      expect(node(m), role).toMatchObject({ role });
+      for (const k of ['result_mode', 'verdicts', 'data_schema']) expect(node(m), role).not.toHaveProperty(k);
+      expect(from(m), role).toEqual(['sh.ok>done', 'sh.fail>late']);
+      expect(keys(m), role).not.toContain('result_mode');
+      expect(shown(m), role).toMatch(/its exit code, always/);
+      m.set('role', 'normal');
+      expect(node(m), role).toMatchObject({ result_mode: 'json', verdicts: VERDICTS, data_schema: DATA });
+      expect(from(m), role).toEqual(['sh.pass>done', 'sh.regress>late', 'sh.fail>late']);
+    }
+    const doc = reporting(); // also when it is not the form that says so
+    doc.setNodeField('sh', 'role', 'test');
+    expect(doc.node('sh')).not.toHaveProperty('verdicts');
+    doc.undo();
+    expect(doc.node('sh')).toMatchObject({ verdicts: VERDICTS });
+  });
+
+  it('a renamed data field goes along to all who read it; a removed one is required by nobody', () => {
+    const m = form(reporting({}, (w) => w.nodes.push({ id: 'use', type: 'shell', cmd: 'echo $WF_DATA_SH_MS $WF_DATA_SH_MS_X ${WF_DATA_SH_WHO}' })));
+    put(m, 'data:ms', 'p99');
+    expect(Object.keys(node(m).data_schema as object)).toEqual(['p99', 'who']);
+    expect(node(m).verdicts).toMatchObject({ pass: { requires_data: ['p99'] } });
+    expect(m.draft.node('late')!.prompt).toBe('{{nodes.sh.data.p99}} {{ nodes.sh.data.p99 }} {{nodes.sh.data.who}} {{nodes.sh.path}}');
+    expect(m.draft.node('use')!.cmd).toBe('echo $WF_DATA_SH_P99 $WF_DATA_SH_MS_X ${WF_DATA_SH_WHO}');
+    for (const bad of ['who', 'P99', 'a-b', '']) {
+      m.type('data:p99', bad);
+      expect(rowOf(m, 'data:p99').problem, bad).toMatchObject({ level: 'error' });
+      m.type('data:p99', 'p99');
+    }
+    m.settle();
+    m.press('undata:p99');
+    expect(node(m).data_schema).toEqual({ who: DATA.who });
+    expect(node(m).verdicts).toMatchObject({ pass: { requires_data: [] } });
+    m.set('dtype:who', 'node_ref');
+    expect(node(m).data_schema).toEqual({ who: DATA.who });
+    m.set('dtype:who', 'string');
+    expect(node(m).data_schema).toEqual({ who: { type: 'string' } });
+    m.press('undata:who');
+    expect(node(m)).not.toHaveProperty('data_schema');
+  });
+
+  it('its verdicts, as those of an agent; `fail` is not one of them', () => {
+    const m = form(reporting());
+    expect(keys(m)).not.toContain('only:pass'); // it always has just one
+    m.press('drop:regress');
+    expect(node(m).verdicts).toEqual({ pass: VERDICTS.pass });
+    expect(from(m)).toEqual(['sh.pass>done', 'sh.fail>late']);
+    expect(keys(m)).not.toContain('drop:pass');
+    m.type('name:pass', 'fail');
+    m.settle();
+    expect(errs(m)).not.toEqual([]);
+  });
+
+  it('settings it does not show stay; a file that has anything there is shown, and can be put right', () => {
+    const m = form(reporting({ note: 'mine' }));
+    put(m, 'name:regress', 'slower');
+    m.set('dtype:ms', 'string');
+    expect(node(m)).toMatchObject({ note: 'mine', verdicts: { pass: VERDICTS.pass, slower: {} } });
+    const junk = [null, 5, 'x', [], [1, null], {}, { a: null }, { a: 5 }, { a: [] }, { a: { type: 5, of: 3, requires_data: 'x', requires_files: 7 } }];
+    for (const result_mode of ['json', 'exit_code', undefined, 7, null]) {
+      for (const role of ['normal', 'test', 5]) {
+        for (const j of junk) {
+          const at = JSON.stringify([result_mode, role, j]);
+          for (const o of [{ verdicts: j }, { data_schema: j }]) {
+            const f = form({ cmd: 'x', result_mode, role, ...o });
+            expect(() => f.rows(), at).not.toThrow();
+            f.set('role', 'normal');
+            for (const k of keys(f).filter((x) => /^(add:|drop:|undata:)/.test(x))) expect(() => f.press(k), `${at} ${k}`).not.toThrow();
+            f.set('result_mode', 'json');
+            f.set('result_mode', 'exit_code');
+            expect(Object.keys(node(f)).filter((k) => /^(result_mode|verdicts|data_schema)$/.test(k)), at).toEqual([]);
+          }
+        }
+      }
+    }
   });
 });

@@ -13,9 +13,9 @@ import type { Reference } from '../schema/references.ts';
 import { argvOf, commandText, interpreterFor, isScriptCall, plainWords, scriptArgv, scriptCall } from '../schema/shell.ts';
 import { parseTemplate } from '../schema/template.ts';
 import type { Diagnostic } from '../schema/validate.ts';
-import { DEFAULT_GATE_CHOICES, type GateChoice, type GateShow, NODE_ID_RE, type VerdictSpec, WorkflowNodeSchema, edgeId, envNameProblem, parseCwd, parseEdgeFrom, parseSession } from '../schema/workflow.ts';
+import { DEFAULT_GATE_CHOICES, FAILURE_PORT, type GateChoice, type GateShow, NODE_ID_RE, type VerdictSpec, WorkflowNodeSchema, edgeId, envNameProblem, parseCwd, parseEdgeFrom, parseSession } from '../schema/workflow.ts';
 import { type NativeAgents, PERMISSIONS, nativeWord } from './agentLibrary.ts';
-import { DEFAULT_MAX_TRAVERSALS, type RawEdge, type RawNode, type RawWorkflow, type WorkflowDoc, mergeWorkflow, roleOf } from './editor.ts';
+import { DEFAULT_MAX_TRAVERSALS, type RawEdge, type RawNode, type RawWorkflow, type WorkflowDoc, mergeWorkflow, rawData, rawVerdicts, roleOf } from './editor.ts';
 
 export interface Option {
   value: string;
@@ -414,7 +414,9 @@ const ABOUT: [RegExp, string][] = [
   [/^(attach_|slot_)/, 'run_in'],
   [/^(at_|refresh_|shared_auto|reuse_workspace)/, 'workspace'],
   [/^(session_|reuse_|shared_session_|fork_)/, 'session'],
-  [/^(reserved_verdict|requires_data_|data_ref_|duplicate_choice)/, 'outs'],
+  [/^(reserved_verdict|no_verdict|requires_data_|duplicate_choice)/, 'outs'],
+  [/^(data_ref_|data_env_)/, 'data_schema'],
+  [/^result_|_without_json$/, 'result_mode'],
   [/^show_/, 'show'],
   [/^(land_|test_cwd)/, 'role'],
   [/^cwd_/, 'cwd'],
@@ -432,6 +434,11 @@ const PROVIDER_PILLS = opts(['claude', 'Claude'], ['codex', 'Codex'], ['agy', 'A
 const CWDS = opts(['repo', 'Repository'], ['integration', 'Merged results'], ['worktree', 'Agent worktree'], ['run', 'Run folder'], ['iteration', 'Step iteration']);
 /** What runs a script: `auto` goes by the file, `` is the file itself. */
 const VIA = opts(['auto', 'Auto'], ['', 'Itself (#!)'], ['sh', 'sh'], ['bash', 'bash'], ['python3', 'python3'], ['node', 'node']);
+/** What says how a command went, and, where it reports that itself, the kinds of data it can add. */
+const RESULTS = opts(['exit_code', 'Exit code'], ['json', 'Structured JSON']);
+const DATA_TYPES = opts(['string', 'Text'], ['number', 'Number'], ['boolean', 'True/false'], ['node_ref', 'Step']);
+/** The verdict of a step that declares none. */
+const PLAIN_VERDICT: Partial<Record<string, string>> = { agent: 'done', shell: 'ok' };
 /** The checkout an agent works in. */
 const PLACES = opts(['worktree', 'Own worktree'], ['scratch', 'Scratch copy'], ['integration', 'Merged results'], ['shared', 'Your checkout']);
 
@@ -468,6 +475,11 @@ export class NodeFormModel extends FormModel {
   private readonly lines = new Map<string, string>();
   /** The agent step in whose worktree the command ran before it was sent elsewhere. */
   private tree: string | null = null;
+  /**
+   * What the command reported when its exit code was made to decide (`by`: the control that did it), with
+   * all lines as they were and as they are `now`: it comes back with the way it was left.
+   */
+  private report: { by: 'role' | 'result_mode'; verdicts: unknown; data_schema: unknown; edges: RawEdge[]; now: RawEdge[] } | null = null;
   /** The step as it was when each place to run in was left, to come back to. */
   private readonly left = new Map<RunIn, RawNode>();
   /** The agent it had with each provider, likewise. */
@@ -540,9 +552,10 @@ export class NodeFormModel extends FormModel {
       case 'shell':
         rows.push(...this.commandRows(n), row('Use', pills('role', String(n.role ?? 'normal'), opts(['normal', 'Any command'], ['test', 'Test'], ['land', 'Land']))));
         rows.push(
+          ...this.resultRows(n),
           ...this.whereRows(n),
-          ...this.port('If it works', 'ok'),
-          ...this.port('If it fails', 'fail'),
+          ...(this.reports(n) ? this.outcomeRows(n) : [...this.port('If it works', 'ok'), ...this.port('If it fails', 'fail')]),
+          ...(this.reports(n) ? this.dataRows(n) : []),
           ...this.section('more', 'Advanced', this.extras(n), [
             row('Time limit', text('timeout_sec', n.timeout_sec, { placeholder: '600', width: 8 }), info('seconds')),
             ...this.area('Environment', 'env', this.kept('env', n), { placeholder: '(none) NAME=value, one per line' }),
@@ -648,6 +661,50 @@ export class NodeFormModel extends FormModel {
       ...(cwd.kind === 'worktree' ? [row('', info('the worktree of'), { kind: 'pick', key: 'tree', value: cwd.node }, info('(never while it works there)'))] : []),
       sub,
     ];
+  }
+
+  /** Whether the command reports its verdict and data itself. */
+  private reports(n: RawNode): boolean {
+    return n.type === 'shell' && n.result_mode === 'json' && (n.role ?? 'normal') === 'normal';
+  }
+
+  private resultRows(n: RawNode): FormRow[] {
+    // A file may have what a test or a landing cannot: then this is where it goes away.
+    const none = n.result_mode === undefined && n.verdicts === undefined && n.data_schema === undefined;
+    if (none && (n.role === 'test' || n.role === 'land')) return [row('Result', info('its exit code, always'))];
+    const pick = row('Result', pills('result_mode', String(n.result_mode ?? 'exit_code'), RESULTS));
+    if (!this.reports(n)) return [{ ...pick, about: ['verdicts', 'data_schema', 'outs'] }];
+    return [pick, row('', info('before it exits with 0, it writes { "verdict": "…", "data": {…}, "summary": "…" } to the file $WF_RESULT_FILE'))];
+  }
+
+  private dataRows(n: RawNode): FormRow[] {
+    const fields = Object.entries(rawData(n));
+    const rows = fields.map(([k, f], i) =>
+      row(i ? '' : 'Data', text(`data:${k}`, k, { width: 16 }), pills(`dtype:${k}`, String(f.type ?? ''), DATA_TYPES), ...(Array.isArray(f.of) ? [info(`one of ${f.of.join(', ')}`)] : []), button(`undata:${k}`, '✕')),
+    );
+    rows.push(row(fields.length ? '' : 'Data', button('add:data', '+ Add data field'), ...(fields.length ? [] : [info(`later steps read it as {{nodes.${n.id}.data.…}}`)])));
+    return this.also(rows, 'data_schema');
+  }
+
+  /** The exit code decides from now on (`f` sees to that). What the command reported is kept here. */
+  private byExitCode(d: WorkflowDoc, by: 'role' | 'result_mode', f: () => void): void {
+    const n = d.node(this.node)!;
+    const was = this.reports(n) ? structuredClone({ verdicts: n.verdicts, data_schema: n.data_schema, edges: d.json.edges }) : null;
+    f();
+    if (was) this.report = { by, ...was, now: structuredClone(d.json.edges) };
+  }
+
+  /** The command reports itself, as it did before; its lines too, unless a line was changed since. */
+  private byReport(d: WorkflowDoc): void {
+    const id = this.node;
+    d.setResultMode(id, 'json');
+    const r = this.report;
+    this.report = null;
+    if (!r) return;
+    if (r.data_schema !== undefined) d.setNodeField(id, 'data_schema', r.data_schema);
+    if (!isDeepStrictEqual(d.json.edges, r.now)) return;
+    if (r.verdicts !== undefined) d.setNodeField(id, 'verdicts', r.verdicts);
+    d.adopt({ ...d.json, edges: r.edges });
   }
 
   private extras(n: RawNode): string {
@@ -882,23 +939,25 @@ export class NodeFormModel extends FormModel {
   }
 
   private verdicts(): Record<string, Partial<VerdictSpec>> {
-    const v = this.n?.verdicts ?? ['done'];
-    return Array.isArray(v) ? Object.fromEntries(v.map((k) => [k, {}])) : (v as Record<string, Partial<VerdictSpec>>);
+    return rawVerdicts(this.n) ?? { [PLAIN_VERDICT[this.n!.type]!]: {} };
   }
 
   private outcomeRows(n: RawNode): FormRow[] {
     const v = Object.entries(this.verdicts());
+    const shell = n.type === 'shell';
     const rows = v.flatMap(([name, spec], i) => {
-      const needs = [...(spec.requires_files ?? []), ...(spec.requires_data ?? [])];
+      const needs = [spec.requires_files, spec.requires_data].flatMap((x) => (Array.isArray(x) ? x : []));
       return [
-        ...this.port(i ? '' : 'It can say', name, [text(`name:${name}`, name, { width: 14 })], [
-          ...(v.length > 1 ? [{ kind: 'check' as const, key: `only:${name}`, value: spec.exclusive === true, label: 'exclusive' }, button(`drop:${name}`, '✕')] : []),
+        ...this.port(i ? '' : shell ? 'Verdicts' : 'It can say', name, [text(`name:${name}`, name, { width: 14 })], [
+          // A command always has just one verdict.
+          ...(v.length > 1 && !shell ? [{ kind: 'check' as const, key: `only:${name}`, value: spec.exclusive === true, label: 'exclusive' }] : []),
+          ...(v.length > 1 ? [button(`drop:${name}`, '✕')] : []),
         ]),
         ...(needs.length ? [row('', info(`with ${needs.join(', ')}`))] : []),
       ];
     });
-    rows.push(row('', button('add:out', '+ Add outcome')));
-    return [...this.also(rows, 'outs', 'verdicts'), ...this.port('If it fails', 'error')];
+    rows.push(row('', button('add:out', shell ? '+ Add verdict' : '+ Add outcome')));
+    return [...this.also(rows, 'outs', 'verdicts', ...(shell ? [] : ['data_schema'])), ...this.port('If it fails', FAILURE_PORT[n.type]!)];
   }
 
   /** `rows`, with the problems of `keys` on the first of them. */
@@ -974,6 +1033,16 @@ export class NodeFormModel extends FormModel {
         return this.writeShow(d, kind, rest, value);
       case 'pane':
         return this.usePane(d, rest);
+      case 'data':
+        return d.renameData(id, rest, value.trim());
+      case 'undata':
+        return d.dropData(id, rest);
+      case 'dtype': {
+        const { of, ...f } = rawData(n)[rest]!;
+        // The texts or steps to choose from mean nothing for another type.
+        const kept = of !== undefined && f.type === value ? { of } : {};
+        return d.setNodeField(id, 'data_schema', { ...(n.data_schema as object), [rest]: { ...f, type: value, ...kept } });
+      }
     }
     switch (key) {
       case 'id':
@@ -999,7 +1068,13 @@ export class NodeFormModel extends FormModel {
         if (value !== 'worktree') d.setNodeField(id, 'refresh', undefined);
         return field(key, value, 'worktree');
       case 'role':
-        return field(key, value, 'normal');
+        if (value !== 'normal') return this.byExitCode(d, 'role', () => field(key, value, 'normal'));
+        field(key, value, 'normal');
+        if (this.report?.by === 'role') this.byReport(d);
+        return;
+      case 'result_mode':
+        if (value !== 'json') return this.byExitCode(d, 'result_mode', () => d.setResultMode(id, 'exit_code'));
+        return n.result_mode === 'json' ? undefined : this.byReport(d);
       case 'how':
         return this.rewrite(d, value as RunMode);
       case 'prog':
@@ -1240,7 +1315,7 @@ export class NodeFormModel extends FormModel {
     if (kind === 'drop') {
       for (const e of d.json.edges.filter((x) => x.from === `${this.node}.${port}`)) d.deleteEdge(edgeId(e));
       if (n.type === 'gate') return d.setNodeField(this.node, 'choices', this.gateChoices(n).filter((c) => c.id !== port));
-      const v = n.verdicts ?? ['done'];
+      const v = n.verdicts ?? [PLAIN_VERDICT[n.type]];
       return d.setNodeField(this.node, 'verdicts', Array.isArray(v) ? v.filter((x) => x !== port) : Object.fromEntries(Object.entries(v as object).filter(([k]) => k !== port)));
     }
     if (kind === 'only') {
@@ -1266,15 +1341,22 @@ export class NodeFormModel extends FormModel {
 
   private addOutcome(): void {
     const n = this.n!;
-    const word = n.type === 'gate' ? 'choice' : 'outcome';
+    const word = n.type === 'gate' ? 'choice' : n.type === 'shell' ? 'verdict' : 'outcome';
     const ports = this.draft.ports(this.node);
     let i = 1;
     while (ports.includes(`${word}_${i}`)) i++;
     const id = `${word}_${i}`;
     this.draft.transact(null, () => {
       if (n.type === 'gate') this.draft.setNodeField(this.node, 'choices', [...structuredClone(this.gateChoices()), { id, label: `Choice ${this.gateChoices().length + 1}` }]);
-      else this.draft.setNodeField(this.node, 'verdicts', n.verdicts && !Array.isArray(n.verdicts) ? { ...(n.verdicts as object), [id]: {} } : [...((n.verdicts as string[] | undefined) ?? ['done']), id]);
+      else this.draft.setNodeField(this.node, 'verdicts', n.verdicts && !Array.isArray(n.verdicts) ? { ...(n.verdicts as object), [id]: {} } : [...((n.verdicts as string[] | undefined) ?? [PLAIN_VERDICT[n.type]]), id]);
     });
+  }
+
+  private addData(): void {
+    const old = rawData(this.n);
+    let i = 1;
+    while (Object.hasOwn(old, `value_${i}`)) i++;
+    this.draft.transact(null, () => this.draft.setNodeField(this.node, 'data_schema', { ...old, [`value_${i}`]: { type: 'string' } }));
   }
 
   override press(key: string): Ask {
@@ -1284,6 +1366,7 @@ export class NodeFormModel extends FormModel {
     else if (kind === 'preview') this.preview = this.preview === rest ? null : rest;
     else if (kind === 'editor') return { kind: 'editor', key: rest };
     else if (key === 'add:out') this.addOutcome();
+    else if (key === 'add:data') this.addData();
     else if (['saveAgent', 'copyAgent', 'editAgent', 'panes', 'delete'].includes(key)) return { kind: key as 'panes' };
     else return super.press(key);
     return null;

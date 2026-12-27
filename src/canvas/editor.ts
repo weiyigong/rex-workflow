@@ -16,7 +16,7 @@ import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, type AgentDefinitionI
 import { Graph } from '../schema/graph.ts';
 import { type Reference, referencesFor } from '../schema/references.ts';
 import { nodeArg, shellTextAt } from '../schema/shell.ts';
-import { type AgentNode, DEFAULT_GATE_CHOICES, FAILURE_PORT, NODE_ID_RE, type NodeType, PORT_ID_RE, type Workflow, WorkflowNodeSchema, WorkflowSchema, agentWorkspace, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
+import { type AgentNode, DATA_KEY_RE, DEFAULT_GATE_CHOICES, FAILURE_PORT, NODE_ID_RE, type NodeType, PORT_ID_RE, type Workflow, WorkflowNodeSchema, WorkflowSchema, agentWorkspace, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
 import { toolProblem } from './agentLibrary.ts';
 import { isManualLayout } from './autoLayout.ts';
 import { History } from './history.ts';
@@ -36,6 +36,9 @@ export function roleOf(def: AgentRole | undefined): AgentRole {
   if (def?.instructions_file) return { instructions_file: def.instructions_file };
   return def?.instructions ? { instructions: def.instructions } : {};
 }
+
+/** What only a command with `result_mode: "json"` has. */
+const RESULT_FIELDS = ['result_mode', 'verdicts', 'data_schema'] as const;
 
 /** Node fields that hold `{{…}}` templates (a rename rewrites their `{{nodes.<id>.…}}` refs). */
 const TEMPLATE_FIELDS = Object.values(TEMPLATED_FIELDS).flat();
@@ -124,12 +127,31 @@ export function mergeWorkflow(base: RawWorkflow, mine: RawWorkflow, theirs: RawW
 
 /** Rewrite `{{nodes.<id>.…}}` references in a template (whitespace inside the braces kept). */
 export function renameTemplateRefs(tpl: string, id: string, to: string): string {
+  return mapNodeRefs(tpl, id, (rest) => [to, ...rest]);
+}
+
+/** Rewrite each `{{nodes.<id>.…}}` to what `f` makes of its parts after the id; null leaves it. */
+function mapNodeRefs(tpl: string, id: string, f: (rest: string[]) => string[] | null): string {
   return tpl.replace(/\{\{(\s*)([^{}]*?)(\s*)\}\}/g, (whole, a: string, ref: string, b: string) => {
-    const parts = ref.split('.');
-    if (parts.length < 3 || parts[0] !== 'nodes' || parts[1] !== id) return whole;
-    parts[1] = to;
-    return `{{${a}${parts.join('.')}${b}}}`;
+    const [root, node, ...rest] = ref.split('.');
+    const parts = root === 'nodes' && node === id && rest.length ? f(rest) : null;
+    return parts ? `{{${a}${['nodes', ...parts].join('.')}${b}}}` : whole;
   });
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** The verdicts a file gives node `n`, whatever else it holds there: names, each with its settings. Null: none. */
+export function rawVerdicts(n: RawNode | undefined): Record<string, Record<string, unknown>> | null {
+  const v = n?.verdicts;
+  if (Array.isArray(v)) return Object.fromEntries(v.filter((k) => typeof k === 'string').map((k) => [k, {}]));
+  return isRecord(v) ? Object.fromEntries(Object.entries(v).map(([k, spec]) => [k, isRecord(spec) ? spec : {}])) : null;
+}
+
+/** Likewise its data fields. */
+export function rawData(n: RawNode | undefined): Record<string, Record<string, unknown>> {
+  const s = n?.data_schema;
+  return isRecord(s) ? Object.fromEntries(Object.entries(s).map(([k, f]) => [k, isRecord(f) ? f : {}])) : {};
 }
 
 /** Data keys a node declares (`data_schema`), i.e. the `<KEY>`s of its `WF_DATA_<ID>_<KEY>` vars. */
@@ -707,14 +729,7 @@ export class WorkflowDoc {
         if (x.dispatcher === id) x.dispatcher = to;
         if (Array.isArray(x.show)) for (const s of x.show as { node?: string }[]) if (typeof s === 'object' && s && s.node === id) s.node = to;
         if (x.cwd === `worktree:${id}`) x.cwd = `worktree:${to}`;
-        const both = (t: string) => renameShellRefs(renameTemplateRefs(t, id, to), id, to, keys);
-        for (const k of TEMPLATE_FIELDS) if (typeof x[k] === 'string') x[k] = both(x[k]);
-        // Of `argv` a shell reads one element at most: only there is `$WF_REF_…` a reference.
-        const argv = x.type === 'shell' && Array.isArray(x.argv) ? x.argv.map(String) : [];
-        const text = shellTextAt(argv);
-        const named = nodeArg(argv)?.at;
-        if (Array.isArray(x.argv)) x.argv = x.argv.map((a, i) => (typeof a !== 'string' ? a : i === text ? both(a) : i === named ? node(a) : renameTemplateRefs(a, id, to)));
-        if (typeof x.env === 'object' && x.env !== null) x.env = Object.fromEntries(Object.entries(x.env).map(([k, v]) => [k, typeof v === 'string' ? renameTemplateRefs(v, id, to) : v]));
+        this.mapTexts(x, (t) => renameTemplateRefs(t, id, to), (t) => renameShellRefs(t, id, to, keys), node);
         const schema = x.data_schema;
         if (typeof schema === 'object' && schema !== null)
           for (const f of Object.values(schema as Record<string, unknown>))
@@ -726,9 +741,87 @@ export class WorkflowDoc {
     });
   }
 
+  /** Rewrite the texts of node `x`: `tpl` in all of them, `sh` where a shell may read them, `arg` for a step that `argv` names. */
+  private mapTexts(x: RawNode, tpl: (t: string) => string, sh: (t: string) => string, arg: (id: string) => string = (a) => a): void {
+    for (const k of TEMPLATE_FIELDS) if (typeof x[k] === 'string') x[k] = sh(tpl(x[k]));
+    // Of `argv` a shell reads one element at most: only there is `$WF_REF_…` a reference.
+    const argv = x.type === 'shell' && Array.isArray(x.argv) ? x.argv.map(String) : [];
+    const text = shellTextAt(argv);
+    const named = nodeArg(argv)?.at;
+    if (Array.isArray(x.argv)) x.argv = x.argv.map((a, i) => (typeof a !== 'string' ? a : i === text ? sh(tpl(a)) : i === named ? arg(a) : tpl(a)));
+    if (typeof x.env === 'object' && x.env !== null) x.env = Object.fromEntries(Object.entries(x.env).map(([k, v]) => [k, typeof v === 'string' ? tpl(v) : v]));
+  }
+
+  /** Rename a data field that node `id` reports, with the verdicts that require it and every reference to it. */
+  renameData(id: string, key: string, to: string): void {
+    const n = this.need(id);
+    if (key === to) return;
+    if (!DATA_KEY_RE.test(to)) throw new Error('lower-case letters, digits and _, starting with a letter');
+    if (Object.hasOwn(rawData(n), to)) throw new Error(`"${to}" is there already`);
+    const env = (k: string) => `WF_DATA_${id}_${k}`.toUpperCase();
+    this.change(null, () => {
+      n.data_schema = Object.fromEntries(Object.entries(n.data_schema as object).map(([k, f]) => [k === key ? to : k, f]));
+      this.mapRequired(n, (ks) => ks.map((k) => (k === key ? to : k)));
+      for (const x of this.wf.nodes)
+        this.mapTexts(
+          x,
+          (t) => mapNodeRefs(t, id, ([field, k, ...more]) => (field === 'data' && k === key && !more.length ? [id, 'data', to] : null)),
+          (t) => t.replace(SHELL_ENV_RE, (whole) => (whole === env(key) ? env(to) : whole)),
+        );
+    });
+  }
+
+  /** Take data field `key` of node `id` away, also from the verdicts that require it. */
+  dropData(id: string, key: string): void {
+    const n = this.need(id);
+    this.change(null, () => {
+      const rest = Object.entries((n.data_schema ?? {}) as object).filter(([k]) => k !== key);
+      n.data_schema = Object.fromEntries(rest);
+      if (!rest.length) delete n.data_schema;
+      this.mapRequired(n, (ks) => ks.filter((k) => k !== key));
+    });
+  }
+
+  private mapRequired(n: RawNode, f: (keys: unknown[]) => unknown[]): void {
+    if (!isRecord(n.verdicts)) return;
+    for (const spec of Object.values(n.verdicts)) if (isRecord(spec) && Array.isArray(spec.requires_data)) spec.requires_data = f(spec.requires_data);
+  }
+
+  /**
+   * How command `id` says how it went. Judged by its exit code it keeps the lines of `ok` (without such a
+   * verdict: of the first one) and of `fail`; its other verdicts go, with their lines and the data fields.
+   */
+  setResultMode(id: string, mode: 'exit_code' | 'json'): void {
+    const n = this.need(id);
+    this.restructure(() => {
+      if (mode === 'json') {
+        n.result_mode = 'json';
+        return;
+      }
+      const names = Object.keys(rawVerdicts(n) ?? {});
+      const main = !names.length || names.includes('ok') ? 'ok' : names[0]!;
+      for (const k of RESULT_FIELDS) delete n[k];
+      const seen = new Set<string>();
+      this.wf.edges = this.wf.edges.filter((e) => {
+        const { node, port } = parseEdgeFrom(e.from);
+        if (node !== id) return true;
+        if (port === main) e.from = `${id}.ok`;
+        else if (port !== 'fail' && names.includes(port)) return false;
+        return !seen.has(edgeId(e)) && !!seen.add(edgeId(e));
+      });
+    });
+  }
+
   /** Set (or with `undefined`, remove) a node field. `id`/`type` go through rename/replace. */
   setNodeField(id: string, key: string, value: unknown): void {
     const n = this.need(id);
+    // A test and a landing go by the exit code alone.
+    if (n.type === 'shell' && key === 'role' && (value === 'test' || value === 'land') && RESULT_FIELDS.some((k) => n[k] !== undefined)) {
+      return this.transact(null, () => {
+        this.setResultMode(id, 'exit_code');
+        this.setNodeField(id, key, value);
+      });
+    }
     if (key === 'id') {
       if (typeof value !== 'string' || !value.trim()) throw new Error('id is required');
       return this.renameNode(id, value.trim());
