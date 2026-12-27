@@ -11,6 +11,7 @@ import { type CanvasFocus, type CanvasFocusEvent, type CanvasFocusResult, DAEMON
 import { tryLock } from './fsutil.ts';
 import { Notifier, type NotifySender } from './notify.ts';
 import { daemonLogFile, daemonPidFile, daemonSocket, stateDir } from './paths.ts';
+import { BlockPresentationHost } from './presentationHost.ts';
 import { RunHost, type Timing } from './reconciler.ts';
 import { RexClient, RexEventStream } from './rexClient.ts';
 import { indexedRunRepo, readRunsIndex, sameDir } from './runsIndex.ts';
@@ -135,6 +136,7 @@ export class Daemon {
     try {
       host = RunHost.open(repo, runId, {
         rex: this.rex,
+        presentation: new BlockPresentationHost({ rex: this.rex, navigate: (p) => this.focusCanvas(p), log: (m) => this.log(m) }),
         log: (m) => this.log(m),
         timing: this.opts.timing,
         onUpdate: (snap) => {
@@ -379,7 +381,7 @@ export class Daemon {
       const canvas_id = s.canvasId!;
       const event: CanvasFocusEvent = {
         event: 'canvas_focus', request_id, canvas_id, run_id: runId,
-        node_id: p.node_id, iter: p.iter, pending_gate: p.pending_gate, snapshot: snap,
+        node_id: p.node_id, iter: p.iter, pending_gate: p.pending_gate, ...(p.any_state ? { any_state: true } : {}), snapshot: snap,
       };
       const selected = await new Promise<boolean>((resolve) => {
         const finish = (ok: boolean) => {

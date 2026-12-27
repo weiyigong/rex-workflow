@@ -29,6 +29,8 @@ export interface FocusTarget {
   iter: number;
   /** An inbox gate choice expires as soon as it leaves the decision prompt. */
   pending_gate?: boolean;
+  /** Also valid while the step needs nobody (a monitor shows every step). An older daemon ignores this and answers `stale`. */
+  any_state?: boolean;
 }
 
 export type CanvasFocus = FocusTarget & (

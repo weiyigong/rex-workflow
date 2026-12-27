@@ -26,6 +26,7 @@ import { commitCount, currentBranch, diffRange, git, gitOut, headSha, revParse, 
 import { binPath, daemonEnv } from './ipcClient.ts';
 import { ITER_FILES, RunPaths, nonGitRunDir } from './paths.ts';
 import { type ProcRow, descendants, isShellName, psSnapshot, toolSubprocesses } from './procs.ts';
+import { type PresentationHost, type PresentedRun, TerminalPresentationHost } from './presentationHost.ts';
 import { buildPrompt, instructionsFilePath, nudgeText, pointer, roleHeader } from './prompt.ts';
 import { findAgyConversations } from './providers/agy.ts';
 import { findCodexThreads } from './providers/codex.ts';
@@ -41,6 +42,8 @@ import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegra
 
 export interface HostOptions {
   rex: RexClient;
+  /** Where the run is shown (default: a canvas in a terminal pane). */
+  presentation?: PresentationHost;
   /** Called after every state change (canvas / status subscribers). */
   onUpdate?: (snap: RunSnapshot) => void;
   log?: (msg: string) => void;
@@ -132,6 +135,7 @@ export class RunHost {
   core: RunCore;
   private log: EventLog;
   private readonly rex: RexClient;
+  private readonly presentation: PresentationHost;
   private readonly opts: HostOptions;
   private readonly timing: Timing;
   private running = false;
@@ -163,6 +167,7 @@ export class RunHost {
     this.log = log;
     this.rex = opts.rex;
     this.opts = opts;
+    this.presentation = opts.presentation ?? new TerminalPresentationHost({ rex: opts.rex, processes: () => this.procSnapshot(), log: opts.log });
     this.timing = { ...DEFAULT_TIMING, ...opts.timing };
     this.workflowChanged = workflowChanged;
     this.core = new RunCore(wf);
@@ -2331,60 +2336,36 @@ export class RunHost {
   }
 
   private async createRexSession(): Promise<void> {
-    const r = await this.rex.createSession(`${this.wf.name} ${this.runId}`, { label: 'workflow', layout: this.canvasLayout() }, `${this.keyBase}:session`);
-    this.emit({ t: 'rex_session', session_id: r.session_id, canvas_block: r.block_ids[0] ?? null });
+    const p = await this.presentation.open(this.presented(), { title: `${this.wf.name} ${this.runId}`, key: `${this.keyBase}:session` });
+    this.emit({ t: 'rex_session', session_id: p.session, canvas_block: p.canvas });
     updateRunsIndex((runs) => {
       const e = runs[this.runId];
-      if (e) e.rex_session = r.session_id;
+      if (e) e.rex_session = p.session;
     });
   }
 
-  private canvasLayout() {
-    const env: Record<string, string> = { REX_WF_RUN: this.runId, REX_WF_RUN_REPO: this.paths.repo, REX_WF_NODE_BIN: process.execPath };
-    const runPath = this.panePath();
-    if (runPath) env.PATH = runPath; // what the canvas's own children resolve (see paneEnv)
-    const server = this.rex.server ?? process.env.REX_SERVER;
-    if (server) env.REX_SERVER = server;
-    // The canvas may be what starts the next daemon, so it gets the e2e hook too.
-    for (const k of ['REX_WF_STATE_DIR', 'REX_WF_REX_SERVER', 'REX_WF_FAKE_AGENT', 'REX_WF_REDUCE_MOTION']) if (process.env[k]) env[k] = process.env[k]!;
-    // After `q` the pane drops to a login shell, so the engine can relaunch the canvas in place.
-    const argv = ['/bin/sh', '-c', '"$0" canvas --run "$1"; exec "${SHELL:-/bin/zsh}" -l', this.meta().bin, this.runId];
-    return shellBlock({ label: 'rex-wf canvas', argv, cwd: this.paths.repo, env, keepOpen: true });
+  private presented(): PresentedRun {
+    const { rexSession, canvasBlock } = this.core.state;
+    const runPath = this.panePath(); // what the canvas's own children resolve (see paneEnv)
+    return { run_id: this.runId, repo: this.paths.repo, session: rexSession, canvas: canvasBlock, bin: this.meta().bin, ...(runPath ? { path: runPath } : {}) };
   }
 
   private lastCanvasCheck = 0;
 
-  /** Reopen the canvas (focus=false, first tab) when a gate or finished report needs it (ARCH §8). */
+  /** Bring the canvas back when a gate or finished report needs it (ARCH §8). */
   private async ensureCanvas(): Promise<void> {
     const s = this.core.state;
     if (!s.rexSession || Date.now() - this.lastCanvasCheck < 3000) return;
     const reportDone = this.wf.nodes.some((n) => n.type === 'report' && this.core.node(n.id).phase === 'done');
     if (!this.core.pendingGates().length && !reportDone) return;
     this.lastCanvasCheck = Date.now();
-    if (s.canvasBlock && (await this.rex.blockExists(s.canvasBlock).catch(() => true))) {
-      // Pane still there: relaunch the canvas if the user quit it back to the shell prompt.
-      try {
-        const fg = (await this.rex.process(s.canvasBlock)).foreground;
-        // Only an idle shell prompt (no children) may receive the command; never type into a live canvas.
-        // No snapshot (ps unavailable) is no proof the shell is idle: type nothing.
-        const ps = fg && isShellName(fg.name) ? await this.procSnapshot() : null;
-        if (fg && ps && !descendants(ps, fg.pid).length) {
-          await this.rex.sendSubmit(s.canvasBlock, `'${this.meta().bin}' canvas --run ${this.runId}`);
-        }
-      } catch {
-        /* best effort */
-      }
-      return;
-    }
-    if (!(await this.rex.sessionExists(s.rexSession))) return;
-    const n = this.reopenCount++;
     try {
-      const w = await this.rex.newWindow(s.rexSession, { label: 'workflow', layout: this.canvasLayout(), focus: false, idempotencyKey: `${this.keyBase}:canvas:${s.eventCount}:${n}` });
-      const view = await this.rex.view(s.rexSession).catch(() => null);
-      const first = view?.windows?.[0]?.window_id ?? null;
-      if (first && first !== w.window_id) await this.rex.moveWindowFirst(s.rexSession, w.window_id, first).catch(() => undefined);
-      this.emit({ t: 'rex_session', session_id: s.rexSession, canvas_block: w.block_ids[0] ?? null });
+      const p = await this.presentation.restore(this.presented(), { key: `${this.keyBase}:canvas:${s.eventCount}:${this.reopenCount}` });
+      if (!p) return;
+      this.reopenCount++;
+      this.emit({ t: 'rex_session', session_id: p.session, canvas_block: p.canvas });
     } catch (e) {
+      this.reopenCount++;
       this.say(`reopening canvas failed: ${(e as Error).message}`);
     }
   }

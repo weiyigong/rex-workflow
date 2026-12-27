@@ -17,6 +17,7 @@ export class IpcClient {
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private listeners: ((e: IpcEvent) => void)[] = [];
+  private closers: (() => void)[] = [];
   private closed = false;
   /** Who answered `hello`, and what it can do. */
   daemon: { pid: number; features: readonly string[] } = { pid: 0, features: [] };
@@ -29,6 +30,7 @@ export class IpcClient {
       this.closed = true;
       for (const p of this.pending.values()) p.reject(new Error('daemon connection closed'));
       this.pending.clear();
+      for (const fn of this.closers) fn();
     });
     sock.on('error', () => {
       /* surfaced via close */
@@ -104,6 +106,12 @@ export class IpcClient {
 
   onEvent(fn: (e: IpcEvent) => void): void {
     this.listeners.push(fn);
+  }
+
+  /** Called once the connection is gone, whoever ended it. */
+  onClose(fn: () => void): void {
+    if (this.closed) fn();
+    else this.closers.push(fn);
   }
 
   subscribeCanvas(run_id: string, canvas_id: string, onUpdate: (snapshot: Extract<IpcEvent, { event: 'run_update' }>['snapshot']) => void, onFocus: (event: CanvasFocusEvent) => boolean): Promise<{ ok: true }> {

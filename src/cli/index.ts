@@ -27,12 +27,12 @@ import { choiceFor, expandLastArgs, rememberChoice } from './choices.ts';
 import { checkExpectedPlan, parseLaunchArgs, previewWithWorkflow, refusalCode, resolveSource, runPreviewCli, sourceSpec } from './preview.ts';
 import { CliError, WORKFLOW_NAME_RE, activeRuns, decideCanvasTarget, decideNoArgs, loadRepoAgents, newRunId, resolveWorkflowFile, validateFile } from './workflowFiles.ts';
 
-function exactTarget(node: string | undefined, iter: string | undefined, pendingGate?: boolean): FocusTarget {
+function exactTarget(node: string | undefined, iter: string | undefined, pendingGate?: boolean, anyState?: boolean): FocusTarget {
   const n = Number(iter);
   if (!node || !iter || !/^[0-9]+$/.test(iter) || !Number.isSafeInteger(n) || n < 1) {
     throw new CliError('use --node <id> with --iter <positive integer>', 2);
   }
-  return { node_id: node, iter: n, ...(pendingGate ? { pending_gate: true } : {}) };
+  return { node_id: node, iter: n, ...(pendingGate ? { pending_gate: true } : {}), ...(anyState ? { any_state: true } : {}) };
 }
 
 const USAGE = `rex-wf — visual multi-agent workflows in Rex
@@ -321,8 +321,8 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case 'canvas': {
-      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { run: { type: 'string' }, once: { type: 'boolean' }, text: { type: 'boolean' }, edit: { type: 'string' }, node: { type: 'string' }, iter: { type: 'string' }, 'pending-gate': { type: 'boolean' } } });
-      const focus = values.node !== undefined || values.iter !== undefined || values['pending-gate'] ? exactTarget(values.node, values.iter, values['pending-gate']) : undefined;
+      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { run: { type: 'string' }, once: { type: 'boolean' }, text: { type: 'boolean' }, edit: { type: 'string' }, node: { type: 'string' }, iter: { type: 'string' }, 'pending-gate': { type: 'boolean' }, 'any-state': { type: 'boolean' } } });
+      const focus = values.node !== undefined || values.iter !== undefined || values['pending-gate'] || values['any-state'] ? exactTarget(values.node, values.iter, values['pending-gate'], values['any-state']) : undefined;
       const interactive = isTty() && !values.once && !values.text;
       if (focus && (!values.run || !interactive || values.edit !== undefined)) throw new CliError('exact focus needs interactive canvas --run <id> --node <id> --iter <n>', 2);
       if (values.edit !== undefined) {

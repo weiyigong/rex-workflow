@@ -60,6 +60,25 @@ export interface BlockInfo {
   window_id?: string;
   /** The machine and account the block runs as (`split --host`: not the server's). */
   host_id?: string;
+  /** Its full block type, e.g. `com.superlogical.terminal.shell`. */
+  flavor?: string;
+}
+
+/** `server.status`, as far as rex-wf reads it. */
+export interface ServerStatus {
+  host_id?: string;
+  /** Left out when it is 0. */
+  api_revision?: number;
+  /** Rex 1.1: the block plugins of the config, running or not. */
+  plugins?: {
+    name: string;
+    pid?: number;
+    version?: string;
+    creators?: string[] | null;
+    restarts?: number;
+    availability?: { state?: string; reason?: string; message?: string };
+    last_error?: { message?: string; plugin_message?: string; at?: string };
+  }[] | null;
 }
 
 /** The server's own `host_id`. `legacy`: it has none, and cannot run a block elsewhere. `unavailable`: it could not be told now. */
@@ -183,6 +202,20 @@ export class RexClient {
     }, session);
   }
 
+  /** Put `layout` (a block of any type) beside `anchorBlock`, which keeps `ratio` of the space and the focus. */
+  newBlockSplit(session: string, anchorBlock: string, layout: LayoutNode, o: { direction: 'right' | 'below'; ratio: number; idempotencyKey?: string }): Promise<{ block_ids: string[] }> {
+    return this.api('session.new_split', {
+      session_id: session,
+      anchor_id: anchorBlock,
+      direction: o.direction === 'right' ? 'horizontal' : 'vertical',
+      side: 'after',
+      ratio: o.ratio,
+      focus: false,
+      ...(o.idempotencyKey ? { idempotency_key: o.idempotencyKey } : {}),
+      layout,
+    }, session);
+  }
+
   /** Floating pane over `windowId` (e.g. `$PAGER` / `$EDITOR`), centered at 80% of the window. */
   newFloating(session: string, windowId: string, spec: BlockSpec): Promise<{ block_ids?: string[] }> {
     return this.api('session.new_layer', { session_id: session, window_id: windowId, bounds: [0.1, 0.08, 0.8, 0.84], focus: true, layout: shellBlock(spec) }, session);
@@ -193,16 +226,19 @@ export class RexClient {
     return r.blocks ?? [];
   }
 
+  serverStatus(): Promise<ServerStatus | null> {
+    return this.api<ServerStatus | null>('server.status', {});
+  }
+
   /**
    * The host blocks of this server run on unless they were split onto another one. Asked every time: a
    * long-lived daemon outlives a Rex upgrade. (`instance_id` is another thing: it changes per server start.)
    */
   async localHost(): Promise<LocalHost> {
     try {
-      const r = await this.api<{ host_id?: string; api_revision?: number } | null>('server.status', {});
+      const r = await this.serverStatus();
       if (!r) return { kind: 'unavailable', error: 'server.status answered nothing' };
       if (r.host_id) return { kind: 'known', host_id: r.host_id };
-      // `api_revision` is left out when it is 0.
       if ((r.api_revision ?? 0) <= LAST_LOCAL_ONLY_REVISION) return { kind: 'legacy' };
       return { kind: 'unavailable', error: 'the Rex server does not say which host it runs on (it has no state directory)' };
     } catch (e) {
