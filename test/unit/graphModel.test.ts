@@ -43,7 +43,7 @@ describe('edge labels', () => {
 
 describe('badges', () => {
   it('say as much as there is room for', () => {
-    const b = runBadge({ status: 'needs you', iter: 3 });
+    const b = runBadge({ type: 'agent', status: 'needs you', iter: 3 });
     expect(badgeText(b, 20)).toBe('⚠ needs you ×3');
     expect(badgeText(b, 11)).toBe('⚠ you ×3');
     expect(badgeText(b, 5)).toBe('⚠ you');

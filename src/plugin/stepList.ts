@@ -385,7 +385,37 @@ export abstract class StepListBlock implements PluginBlock {
   /** Put the cursor of the list on the selected entry. */
   private follow(): void {
     const at = this.lines.findIndex((l) => l.selectable && l.entry?.key === this.selected);
-    if (at >= 0) this.list.cursor = at;
+    if (at < 0 || at === this.list.cursor) return;
+    this.list.cursor = at;
+    this.list.scroll = Math.min(this.list.scroll, at); // of more lines than fit, the first ones show first
+  }
+
+  /** The last line of the selected entry, which may have more of them than its own. */
+  private lastLine(): number {
+    let i = this.list.cursor;
+    const key = this.lines[i]?.entry?.key;
+    while (key && this.lines[i + 1] && !this.lines[i + 1]!.selectable && this.lines[i + 1]!.entry?.key === key) i++;
+    return i;
+  }
+
+  /** Scroll so that all lines of the selected entry show. Of more than fit, those that were scrolled to. */
+  private keepInView(h: number): void {
+    const want = this.list.scroll;
+    clampList(this.list, this.lines, h);
+    const end = this.lastLine() - h + 1;
+    if (end <= this.list.cursor) this.list.scroll = Math.max(this.list.scroll, end);
+    else if (want > this.list.scroll) this.list.scroll = Math.min(want, end);
+  }
+
+  /** Scroll by `by` lines within the selected entry, if it has more lines than fit and there are some that way. */
+  private within(by: number): boolean {
+    const { h } = this.listRect();
+    const { cursor, scroll } = this.list;
+    const end = this.lastLine() - h + 1;
+    if (h < 1 || !this.current() || end <= cursor || (by > 0 ? scroll >= end : scroll <= cursor)) return false;
+    this.list.scroll = Math.max(cursor, Math.min(end, scroll + by));
+    this.draw();
+    return true;
   }
 
   private move(by: 1 | -1): object {
@@ -393,7 +423,8 @@ export abstract class StepListBlock implements PluginBlock {
     const at = all.findIndex((e) => e.key === this.selected);
     // With nothing selected, what is nearest to where the selection was.
     const to = at < 0 ? this.nearest() : all[Math.max(0, Math.min(all.length - 1, at + by))];
-    if (to) this.select(to.key);
+    // At either end there is no other entry to go to, but there may be more of this one to read.
+    if (to && (to !== all[at] || !this.within(by))) this.select(to.key);
     return { selected: this.current()?.key ?? null };
   }
 
@@ -493,7 +524,12 @@ export abstract class StepListBlock implements PluginBlock {
     // Without a word from Rex it may be a script that writes, so it is taken for a caller.
     if (bound) return this.run(bound.action, says ? 'person' : 'call', bound.args);
     // The keys no action has: up, down, j and k only work as they are bound.
-    if (k.kind === 'key' && ['pgup', 'pgdn', 'home', 'end'].includes(k.name) && listKey(this.list, this.lines, k, this.listRect().h) === 'moved') this.selectCursor();
+    if (k.kind !== 'key' || !['pgup', 'pgdn', 'home', 'end'].includes(k.name)) return;
+    const page = Math.max(1, this.listRect().h - 1);
+    if ((k.name === 'pgdn' && this.within(page)) || (k.name === 'pgup' && this.within(-page))) return;
+    if (listKey(this.list, this.lines, k, this.listRect().h) === 'moved') this.selectCursor();
+    if (k.name === 'end') this.within(Infinity);
+    if (k.name === 'home') this.within(-Infinity);
   }
 
   /** For a key or a click: there is no caller to tell about a failure. */
@@ -535,6 +571,7 @@ export abstract class StepListBlock implements PluginBlock {
       return this.draw();
     }
     if (m.wheel) {
+      if (this.within(m.wheel * Math.min(3, this.listRect().h))) return;
       const { cursor } = this.list;
       listWheel(this.list, this.lines, this.listRect().h, m.wheel);
       if (this.list.cursor !== cursor) return this.selectCursor();
@@ -594,10 +631,7 @@ export abstract class StepListBlock implements PluginBlock {
     this.drawHeader();
     const r = this.listRect();
     if (r.h > 0) {
-      clampList(this.list, this.lines, r.h);
-      // The second line of the selected entry shows with the first.
-      const next = this.lines[this.list.cursor + 1];
-      if (next && !next.selectable && next.entry && r.h > 1 && this.list.cursor + 1 >= this.list.scroll + r.h) this.list.scroll++;
+      this.keepInView(r.h);
       const selected = this.current()?.key;
       const hover = this.hover && 'key' in this.hover ? this.hover : null;
       drawList(scr, p, r, this.list, this.lines, (line, y) => {

@@ -17,7 +17,7 @@ export function monitorSteps(run: RunSnapshot, all: boolean): Step[] {
 
 export function runSummary(run: RunSnapshot, now: number): string {
   const steps = run.nodes.filter((n) => n.type !== 'start' && n.type !== 'end');
-  const done = steps.filter((n) => n.finished_at && !isLive(n) && finishedWell(n.status)).length;
+  const done = steps.filter((n) => n.finished_at && !isLive(n) && finishedWell(n)).length;
   const waiting = run.nodes.filter(needsAttention).length;
   const state = run.state === 'ended' ? `ended: ${run.detail}` : run.paused ? 'paused' : run.state;
   // The snapshot has no end time of the run: the last step to finish has it.
@@ -80,7 +80,7 @@ export class MonitorBlock extends StepListBlock {
         const how = step.node.wait ? commandLines(step.node.wait.command, this.scr.cols - 6) : [];
         return [
           { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, this.p, r, step.node, y, selected, this.now()) },
-          ...how.map((text): Line => ({ selectable: false, entry, draw: (r, y) => void this.scr.text(r.x + 4, y, fit(text, r.w - 5), { fg: this.p.dim }) })),
+          ...how.map((text, i): Line => ({ selectable: false, entry, draw: (r, y) => void this.scr.text(/[^ ]\\$/.test(how[i - 1] ?? '') ? r.x : r.x + 4, y, text, { fg: this.p.dim }) })), // a word that goes on starts at the edge: a space before it would break the command
         ];
       });
       if (this.runId) return steps;

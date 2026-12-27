@@ -1,11 +1,13 @@
 /** Phase 4d as it is seen: the pill in cells and pixels, how a waiting step reads, its form, and the command to copy. */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { CanvasApp } from '../../src/canvas/app.ts';
 import { Screen } from '../../src/canvas/buffer.ts';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
 import { awaitsSignal, commandLines, graphOfRun, runBadge, waitText } from '../../src/canvas/graphModel.ts';
+import { progress } from '../../src/canvas/homeData.ts';
 import { drawRunRow } from '../../src/canvas/listView.ts';
 import { type Item, NodeFormModel } from '../../src/canvas/nodeFormModel.ts';
+import { runSummary } from '../../src/plugin/monitor.ts';
 import { presetOf } from '../../src/canvas/presets.ts';
 import { ICON, buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
 import { boxSize, figureSpan, hits, outlinePx, sdOutline } from '../../src/canvas/shapes.ts';
@@ -93,23 +95,95 @@ describe('how a waiting step reads', () => {
     }
   });
 
-  it('the canvas shows the command to send, and sends nothing itself', () => {
-    const snap = run('r1', [waiting()]);
-    const calls: string[] = [];
-    const a = new CanvasApp({ repo: '/repo', runId: 'r1' } as never) as any;
+  it('the words of a wait are verdicts like any other when a command or an agent says them', () => {
+    const said = (status: string, type: string, finished_at: string | null = '2026-01-01T00:00:05.000Z') => waiting({ type, status, finished_at, wait: undefined } as never);
+    for (const status of ['waiting', 'timeout']) for (const type of ['shell', 'agent']) {
+      const n = said(status, type);
+      expect(runBadge(n), `${type} ${status}`).toMatchObject({ icon: '✓', tone: 'ok' });
+      expect(runSummary(run('r1', [n]), T0)).toContain('1/1 done');
+      expect(progress(run('r1', [n]), palette(true))).toBe('1/1 done');
+      expect(graphOfRun({ nodes: [n], edges: [] }, null, T0 + 60_000).nodes[0]!.badge).not.toHaveProperty('elapsed');
+    }
+    for (const n of [said('timeout', 'wait'), waiting()]) {
+      expect(runSummary(run('r1', [n]), T0)).toContain('0/1 done');
+      expect(progress(run('r1', [n]), palette(true))).toBe('0/1 done');
+    }
+    expect(graphOfRun({ nodes: [waiting()], edges: [] }, null, T0 + 60_000).nodes[0]!.badge).toMatchObject({ elapsed: '1m00s' });
+  });
+
+  /** The live canvas of run r1 with `nodes`, its first one selected, and what it asks the daemon. */
+  function canvas(nodes: NodeView[], cols = 100, rows = 30) {
+    const a = new CanvasApp('r1') as any;
+    const call = vi.fn(async (_method: string, _params: any) => ({ ok: true }));
     a.term = { write: () => {} };
-    a.client = { call: async (m: string) => (calls.push(m), {}) };
-    a.scr = new Screen(100, 30);
-    a.snap = snap;
-    a.view.selected = 'w';
-    a.render();
-    a.open();
-    a.render();
+    a.ipc = { call };
+    a.scr = new Screen(cols, rows);
+    a.update(run('r1', nodes));
+    a.view.selected = nodes[0]!.id;
+    const key = (name: string) => a.onKey({ kind: 'key', name });
+    const text = (): string => (a.render(), a.scr.dump());
+    return { a, call, key, text };
+  }
+
+  it('the canvas shows the command to send, and sends nothing itself', async () => {
+    const { a, call } = canvas([waiting()]);
+    await a.open();
     const text = a.scr.dump();
     expect(text).toContain('CI waits for signal ci.done');
     expect(text).toContain('rex-wf signal --run r1 --node w --iter 1');
     expect(text).toContain('--data build=<string>');
-    expect(calls).toEqual([]);
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it('all of the command can be read in a small canvas, also in one that gets smaller meanwhile', async () => {
+    const long = `${COMMAND} --data a_rather_long_name_for_a_field=<string> --data last=<number>`;
+    const { a, key, text } = canvas([waiting({ wait: { signal: 'ci.done', deadline: null, command: long } })], 80, 14);
+    /** The text in the box, from its top to its bottom, a line at a time. */
+    const read = async () => {
+      const seen: string[] = [];
+      await key('home');
+      for (let i = 0; i < 60; i++) {
+        for (const l of text().split('\n')) {
+          const inside = /│ (.*?) *│/.exec(l)?.[1];
+          if (inside && !seen.includes(inside)) seen.push(inside);
+        }
+        await key('down');
+      }
+      return seen;
+    };
+    await a.open();
+    expect(text()).toContain('rex-wf signal --run r1'); // at once
+    for (const [cols, rows] of [[80, 14], [40, 6], [80, 14]] as const) {
+      a.scr.resize(cols, rows);
+      const seen = await read();
+      const from = seen.findIndex((l) => l.startsWith('rex-wf signal'));
+      const to = seen.findIndex((l) => l.endsWith('last=<number>'));
+      expect(seen.slice(from, to + 1).map((l) => l.replace(/\\$/, '')).join(''), `${cols}x${rows}\n${seen.join('\n')}`).toBe(long);
+    }
+    await key('esc');
+    expect(a.mode.kind).toBe('normal');
+  });
+
+  it('what is open about one iteration closes when the next one begins, and asks for just that one', async () => {
+    const { a, call, text } = canvas([waiting({ manual_ports: ['received', 'timeout'] })]);
+    a.recoverMenu();
+    expect(text()).toContain('Recover CI');
+    const { items } = a.mode;
+    a.update(run('r1', [waiting({ manual_ports: ['received', 'timeout'], detail: 'still' })]));
+    expect(a.mode.kind).toBe('menu'); // the same iteration
+    a.update(run('r1', [waiting({ iter: 2, manual_ports: ['received', 'timeout'] })]));
+    expect(a.mode.kind).toBe('normal');
+    expect(text()).toContain('CI is in iteration 2 now');
+    await a.onKey({ kind: 'char', ch: '1' });
+    expect(call).not.toHaveBeenCalled();
+    await items[0].run(); // chosen at the very moment at which it changed: the daemon can tell
+    expect(call).toHaveBeenCalledWith('recover', expect.objectContaining({ node: 'w', action: 'complete', port: 'received', expected_iter: 1 }));
+
+    await a.open();
+    expect(a.mode.kind).toBe('signal');
+    a.update(run('r1', [waiting({ iter: 2, status: 'received', finished_at: '2026-01-01T00:00:05.000Z', wait: undefined })]));
+    expect(a.mode.kind).toBe('normal');
+    expect(text()).toContain('CI waits no longer');
   });
 
   it('so does the Monitor block, under the step, at any width', async () => {
@@ -120,6 +194,42 @@ describe('how a waiting step reads', () => {
       for (const word of COMMAND.split(' ')) expect(said.join(' '), `${id} ${word}`).toContain(word);
       expect((await b.list()).items).toMatchObject([{ status: 'waiting', wait: { signal: 'ci.done', command: COMMAND } }]);
     }
+  });
+});
+
+describe('the Monitor in a small pane', () => {
+  const long = `${COMMAND} --data a_rather_long_name_for_a_field=<string> --data last=<number>`;
+  const nodes = [waiting({ wait: { signal: 'ci.done', deadline: null, command: long } }), waiting({ id: 'v', label: 'Other', wait: { signal: 'v.done', deadline: null, command: 'rex-wf signal --run r1 --node v' } })];
+  const WHEEL = '\x1b[<65;5;3M';
+
+  for (const [cols, rows] of [[80, 14], [40, 6]] as const) for (const [how, key] of [['PgDn', '\x1b[6~'], ['the wheel', WHEEL]] as const)
+    it(`${cols}×${rows}: ${how} reaches every line of the command, then the next step`, async () => {
+      const t = await setupBlocks([run('r1', nodes)]);
+      const b = await t.open('small', 'monitor', { run: 'r1' }, cols, rows);
+      const all = commandLines(long, cols - 6);
+      const seen = new Set<string>();
+      for (let i = 0; i < 12; i++) {
+        for (const l of b.lines().slice(1, -1)) seen.add(l.replace(/[↑↓]$/, '').trim());
+        await b.type(key);
+      }
+      for (const l of [...all, 'rex-wf signal --run r1 --node v'].flatMap((x) => (x.length > cols - 6 ? commandLines(x, cols - 6) : [x]))) expect([...seen], l).toContain(l);
+    });
+
+  it('40×6: End shows the end of the last one, down reads on in it, up goes back through it', async () => {
+    const t = await setupBlocks([run('r1', [nodes[0]!])]);
+    const b = await t.open('small', 'monitor', { run: 'r1' }, 40, 6);
+    expect(b.screen()).toContain('CI');
+    expect(b.screen()).not.toContain('last=<number>');
+    await b.type('\x1b[F');
+    expect(b.screen()).toContain('last=<number>');
+    await b.type('\x1b[H');
+    expect(b.screen()).not.toContain('last=<number>');
+    for (let i = 0; i < 12; i++) await b.call('select_next');
+    expect(b.screen()).toContain('last=<number>');
+    expect((await b.list()).selected).toBe('r1/w');
+    for (let i = 0; i < 12; i++) await b.call('select_previous');
+    expect(b.screen()).toContain('rex-wf signal');
+    expect(b.screen()).toContain('CI');
   });
 });
 

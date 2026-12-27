@@ -176,8 +176,13 @@ describe('badges', () => {
 
   it('finished well means what the check mark of the badge means', () => {
     const statuses = ['needs you', 'waiting on you', 'quiet', 'working', 'queued', 'not reached', 'error', 'fail', 'cancelled', 'superseded', 'idle', 'done', 'ok', 'approve', 'helper_1, helper_2'];
-    expect(statuses.filter(finishedWell)).toEqual(['done', 'ok', 'approve', 'helper_1, helper_2']);
-    expect(statuses.filter(finishedWell)).toEqual(statuses.filter((status) => runBadge({ status, iter: 1 }).icon === '✓'));
+    const well = (type: string, all = statuses) => all.filter((status) => finishedWell({ type, status }));
+    expect(well('agent')).toEqual(['done', 'ok', 'approve', 'helper_1, helper_2']);
+    for (const type of ['agent', 'shell', 'wait']) {
+      const all = [...statuses, 'waiting', 'timeout', 'received'];
+      expect(well(type, all), type).toEqual(all.filter((status) => runBadge({ type, status, iter: 1 }).icon === '✓'));
+      expect(well(type, all).includes('waiting'), type).toBe(type !== 'wait');
+    }
   });
 });
 

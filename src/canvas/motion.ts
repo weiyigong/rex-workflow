@@ -36,9 +36,10 @@ export interface MotionFrame {
   markers: Marker[];
 }
 
-/** Statuses of a node that has not finished well; any other names the verdicts of one that has. */
-const NOT_GOOD = new Set(['working', 'needs you', 'waiting on you', 'quiet', 'idle', 'queued', 'waiting', 'not reached', 'error', 'fail', 'timeout', 'cancelled', 'superseded']);
-export const finishedWell = (status: string): boolean => !NOT_GOOD.has(status);
+/** Statuses of a node that has not finished well; any other names the verdicts of one that has. Those of a wait step alone are verdicts like any other elsewhere. */
+const NOT_GOOD = new Set(['working', 'needs you', 'waiting on you', 'quiet', 'idle', 'queued', 'not reached', 'error', 'fail', 'cancelled', 'superseded']);
+const WAIT_NOT_GOOD = new Set(['waiting', 'timeout']);
+export const finishedWell = (n: Pick<NodeView, 'type' | 'status'>): boolean => !NOT_GOOD.has(n.status) && !(n.type === 'wait' && WAIT_NOT_GOOD.has(n.status));
 const calls = (status: string) => status === 'needs you' || status === 'waiting on you';
 
 type Way = Pick<EdgeDelivery, 'edgeId' | 'kind'>;
@@ -91,7 +92,7 @@ export class MotionModel {
       if (!o || (o.status === n.status && o.iter === n.iter)) continue;
       this.badges.delete(n.id);
       if (calls(n.status)) this.badges.set(n.id, { as: 'soft', from: now });
-      else if (finishedWell(n.status) && (o.iter !== n.iter || !finishedWell(o.status))) this.badges.set(n.id, { as: 'check', from: now });
+      else if (finishedWell(n) && (o.iter !== n.iter || !finishedWell(o))) this.badges.set(n.id, { as: 'check', from: now });
     }
   }
 

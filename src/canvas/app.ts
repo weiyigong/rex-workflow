@@ -28,7 +28,7 @@ import { drawRunList } from './listView.ts';
 import { LogView } from './logView.ts';
 import { FRAME_MS, MotionModel } from './motion.ts';
 import { graphMotionShows, listMotionShows, paintGraphMotion, paintListMotion } from './motionView.ts';
-import { type Rect, clampList, listHit, listKey, listWheel, newList } from './widgets.ts';
+import { type BoxScroll, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, listHit, listKey, listWheel, newBoxScroll, newList } from './widgets.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
@@ -45,9 +45,12 @@ export interface CanvasIpc extends Pick<IpcClient, 'subscribeCanvas' | 'close'> 
 type Mode =
   | { kind: 'normal' }
   | { kind: 'help'; lines?: string[] }
+  /** How to signal iteration `iter` of a waiting step. */
+  | { kind: 'signal'; node: string; iter: number; scroll: BoxScroll }
   | { kind: 'card'; card: DecisionCard }
   | { kind: 'file'; view: FileView; back: Mode }
-  | { kind: 'menu'; title: string; items: MenuItem[] }
+  /** What can be done about iteration `iter` of `node`. */
+  | { kind: 'menu'; node: string; iter: number; title: string; items: MenuItem[] }
   /** A running command's log, shown here because no Rex pane could be opened for it. */
   | { kind: 'log'; view: LogView }
   | { kind: 'stop' }
@@ -329,6 +332,15 @@ export class CanvasApp {
       const pick = s.nodes.find((n) => n.status === 'waiting on you') ?? s.nodes.find((n) => n.status === 'needs you') ?? s.nodes.find((n) => n.status === 'working') ?? s.nodes[0];
       this.view.selected = pick?.id ?? null;
     }
+    // What it offers is about the iteration it was opened for, and must not be done to another one.
+    if (this.mode.kind === 'menu' || this.mode.kind === 'signal') {
+      const { kind, node, iter } = this.mode;
+      const now = this.node(node);
+      if (now?.iter !== iter || (kind === 'signal' && !now.wait)) {
+        this.mode = { kind: 'normal' };
+        this.flash(`${now?.label ?? node} ${now && now.iter !== iter ? `is in iteration ${now.iter} now` : 'waits no longer'}`, true);
+      }
+    }
     if (!focus && !this.initialFocus) this.maybeAutoSelect();
     // Without a paused flag: 'paused' with any reason but 'you paused' means scheduling is not paused
     // (core.derived checks the pause flag first); while nodes run the state says 'running' either way.
@@ -498,6 +510,7 @@ export class CanvasApp {
       if (this.mode.lines) this.box(this.mode.lines, true);
       else this.drawHelp();
     }
+    if (this.mode.kind === 'signal') this.drawSignal(this.mode);
     if (this.mode.kind === 'menu') this.drawMenu(this.mode);
     if (this.mode.kind === 'card') this.mode.card.draw(scr, p);
     if (this.mode.kind === 'file') this.mode.view.draw(scr, p);
@@ -557,7 +570,7 @@ export class CanvasApp {
 
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */
   private overlayOpen(): boolean {
-    return ['help', 'menu', 'panes', 'log', 'card', 'file'].includes(this.mode.kind);
+    return ['help', 'signal', 'menu', 'panes', 'log', 'card', 'file'].includes(this.mode.kind);
   }
 
   private drawInfo(row: number): void {
@@ -595,7 +608,7 @@ export class CanvasApp {
     const width = scr.cols - 2;
     let text: string;
     let style = { ...bar, fg: p.fg } as { bg: string; fg: string | null; bold?: boolean };
-    if (this.message && ['normal', 'help', 'menu', 'log', 'card', 'file'].includes(m.kind)) {
+    if (this.message && ['normal', 'help', 'signal', 'menu', 'log', 'card', 'file'].includes(m.kind)) {
       text = this.message.text;
       style = { ...bar, fg: this.message.error ? p.needs : p.ok, bold: true };
     } else if (m.kind === 'card') {
@@ -603,6 +616,9 @@ export class CanvasApp {
       style = { ...bar, fg: p.dim };
     } else if (m.kind === 'file') {
       text = 'Reading files   [Esc] back';
+      style = { ...bar, fg: p.dim };
+    } else if (m.kind === 'signal') {
+      text = 'How to signal it   [↑↓] scroll  [Esc] back';
       style = { ...bar, fg: p.dim };
     } else if (m.kind === 'input') {
       const head = `${m.title}: `;
@@ -705,6 +721,11 @@ export class CanvasApp {
       this.mode.view.wheel(m.wheel);
       return this.render();
     }
+    if (this.mode.kind === 'signal' && m.wheel) {
+      this.touch();
+      boxScrollWheel(this.mode.scroll, m.wheel);
+      return this.render();
+    }
     if (this.mode.kind === 'card') {
       this.gesture.abort();
       this.touch();
@@ -766,6 +787,11 @@ export class CanvasApp {
     if (m.kind === 'help') {
       this.touch();
       this.mode = { kind: 'normal' };
+      return this.render();
+    }
+    if (m.kind === 'signal') {
+      this.touch();
+      if (!boxScrollKey(m.scroll, k)) this.mode = { kind: 'normal' };
       return this.render();
     }
     if (m.kind === 'menu') {
@@ -894,17 +920,34 @@ export class CanvasApp {
       return this.render();
     }
     if (n.type === 'agent' && n.block_id) return this.enterPane(n, n.block_id);
-    if (n.wait) return this.showWait(n, n.wait);
+    if (n.wait) {
+      this.mode = { kind: 'signal', node: n.id, iter: n.iter, scroll: newBoxScroll() };
+      return this.render();
+    }
     if (n.type === 'shell' && n.status === 'working' && !this.simulated) return this.openLog(n);
     return this.view_(n);
   }
 
   /** What a waiting step waits for, and the command that tells it so, to be copied. Showing it sends nothing. */
-  private showWait(n: NodeView, wait: NonNullable<NodeView['wait']>): void {
-    const w = Math.max(10, this.scr.cols - 8);
+  private drawSignal(m: Extract<Mode, { kind: 'signal' }>): void {
+    const n = this.node(m.node);
+    const wait = n?.wait;
+    if (!n || !wait) return; // `update` closes it
+    const w = Math.max(1, this.scr.cols - 8); // of drawBox
     const until = wait.deadline ? `It gives up at ${new Date(wait.deadline).toLocaleString()} and goes on over "timeout".` : 'It has no time limit.';
-    this.mode = { kind: 'help', lines: [`${n.label} waits for signal ${wait.signal}`, '', ...wrap(`Iteration ${n.iter}, waiting ${duration(n, Date.now())}. ${until}`, w), '', 'Whatever it waits for sends it with:', '', ...commandLines(wait.command, w), '', ...wrap('Sent again with the same --signal-id it changes nothing.', w), '', 'Esc to close'] };
-    this.render();
+    const lines = [
+      `${n.label} waits for signal ${wait.signal}`,
+      '',
+      'Whatever it waits for sends it with:',
+      '',
+      ...commandLines(wait.command, w),
+      '',
+      `Iteration ${n.iter}, waiting ${duration(n, Date.now())}. ${until}`,
+      '',
+      'Sent again with the same --signal-id it changes nothing.',
+      'Esc to close',
+    ];
+    drawBox(this.scr, this.p, lines, { wrap: true, scroll: m.scroll });
   }
 
   /**
@@ -1058,7 +1101,7 @@ export class CanvasApp {
     if (!n) return;
     const items: MenuItem[] = [];
     const call = (action: 'resume' | 'restart' | 'retry' | 'complete' | 'clear' | 'reintegrate' | 'rebind', port?: string, hold?: string) => async () => {
-      const r = await this.ipc.call('recover', { run_id: this.runId, node: n.id, action, port, ...(hold ? { hold } : {}) });
+      const r = await this.ipc.call('recover', { run_id: this.runId, node: n.id, action, port, expected_iter: n.iter, ...(hold ? { hold } : {}) });
       this.flash(r.detail ?? action);
     };
     const running = ['working', 'needs you', 'idle'].includes(n.status) || isQuiet(n) || !!n.holds?.length;
@@ -1122,7 +1165,7 @@ export class CanvasApp {
     else for (const h of other) items.push({ label: `Clear the ${h.reason} hold (I fixed it)`, run: call('clear', undefined, h.id) });
     if (!items.length) return this.flash(n.type === 'gate' ? 'gates are decided, not recovered (Enter)' : 'nothing to recover here', true);
     this.touch();
-    this.mode = { kind: 'menu', title: `Recover ${n.label}`, items };
+    this.mode = { kind: 'menu', node: n.id, iter: n.iter, title: `Recover ${n.label}`, items };
     this.render();
   }
 }

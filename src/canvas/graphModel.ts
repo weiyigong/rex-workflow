@@ -170,7 +170,7 @@ export function badgeText(b: GraphBadge, w: number): string {
 }
 
 /** What a node's badge is told from. */
-export type RunState = Pick<NodeView, 'status' | 'iter' | 'finished_at'>;
+export type RunState = Pick<NodeView, 'type' | 'status' | 'iter' | 'finished_at'>;
 
 /** The badge of a run's node. */
 export function runBadge(n: RunState): GraphBadge {
@@ -196,14 +196,13 @@ function statusBadge(n: RunState): GraphBadge {
     case 'error':
     case 'fail':
       return { icon: '✗', text: s, tone: 'error' };
-    case 'timeout':
-      return { icon: '◷', text: s, tone: 'quiet' };
     case 'cancelled':
       return { icon: '⊘', text: s, short: 'cancel', tone: 'dim' };
     case 'superseded':
       return { icon: '↷', text: s, short: 'skipped', tone: 'dim' };
   }
   if (awaitsSignal(n)) return { icon: '◷', text: s, tone: 'working' };
+  if (n.type === 'wait' && s === 'timeout') return { icon: '◷', text: s, tone: 'quiet' };
   if (s === 'idle' && n.iter) return { icon: '○', text: s, tone: 'working' };
   return { icon: '✓', text: s, tone: 'ok' }; // done, with its verdicts
 }
@@ -212,7 +211,7 @@ function statusBadge(n: RunState): GraphBadge {
 export const atWork = (n: Pick<NodeView, 'status' | 'finished_at'>): boolean => n.status === 'working' && !n.finished_at;
 
 /** Is it waiting for a signal now? Nothing of the run is at work there, and nobody has to do anything in it. */
-export const awaitsSignal = (n: Pick<NodeView, 'status' | 'finished_at'>): boolean => n.status === 'waiting' && !n.finished_at;
+export const awaitsSignal = (n: Pick<NodeView, 'type' | 'status' | 'finished_at'>): boolean => n.type === 'wait' && n.status === 'waiting' && !n.finished_at;
 
 /** What a waiting step waits for, and for how much longer; null for any other step. */
 export function waitText(n: Pick<NodeView, 'wait'>, now: number): string | null {
@@ -223,15 +222,21 @@ export function waitText(n: Pick<NodeView, 'wait'>, now: number): string | null 
   return `for signal ${wait.signal} · ${left > 0 ? `${duration({ started_at: new Date(now).toISOString(), finished_at: wait.deadline }, now)} left` : 'its time is up'}`;
 }
 
-/** `cmd` in lines of `w` columns that a shell still reads as one command, to be copied from a screen. */
+/**
+ * `cmd` in lines of `w` columns that a shell still reads as one command, to be copied from a screen. A word that
+ * is longer than a line goes on at the very start of the next one, after a `\` with no space before it.
+ */
 export function commandLines(cmd: string, w: number): string[] {
   const out: string[] = [];
+  const room = Math.max(1, w - 1);
   let line = '';
   for (const word of cmd.split(' ')) {
     if (line && textWidth(line) + 1 + textWidth(word) + 2 > w) {
       out.push(`${line} \\`);
       line = word;
     } else line = line ? `${line} ${word}` : word;
+    // Only ever a word alone on its line is too long. Room is left for what ends the line.
+    for (; textWidth(line) + 2 > w && line.length > room; line = line.slice(room)) out.push(`${line.slice(0, room)}\\`);
   }
   return [...out, line];
 }

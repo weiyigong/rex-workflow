@@ -185,8 +185,10 @@ export function drawBox(scr: Screen, p: Palette, lines: readonly string[], o: { 
   const body = lines.flatMap(wrapped);
   const h = Math.min(scr.rows - 2, body.length + 2);
   // Scrolling: the title and the key hints stay; `page` lines of the middle show from `top`.
-  const head = o.scroll && lines.length > 2 ? wrapped(lines[0]!).length : 0;
-  const foot = o.scroll && lines.length > 2 ? wrapped(lines.at(-1)!).length : 0;
+  // Where they leave no line for the rest, the title goes first, then the hints: everything can be scrolled to.
+  const ends = o.scroll && lines.length > 2 ? [wrapped(lines[0]!).length, wrapped(lines.at(-1)!).length] as const : [0, 0] as const;
+  const head = ends[0] + ends[1] < h - 2 ? ends[0] : 0;
+  const foot = head + ends[1] < h - 2 ? ends[1] : 0;
   const page = h - 2 - head - foot;
   const sc = o.scroll && body.length > h - 2 && page >= 1 ? o.scroll : null;
   const mid = body.length - head - foot;
