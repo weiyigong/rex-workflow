@@ -283,6 +283,39 @@ export function declaredKeys(n: { id: string; verdicts?: unknown; data_schema?: 
   return [...new Set([...Object.keys(keyed(n.data_schema)), ...required.filter((k) => typeof k === 'string')])];
 }
 
+/** One reading of `$WF_DATA_<name>`: data `key` of node `id`. `declared`: the node says so; else it only may report it. */
+export interface DataOwner {
+  id: string;
+  key: string;
+  declared: boolean;
+}
+
+/** Whether node `n` may report any data key, as nothing in it says which. */
+const anyData = (n: ShellRefInput['nodes'][number]): boolean => (n.type === 'agent' || n.type === 'wait' || (n.type === 'shell' && n.result_mode === 'json')) && !listsData(n);
+
+/** Every data field that `WF_DATA_<name>` can stand for: ids and keys both may have `_` in them. */
+export function dataOwners(nodes: ShellRefInput['nodes'], name: string): DataOwner[] {
+  return nodes.flatMap((n): DataOwner[] => {
+    const prefix = `${n.id.toUpperCase()}_`;
+    if (!name.startsWith(prefix)) return [];
+    const said = declaredKeys(n).filter((k) => prefix + k.toUpperCase() === name);
+    if (said.length) return said.map((key) => ({ id: n.id, key, declared: true }));
+    const key = name.slice(prefix.length).toLowerCase();
+    return anyData(n) && DATA_KEY_RE.test(key) ? [{ id: n.id, key, declared: false }] : [];
+  });
+}
+
+/**
+ * The one field that `WF_DATA_<name>` stands for, or null when that cannot be told. A field that a node
+ * declares comes before one that another node only may report.
+ */
+export function dataOwner(nodes: ShellRefInput['nodes'], name: string): DataOwner | null {
+  const all = dataOwners(nodes, name);
+  const said = all.filter((o) => o.declared);
+  const of = said.length ? said : all;
+  return of.length === 1 ? of[0]! : null;
+}
+
 /**
  * Shell commands that name a node which does not exist (a node was renamed or deleted, or a typo):
  * `$WF_REF_X` / `$WF_BRANCH_X` / `$WF_DATA_X_K` with no node `x` (declaring `k`), or
@@ -293,7 +326,8 @@ export function declaredKeys(n: { id: string; verdicts?: unknown; data_schema?: 
  *
  * Also reported: known data fields (`declaredKeys`) whose env names coincide (node `a` key `b_c` and node `a_b` key
  * `c` are both `WF_DATA_A_B_C`), since the engine sets one and silently drops the other. An error when
- * a command uses that name, a warning otherwise.
+ * a command uses that name, a warning otherwise. Where one of them only may be reported, by a node that does not
+ * say what it reports, it is a warning at the command that uses the name.
  */
 export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
   const ids = new Set(wf.nodes.map((n) => n.id));
@@ -305,17 +339,22 @@ export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
       envOwners.set(name, [...(envOwners.get(name) ?? []), `${n.id}.${k}`]);
     }
   }
-  const anyKey = wf.nodes.filter((n) => (n.type === 'agent' || n.type === 'wait' || (n.type === 'shell' && n.result_mode === 'json')) && !listsData(n)).map((n) => `${n.id.toUpperCase()}_`);
+  const anyKey = wf.nodes.filter(anyData).map((n) => `${n.id.toUpperCase()}_`);
   const out: Diagnostic[] = [];
   const used = new Set<string>();
   for (const n of wf.nodes) {
     if (n.type !== 'shell') continue;
     const bad = new Set<string>();
+    const vague = new Set<string>();
     // Of `argv`, only what it hands to a shell: another argument that looks like such a name is just text.
     for (const text of shellTexts(n)) {
       for (const m of text.matchAll(SHELL_ENV_RE)) {
         const [name, kind, rest] = m as unknown as [string, string, string];
-        if (kind === 'DATA') used.add(rest);
+        if (kind === 'DATA') {
+          used.add(rest);
+          const owners = dataOwners(wf.nodes, rest);
+          if (owners.length > 1 && owners.some((o) => !o.declared)) vague.add(rest);
+        }
         const known = kind === 'DATA' ? envOwners.has(rest) || anyKey.some((p) => rest.length > p.length && rest.startsWith(p)) : ups.has(rest);
         if (!known) bad.add(`$${name}`);
       }
@@ -323,6 +362,15 @@ export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
         const { head, run, id } = m.groups as { head: string; run?: string; id: string };
         if (!ids.has(id) && cliNodeArgIsLocal(run, text.slice(m.index + m[0].length))) bad.add(`${head.trim()} ${id}`);
       }
+    }
+    for (const name of vague) {
+      const owners = dataOwners(wf.nodes, name);
+      out.push({
+        level: 'warning',
+        code: 'data_env_collision',
+        message: `$WF_DATA_${name} may be ${owners.map((o) => `data ${o.key} of ${o.id}`).join(' or ')}: if both are reported, only one value is in it. Write ${explicitly(owners)} instead`,
+        at: n.id,
+      });
     }
     const argv = argvOf(n) ?? [];
     const named = nodeArg(argv);
@@ -340,12 +388,15 @@ export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
     out.push({
       level: used.has(name) ? 'error' : 'warning',
       code: 'data_env_collision',
-      message: `data fields ${owners.join(' and ')} share the shell env name WF_DATA_${name}; only one value reaches shell commands (rename a node or a key)`,
+      message: `data fields ${owners.join(' and ')} share the shell env name WF_DATA_${name}; only one value reaches shell commands (rename a node or a key${used.has(name) ? `, or write ${explicitly(dataOwners(wf.nodes, name))}` : ''})`,
       at: owners[1]!.split('.')[0],
     });
   }
   return out;
 }
+
+/** How a command says which of `owners` it means. */
+const explicitly = (owners: readonly DataOwner[]): string => owners.map((o) => `{{nodes.${o.id}.data.${o.key}}}`).join(' or ');
 
 /** The rules of `verdicts` and `data_schema` that agents, commands and wait steps share. */
 function validateOutcomes(n: { id: string; data_schema?: Record<string, DataField> }, verdicts: Record<string, VerdictSpec>, g: Graph, err: Report) {

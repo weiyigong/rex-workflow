@@ -74,6 +74,21 @@ describe('what a wait step may be', () => {
     expect(hit.message).toMatch(/a_b\.c/);
   });
 
+  it('of a producer that names no data the reading of a variable is not certain: said, with the exact names to use instead', () => {
+    const any: [object, string][] = [[wait('a'), 'received'], [{ id: 'a', type: 'agent', agent: 'x', prompt: 'P' }, 'done'], [sh('a', 'true', { result_mode: 'json' }), 'ok']];
+    const read = (first: object, port: string, second: object, cmd: string) =>
+      validateWorkflow({ agents: { x: { provider: 'claude' } }, ...flow([first, second, sh('use', cmd)], [['start.out', 'a'], [`a.${port}`, 'a_b'], ['a_b.ok', 'use'], ['use.ok', 'done']]) }).diagnostics.filter((d) => d.code === 'data_env_collision');
+    const told = sh('a_b', 'true', { result_mode: 'json', data_schema: { c: { type: 'string' } } });
+    for (const [first, port] of any) for (const second of [told, sh('a_b', 'true', { result_mode: 'json' })]) {
+      const hits = read(first, port, second, 'echo $WF_DATA_A_B_C $WF_DATA_A_B_C');
+      expect(hits, JSON.stringify([first, second])).toMatchObject([{ level: 'warning', at: 'use' }]);
+      expect(hits[0]!.message).toContain('{{nodes.a.data.b_c}} or {{nodes.a_b.data.c}}');
+      expect(read(first, port, second, 'echo $WF_DATA_A_X {{nodes.a.data.b_c}} {{nodes.a_b.data.c}}')).toEqual([]);
+    }
+    // One that names its fields, and not this one, is no second reading.
+    expect(read(wait('a', { data_schema: { x: { type: 'string' } } }), 'received', told, 'echo $WF_DATA_A_B_C')).toEqual([]);
+  });
+
   it('needs no Git repository, and is no gate before a landing', () => {
     expect(gitNeeds(WorkflowSchema.parse(flow([wait('w')], [['start.out', 'w'], ['w.received', 'done']])))).toEqual([]);
     const land = (n: object, out: string) => codes(flow([n, sh('l', 'git merge x', { role: 'land', cwd: 'repo' })], [['start.out', 'g'], [`g.${out}`, 'l'], ['l.ok', 'done']]));

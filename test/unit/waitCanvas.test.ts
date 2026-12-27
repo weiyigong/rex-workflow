@@ -202,6 +202,50 @@ describe('the form of a wait', () => {
     expect(doc.node('w')).toEqual({ id: 'w', type: 'wait', signal: 'other', x_unknown: { a: [1] } });
   });
 
+  it('a field that is written badly stays as it is when another one is added, renamed or dropped', () => {
+    const doc = load({ data_schema: { ms: { type: 'number' }, latency: 'number', x: { type: 'string', more: 1 } } });
+    const m = form(doc);
+    m.press('add:data');
+    expect(m.draft.node('w')!.data_schema).toEqual({ ms: { type: 'number' }, latency: 'number', x: { type: 'string', more: 1 }, value_1: { type: 'string' } });
+    put(m, 'data:value_1', 'build');
+    m.press('undata:ms');
+    expect(m.draft.node('w')!.data_schema).toEqual({ latency: 'number', x: { type: 'string', more: 1 }, build: { type: 'string' } });
+  });
+
+  it('data that is no set of fields at all is not written over: it can only be dropped', () => {
+    for (const bad of [[{ name: 'ms' }], 'ms', null]) {
+      const m = form(load({ data_schema: bad }));
+      expect(keys(m)).toContain('clear:data');
+      expect(keys(m)).not.toContain('add:data');
+      expect(problem(m, 'clear:data'), JSON.stringify(bad)).toBeTruthy();
+      m.press('add:data');
+      expect(m.draft.node('w')!.data_schema).toEqual(bad);
+      m.press('clear:data');
+      expect(m.draft.node('w')).not.toHaveProperty('data_schema');
+      m.press('add:data');
+      expect(m.draft.node('w')!.data_schema).toEqual({ value_1: { type: 'string' } });
+    }
+  });
+
+  it('a step that names no data takes the variables that can only be its own along to a new name', () => {
+    const two = (second: object) => ({
+      version: 1, name: 'mine', params: {},
+      nodes: [{ id: 'start', type: 'start' }, { id: 'a', type: 'wait', signal: 's' }, { id: 'a_b', type: 'shell', cmd: 'true', ...second }, { id: 'use', type: 'shell', cmd: 'echo {{nodes.a.data.b_c}} $WF_DATA_A_B_C ${WF_DATA_A_X}' }, { id: 'args', type: 'shell', argv: ['sh', '-c', 'echo $WF_DATA_A_B_C', '$WF_DATA_A_B_C'] }, { id: 'done', type: 'end' }],
+      edges: [{ from: 'start.out', to: 'a' }, { from: 'a.received', to: 'a_b' }, { from: 'a_b.ok', to: 'use' }, { from: 'use.ok', to: 'args' }, { from: 'args.ok', to: 'done' }],
+    });
+    const json = { result_mode: 'json' };
+    const renamed = (second: object) => {
+      const doc = WorkflowDoc.load(savedFile(two(second)), { ...opts });
+      doc.renameNode('a', 'job');
+      return { cmd: doc.node('use')!.cmd, argv: doc.node('args')!.argv, codes: doc.validate().diagnostics.map((d) => d.code) };
+    };
+    const own = renamed({});
+    expect(own).toMatchObject({ cmd: 'echo {{nodes.job.data.b_c}} $WF_DATA_JOB_B_C ${WF_DATA_JOB_X}', argv: ['sh', '-c', 'echo $WF_DATA_JOB_B_C', '$WF_DATA_A_B_C'] });
+    expect(own.codes).not.toContain('shell_ref_unknown');
+    // It may be `c` of a_b as well: whose it is, a rename does not decide.
+    for (const other of [json, { ...json, data_schema: { c: { type: 'string' } } }]) expect(renamed(other)).toMatchObject({ cmd: 'echo {{nodes.job.data.b_c}} $WF_DATA_A_B_C ${WF_DATA_JOB_X}', argv: ['sh', '-c', 'echo $WF_DATA_A_B_C', '$WF_DATA_A_B_C'] });
+  });
+
   it('a file written badly by hand still opens', () => {
     for (const o of [{ signal: 7 }, { signal: null, timeout_sec: 'x' }, { data_schema: [] }, { data_schema: { ms: 'number', by: { type: 'node_ref', of: 'use' } } }, { timeout_sec: {} }]) {
       const m = form(load(o));

@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { writeFileAtomic } from '../engine/fsutil.ts';
-import { CLI_NODE_ARG_RE, type Diagnostic, cliNodeArgIsLocal, SHELL_ENV_RE, TEMPLATED_FIELDS, type ValidateOptions, declaredKeys, validateWorkflow } from '../schema/validate.ts';
+import { CLI_NODE_ARG_RE, type Diagnostic, cliNodeArgIsLocal, SHELL_ENV_RE, TEMPLATED_FIELDS, type ValidateOptions, dataOwner, declaredKeys, validateWorkflow } from '../schema/validate.ts';
 
 /** Dangling shell references are part of workflow validation (`rex-wf validate` / `run` see them too). */
 export { shellRefDiagnostics } from '../schema/validate.ts';
@@ -139,7 +139,7 @@ function mapNodeRefs(tpl: string, id: string, f: (rest: string[]) => string[] | 
   });
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** The verdicts a file gives node `n`, whatever else it holds there: names, each with its settings. Null: none. */
 export function rawVerdicts(n: RawNode | undefined): Record<string, Record<string, unknown>> | null {
@@ -174,19 +174,21 @@ const dataVar = (id: string, key: string): string => `WF_DATA_${id}_${key}`.toUp
 
 /**
  * Rewrite references to node `id` that the engine resolves by name inside commands: the generated
- * env vars (`$WF_REF_<ID>`, `$WF_BRANCH_<ID>`, `$WF_DATA_<ID>_<KEY>` for the node's known `keys`)
+ * env vars (`$WF_REF_<ID>`, `$WF_BRANCH_<ID>`, `$WF_DATA_<ID>_<KEY>` for the node's known `keys`,
+ * or where `keys` says that the `<ID>_<KEY>` is the node's)
  * and the literal argument of `rex-wf ref|refs|branch <id>` (not with `--run <other run>`, where it names
  * a node of that run). Anything else is left alone; a reference that no longer names a node is reported
  * by `shellRefDiagnostics`.
  */
-export function renameShellRefs(text: string, id: string, to: string, keys: readonly string[] = []): string {
+export function renameShellRefs(text: string, id: string, to: string, keys: readonly string[] | ((name: string) => boolean) = []): string {
   const ID = id.toUpperCase();
   const TO = to.toUpperCase();
-  const data = new Set(keys.map((k) => `${ID}_${k.toUpperCase()}`));
+  const known = typeof keys === 'function' ? null : new Set(keys.map((k) => `${ID}_${k.toUpperCase()}`));
+  const mine = (name: string) => (typeof keys === 'function' ? keys(name) : known!.has(name));
   return text
     .replace(SHELL_ENV_RE, (whole, kind: string, rest: string) => {
       if (kind !== 'DATA') return rest === ID ? `WF_${kind}_${TO}` : whole;
-      return data.has(rest) ? `WF_DATA_${TO}${rest.slice(ID.length)}` : whole;
+      return mine(rest) ? `WF_DATA_${TO}${rest.slice(ID.length)}` : whole;
     })
     .replace(CLI_NODE_ARG_RE, (whole: string, ...rest: unknown[]) => {
       const { head, run, q, id: arg } = rest.at(-1) as { head: string; run?: string; q: string; id: string };
@@ -728,9 +730,10 @@ export class WorkflowDoc {
     if (id === to) return;
     if (!NODE_ID_RE.test(to) || to === 'integration') throw new Error(`invalid node id "${to}"`);
     if (this.node(to)) throw new Error(`node "${to}" already exists`);
-    // A name that another step's data has too does not say whose it is: it stays, and is reported.
-    const others = new Set(this.wf.nodes.filter((x) => x !== n).flatMap((x) => declaredKeys(x).map((k) => dataVar(x.id, k))));
-    const keys = declaredKeys(n).filter((k) => !others.has(dataVar(id, k)));
+    // A name that another step's data has too does not say whose it is: it stays, and is reported. Judged by the
+    // steps as they were before.
+    const nodes = this.wf.nodes.map((x) => ({ ...x }));
+    const mine = (name: string) => dataOwner(nodes, name)?.id === id;
     this.change(null, () => {
       n.id = to;
       const node = (x: string) => (x === id ? to : x);
@@ -747,7 +750,7 @@ export class WorkflowDoc {
         if (x.dispatcher === id) x.dispatcher = to;
         if (Array.isArray(x.show)) for (const s of x.show as { node?: string }[]) if (typeof s === 'object' && s && s.node === id) s.node = to;
         if (x.cwd === `worktree:${id}`) x.cwd = `worktree:${to}`;
-        this.mapTexts(x, (t) => renameTemplateRefs(t, id, to), (t) => renameShellRefs(t, id, to, keys), node);
+        this.mapTexts(x, (t) => renameTemplateRefs(t, id, to), (t) => renameShellRefs(t, id, to, mine), node);
         const schema = x.data_schema;
         if (typeof schema === 'object' && schema !== null)
           for (const f of Object.values(schema as Record<string, unknown>))
@@ -778,7 +781,8 @@ export class WorkflowDoc {
     const schema = isRecord(n.data_schema) ? n.data_schema : null;
     if (schema ? Object.hasOwn(schema, to) : declaredKeys(n).includes(to)) throw new Error(`"${to}" is there already`);
     const env = dataVar(id, key);
-    const shared = this.wf.nodes.some((x) => declaredKeys(x).some((k) => (x !== n || k !== key) && dataVar(x.id, k) === env)); // whose is it?
+    const owner = dataOwner(this.wf.nodes, env.slice('WF_DATA_'.length));
+    const mine = owner?.id === id && owner.key === key;
     this.change(null, () => {
       if (schema) n.data_schema = Object.fromEntries(Object.entries(schema).map(([k, f]) => [k === key ? to : k, f]));
       this.mapRequired(n, (ks) => [...new Set(ks.map((k) => (k === key ? to : k)))]);
@@ -786,7 +790,7 @@ export class WorkflowDoc {
         this.mapTexts(
           x,
           (t) => mapNodeRefs(t, id, ([field, k, ...more]) => (field === 'data' && k === key && !more.length ? [id, 'data', to] : null)),
-          (t) => t.replace(SHELL_ENV_RE, (whole) => (whole === env && !shared ? dataVar(id, to) : whole)),
+          (t) => t.replace(SHELL_ENV_RE, (whole) => (whole === env && mine ? dataVar(id, to) : whole)),
         );
     });
   }

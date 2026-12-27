@@ -15,7 +15,7 @@ import { parseTemplate } from '../schema/template.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 import { DEFAULT_GATE_CHOICES, FAILURE_PORT, type GateChoice, type GateShow, NODE_ID_RE, SIGNAL_NAME_RE, type VerdictSpec, WorkflowNodeSchema, edgeId, envNameProblem, parseCwd, parseEdgeFrom, parseSession } from '../schema/workflow.ts';
 import { type NativeAgents, PERMISSIONS, nativeWord } from './agentLibrary.ts';
-import { DEFAULT_MAX_TRAVERSALS, type RawEdge, type RawNode, type RawWorkflow, type WorkflowDoc, mergeWorkflow, rawData, rawVerdicts, roleOf } from './editor.ts';
+import { DEFAULT_MAX_TRAVERSALS, type RawEdge, type RawNode, type RawWorkflow, type WorkflowDoc, isRecord, mergeWorkflow, rawData, rawVerdicts, roleOf } from './editor.ts';
 
 export interface Option {
   value: string;
@@ -706,6 +706,8 @@ export class NodeFormModel extends FormModel {
   }
 
   private dataRows(n: RawNode): FormRow[] {
+    // Not written as fields at all. What it was meant to be only its author knows: nothing here writes over it unasked.
+    if (n.data_schema !== undefined && !isRecord(n.data_schema)) return this.also([row('Data', info('the file has something else than data fields here'), button('clear:data', '✕ Drop it'))], 'data_schema');
     const fields = Object.entries(rawData(n));
     const rows = fields.map(([k, f], i) =>
       row(i ? '' : 'Data', text(`data:${k}`, k, { width: 16 }), pills(`dtype:${k}`, say(f.type), DATA_TYPES), ...(Array.isArray(f.of) ? [info(`one of ${f.of.map(say).join(', ')}`)] : []), button(`undata:${k}`, '✕')),
@@ -738,7 +740,7 @@ export class NodeFormModel extends FormModel {
         return { ...e, from: `${id(node)}.${port}`, to: id(e.to) as string, ...(e.on_exhausted === undefined ? {} : { on_exhausted: id(e.on_exhausted) as string }) };
       });
     // Fields that name steps may name this one.
-    const fields = Object.entries(rawData({ data_schema: r.data_schema } as unknown as RawNode)).map(([k, f]) => [k, f.type === 'node_ref' && Array.isArray(f.of) ? { ...f, of: f.of.map(id) } : f]);
+    const fields = Object.entries(isRecord(r.data_schema) ? r.data_schema : {}).map(([k, f]) => [k, isRecord(f) && f.type === 'node_ref' && Array.isArray(f.of) ? { ...f, of: f.of.map(id) } : f]);
     this.report = { ...r, edges: edges(r.edges), now: edges(r.now), ...(fields.length ? { data_schema: Object.fromEntries(fields) } : {}) };
   }
 
@@ -1094,6 +1096,7 @@ export class NodeFormModel extends FormModel {
       case 'undata':
         return d.dropData(id, rest);
       case 'clear':
+        if (rest === 'data') return d.setNodeField(id, 'data_schema', undefined);
         return d.setResultMode(id, 'exit_code');
       case 'dtype': {
         const { of, ...f } = rawData(n)[rest]!;
@@ -1422,7 +1425,8 @@ export class NodeFormModel extends FormModel {
   }
 
   private addData(): void {
-    const old = rawData(this.n);
+    const old = this.n?.data_schema === undefined ? {} : this.n.data_schema;
+    if (!isRecord(old)) return; // see dataRows
     let i = 1;
     while (Object.hasOwn(old, `value_${i}`)) i++;
     this.draft.transact(null, () => this.draft.setNodeField(this.node, 'data_schema', { ...old, [`value_${i}`]: { type: 'string' } }));

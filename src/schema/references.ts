@@ -90,7 +90,7 @@ export function referencesFor(wf: Workflow, id: string, field = 'cmd'): Referenc
   const addShell = (name: string, detail: string) => {
     // The command under test alone: what other commands of the workflow get wrong is not about this name.
     const nodes = wf.nodes.map((x) => (x.type !== 'shell' ? x : { id: x.id, type: x.type, result_mode: x.result_mode, verdicts: x.verdicts, data_schema: x.data_schema, cmd: x.id === id ? `$${name}` : 'true' }));
-    if (!shellRefDiagnostics({ nodes }).some((d) => d.level === 'error')) shell.push({ text: `$${name}`, group: 'Shell variables', detail });
+    if (!shellRefDiagnostics({ nodes }).some((d) => d.level === 'error' || (d.code === 'data_env_collision' && d.at === id))) shell.push({ text: `$${name}`, group: 'Shell variables', detail });
   };
 
   add({ kind: 'arrivals' }, 'arrivals', 'This step', 'the results that started it');

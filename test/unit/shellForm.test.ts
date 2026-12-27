@@ -652,15 +652,15 @@ describe('what a command reports', () => {
     }
   });
 
-  it('the variable of data that only a verdict requires goes along with the step, but not one that two steps have', () => {
+  it('the variables of its data go along with the step, whether anything names them or not, but not one that two steps have', () => {
     const m = form(reporting({ data_schema: undefined, verdicts: { pass: { requires_data: ['ms', 'b_c'] }, regress: {} } }, (w) => {
       w.nodes.push({ id: 'sh_b', type: 'shell', cmd: 'true', result_mode: 'json', data_schema: { c: { type: 'string' } } });
       w.nodes.push({ id: 'use', type: 'shell', cmd: 'echo $WF_DATA_SH_MS $WF_DATA_SH_B_C $WF_DATA_SH_ANY' });
     }));
     put(m, 'id', 'speed');
-    expect(m.draft.node('use')!.cmd).toBe('echo $WF_DATA_SPEED_MS $WF_DATA_SH_B_C $WF_DATA_SH_ANY');
+    expect(m.draft.node('use')!.cmd).toBe('echo $WF_DATA_SPEED_MS $WF_DATA_SH_B_C $WF_DATA_SPEED_ANY');
     m.draft.renameData('speed', 'ms', 'p99');
-    expect(m.draft.node('use')!.cmd).toBe('echo $WF_DATA_SPEED_P99 $WF_DATA_SH_B_C $WF_DATA_SH_ANY');
+    expect(m.draft.node('use')!.cmd).toBe('echo $WF_DATA_SPEED_P99 $WF_DATA_SH_B_C $WF_DATA_SPEED_ANY');
     expect(m.draft.node('speed')).toMatchObject({ verdicts: { pass: { requires_data: ['p99', 'b_c'] } } });
     expect(m.draft.node('speed')!.data_schema).toBeUndefined();
   });
