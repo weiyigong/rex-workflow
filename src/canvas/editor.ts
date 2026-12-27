@@ -8,14 +8,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { writeFileAtomic } from '../engine/fsutil.ts';
-import { CLI_NODE_ARG_RE, type Diagnostic, cliNodeArgIsLocal, SHELL_ENV_RE, TEMPLATED_FIELDS, type ValidateOptions, validateWorkflow } from '../schema/validate.ts';
+import { CLI_NODE_ARG_RE, type Diagnostic, cliNodeArgIsLocal, SHELL_ENV_RE, TEMPLATED_FIELDS, type ValidateOptions, declaredKeys, validateWorkflow } from '../schema/validate.ts';
 
 /** Dangling shell references are part of workflow validation (`rex-wf validate` / `run` see them too). */
 export { shellRefDiagnostics } from '../schema/validate.ts';
 import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, type AgentDefinitionInput, AgentDefinitionSchema, type AgentOverride, type AgentRef, type Provider, agentRefName, launchSignature, resolveAgent } from '../schema/agents.ts';
 import { Graph } from '../schema/graph.ts';
 import { type Reference, referencesFor } from '../schema/references.ts';
-import { nodeArg, shellTextAt } from '../schema/shell.ts';
+import { argvOf, nodeArg, shellTextAt } from '../schema/shell.ts';
 import { type AgentNode, DATA_KEY_RE, DEFAULT_GATE_CHOICES, FAILURE_PORT, NODE_ID_RE, type NodeType, PORT_ID_RE, type Workflow, WorkflowNodeSchema, WorkflowSchema, agentWorkspace, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
 import { toolProblem } from './agentLibrary.ts';
 import { isManualLayout } from './autoLayout.ts';
@@ -154,13 +154,26 @@ export function rawData(n: RawNode | undefined): Record<string, Record<string, u
   return isRecord(s) ? Object.fromEntries(Object.entries(s).map(([k, f]) => [k, isRecord(f) ? f : {}])) : {};
 }
 
-/** Data keys a node declares (`data_schema`), i.e. the `<KEY>`s of its `WF_DATA_<ID>_<KEY>` vars. */
-const dataKeys = (n: RawNode | undefined): string[] =>
-  n && typeof n.data_schema === 'object' && n.data_schema !== null && !Array.isArray(n.data_schema) ? Object.keys(n.data_schema) : [];
+/**
+ * The outputs of a node that does not parse (yet), from what its file has there: its verdicts or choices are
+ * still its own, and must not be taken for free names.
+ */
+function rawPorts(n: RawNode): string[] {
+  const failure = FAILURE_PORT[n.type];
+  if (failure) {
+    const main = n.type === 'shell' && (n.result_mode !== 'json' || (n.role ?? 'normal') !== 'normal') ? null : rawVerdicts(n);
+    return [...new Set([...Object.keys(main ?? { [n.type === 'shell' ? 'ok' : 'done']: {} }), failure])];
+  }
+  if (n.type === 'gate') return (Array.isArray(n.choices) ? n.choices : DEFAULT_GATE_CHOICES).flatMap((c: unknown) => (isRecord(c) && typeof c.id === 'string' ? [c.id] : []));
+  return n.type === 'end' ? [] : ['out'];
+}
+
+/** The variable that has data `key` of node `id` in a command. */
+const dataVar = (id: string, key: string): string => `WF_DATA_${id}_${key}`.toUpperCase();
 
 /**
  * Rewrite references to node `id` that the engine resolves by name inside commands: the generated
- * env vars (`$WF_REF_<ID>`, `$WF_BRANCH_<ID>`, `$WF_DATA_<ID>_<KEY>` for the node's declared `keys`)
+ * env vars (`$WF_REF_<ID>`, `$WF_BRANCH_<ID>`, `$WF_DATA_<ID>_<KEY>` for the node's known `keys`)
  * and the literal argument of `rex-wf ref|refs|branch <id>` (not with `--run <other run>`, where it names
  * a node of that run). Anything else is left alone; a reference that no longer names a node is reported
  * by `shellRefDiagnostics`.
@@ -284,12 +297,12 @@ export class WorkflowDoc {
     this.change(null, () => (this.wf = structuredClone(wf)));
   }
 
-  /** Output ports of a node (main + optional), from its parsed form; [] when it does not parse yet. */
+  /** Output ports of a node (main + optional), from its parsed form, or as the file has them when it does not parse yet. */
   ports(id: string): string[] {
     const n = this.node(id);
     if (!n) return [];
     const p = WorkflowNodeSchema.safeParse(filled(n));
-    if (!p.success) return n.type === 'end' ? [] : ['out'];
+    if (!p.success) return rawPorts(n);
     const { main, optional } = nodePorts(p.data);
     return [...main, ...optional];
   }
@@ -712,7 +725,9 @@ export class WorkflowDoc {
     if (id === to) return;
     if (!NODE_ID_RE.test(to) || to === 'integration') throw new Error(`invalid node id "${to}"`);
     if (this.node(to)) throw new Error(`node "${to}" already exists`);
-    const keys = dataKeys(n);
+    // A name that another step's data has too does not say whose it is: it stays, and is reported.
+    const others = new Set(this.wf.nodes.filter((x) => x !== n).flatMap((x) => declaredKeys(x).map((k) => dataVar(x.id, k))));
+    const keys = declaredKeys(n).filter((k) => !others.has(dataVar(id, k)));
     this.change(null, () => {
       n.id = to;
       const node = (x: string) => (x === id ? to : x);
@@ -745,10 +760,10 @@ export class WorkflowDoc {
   private mapTexts(x: RawNode, tpl: (t: string) => string, sh: (t: string) => string, arg: (id: string) => string = (a) => a): void {
     for (const k of TEMPLATE_FIELDS) if (typeof x[k] === 'string') x[k] = sh(tpl(x[k]));
     // Of `argv` a shell reads one element at most: only there is `$WF_REF_…` a reference.
-    const argv = x.type === 'shell' && Array.isArray(x.argv) ? x.argv.map(String) : [];
+    const argv = (x.type === 'shell' && argvOf(x)) || [];
     const text = shellTextAt(argv);
     const named = nodeArg(argv)?.at;
-    if (Array.isArray(x.argv)) x.argv = x.argv.map((a, i) => (typeof a !== 'string' ? a : i === text ? sh(tpl(a)) : i === named ? arg(a) : tpl(a)));
+    if (Array.isArray(x.argv)) x.argv = x.argv.map((a, i) => (typeof a !== 'string' ? a : i === text ? sh(tpl(a)) : i === named ? arg(tpl(a)) : tpl(a)));
     if (typeof x.env === 'object' && x.env !== null) x.env = Object.fromEntries(Object.entries(x.env).map(([k, v]) => [k, typeof v === 'string' ? tpl(v) : v]));
   }
 
@@ -757,16 +772,18 @@ export class WorkflowDoc {
     const n = this.need(id);
     if (key === to) return;
     if (!DATA_KEY_RE.test(to)) throw new Error('lower-case letters, digits and _, starting with a letter');
-    if (Object.hasOwn(rawData(n), to)) throw new Error(`"${to}" is there already`);
-    const env = (k: string) => `WF_DATA_${id}_${k}`.toUpperCase();
+    const schema = isRecord(n.data_schema) ? n.data_schema : null;
+    if (schema ? Object.hasOwn(schema, to) : declaredKeys(n).includes(to)) throw new Error(`"${to}" is there already`);
+    const env = dataVar(id, key);
+    const shared = this.wf.nodes.some((x) => declaredKeys(x).some((k) => (x !== n || k !== key) && dataVar(x.id, k) === env)); // whose is it?
     this.change(null, () => {
-      n.data_schema = Object.fromEntries(Object.entries(n.data_schema as object).map(([k, f]) => [k === key ? to : k, f]));
-      this.mapRequired(n, (ks) => ks.map((k) => (k === key ? to : k)));
+      if (schema) n.data_schema = Object.fromEntries(Object.entries(schema).map(([k, f]) => [k === key ? to : k, f]));
+      this.mapRequired(n, (ks) => [...new Set(ks.map((k) => (k === key ? to : k)))]);
       for (const x of this.wf.nodes)
         this.mapTexts(
           x,
           (t) => mapNodeRefs(t, id, ([field, k, ...more]) => (field === 'data' && k === key && !more.length ? [id, 'data', to] : null)),
-          (t) => t.replace(SHELL_ENV_RE, (whole) => (whole === env(key) ? env(to) : whole)),
+          (t) => t.replace(SHELL_ENV_RE, (whole) => (whole === env && !shared ? dataVar(id, to) : whole)),
         );
     });
   }

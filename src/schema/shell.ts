@@ -13,7 +13,8 @@ export interface ShellCommand {
 
 /** `argv` as a list of strings; null when the step has none. */
 export function argvOf(n: ShellCommand): string[] | null {
-  return Array.isArray(n.argv) ? n.argv.map(String) : null;
+  // A file may hold what is no text there, and cannot even be made one: it is shown as it is written.
+  return Array.isArray(n.argv) ? n.argv.map((a) => (typeof a === 'object' ? JSON.stringify(a) : String(a))) : null;
 }
 
 const baseName = (p: string): string => p.slice(p.lastIndexOf('/') + 1);

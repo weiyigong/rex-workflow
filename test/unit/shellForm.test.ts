@@ -548,6 +548,123 @@ describe('what a command reports', () => {
     expect(errs(m)).not.toEqual([]);
   });
 
+  it('what it had comes back under a new name of the step too, whatever else changed', () => {
+    for (const [key, off, on] of [['result_mode', 'exit_code', 'json'], ['role', 'test', 'normal']] as const) {
+      const doc = reporting({ data_schema: { ...DATA, who: { type: 'node_ref', of: ['code', 'sh'] } } }, (w) => w.edges.push({ from: 'sh.regress', to: 'sh', loop: true, max_traversals: 2 } as never));
+      const before = structuredClone(doc.json);
+      const m = form(doc);
+      m.set(key, off);
+      put(m, 'id', 'speed');
+      m.draft.setEdgeField('look.done->speed', 'label', 'new'); // a line of another step
+      m.set(key, on);
+      const n = m.draft.node('speed')!;
+      expect(n, key).toMatchObject({ result_mode: 'json', verdicts: VERDICTS, data_schema: { ms: DATA.ms, who: { type: 'node_ref', of: ['code', 'speed'] } } });
+      expect(m.draft.json.edges.slice(3), key).toEqual([
+        { from: 'look.done', to: 'speed', label: 'new' },
+        { from: 'speed.pass', to: 'done' },
+        { from: 'speed.regress', to: 'late' },
+        { from: 'speed.fail', to: 'late' },
+        { from: 'late.done', to: 'done' },
+        { from: 'speed.regress', to: 'speed', loop: true, max_traversals: 2 },
+      ]);
+      expect(m.apply(doc)).toBeNull();
+      expect(doc.node('speed')).toEqual(n);
+      expect(doc.node('late')!.prompt).toContain('{{nodes.speed.data.ms}}');
+      doc.undo();
+      expect(doc.json, key).toEqual(before);
+    }
+    const m = form(reporting()); // one of its own lines changed since: that one stays
+    m.set('result_mode', 'exit_code');
+    m.set('to:sh.ok->done', 'late');
+    put(m, 'id', 'speed');
+    m.set('result_mode', 'json');
+    expect(m.draft.node('speed')).not.toHaveProperty('verdicts');
+    expect(m.draft.json.edges.map((e) => `${e.from}>${e.to}`)).toContain('speed.ok>late');
+  });
+
+  it('a new verdict gets a free name, also while another one is not right yet', () => {
+    const first = { requires_files: ['out.csv'], requires_data: 5 }; // does not parse
+    const m = form(reporting({ verdicts: { verdict_1: first } }));
+    m.press('add:out');
+    expect(node(m).verdicts).toEqual({ verdict_1: first, verdict_2: {} });
+    m.type('name:verdict_2', 'verdict_1');
+    m.settle();
+    expect(rowOf(m, 'name:verdict_2').problem).toMatchObject({ level: 'error', text: expect.stringMatching(/there already/) });
+    m.type('name:verdict_2', 'fail');
+    expect(rowOf(m, 'name:verdict_2').problem).toMatchObject({ level: 'error', text: expect.stringMatching(/taken/) });
+    m.type('name:verdict_2', 'slow');
+    m.settle();
+    expect(node(m).verdicts).toEqual({ verdict_1: first, slow: {} });
+    expect(m.draft.ports('sh')).toEqual(['verdict_1', 'slow', 'fail']);
+  });
+
+  it('a test or a landing has no choice of result, also where its file names the only one it can have', () => {
+    for (const role of ['test', 'land']) {
+      for (const o of [{}, { result_mode: 'exit_code' }]) {
+        const m = form({ cmd: 'x', role, ...o });
+        expect(shown(m), role).toMatch(/its exit code, always/);
+        expect(keys(m).filter((k) => /result/.test(k)), role).toEqual([]);
+        expect(node(m)).toMatchObject(o); // looking changes nothing
+      }
+      for (const o of [{ result_mode: 'json' }, { result_mode: 'exit_code', verdicts: ['a'] }, { data_schema: DATA }]) {
+        const m = form({ cmd: 'x', role, ...o });
+        expect(keys(m).filter((k) => /result/.test(k)), JSON.stringify(o)).toEqual(['clear:result']);
+        m.press('clear:result');
+        expect(Object.keys(node(m)).filter((k) => /^(result_mode|verdicts|data_schema)$/.test(k))).toEqual([]);
+        expect(node(m).role).toBe(role);
+        expect(keys(m)).not.toContain('clear:result');
+      }
+    }
+  });
+
+  it('what cannot be made a text is shown as that, and stays until it is edited', () => {
+    const evil: unknown[] = [{ toString: 1 }, [{ toString: null }], { toString: null, valueOf: 1 }, null];
+    for (const j of evil) {
+      const at = JSON.stringify(j);
+      const o = { result_mode: 'json', verdicts: { a: { requires_data: [j], requires_files: [j, 'x'], exclusive: j } }, data_schema: { k: { type: j, of: [j, 'y'] } } };
+      const m = form({ cmd: 'x', ...o });
+      expect(() => m.rows(), at).not.toThrow();
+      expect(shown(m), at).toMatch(/with .*, x/);
+      expect(shown(m), at).toMatch(/one of .*, y/);
+      expect(node(m), at).toMatchObject(o);
+      m.set('dtype:k', 'number');
+      expect(node(m).data_schema, at).toEqual({ k: { type: 'number' } });
+      for (const k of ['cmd', 'argv', 'cwd', 'subdir', 'env', 'role', 'timeout_sec', 'result_mode', 'verdicts', 'data_schema', 'label'])
+        for (const v of [j, [j], { a: j }]) {
+          const f = form({ cmd: 'x', ...(k === 'argv' ? { cmd: undefined } : {}), [k]: v });
+          expect(() => f.rows(), `${k} ${JSON.stringify(v)}`).not.toThrow();
+          expect(node(f)[k], k).toEqual(v);
+        }
+    }
+  });
+
+  it('`rex-wf ref|refs|branch` is told of a new name, whether it gets the step from data or by name', () => {
+    for (const sub of ['ref', 'refs', 'branch']) {
+      const m = form(reporting({}, (w) => {
+        w.nodes.push({ id: 'use', type: 'shell', argv: ['rex-wf', sub, '{{nodes.sh.data.who}}', '{{nodes.sh.data.ms}}'] });
+        w.nodes.push({ id: 'named', type: 'shell', argv: ['rex-wf', sub, 'sh'] });
+      }));
+      put(m, 'data:who', 'best');
+      expect(m.draft.node('use')!.argv).toEqual(['rex-wf', sub, '{{nodes.sh.data.best}}', '{{nodes.sh.data.ms}}']);
+      put(m, 'id', 'pick');
+      expect(m.draft.node('use')!.argv).toEqual(['rex-wf', sub, '{{nodes.pick.data.best}}', '{{nodes.pick.data.ms}}']);
+      expect(m.draft.node('named')!.argv).toEqual(['rex-wf', sub, 'pick']);
+    }
+  });
+
+  it('the variable of data that only a verdict requires goes along with the step, but not one that two steps have', () => {
+    const m = form(reporting({ data_schema: undefined, verdicts: { pass: { requires_data: ['ms', 'b_c'] }, regress: {} } }, (w) => {
+      w.nodes.push({ id: 'sh_b', type: 'shell', cmd: 'true', result_mode: 'json', data_schema: { c: { type: 'string' } } });
+      w.nodes.push({ id: 'use', type: 'shell', cmd: 'echo $WF_DATA_SH_MS $WF_DATA_SH_B_C $WF_DATA_SH_ANY' });
+    }));
+    put(m, 'id', 'speed');
+    expect(m.draft.node('use')!.cmd).toBe('echo $WF_DATA_SPEED_MS $WF_DATA_SH_B_C $WF_DATA_SH_ANY');
+    m.draft.renameData('speed', 'ms', 'p99');
+    expect(m.draft.node('use')!.cmd).toBe('echo $WF_DATA_SPEED_P99 $WF_DATA_SH_B_C $WF_DATA_SH_ANY');
+    expect(m.draft.node('speed')).toMatchObject({ verdicts: { pass: { requires_data: ['p99', 'b_c'] } } });
+    expect(m.draft.node('speed')!.data_schema).toBeUndefined();
+  });
+
   it('settings it does not show stay; a file that has anything there is shown, and can be put right', () => {
     const m = form(reporting({ note: 'mine' }));
     put(m, 'name:regress', 'slower');

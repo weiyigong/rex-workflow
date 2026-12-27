@@ -61,7 +61,10 @@ export function parseMaxTraversals(t: string): number {
   return Number(s);
 }
 
-const text = (key: string, value: unknown, o: { placeholder?: string; width?: number } = {}): Item => ({ kind: 'text', key, value: value === undefined ? '' : String(value), ...o });
+/** `v` to be read: a file may hold anything where a word is expected, also what cannot be made one. It stays as it is until it is edited. */
+const say = (v: unknown): string => (typeof v === 'string' ? v : v === undefined ? '' : typeof v === 'object' ? '(not a text)' : String(v));
+
+const text = (key: string, value: unknown, o: { placeholder?: string; width?: number } = {}): Item => ({ kind: 'text', key, value: say(value), ...o });
 const pills = (key: string, value: string | null, options: readonly Option[]): Item => ({ kind: 'pills', key, value, options });
 const button = (key: string, label: string): Item => ({ kind: 'button', key, label });
 const info = (t: string, tone: 'dim' | 'accent' = 'dim'): Item => ({ kind: 'info', text: t, tone });
@@ -256,7 +259,7 @@ export abstract class FormModel {
       .map((n) => {
         const c = this.draft.connectCheck(from, port, n.id);
         const back = n.id === from ? 'this step again: a loop' : c.ok && c.loop ? 'an earlier step: a loop' : '';
-        return { value: n.id, text: n.id, group: 'Go to', detail: [n.label, KIND[n.type], back].filter(Boolean).join(' · ') };
+        return { value: n.id, text: n.id, group: 'Go to', detail: [say(n.label), KIND[n.type], back].filter(Boolean).join(' · ') };
       });
   }
 
@@ -374,7 +377,7 @@ export const argsText = (args: readonly string[]): string => args.map((a) => lin
 export const parseArgs = (t: string): string[] => t.split(/\r?\n/).flatMap((l) => (l.trim() ? [unquoted(l.trim()) ?? l] : []));
 
 /** Environment variables, a `NAME=value` per line. */
-export const envText = (env: unknown): string => Object.entries((env ?? {}) as Record<string, unknown>).map(([k, v]) => `${k}=${lineOf(String(v), String(v) === String(v).trim())}`).join('\n');
+export const envText = (env: unknown): string => Object.entries((env ?? {}) as Record<string, unknown>).map(([k, v]) => `${k}=${lineOf(say(v), say(v) === say(v).trim())}`).join('\n');
 export function parseEnv(t: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const l of t.split(/\r?\n/).filter((x) => x.trim())) {
@@ -477,7 +480,7 @@ export class NodeFormModel extends FormModel {
   private tree: string | null = null;
   /**
    * What the command reported when its exit code was made to decide (`by`: the control that did it), with
-   * all lines as they were and as they are `now`: it comes back with the way it was left.
+   * all lines as they were and its own as they are `now`: it comes back with the way it was left.
    */
   private report: { by: 'role' | 'result_mode'; verdicts: unknown; data_schema: unknown; edges: RawEdge[]; now: RawEdge[] } | null = null;
   /** The step as it was when each place to run in was left, to come back to. */
@@ -550,7 +553,7 @@ export class NodeFormModel extends FormModel {
         rows.push(...this.agentRows(n));
         break;
       case 'shell':
-        rows.push(...this.commandRows(n), row('Use', pills('role', String(n.role ?? 'normal'), opts(['normal', 'Any command'], ['test', 'Test'], ['land', 'Land']))));
+        rows.push(...this.commandRows(n), row('Use', pills('role', say(n.role ?? 'normal'), opts(['normal', 'Any command'], ['test', 'Test'], ['land', 'Land']))));
         rows.push(
           ...this.resultRows(n),
           ...this.whereRows(n),
@@ -567,8 +570,8 @@ export class NodeFormModel extends FormModel {
         rows.push(...this.gateRows(n));
         break;
       case 'join': {
-        rows.push(row('Waits for', pills('mode', String(n.mode ?? 'all'), opts(['all', 'Every line in'], ['dispatched', 'Only the branches started']))));
-        if (n.mode === 'dispatched' || n.dispatcher !== undefined) rows.push(row('Started by', { kind: 'pick', key: 'dispatcher', value: String(n.dispatcher ?? ''), placeholder: '(pick the step that starts them)' }));
+        rows.push(row('Waits for', pills('mode', say(n.mode ?? 'all'), opts(['all', 'Every line in'], ['dispatched', 'Only the branches started']))));
+        if (n.mode === 'dispatched' || n.dispatcher !== undefined) rows.push(row('Started by', { kind: 'pick', key: 'dispatcher', value: say(n.dispatcher ?? ''), placeholder: '(pick the step that starts them)' }));
         rows.push(...this.port('Then', 'out'), ...this.section('more', 'Advanced', '', [this.labelRow(n)]));
         break;
       }
@@ -576,7 +579,7 @@ export class NodeFormModel extends FormModel {
         rows.push(...this.area('Report', 'template', n.template), ...this.port('Then', 'out'), ...this.section('more', 'Advanced', '', [this.labelRow(n)]));
         break;
       case 'end':
-        rows.push(row('The run is', pills('outcome', String(n.outcome ?? 'completed'), opts(['completed', 'Completed'], ['stopped', 'Stopped'], ['failed', 'Failed']))), this.labelRow(n));
+        rows.push(row('The run is', pills('outcome', say(n.outcome ?? 'completed'), opts(['completed', 'Completed'], ['stopped', 'Stopped'], ['failed', 'Failed']))), this.labelRow(n));
         break;
       case 'start':
         rows.push(...this.port('Then', 'out'), this.labelRow(n));
@@ -631,7 +634,7 @@ export class NodeFormModel extends FormModel {
       const known = VIA.some((o) => o.value === now) ? VIA : [...VIA, { value: now, label: now }];
       rows.push(row('Script file', text('script', script, { placeholder: 'scripts/check.sh', width: 34 }), { kind: 'pick', key: 'pick:script', value: '' }));
       // Nothing of the repository is in the folders that a run makes.
-      if (['run', 'iteration'].includes(String(n.cwd)) && script && !/^(\/|\{\{)/.test(script)) rows.push(row('', info(`looked for in the folder it runs in; the repository's is {{run.repo}}/${script}`)));
+      if (['run', 'iteration'].includes(say(n.cwd)) && script && !/^(\/|\{\{)/.test(script)) rows.push(row('', info(`looked for in the folder it runs in; the repository's is {{run.repo}}/${script}`)));
       rows.push(row('Run with', pills('via', now, known), ...(now === 'auto' && script ? [info(via ? `runs with ${via}` : 'runs by itself: it needs a #! line and chmod +x')] : [])));
     }
     rows.push(...this.area('Arguments', 'args', this.kept('args', n), { placeholder: '(none) one per line, without quotes' }));
@@ -640,7 +643,7 @@ export class NodeFormModel extends FormModel {
 
   /** The folder of the repository that relative paths of the command start from; null: not in the repository. */
   private from(n: RawNode): string | null {
-    return ['run', 'iteration'].includes(String(n.cwd)) ? null : typeof n.subdir === 'string' ? `${n.subdir.replace(/\/+$/, '')}/` : '';
+    return ['run', 'iteration'].includes(say(n.cwd)) ? null : typeof n.subdir === 'string' ? `${n.subdir.replace(/\/+$/, '')}/` : '';
   }
 
   /** What `auto` runs `script` with ('': itself). */
@@ -669,10 +672,13 @@ export class NodeFormModel extends FormModel {
   }
 
   private resultRows(n: RawNode): FormRow[] {
-    // A file may have what a test or a landing cannot: then this is where it goes away.
-    const none = n.result_mode === undefined && n.verdicts === undefined && n.data_schema === undefined;
-    if (none && (n.role === 'test' || n.role === 'land')) return [row('Result', info('its exit code, always'))];
-    const pick = row('Result', pills('result_mode', String(n.result_mode ?? 'exit_code'), RESULTS));
+    if (n.role === 'test' || n.role === 'land') {
+      // A file may have what these cannot: then this is where it goes away.
+      const more = (n.result_mode ?? 'exit_code') !== 'exit_code' || n.verdicts !== undefined || n.data_schema !== undefined;
+      const always = row('Result', info('its exit code, always'), ...(more ? [button('clear:result', '✕ Drop its verdicts and data')] : []));
+      return [{ ...always, about: ['result_mode', 'verdicts', 'data_schema', 'outs'] }];
+    }
+    const pick = row('Result', pills('result_mode', say(n.result_mode ?? 'exit_code'), RESULTS));
     if (!this.reports(n)) return [{ ...pick, about: ['verdicts', 'data_schema', 'outs'] }];
     return [pick, row('', info('before it exits with 0, it writes { "verdict": "…", "data": {…}, "summary": "…" } to the file $WF_RESULT_FILE'))];
   }
@@ -680,7 +686,7 @@ export class NodeFormModel extends FormModel {
   private dataRows(n: RawNode): FormRow[] {
     const fields = Object.entries(rawData(n));
     const rows = fields.map(([k, f], i) =>
-      row(i ? '' : 'Data', text(`data:${k}`, k, { width: 16 }), pills(`dtype:${k}`, String(f.type ?? ''), DATA_TYPES), ...(Array.isArray(f.of) ? [info(`one of ${f.of.join(', ')}`)] : []), button(`undata:${k}`, '✕')),
+      row(i ? '' : 'Data', text(`data:${k}`, k, { width: 16 }), pills(`dtype:${k}`, say(f.type), DATA_TYPES), ...(Array.isArray(f.of) ? [info(`one of ${f.of.map(say).join(', ')}`)] : []), button(`undata:${k}`, '✕')),
     );
     rows.push(row(fields.length ? '' : 'Data', button('add:data', '+ Add data field'), ...(fields.length ? [] : [info(`later steps read it as {{nodes.${n.id}.data.…}}`)])));
     return this.also(rows, 'data_schema');
@@ -691,10 +697,30 @@ export class NodeFormModel extends FormModel {
     const n = d.node(this.node)!;
     const was = this.reports(n) ? structuredClone({ verdicts: n.verdicts, data_schema: n.data_schema, edges: d.json.edges }) : null;
     f();
-    if (was) this.report = { by, ...was, now: structuredClone(d.json.edges) };
+    if (was) this.report = { by, ...was, now: structuredClone(this.mine(d.json.edges)) };
   }
 
-  /** The command reports itself, as it did before; its lines too, unless a line was changed since. */
+  /** Those of `edges` that leave this step. */
+  private mine(edges: readonly RawEdge[]): RawEdge[] {
+    return edges.filter((e) => nodeOf(e) === this.node);
+  }
+
+  /** What was kept of the command names the step as it was called then: it is `to` now. */
+  private renamed(from: string, to: string): void {
+    const r = this.report;
+    if (!r || from === to) return;
+    const id = (x: unknown) => (x === from ? to : x);
+    const edges = (es: RawEdge[]) =>
+      es.map((e) => {
+        const { node, port } = parseEdgeFrom(e.from);
+        return { ...e, from: `${id(node)}.${port}`, to: id(e.to) as string, ...(e.on_exhausted === undefined ? {} : { on_exhausted: id(e.on_exhausted) as string }) };
+      });
+    // Fields that name steps may name this one.
+    const fields = Object.entries(rawData({ data_schema: r.data_schema } as unknown as RawNode)).map(([k, f]) => [k, f.type === 'node_ref' && Array.isArray(f.of) ? { ...f, of: f.of.map(id) } : f]);
+    this.report = { ...r, edges: edges(r.edges), now: edges(r.now), ...(fields.length ? { data_schema: Object.fromEntries(fields) } : {}) };
+  }
+
+  /** The command reports itself, as it did before; its verdicts and lines too, unless one of its lines was changed since. */
   private byReport(d: WorkflowDoc): void {
     const id = this.node;
     d.setResultMode(id, 'json');
@@ -702,14 +728,22 @@ export class NodeFormModel extends FormModel {
     this.report = null;
     if (!r) return;
     if (r.data_schema !== undefined) d.setNodeField(id, 'data_schema', r.data_schema);
-    if (!isDeepStrictEqual(d.json.edges, r.now)) return;
+    if (!isDeepStrictEqual(this.mine(d.json.edges), r.now)) return;
     if (r.verdicts !== undefined) d.setNodeField(id, 'verdicts', r.verdicts);
-    d.adopt({ ...d.json, edges: r.edges });
+    // In the places they had, among the lines of other steps as those are now.
+    const others = new Map(d.json.edges.filter((e) => nodeOf(e) !== id).map((e) => [edgeId(e), e]));
+    const edges = r.edges.flatMap((e) => {
+      if (nodeOf(e) === id) return d.node(e.to) ? [e] : [];
+      const now = others.get(edgeId(e));
+      others.delete(edgeId(e));
+      return now ? [now] : [];
+    });
+    d.adopt({ ...d.json, edges: [...edges, ...others.values()] });
   }
 
   private extras(n: RawNode): string {
     const vars = Object.keys((n.env ?? {}) as object).length;
-    return [n.timeout_sec === undefined ? '' : `${n.timeout_sec} s`, vars ? `${vars} variable${vars > 1 ? 's' : ''}` : ''].filter(Boolean).join(' · ');
+    return [n.timeout_sec === undefined ? '' : `${say(n.timeout_sec)} s`, vars ? `${vars} variable${vars > 1 ? 's' : ''}` : ''].filter(Boolean).join(' · ');
   }
 
   /** Write the command another way. What the way it leaves had comes back with it, unless it was changed since. */
@@ -740,19 +774,19 @@ export class NodeFormModel extends FormModel {
   private rewritten(n: RawNode, to: RunMode): Written {
     const argv = argvOf(n);
     if (to === 'inline') return { cmd: argv?.[0] && !argv.some((a) => a.includes('{{')) ? commandText({ argv }) : '', argv: undefined };
-    const words = argv ?? plainWords(String(n.cmd ?? ''));
+    const words = argv ?? plainWords(say(n.cmd ?? ''));
     return { cmd: undefined, argv: words?.[0] && (to === 'args' || isScriptCall(words)) ? words : [''] };
   }
 
   /** Why the command is empty now, while the one that it was before can still come back. */
   private notTaken(n: RawNode): FormRow[] {
     const now = { cmd: n.cmd, argv: n.argv };
-    if (String(argvOf(n)?.[0] ?? n.cmd ?? '') !== '') return [];
+    if (say(argvOf(n)?.[0] ?? n.cmd ?? '') !== '') return [];
     const old = [...this.wrote].find(([, w]) => isDeepStrictEqual(w.now, now) && !!(argvOf(w.had)?.[0] ?? w.had.cmd));
     if (!old) return [];
     const [from, { had }] = old;
     const back = `${MODES.find((o) => o.value === from)!.label} still has it`;
-    const vars = (argvOf(had) ?? [String(had.cmd ?? '')]).some((t) => t.includes('{{'));
+    const vars = (argvOf(had) ?? [say(had.cmd ?? '')]).some((t) => t.includes('{{'));
     const why = !vars || (from !== 'inline' && this.runMode !== 'inline') ? 'the command as it was cannot be written this way' : from === 'inline' ? 'not taken over: each variable would be one argument here, whatever is in it' : 'not taken over: a shell would read the values of its variables as part of the command';
     return [row('', info(`${why} · ${back}`))];
   }
@@ -795,9 +829,9 @@ export class NodeFormModel extends FormModel {
       ...(this.o.canEdit ? [button(`editor:${key}`, 'Open in $EDITOR')] : []),
       ...(o.extra ?? []),
     ];
-    const rows: FormRow[] = [row(label, { kind: 'area', key, value: value === undefined ? '' : String(value), ...(o.placeholder ? { placeholder: o.placeholder } : {}) })];
+    const rows: FormRow[] = [row(label, { kind: 'area', key, value: say(value), ...(o.placeholder ? { placeholder: o.placeholder } : {}) })];
     if (buttons.length) rows.push(row('', ...buttons));
-    if (this.preview === key) rows.push(row('', info(this.explained(String(value ?? ''), key))));
+    if (this.preview === key) rows.push(row('', info(this.explained(say(value), key))));
     return rows;
   }
 
@@ -838,7 +872,7 @@ export class NodeFormModel extends FormModel {
     const where = this.runIn;
     const rows = [row('Run in', pills('run_in', where, opts(['new', 'New pane'], ['pane', 'Existing pane'], ['reuse', 'Reuse earlier step'])))];
     if (where === 'reuse') {
-      const from = parseSession(n.session as string).kind === 'reuse' ? String(n.session).slice('reuse:'.length) : '';
+      const from = parseSession(n.session as string).kind === 'reuse' ? say(n.session).slice('reuse:'.length) : '';
       rows.push(row('Earlier step', { kind: 'pick', key: 'session', value: from, placeholder: '(pick a step)' }));
       rows.push({ ...row('', info(`it works on in the pane and checkout of ${from}, with its agent${def ? ` (${this.settings(def)})` : ''}`)), about: ['workspace', 'agent', 'provider', 'native', 'model', 'effort', 'mode'] });
     } else {
@@ -860,7 +894,7 @@ export class NodeFormModel extends FormModel {
   }
 
   private settings(def: AgentDefinition): string {
-    return [def.provider, def.native, def.model, def.effort].filter(Boolean).join(' · ');
+    return [def.provider, def.native, def.model, def.effort].filter(Boolean).map(say).join(' · ');
   }
 
   private whoRows(n: RawNode, def: AgentDefinition | undefined, attach: boolean): FormRow[] {
@@ -898,7 +932,7 @@ export class NodeFormModel extends FormModel {
   private placeRows(n: RawNode): FormRow[] {
     const s = parseSession(n.session as string | undefined);
     return [
-      row('Works in', pills('workspace', String(n.workspace ?? 'worktree'), PLACES)),
+      row('Works in', pills('workspace', say(n.workspace ?? 'worktree'), PLACES)),
       row('Conversation', pills('talk', s.kind === 'fork' ? 'fork' : 'new', opts(['new', 'New'], ['fork', 'Copy of an earlier step'])), ...(s.kind === 'fork' ? [{ kind: 'pick' as const, key: 'session', value: s.target }] : [])),
       ...(s.kind === 'fork' ? [] : [{ label: '', items: [], about: ['session'] }]),
     ];
@@ -906,10 +940,10 @@ export class NodeFormModel extends FormModel {
 
   private moreRows(n: RawNode): FormRow[] {
     return [
-      row('On a next pass', pills('on_reentry', String(n.on_reentry ?? 'continue'), opts(['continue', 'Continue the conversation'], ['fresh', 'Start afresh']))),
+      row('On a next pass', pills('on_reentry', say(n.on_reentry ?? 'continue'), opts(['continue', 'Continue the conversation'], ['fresh', 'Start afresh']))),
       ...this.area('Task then', 'reentry_prompt', n.reentry_prompt, { placeholder: '(the same task)' }),
       row('Also writes', { kind: 'check', key: 'writes_brief', value: n.writes_brief === true, label: 'a brief for the later steps' }, { kind: 'check', key: 'notes', value: n.notes === true, label: 'notes.md' }),
-      row('Must deliver', text('requires_files', Array.isArray(n.requires_files) ? n.requires_files.join(', ') : '', { placeholder: '(no extra files)', width: 34 }), info('files, with commas')),
+      row('Must deliver', text('requires_files', Array.isArray(n.requires_files) ? n.requires_files.map(say).join(', ') : '', { placeholder: '(no extra files)', width: 34 }), info('files, with commas')),
       row('Quiet after', text('quiet_after_sec', n.quiet_after_sec, { placeholder: '600', width: 8 }), info('seconds without output')),
       this.labelRow(n),
     ];
@@ -953,7 +987,7 @@ export class NodeFormModel extends FormModel {
           ...(v.length > 1 && !shell ? [{ kind: 'check' as const, key: `only:${name}`, value: spec.exclusive === true, label: 'exclusive' }] : []),
           ...(v.length > 1 ? [button(`drop:${name}`, '✕')] : []),
         ]),
-        ...(needs.length ? [row('', info(`with ${needs.join(', ')}`))] : []),
+        ...(needs.length ? [row('', info(`with ${needs.map(say).join(', ')}`))] : []),
       ];
     });
     rows.push(row('', button('add:out', shell ? '+ Add verdict' : '+ Add outcome')));
@@ -1037,6 +1071,8 @@ export class NodeFormModel extends FormModel {
         return d.renameData(id, rest, value.trim());
       case 'undata':
         return d.dropData(id, rest);
+      case 'clear':
+        return d.setResultMode(id, 'exit_code');
       case 'dtype': {
         const { of, ...f } = rawData(n)[rest]!;
         // The texts or steps to choose from mean nothing for another type.
@@ -1146,7 +1182,10 @@ export class NodeFormModel extends FormModel {
   }
 
   protected override settled(key: string, value: string): void {
-    if (key === 'id') this.node = value.trim();
+    if (key === 'id') {
+      this.renamed(this.node, value.trim());
+      this.node = value.trim();
+    }
     if (key === 'slot') this.pick = null;
     if (key === 'args' || key === 'env') this.lines.set(key, value);
   }
@@ -1393,7 +1432,7 @@ export class NodeFormModel extends FormModel {
         title: `In whose worktree ${id} runs`,
         noun: 'steps',
         list: this.draft.worktreeChoices(id).map((c) => ({ value: c.node, text: c.node, group: c.before ? 'Earlier steps' : 'Not before this step', detail: c.root === c.node ? '' : `the one of ${c.root}` })),
-        current: String(this.n?.cwd ?? '').slice('worktree:'.length),
+        current: say(this.n?.cwd ?? '').slice('worktree:'.length),
       };
     if (key === 'pick:native') {
       const provider = this.agent!.provider;
@@ -1417,16 +1456,16 @@ export class NodeFormModel extends FormModel {
         title: fork ? `Whose conversation ${id} starts from` : `Whose pane ${id} works on in`,
         noun: 'steps',
         list: fits.map((c) => ({ value: c.node, text: c.node, group: 'Earlier steps', detail: `${this.settings(this.draft.agentOf(c.node)!)}${c.adopts ? `: ${id} gets this agent too` : ''}` })),
-        current: parseSession(this.n?.session as string | undefined).kind === 'new' ? undefined : String(this.n!.session).split(':')[1],
+        current: parseSession(this.n?.session as string | undefined).kind === 'new' ? undefined : say(this.n!.session).split(':')[1],
       };
     }
-    if (key === 'dispatcher') return { title: `Which step starts the branches ${id} waits for`, noun: 'steps', list: this.steps((x) => x.id !== id && this.draft.ports(x.id).length > 1), current: String(this.n?.dispatcher ?? '') };
+    if (key === 'dispatcher') return { title: `Which step starts the branches ${id} waits for`, noun: 'steps', list: this.steps((x) => x.id !== id && this.draft.ports(x.id).length > 1), current: say(this.n?.dispatcher ?? '') };
     if (kind === 'shown') return { title: `Which result ${id} shows`, noun: 'steps', list: this.steps((x) => ['agent', 'shell', 'report'].includes(x.type)) };
     return null;
   }
 
   private steps(which: (n: RawNode) => boolean): Choice[] {
-    return this.draft.json.nodes.filter(which).map((n) => ({ value: n.id, text: n.id, group: 'Steps', detail: [n.label, KIND[n.type]].filter(Boolean).join(' · ') }));
+    return this.draft.json.nodes.filter(which).map((n) => ({ value: n.id, text: n.id, group: 'Steps', detail: [say(n.label), KIND[n.type]].filter(Boolean).join(' · ') }));
   }
 
   // --- what is wrong ----------------------------------------------------------
