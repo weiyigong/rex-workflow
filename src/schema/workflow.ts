@@ -10,10 +10,24 @@ export const PORT_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
 const NodeId = z.string().regex(NODE_ID_RE, 'node id must match ^[a-z][a-z0-9_]{0,31}$');
 const PortId = z.string().regex(PORT_ID_RE, 'port id must match ^[a-z][a-z0-9_]{0,31}$');
 const Ui = z.record(z.string(), z.unknown()).optional();
+const noNul = (s: string) => !s.includes('\0');
 const RelPath = z
   .string()
   .min(1)
+  .refine(noNul, 'must not contain NUL')
   .refine((p) => !p.startsWith('/') && !p.split('/').includes('..'), 'must be a relative path inside the iteration folder');
+
+/**
+ * `schema`, which has names of the file's own as keys, but no `__proto__`, as JSON can hold one: zod would leave
+ * that out without a word, and what the file declares would not be what runs.
+ */
+export function noProto<S extends z.ZodType>(schema: S): S {
+  const checked = z.preprocess((v, ctx) => {
+    if (typeof v === 'object' && v !== null && Object.hasOwn(v, '__proto__')) ctx.addIssue({ code: 'custom', path: ['__proto__'], message: '"__proto__" cannot be a name here' });
+    return v;
+  }, schema);
+  return checked as unknown as S; // what may go in is the same
+}
 
 export const VerdictSpecSchema = z.strictObject({
   exclusive: z.boolean().default(false),
@@ -62,13 +76,12 @@ export const AgentNodeSchema = z.strictObject({
   notes: z.boolean().optional(),
   prompt: z.string().min(1),
   reentry_prompt: z.string().min(1).optional(),
-  verdicts: z.union([z.array(PortId).min(1), z.record(PortId, VerdictSpecSchema)]).optional(),
-  data_schema: z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), DataFieldSchema).optional(),
+  verdicts: noProto(z.union([z.array(PortId).min(1), z.record(PortId, VerdictSpecSchema)])).optional(),
+  data_schema: noProto(z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), DataFieldSchema)).optional(),
   requires_files: z.array(RelPath).default([]),
   quiet_after_sec: z.number().int().min(0).default(600),
 });
 
-const noNul = (s: string) => !s.includes('\0');
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** Why a `shell` step may not set env var `name`, or null. The engine's own names carry facts of the run. */
@@ -98,8 +111,8 @@ export const ShellNodeSchema = z
     timeout_sec: z.number().int().positive().default(600),
     /** `json`: after exit 0, what the command wrote to `$WF_RESULT_FILE` says where the run goes on and with which data. */
     result_mode: z.enum(['exit_code', 'json']).default('exit_code'),
-    verdicts: z.union([z.array(PortId).min(1), z.record(PortId, VerdictSpecSchema)]).optional(),
-    data_schema: z.record(z.string().regex(DATA_KEY_RE, 'a data key must match ^[a-z][a-z0-9_]{0,31}$'), DataFieldSchema).optional(),
+    verdicts: noProto(z.union([z.array(PortId).min(1), z.record(PortId, VerdictSpecSchema)])).optional(),
+    data_schema: noProto(z.record(z.string().regex(DATA_KEY_RE, 'a data key must match ^[a-z][a-z0-9_]{0,31}$'), DataFieldSchema)).optional(),
   })
   .superRefine((n, ctx) => {
     const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: 'custom', path, message });

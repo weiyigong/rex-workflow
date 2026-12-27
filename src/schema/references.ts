@@ -6,8 +6,8 @@
 import { gitNeeds } from './gitNeeds.ts';
 import { Graph } from './graph.ts';
 import { DISCUSSION_FIELDS, type DiscussionField, NODE_FIELDS, type NodeField, RUN_FIELDS, type RunField, SHELL_RESULT_VAR, SHELL_RUN_VARS, type ShellRunVar, type TemplateRef, nodeShellVar, parseTemplate } from './template.ts';
-import { TEMPLATED_FIELDS, refProblems, shellRefDiagnostics } from './validate.ts';
-import { type Workflow, type WorkflowNode, agentVerdicts, isJsonShell, shellVerdicts } from './workflow.ts';
+import { TEMPLATED_FIELDS, declaredKeys, refProblems, shellRefDiagnostics } from './validate.ts';
+import { type Workflow, type WorkflowNode, isJsonShell } from './workflow.ts';
 
 export interface Reference {
   /** `{{…}}`, or `$WF_…` for a shell command. */
@@ -89,7 +89,7 @@ export function referencesFor(wf: Workflow, id: string, field = 'cmd'): Referenc
   };
   const addShell = (name: string, detail: string) => {
     // The command under test alone: what other commands of the workflow get wrong is not about this name.
-    const nodes = wf.nodes.map((x) => (x.type !== 'shell' ? x : { id: x.id, type: x.type, result_mode: x.result_mode, data_schema: x.data_schema, cmd: x.id === id ? `$${name}` : 'true' }));
+    const nodes = wf.nodes.map((x) => (x.type !== 'shell' ? x : { id: x.id, type: x.type, result_mode: x.result_mode, verdicts: x.verdicts, data_schema: x.data_schema, cmd: x.id === id ? `$${name}` : 'true' }));
     if (!shellRefDiagnostics({ nodes }).some((d) => d.level === 'error')) shell.push({ text: `$${name}`, group: 'Shell variables', detail });
   };
 
@@ -111,12 +111,8 @@ export function referencesFor(wf: Workflow, id: string, field = 'cmd'): Referenc
     const say = (d: string) => [d, ...from].join(' · ');
     const group = `Results of ${src.id}${src.id === id ? ' (this step)' : ''}`;
     for (const f of NODE_FIELDS) add({ kind: 'nodes', node: src.id, field: f }, `nodes.${src.id}.${f}`, group, say(nodeDetail(src, f)));
-    const verdicts = src.type === 'agent' ? agentVerdicts(src) : isJsonShell(src) ? shellVerdicts(src) : null;
-    if (!verdicts) continue;
     // Without a data_schema a step may report any key; the ones its verdicts require are known.
-    const schema = (src as { data_schema?: object }).data_schema;
-    const keys = schema ? Object.keys(schema) : [...new Set(Object.values(verdicts).flatMap((v) => v.requires_data))];
-    for (const key of keys) add({ kind: 'nodes_data', node: src.id, key }, `nodes.${src.id}.data.${key}`, group, say('data it reports'));
+    if (src.type === 'agent' || isJsonShell(src)) for (const key of declaredKeys(src)) add({ kind: 'nodes_data', node: src.id, key }, `nodes.${src.id}.data.${key}`, group, say('data it reports'));
   }
   return field === 'cmd' ? [...out, ...shell] : out;
 }

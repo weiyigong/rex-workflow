@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { DATA_KEY_RE, type DataField, DataFieldSchema, type VerdictSpec, VerdictSpecSchema } from './workflow.ts';
+import { DATA_KEY_RE, type DataField, DataFieldSchema, type VerdictSpec, VerdictSpecSchema, noProto } from './workflow.ts';
 
 /** Run ids appear in branch names (`wf/<run>/<node>`), refs and tickets, so they are kept conservative. */
 export const RUN_ID_RE = /^[a-z0-9][a-z0-9-]{2,40}$/;
@@ -41,8 +41,8 @@ export const InputJsonSchema = z.object({
   iter: z.number().int().positive(),
   generation: z.number().int().nonnegative(),
   provider: z.string().nullable().default(null),
-  verdicts: z.record(z.string(), VerdictSpecSchema),
-  data_schema: z.record(z.string(), DataFieldSchema).default({}),
+  verdicts: noProto(z.record(z.string(), VerdictSpecSchema)),
+  data_schema: noProto(z.record(z.string(), DataFieldSchema)).default({}),
   requires_files: z.array(z.string()).default([]),
   writes_brief: z.boolean().default(false),
   /** Path of the published brief (`nodes/_context/brief.md`), set when writes_brief. */

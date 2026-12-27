@@ -65,6 +65,37 @@ describe('what a command may declare', () => {
     for (const bad of ['P99', '9a', 'a-b', 'a'.repeat(33)]) expect(codes(wf({ ...JSON_MODE, data_schema: { [bad]: { type: 'string' } } })), bad).not.toEqual([]);
   });
 
+  it('a verdict of a command requires only what its result file can hold; an agent is as free as it was', () => {
+    for (const bad of ['P99', 'a-b', 'a.b', '9a']) {
+      const v = { pass: { requires_data: [bad] } };
+      expect(codes(wf({ ...JSON_MODE, verdicts: v }, ['pass'])), bad).toEqual(['requires_data_key']);
+      const raw = wf({}, ['pass']);
+      raw.nodes[1] = { id: 'bench', type: 'agent', agent: 'x', prompt: 'P', verdicts: v };
+      expect(codes({ ...raw, agents: { x: { provider: 'claude' } } }), bad).toEqual([]);
+    }
+  });
+
+  it('no required file has a NUL in its name', () => {
+    const errors = (o: Raw) => validateWorkflow(wf({ ...JSON_MODE, ...o }, ['pass'])).diagnostics.map((d) => d.message).join();
+    expect(errors({ verdicts: { pass: { requires_files: ['a\0b'] } } })).not.toBe('');
+    const agent = { id: 'a', type: 'agent', agent: 'x', prompt: 'P' };
+    expect(WorkflowSchema.safeParse({ ...wf({}), nodes: [{ ...agent, requires_files: ['ab'] }] }).success).toBe(true);
+    expect(WorkflowSchema.safeParse({ ...wf({}), nodes: [{ ...agent, requires_files: ['a\0b'] }] }).error!.issues[0]!.message).toMatch(/NUL/);
+  });
+
+  it('a name `__proto__` is refused, not left out without a word', () => {
+    const own = (v: string) => JSON.parse(`{ "ok": ${v}, "__proto__": ${v} }`);
+    for (const o of [{ verdicts: own('{}') }, { data_schema: own('{ "type": "string" }') }]) {
+      const said = validateWorkflow(wf({ ...JSON_MODE, ...o }));
+      expect([said.ok, said.diagnostics.map((d) => d.message).join()], Object.keys(o)[0]).toEqual([false, expect.stringMatching(/"__proto__" cannot be a name here/)]);
+      const agent = WorkflowSchema.safeParse({ ...wf({}), nodes: [{ id: 'a', type: 'agent', agent: 'x', prompt: 'P', ...o }] });
+      expect(agent.success, Object.keys(o)[0]).toBe(false);
+      const input = { ticket: 'run-1:a:1', run_id: 'run-1', node_id: 'a', iter: 1, generation: 0, verdicts: {}, created_at: '' };
+      expect(InputJsonSchema.safeParse(input).success).toBe(true);
+      expect(InputJsonSchema.safeParse({ ...input, ...o }).success).toBe(false);
+    }
+  });
+
   it('a number or a boolean has no list to choose from; the older types are as they were', () => {
     for (const type of ['number', 'boolean']) {
       expect(DataFieldSchema.safeParse({ type }).success).toBe(true);
@@ -83,7 +114,8 @@ describe('what later steps may use', () => {
     expect(said(on, { cmd: 'echo {{nodes.bench.data.nope}}' })).toEqual(['warning template_data_key']);
     expect(said(on, { cmd: 'echo $WF_DATA_BENCH_NOPE' })).not.toEqual([]);
     expect(said(JSON_MODE, { cmd: 'echo $WF_DATA_BENCH_ANY' })).toEqual([]); // nothing declared: any key
-    expect(said({}, { cmd: 'echo {{nodes.bench.data.x}}' })).toEqual(['error template_data_key']);
+    expect(said({}, { cmd: 'echo {{nodes.bench.data.x}}' })).toEqual(['warning template_data_key']); // files from before still run
+    expect(validateWorkflow(wf({}, ['ok'], { cmd: 'echo {{nodes.bench.data.x}}' })).diagnostics[0]!.message).toMatch(/"bench" reports no data: that takes result_mode: "json"/);
     const texts = referencesFor(WorkflowSchema.parse(wf(on)), 'after').map((r) => r.text);
     expect(texts).toEqual(expect.arrayContaining(['$WF_DATA_BENCH_LATENCY_MS', '{{nodes.bench.data.latency_ms}}', '$WF_DATA_BENCH_BEST']));
     expect(texts).not.toContain('$WF_RESULT_FILE');
@@ -100,6 +132,32 @@ describe('what later steps may use', () => {
     raw.edges[2] = { from: 'bench_b.ok', to: 'use' };
     raw.edges.push({ from: 'use.ok', to: 'done' });
     expect(codes(raw)).toEqual(['data_env_collision']);
+  });
+
+  it('what a verdict requires is known too, of an agent and of a command, and may clash with a declared field', () => {
+    // `a` names no fields, but needs `b_c`; `a_b` declares `c`: both are $WF_DATA_A_B_C.
+    const two = (a: Raw, use: string) => ({
+      version: 1,
+      name: 'w',
+      agents: { x: { provider: 'claude' } },
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: 'a', ...a, verdicts: { ready: { requires_data: ['b_c', 'only'] } } },
+        { id: 'a_b', type: 'shell', cmd: 'true', ...JSON_MODE, data_schema: { c: { type: 'string' } } },
+        { id: 'use', type: 'shell', cmd: use },
+        { id: 'done', type: 'end' },
+      ],
+      edges: [{ from: 'start.out', to: 'a' }, { from: 'a.ready', to: 'a_b' }, { from: 'a_b.ok', to: 'use' }, { from: 'use.ok', to: 'done' }],
+    });
+    for (const a of [{ type: 'agent', agent: 'x', prompt: 'P' }, { type: 'shell', cmd: 'true', ...JSON_MODE }]) {
+      expect(codes(two(a, 'echo $WF_DATA_A_B_C')), a.type).toEqual(['data_env_collision']);
+      expect(codes(two(a, 'true')), a.type).toEqual([]);
+      expect(codes(two(a, 'true'), 'warning'), a.type).toEqual(['data_env_collision']);
+      expect(codes(two(a, 'echo $WF_DATA_A_ONLY $WF_DATA_A_ANY')), a.type).toEqual([]); // it may report any other key
+      const texts = referencesFor(WorkflowSchema.parse(two(a, 'true')), 'use').map((r) => r.text);
+      expect(texts, a.type).toEqual(expect.arrayContaining(['{{nodes.a.data.b_c}}', '{{nodes.a_b.data.c}}', '$WF_DATA_A_ONLY']));
+      expect(texts, a.type).not.toContain('$WF_DATA_A_B_C');
+    }
   });
 
   it('`$WF_RESULT_FILE` in the command that writes it, and nowhere else', () => {
@@ -227,7 +285,7 @@ describe('the file itself', () => {
     expect(ITER_FILES.shellResult).toBe('shell-result.json');
     expect(ITER_FILES.shellResult).not.toBe(ITER_FILES.result);
     // A daemon that a command starts passes its own environment on to every later one.
-    expect(daemonEnv({ WF_RESULT_FILE: '/x', KEPT: '1' })).toEqual({ KEPT: '1' });
+    expect(daemonEnv({ WF_RESULT_FILE: '/x', WF_DATA_BENCH_MS: '1', KEPT: '1' })).toEqual({ KEPT: '1' });
   });
 
   it('has a size it may not pass', () => {

@@ -20,6 +20,7 @@ import {
   type VerdictSpec,
   type Workflow,
   type WorkflowNode,
+  DATA_KEY_RE,
   RESERVED_NODE_IDS,
   WorkflowSchema,
   agentVerdicts,
@@ -251,11 +252,21 @@ export function cliNodeArgIsLocal(runBefore: string | undefined, after: string):
 }
 
 /** The part of a workflow the shell-reference checks read (a parsed Workflow or the editor's raw JSON). */
-type ShellRefInput = { nodes: readonly { id: string; type: string; cmd?: unknown; argv?: unknown; result_mode?: unknown; data_schema?: unknown }[] };
+type ShellRefInput = { nodes: readonly { id: string; type: string; cmd?: unknown; argv?: unknown; result_mode?: unknown; verdicts?: unknown; data_schema?: unknown }[] };
 
-/** Data keys a node declares (`data_schema`), i.e. the `<KEY>`s of its `WF_DATA_<ID>_<KEY>` vars. */
-const declaredKeys = (n: ShellRefInput['nodes'][number]): string[] =>
-  typeof n.data_schema === 'object' && n.data_schema !== null && !Array.isArray(n.data_schema) ? Object.keys(n.data_schema) : [];
+const keyed = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+
+/** Whether a node says which data it reports. One that does not may report any key, also besides those its verdicts require. */
+const listsData = (n: { data_schema?: unknown }): boolean => Object.keys(keyed(n.data_schema)).length > 0;
+
+/**
+ * Data keys that node `n` (parsed, or the editor's raw JSON) is known to report: the fields of its
+ * `data_schema` and what its verdicts require. The `<KEY>`s of its `WF_DATA_<ID>_<KEY>` vars that have an owner.
+ */
+export function declaredKeys(n: { id: string; verdicts?: unknown; data_schema?: unknown }): string[] {
+  const required = Object.values(keyed(n.verdicts)).flatMap((v) => keyed(v).requires_data);
+  return [...new Set([...Object.keys(keyed(n.data_schema)), ...required.filter((k) => typeof k === 'string')])];
+}
 
 /**
  * Shell commands that name a node which does not exist (a node was renamed or deleted, or a typo):
@@ -265,7 +276,7 @@ const declaredKeys = (n: ShellRefInput['nodes'][number]): string[] =>
  * data key (`rex-wf done --data`), and so does a command with `result_mode: "json"`, so every
  * `$WF_DATA_<ID>_<KEY>` of such a node is accepted.
  *
- * Also reported: declared data fields whose env names coincide (node `a` key `b_c` and node `a_b` key
+ * Also reported: known data fields (`declaredKeys`) whose env names coincide (node `a` key `b_c` and node `a_b` key
  * `c` are both `WF_DATA_A_B_C`), since the engine sets one and silently drops the other. An error when
  * a command uses that name, a warning otherwise.
  */
@@ -279,7 +290,7 @@ export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
       envOwners.set(name, [...(envOwners.get(name) ?? []), `${n.id}.${k}`]);
     }
   }
-  const anyKey = wf.nodes.filter((n) => (n.type === 'agent' || (n.type === 'shell' && n.result_mode === 'json')) && !declaredKeys(n).length).map((n) => `${n.id.toUpperCase()}_`);
+  const anyKey = wf.nodes.filter((n) => (n.type === 'agent' || (n.type === 'shell' && n.result_mode === 'json')) && !listsData(n)).map((n) => `${n.id.toUpperCase()}_`);
   const out: Diagnostic[] = [];
   const used = new Set<string>();
   for (const n of wf.nodes) {
@@ -344,6 +355,10 @@ function validateShellResult(n: ShellNode, g: Graph, err: Report) {
   if (n.role !== 'normal') return err('result_mode_role', `role: "${n.role}" goes by the exit code alone: result_mode: "json" is not allowed`, n.id);
   const verdicts = shellVerdicts(n);
   if (!Object.keys(verdicts).length) err('no_verdict', 'verdicts is empty: declare one, or leave it out for "ok"', n.id);
+  // Its result file can hold no other key, so such a verdict could never be reported.
+  for (const [v, spec] of Object.entries(verdicts)) {
+    for (const k of spec.requires_data) if (!DATA_KEY_RE.test(k)) err('requires_data_key', `verdict "${v}" requires data "${k}": a data key must match ${DATA_KEY_RE.source}`, n.id);
+  }
   if (Object.hasOwn(verdicts, 'fail')) err('reserved_verdict', '"fail" is a reserved port (a nonzero exit or a timeout)', n.id);
   validateOutcomes(n, verdicts, g, err);
 }
@@ -694,7 +709,7 @@ export function refProblems(ref: TemplateRef, raw: string, n: WorkflowNode, g: G
       else warn('template_no_field', `{{${raw}}}: a ${src.type} node leaves no ${ref.field}${src.type === 'shell' ? ' (use log)' : ''}`);
     }
     if (ref.kind === 'nodes_data') {
-      if (src.type === 'shell' && !isJsonShell(src)) err('template_data_key', `{{${raw}}}: "${ref.node}" reports no data: that takes result_mode: "json"`);
+      if (src.type === 'shell' && !isJsonShell(src)) warn('template_data_key', `{{${raw}}}: "${ref.node}" reports no data: that takes result_mode: "json"`);
       else if (src.type !== 'agent' && src.type !== 'shell') warn('template_data_key', `{{${raw}}}: only agents and commands report data`);
       else if (src.data_schema && !Object.hasOwn(src.data_schema, ref.key)) warn('template_data_key', `{{${raw}}}: "${ref.key}" is not in ${ref.node}.data_schema`);
     }
