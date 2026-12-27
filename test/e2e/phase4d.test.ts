@@ -57,12 +57,38 @@ async function refused(r: ReturnType<typeof cli>, says: string | RegExp) {
   expect(stdout).toBe('');
   expect(stderr).toMatch(says);
 }
-/** Kill the daemon without a word, as a crash would. */
-async function crash(e: Env): Promise<number> {
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+/**
+ * The daemon stops where it is, and the run's canvas closes, which would start another one as soon as it is
+ * gone. The canvas goes second: a daemon that still acts would open it again.
+ */
+async function freeze(e: Env, run: string): Promise<number> {
+  const { canvas_block, rex_session } = await status(e, run);
   const pid = daemonPid(e)!;
-  process.kill(pid, 'SIGKILL');
-  await waitFor('the daemon is gone', () => daemonPid(e) !== pid, 10_000, 20);
+  process.kill(pid, 'SIGSTOP');
+  cleanups.push(() => void (daemonPid(e) === pid && process.kill(pid, 'SIGKILL'))); // where the test ends before it does so: stopped, it takes no other signal
+  const at = ['-s', rex_session!];
+  const blocks = () => (JSON.parse(rex(['api', 'call', 'session.list_blocks', '-', ...at], JSON.stringify({ session_id: rex_session }))) as { blocks: { block_id: string }[] }).blocks.map((b) => b.block_id);
+  if (canvas_block && blocks().includes(canvas_block)) {
+    rex(['split', ...at, '-b', canvas_block, '--focus=false', '--shell=none', '--', '/bin/sleep', '600']); // the session outlives its canvas
+    rex(['api', 'call', 'block.close', '-', ...at], JSON.stringify({ session_id: rex_session, block_id: canvas_block }));
+    await waitFor('the canvas is closed', () => !blocks().includes(canvas_block), 10_000, 50);
+  }
   return pid;
+}
+/** Kill the daemon without a word, as a crash would. Nobody is left to start another one: whoever calls next does. */
+async function kill(e: Env, pid: number): Promise<void> {
+  process.kill(pid, 'SIGKILL');
+  await waitFor('the daemon is gone', () => !alive(pid), 10_000, 20);
+  await sleep(1500);
+  expect(daemonPid(e)).toBeNull();
 }
 
 describe.skipIf(!ok)('Phase 4d acceptance (isolated Rex)', () => {
@@ -78,13 +104,14 @@ describe.skipIf(!ok)('Phase 4d acceptance (isolated Rex)', () => {
     expect(blocks.map((b) => b.block_id)).toEqual([snap.canvas_block]); // the run's canvas, and nothing for the wait
     const said = (await cli(e, ['status', '--run', 'tell'])).stdout;
     expect(said).toContain('for signal ci.finished · no time limit');
-    expect(said).toContain('rex-wf signal --run tell --node ci --iter 1 --signal-id ci-1 --data build=<string>');
+    expect(said).toContain(`rex-wf signal --run tell --started-at ${snap.started_at} --node ci --iter 1 --signal-id ci-1 --data build=<string>`);
 
     await refused(signal(e, 'tell', 2, 'sig-1', ...GOOD), 'has not reached iteration 2');
     await refused(signal(e, 'tell', 1, 'sig-1', '--data', 'ms=fast'), /ci still waits: .*ms/);
     await refused(signal(e, 'tell', 1, 'sig-1', '--data', 'more=1'), 'more');
     expect(completed(e, 'tell')).toEqual([]);
-    const first = await signal(e, 'tell', 1, 'sig-1', ...GOOD, '--summary', 'all green');
+    await refused(signal(e, 'tell', 1, 'sig-1', ...GOOD, '--started-at', '2020-01-01T00:00:00.000Z'), 'a different run now has the id tell');
+    const first = await signal(e, 'tell', 1, 'sig-1', '--started-at', snap.started_at!, ...GOOD, '--summary', 'all green');
     expect(first, first.stderr).toMatchObject({ code: 0, stdout: 'delivered: ci.finished to ci iteration 1 of tell\n' });
     const again = await signal(e, 'tell', 1, 'sig-1', ...GOOD, '--json');
     expect([again.code, JSON.parse(again.stdout)]).toMatchObject([0, { status: 'duplicate', node: 'ci', iter: 1, signal: 'ci.finished', signal_id: 'sig-1' }]);
@@ -133,33 +160,31 @@ describe.skipIf(!ok)('Phase 4d acceptance (isolated Rex)', () => {
     const e = makeEnv('crash', line());
     await start(e, 'crash');
     await waits(e, 'crash');
-    const pid = await crash(e);
+    const pid = await freeze(e, 'crash');
+    await kill(e, pid);
     const r = await signal(e, 'crash', 1, 'sig-1', ...GOOD);
     expect(r, r.stderr).toMatchObject({ code: 0, stdout: expect.stringContaining('delivered') });
-    expect(daemonPid(e)).not.toBe(pid);
+    const second = daemonPid(e);
+    expect(second).not.toBeNull();
+    expect(second).not.toBe(pid);
     await ended(e, 'crash');
-    await crash(e);
+    await kill(e, await freeze(e, 'crash'));
     expect((await signal(e, 'crash', 1, 'sig-1', ...GOOD)).stdout).toContain('duplicate');
     expect([begun(e, 'crash', 'ci'), completed(e, 'crash').length, begun(e, 'crash', 'use')]).toEqual([1, 1, 1]);
     expect(read(e, 'crash', 'use', 'shell.log')).toBe('b 7|12.5|true|push\n');
   }, 90_000);
 
   it('4d.5 · its time runs out while no daemon lives: the late signal ends the wait, and is refused', async () => {
-    const e = makeEnv('down', line({ timeout_sec: 6 }));
+    const e = makeEnv('down', line({ timeout_sec: 8 }));
     await start(e, 'down');
     await waits(e, 'down');
-    const pid = daemonPid(e)!;
-    process.kill(pid, 'SIGSTOP'); // it does nothing more, and the canvas starts no other one meanwhile
-    try {
-      await sleep(6500);
-      expect(completed(e, 'down')).toEqual([]);
-    } finally {
-      process.kill(pid, 'SIGKILL');
-    }
-    await waitFor('the daemon is gone', () => daemonPid(e) !== pid, 10_000, 20);
+    await kill(e, await freeze(e, 'down'));
+    const from = Date.parse(events(e, 'down').find((x) => x.t === 'node_activated' && x.node === 'ci')!.at);
+    await sleep(Math.max(0, from + 8500 - Date.now()));
+    expect([completed(e, 'down'), daemonPid(e)]).toEqual([[], null]);
     await refused(signal(e, 'down', 1, 'sig-1', ...GOOD), /iteration 1 of ci timed out at|has ended/);
     await ended(e, 'down');
-    expect(completed(e, 'down')).toMatchObject([{ verdicts: ['timeout'], data: {}, summary: 'timed out after 6s' }]);
+    expect(completed(e, 'down')).toMatchObject([{ verdicts: ['timeout'], data: {}, summary: 'timed out after 8s' }]);
     expect([signals(e, 'down'), begun(e, 'down', 'late'), begun(e, 'down', 'use')]).toEqual([[], 1, 0]);
   }, 90_000);
 

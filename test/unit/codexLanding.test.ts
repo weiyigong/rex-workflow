@@ -330,7 +330,7 @@ describe('P2: Re-integrate incorporates the new base', () => {
 
   it('refuses while a command is rewriting the integration branch', async () => {
     const wf = accumulating();
-    (wf.nodes[1] as { cmd: string }).cmd = 'sleep 2';
+    (wf.nodes[1] as { cmd: string }).cmd = 'sleep 15'; // still at it when a busy computer gets to the question
     const { repo, host, branch } = await setup(wf);
     await until(host, 'integrate running', () => host.core.node('round_integrate').shell === 'started');
     sh(repo, 'commit', '-q', '--allow-empty', '-m', 'base moved');
