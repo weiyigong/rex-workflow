@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasApp } from '../../src/canvas/app.ts';
+import { graphOfRun } from '../../src/canvas/graphModel.ts';
+import { buildScene } from '../../src/canvas/renderer.ts';
 import { DemoDriver } from '../../src/cli/demo.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
 import { later } from './helpers/decision.ts';
@@ -167,6 +169,14 @@ describe('demo', () => {
     expect(app.mode.kind).toBe('normal');
     expect(get('land').status).toBe('working');
     expect(call.mock.calls.map(([, p]) => (p as { confirm_sha?: string }).confirm_sha)).toEqual([null, 'deca7ed123456789012345678901234567890abc']);
+  });
+
+  it('lays out its steps on one straight spine without snaking arrows', () => {
+    expect(snap.nodes.every((n) => n.ui === undefined)).toBe(true);
+    const scene = buildScene(graphOfRun(snap, null, Date.now()), { cols: 140 });
+    for (const r of scene.routes) {
+      expect(new Set(r.points.map(([, y]) => y)).size, r.edge.id).toBe(1);
+    }
   });
 
   it('refuses non-TTY input outside Git with a readable hint, no escape sequences or files', () => {

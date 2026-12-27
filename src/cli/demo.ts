@@ -10,17 +10,17 @@ import { CliError } from './workflowFiles.ts';
 const SHA = 'deca7ed123456789012345678901234567890abc';
 const now = () => new Date().toISOString();
 
-function node(id: string, type: string, label: string, x: number, y: number): NodeView {
-  return { id, type, label, ui: { x: x * 8, y: y * 20 }, status: 'not reached', iter: 0, arrivals: [] };
+function node(id: string, type: string, label: string): NodeView {
+  return { id, type, label, status: 'not reached', iter: 0, arrivals: [] };
 }
 
 /** One scripted run. The only clock advances working nodes. Holds and approvals wait indefinitely. */
 export class DemoDriver implements CanvasIpc {
-  private readonly coder = node('coder', 'agent', 'Coder', 24, 3);
-  private readonly test = node('test', 'shell', 'Test title', 48, 3);
-  private readonly gate = node('gate', 'gate', 'Review diff', 5, 11);
-  private readonly land = node('land', 'shell', 'Land on main', 29, 11);
-  private readonly end = node('end', 'end', 'End', 53, 11);
+  private readonly coder = node('coder', 'agent', 'Coder');
+  private readonly test = node('test', 'shell', 'Test title');
+  private readonly gate = node('gate', 'gate', 'Review diff');
+  private readonly land = node('land', 'shell', 'Land on main');
+  private readonly end = node('end', 'end', 'End');
   private readonly snap: RunSnapshot;
   private readonly pace: number;
   private readonly diff: string;
@@ -40,7 +40,7 @@ export class DemoDriver implements CanvasIpc {
     this.diff = sample('diff.patch', '--- a/title.ts\n+++ b/title.ts\n@@ -1 +1 @@\n-export const title = "Inbox";\n+export const title = "Team inbox";');
     this.failed = sample('failed.log', '$ pnpm test\nFAIL title.test.ts: preview server timed out\nRetry the check once the server is ready.');
     this.passed = sample('passed.log', '$ pnpm test\nPASS title.test.ts: shows Team inbox\n1 passed');
-    const start = node('start', 'start', 'Start', 3, 3);
+    const start = node('start', 'start', 'Start');
     const nodes = [start, this.coder, this.test, this.gate, this.land, this.end];
     const t = now();
     Object.assign(start, { status: 'out', iter: 1, started_at: t, finished_at: t });
