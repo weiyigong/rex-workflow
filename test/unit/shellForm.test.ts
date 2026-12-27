@@ -4,10 +4,12 @@
  * verdicts and data it may report.
  */
 import { describe, expect, it } from 'vitest';
+import { Screen } from '../../src/canvas/buffer.ts';
 import { FormView } from '../../src/canvas/formView.ts';
 import { type RawWorkflow, WorkflowDoc } from '../../src/canvas/editor.ts';
 import { type FormModel, type Item, NodeFormModel, type NodeFormOptions, argsText, envText, parseArgs, parseEnv } from '../../src/canvas/nodeFormModel.ts';
 import { presetOf } from '../../src/canvas/presets.ts';
+import { palette } from '../../src/canvas/renderer.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
 import { opts, savedFile } from './helpers/editorHarness.ts';
 
@@ -508,6 +510,30 @@ describe('what a command reports', () => {
     expect(node(m).data_schema).toEqual({ who: { type: 'string' } });
     m.press('undata:who');
     expect(node(m)).not.toHaveProperty('data_schema');
+  });
+
+  it('a click right after a name was typed is for what was clicked, though that has another name now and a message moved it', () => {
+    const v = new FormView(form(reporting({ data_schema: { value_1: { type: 'string' }, other: { type: 'string' } } }, (w) => (w.edges = w.edges.filter((e) => e.from !== 'sh.regress')))));
+    const m = v.model as NodeFormModel;
+    const scr = new Screen(150, 60);
+    const draw = () => v.draw(scr, palette(true), { drawer: { x: 84, y: 0, w: 66, h: 60 } });
+    const at = (key: string, option?: string) => {
+      const { body, layout } = v as unknown as { body: { x: number; y: number }; layout(): { placed: { item: { key: string }; option?: string; x: number; y: number }[] } };
+      const c = layout.call(v).placed.find((p) => p.item.key === key && p.option === option)!;
+      return { x: body.x + c.x + 1, y: body.y + c.y, button: 0 } as never;
+    };
+    draw();
+    m.type('data:value_1', 'ms');
+    draw();
+    v.mouse(at('dtype:value_1', 'number'));
+    expect(node(m).data_schema).toEqual({ ms: { type: 'number' }, other: { type: 'string' } });
+    draw();
+    const was = at('undata:other');
+    const rows = m.rows.bind(m); // one more line above, from now on
+    m.type('data:other', 'more');
+    m.rows = () => [...(Object.hasOwn(node(m).data_schema as object, 'more') ? [{ label: '', items: [], problem: { level: 'error' as const, text: 'new' } }] : []), ...rows()];
+    v.mouse(was);
+    expect(node(m).data_schema).toEqual({ ms: { type: 'number' } });
   });
 
   it('its verdicts, as those of an agent; `fail` is not one of them', () => {

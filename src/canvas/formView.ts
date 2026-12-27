@@ -347,10 +347,11 @@ export class FormView {
       this.focus = c.item.key;
       return this.use(c.item);
     }
-    // What was typed takes effect before anything else is used, which may move the controls or rename them: one of another name is where it was.
+    // What was typed takes effect before anything else is used, which may move the controls or rename them.
+    // One of another name has its place among them, or, where some came or went, on the screen: a message above it moves only the latter.
     this.model.settle();
     const after = this.layout().placed;
-    const now = after.find((q) => q.item.key === c.item.key && q.option === c.option) ?? after[hit(after, m.x - b.x, m.y - b.y + this.scroll)];
+    const now = after.find((q) => q.item.key === c.item.key && q.option === c.option) ?? after[after.length === placed.length ? i : hit(after, m.x - b.x, m.y - b.y + this.scroll)];
     if (!now || now.item.kind !== c.item.kind) return null;
     this.focus = now.item.key;
     if (!isText(now.item)) return this.use(now.item, now.option);
