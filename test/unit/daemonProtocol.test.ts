@@ -412,6 +412,38 @@ describe('rex-wf run starts from the base it previewed', () => {
     }
   }, 60_000);
 
+  it('a command that reports its verdict, and data that is a number or a boolean, are not handed to a daemon that does not know them', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const { repo } = gitRepo();
+    const run = async (node: object, id: string, out = 'ok') => {
+      const wf = { version: 1, name: 'w', agents: { a: { provider: 'codex' } }, nodes: [{ id: 'start', type: 'start' }, { id: 'bench', ...node }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'bench' }, { from: `bench.${out}`, to: 'done' }] };
+      fs.mkdirSync(path.join(repo, '.rex-wf', 'workflows'), { recursive: true });
+      fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'w.json'), JSON.stringify(wf));
+      return runCli(repo, ['run', 'w', '--input', 'x', `--run-id=${id}`]);
+    };
+    const json = { type: 'shell', cmd: 'true', result_mode: 'json' };
+    const agent = (type: string) => ({ type: 'agent', agent: 'a', prompt: 'p', data_schema: { n: { type } } });
+    try {
+      const { features } = (await new Daemon({ idleExitMs: 0 } as never)['handle']('hello', {} as never, null as never)) as { features: string[] };
+      expect(features).toContain('shell_result_json');
+      await fakeDaemon(PROTOCOL_VERSION, 4242, () => ({ ok: true, runs: [] }), features.filter((f) => f !== 'shell_result_json'));
+      for (const [i, [node, what, out]] of ([[json, 'the JSON result of bench (result_mode)'], [agent('number'), 'the number and boolean data fields of bench', 'done'], [agent('boolean'), 'the number and boolean data fields of bench', 'done']] as [object, string, string?][]).entries()) {
+        const r = await run(node, `res${i}`, out);
+        expect(r.code, what).not.toBe(0);
+        expect(r.stderr).toContain(`older version that does not know ${what}. Stop it: kill 4242`);
+        expectNotRegistered(repo, `res${i}`);
+      }
+      expect((await run({ type: 'shell', cmd: 'true', result_mode: 'exit_code' }, 'plain')).stdout).toContain('started plain');
+      expect((await run(agent('string'), 'text', 'done')).stdout).toContain('started text');
+      for (const c of conns) c.destroy();
+      await new Promise<void>((r) => server!.close(() => r()));
+      await fakeDaemon(PROTOCOL_VERSION, 4242, () => ({ ok: true, runs: [] }), features);
+      expect((await run(json, 'new')).stdout).toContain('started new');
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it('a script that lost its permission to run while the daemon is reached: exit 3, nothing registered', async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
     const { repo } = gitRepo();

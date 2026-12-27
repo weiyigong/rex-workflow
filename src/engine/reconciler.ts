@@ -15,8 +15,8 @@ import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, formatTicket } from '../schema/io.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { commandText, runsNothing, testCommand } from '../schema/shell.ts';
-import { type ShellRunVar, parseTemplate } from '../schema/template.ts';
-import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, parseCwd, parseSession, portPriority } from '../schema/workflow.ts';
+import { SHELL_RESULT_VAR, type ShellRunVar, parseTemplate } from '../schema/template.ts';
+import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, isJsonShell, parseCwd, parseSession, portPriority } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
 import { ROUTING_HOLDS, RunCore, deliveryOf } from './core.ts';
@@ -39,6 +39,7 @@ import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunI
 import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { type HostCheck, checkHost } from './sameHost.ts';
 import { type ScriptDigest, scriptDigests, scriptDrift, stepScripts } from './scriptFiles.ts';
+import { readShellResult } from './shellResult.ts';
 import { type ShellCommandSpec, groupAlive, groupGone, killGroup, readShellExit, readShellPid, shellToken, startShell, voidShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
 
@@ -1592,7 +1593,7 @@ export class RunHost {
       WF_NODE_ITER_DIR: this.paths.iterDir(node.id, iter),
       ...(this.core.state.approvedSha ? { WF_APPROVED_SHA: this.core.state.approvedSha } : {}),
     };
-    Object.assign(env, wfVars, {
+    Object.assign(env, wfVars, isJsonShell(node) ? { [SHELL_RESULT_VAR]: path.join(this.paths.iterDir(node.id, iter), ITER_FILES.shellResult) } : {}, {
       REX_WF_BIN: meta.bin,
       REX_WF_NODE_BIN: process.execPath, // see paneEnv
       REX_WF_RUN: this.runId,
@@ -1837,6 +1838,8 @@ export class RunHost {
         if (drift) this.warn([`${node.id}: ${drift.path} changed since the run was started (was ${drift.was}, now ${drift.now})`]);
       }
       try {
+        // What is there now is no result of this command.
+        if (isJsonShell(node)) fs.rmSync(path.join(iterDir, ITER_FILES.shellResult), { recursive: true, force: true });
         // Links in it may lead elsewhere by now. No await from here to the start; the wrapper looks once more.
         if (node.subdir) cwd = subfolder(base, node.subdir);
       } catch (e) {
@@ -1938,6 +1941,9 @@ export class RunHost {
       const landedAt = node.role === 'land' && ok ? await revParse(this.paths.repo, `refs/heads/${this.meta().base_branch}`).catch(() => null) : null;
       // No await below: the checks and the events they justify are one atomic step.
       if (this.core.node(node.id).phase !== 'active' || this.core.node(node.id).iter !== iter) return;
+      // Only now that `shell.exit` is there, and only after exit 0: a command that failed has no result, whatever it wrote.
+      const report = ok && isJsonShell(node) ? this.shellReport(node, iter) : null;
+      if (report === 'unusable') return;
       if (node.role === 'land' && ok) {
         const approved = this.core.state.approvedSha;
         if (!approved || landedAt !== approved) {
@@ -1961,9 +1967,9 @@ export class RunHost {
         iter,
         generation: n.activeGen ?? this.core.state.generation,
         status: 'ok',
-        verdicts: [ok ? 'ok' : 'fail'],
-        data: {},
-        summary: (testStatus === 'skipped' ? 'skipped: no test command' : exit.timedOut ? `timed out after ${node.timeout_sec}s` : `exit ${exit.exitCode ?? 'killed'}`) + note,
+        verdicts: [report?.verdict ?? (ok ? 'ok' : 'fail')],
+        data: report?.data ?? {},
+        summary: report ? (report.summary ?? `${report.verdict} (exit 0)`) : (testStatus === 'skipped' ? 'skipped: no test command' : exit.timedOut ? `timed out after ${node.timeout_sec}s` : `exit ${exit.exitCode ?? 'killed'}`) + note,
         test_sha: testSha,
         ...(testStatus ? { test_status: testStatus } : {}),
       });
@@ -1971,6 +1977,26 @@ export class RunHost {
     })()
       .catch((e: Error) => this.say(`finishing ${key}: ${e.message}`))
       .finally(() => this.finishing.delete(key));
+  }
+
+  /**
+   * What a finished command reported in `$WF_RESULT_FILE`. One that cannot be used holds the step: it is no
+   * failure of the command that a `fail` route could deal with. Clearing the hold reads the file again. That
+   * file, the exit status and the workflow are all this goes by, so a new daemon comes to the same.
+   */
+  private shellReport(node: ShellNode, iter: number): { verdict: string; data: Record<string, string>; summary: string | null } | 'unusable' {
+    const iterDir = this.paths.iterDir(node.id, iter);
+    if (exists(path.join(iterDir, ITER_FILES.superseded))) return 'unusable';
+    const r = readShellResult(node, iterDir, this.wf.nodes.map((n) => n.id));
+    if (r.ok) return r;
+    const why = [...r.problems.slice(0, 5), ...(r.problems.length > 5 ? [`and ${r.problems.length - 5} more`] : [])].join('; ');
+    this.hold(
+      node.id,
+      iter,
+      'shell_result_invalid',
+      `the command exited 0, but $${SHELL_RESULT_VAR} ${why}. Look at its log, then fix the command and Retry, correct the file and Clear this hold, or Complete by hand (${path.join(iterDir, ITER_FILES.shellResult)})`,
+    );
+    return 'unusable';
   }
 
   private readonly finishing = new Set<string>();
@@ -2333,8 +2359,9 @@ export class RunHost {
           node: nodeId,
           iter: n.iter,
           generation: n.activeGen ?? this.core.state.generation,
-          status: port === 'error' ? 'error' : 'ok',
-          verdicts: port === 'error' ? [] : [port],
+          // A command may have a verdict of that name.
+          status: def.type === 'agent' && port === 'error' ? 'error' : 'ok',
+          verdicts: def.type === 'agent' && port === 'error' ? [] : [port],
           data: {},
           summary: 'completed manually',
           manual: true,
@@ -2780,6 +2807,9 @@ export class RunHost {
       def.type === 'shell' ? ITER_FILES.shellLog : def.type === 'report' ? ITER_FILES.report : def.type === 'gate' ? (n.phase === 'active' ? 'gate.md' : ITER_FILES.feedback) : def.type === 'agent' ? ITER_FILES.output : null;
     const extra = [ITER_FILES.diff, ITER_FILES.prompt, 'gate.md'].map((f) => path.join(dir, f)).filter((f) => fs.existsSync(f));
     if (def.type === 'gate') for (const x of this.gateShowFiles(def)) if (fs.existsSync(x.file) && !extra.includes(x.file)) extra.push(x.file);
+    // Whatever the command left there: only a file can be shown.
+    const report = path.join(dir, ITER_FILES.shellResult);
+    if (isJsonShell(def) && fs.lstatSync(report, { throwIfNoEntry: false })?.isFile()) extra.unshift(report);
     const artifact = main ? path.join(dir, main) : null;
     return { artifact: artifact && fs.existsSync(artifact) ? artifact : null, artifacts: extra };
   }
@@ -2869,6 +2899,12 @@ function pidAliveSafe(pid: number): boolean {
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === 'EPERM';
   }
+}
+
+/** `wf` without a default that a daemon older than `shell_result_json` would refuse as an unknown field. */
+function frozenForm(wf: Workflow): unknown {
+  const plain = ({ result_mode, ...n }: ShellNode) => (result_mode === 'json' ? { ...n, result_mode } : n);
+  return { ...wf, nodes: wf.nodes.map((n) => (n.type === 'shell' ? plain(n) : n)) };
 }
 
 /** What createRun freezes into the run (`engine/workflow.json`). */
@@ -2971,7 +3007,7 @@ export async function createRun(o: {
     fs.mkdirSync(paths.engineDir, { recursive: true });
     fs.mkdirSync(paths.contextDir, { recursive: true });
     const baseBranch = nonGit ? '' : (branch ?? 'HEAD');
-    const frozen: FrozenWorkflow = { workflow: o.workflow, agents: o.agents, source: o.source, source_sha256: o.source ? sha256(fs.readFileSync(o.source)) : null, instructions, scripts };
+    const frozen: FrozenWorkflow = { workflow: frozenForm(o.workflow), agents: o.agents, source: o.source, source_sha256: o.source ? sha256(fs.readFileSync(o.source)) : null, instructions, scripts };
     writeJsonAtomic(paths.frozenWorkflow, frozen);
     writeJsonAtomic(paths.bindingsFile, o.bindings);
     writeRunInputs(paths, o.inputs ?? []);

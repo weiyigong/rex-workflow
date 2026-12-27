@@ -41,6 +41,7 @@ export type HoldReason =
   | 'loop_exhausted'
   | 'send_unknown'
   | 'shell_unknown'
+  | 'shell_result_invalid'
   | 'spawn_failed'
   | 'startup_timeout'
   | 'dead_agent'

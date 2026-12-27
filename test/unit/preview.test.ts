@@ -412,7 +412,11 @@ describe('run starts exactly the preview', () => {
     expect(workflow).toStrictEqual(v.workflow);
     await createRun({ repo: r, runId: 'pv-run-1', workflow: workflow!, agents, source: null, input: 'x', params: { test_cmd: 'make check' }, bindings: {}, worktreesRoot: path.join(tmp, 'wt') });
     const frozen = readJson<{ workflow: unknown; source: unknown }>(new RunPaths(r, 'pv-run-1').frozenWorkflow)!;
-    expect(frozen.workflow).toStrictEqual(JSON.parse(JSON.stringify(v.workflow)));
+    // Without a default that an older daemon would not know.
+    const older = JSON.parse(JSON.stringify(v.workflow)) as { nodes: { type: string; result_mode?: string }[] };
+    for (const n of older.nodes) if (n.type === 'shell') delete n.result_mode;
+    expect(frozen.workflow).toStrictEqual(older);
+    expect(WorkflowSchema.parse(frozen.workflow)).toStrictEqual(v.workflow);
     expect(frozen.source).toBeNull();
     fs.rmSync(path.join(state, 'runs.json'), { force: true });
     fs.rmSync(path.join(state, 'runs.json.lock'), { force: true });

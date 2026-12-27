@@ -21,7 +21,7 @@ import { findRunRepo, readRunsIndex, runPathsOf } from '../engine/runsIndex.ts';
 import { DoneError, runDone } from './done.ts';
 import { PANEL_SLOT, runNew } from './new.ts';
 import { runInitLua } from './initLua.ts';
-import { WorkflowSchema } from '../schema/workflow.ts';
+import { type Workflow, WorkflowSchema, isJsonShell } from '../schema/workflow.ts';
 import { cleanTargets, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
 import { abandonRun } from './runStart.ts';
 import { choiceFor, expandLastArgs, rememberChoice } from './choices.ts';
@@ -234,6 +234,14 @@ async function main(argv: string[]): Promise<number> {
       if ((newer || repoVar) && !c.daemon.features.includes(argv)) {
         c.close();
         const what = newer ? `how ${newer.id} is to be run (argv, env, subdir or its cwd)` : `{{run.repo}}, which ${repoVar} uses`;
+        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know ${what}. Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
+      }
+      const reports: DaemonFeature = 'shell_result_json';
+      const typed = (n: Workflow['nodes'][number]) => n.type === 'agent' && Object.values(n.data_schema ?? {}).some((f) => f.type === 'number' || f.type === 'boolean');
+      const structured = wf.nodes.find((n) => isJsonShell(n) || typed(n));
+      if (structured && !c.daemon.features.includes(reports)) {
+        c.close();
+        const what = isJsonShell(structured) ? `the JSON result of ${structured.id} (result_mode)` : `the number and boolean data fields of ${structured.id}`;
         throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know ${what}. Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
       }
       // The base, instructions files and scripts were previewed (and confirmed) before the daemon was reached:

@@ -6,11 +6,12 @@
  */
 import fs from 'node:fs';
 import net from 'node:net';
+import path from 'node:path';
 import { attentionNode } from '../schema/attention.ts';
 import { type CanvasFocus, type CanvasFocusEvent, type CanvasFocusResult, DAEMON_FEATURES, type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
 import { tryLock } from './fsutil.ts';
 import { Notifier, type NotifySender } from './notify.ts';
-import { daemonLogFile, daemonPidFile, daemonSocket, stateDir } from './paths.ts';
+import { ITER_FILES, daemonLogFile, daemonPidFile, daemonSocket, stateDir } from './paths.ts';
 import { BlockPresentationHost } from './presentationHost.ts';
 import { RunHost, type Timing } from './reconciler.ts';
 import { RexClient, RexEventStream } from './rexClient.ts';
@@ -168,7 +169,7 @@ export class Daemon {
     try {
       fs.mkdirSync(host.paths.nodesDir, { recursive: true });
       const w = fs.watch(host.paths.nodesDir, { recursive: true }, (_ev, file) => {
-        if (file && /result\.json$/.test(String(file))) void host.kick();
+        if (file && path.basename(String(file)) === ITER_FILES.result) void host.kick();
       });
       w.on('error', () => this.watchers.delete(runId));
       this.watchers.set(runId, w);

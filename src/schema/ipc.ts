@@ -16,9 +16,10 @@ export const PROTOCOL_VERSION = 4;
  * What a daemon of this protocol may or may not do yet (`hello`). `reply_sources`: it never binds a run to
  * a tab the run's replies were copied from, even when `inputs/manifest.json` is lost. `same_host`: it never
  * types into an attached pane of another host. `shell_argv`: it knows a shell step's `argv`, `env`, `subdir`
- * and every `cwd`; an older one cannot read a workflow that has them.
+ * and every `cwd`; an older one cannot read a workflow that has them. `shell_result_json`: likewise a shell
+ * step's `result_mode: "json"`, and data fields that are numbers or booleans.
  */
-export const DAEMON_FEATURES = ['notify', 'reply_sources', 'same_host', 'shell_argv'] as const;
+export const DAEMON_FEATURES = ['notify', 'reply_sources', 'same_host', 'shell_argv', 'shell_result_json'] as const;
 export type DaemonFeature = (typeof DAEMON_FEATURES)[number];
 
 export interface RunRef {

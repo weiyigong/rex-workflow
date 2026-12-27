@@ -1,6 +1,7 @@
 /**
- * Phase 4a in the engine, with an in-memory Rex: where a shell step runs, that it has an agent's worktree to
- * itself, what its environment holds, and which script files a run was confirmed with.
+ * Phases 4a and 4b in the engine, with an in-memory Rex: where a shell step runs, that it has an agent's
+ * worktree to itself, what its environment holds, which script files a run was confirmed with, and where the
+ * run goes on after a command that reports its own verdict.
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -590,5 +591,166 @@ describe('script files', () => {
     expect(err).toBeInstanceOf(PlanDriftError);
     expect((err as Error).message).toMatch(/script scripts\/x\.sh of node "s"/);
     await expect(plan({})).rejects.toBeInstanceOf(PlanDriftError);
+  });
+});
+
+describe('a command that reports its verdict in $WF_RESULT_FILE', () => {
+  const DATA = { ms: { type: 'number' }, passed: { type: 'boolean' } };
+  const bench = (cmd: string, o: object = {}) => sh('bench', { cmd, result_mode: 'json', verdicts: ['pass', 'regress'], data_schema: DATA, ...o });
+  const say = (v: unknown) => `printf '%s' '${typeof v === 'string' ? v : JSON.stringify(v)}' > "$WF_RESULT_FILE"`;
+  const PASS = { verdict: 'pass', data: { ms: 12.4, passed: true }, summary: ' fast ' };
+  const ROUTES: [string, string][] = [['start.out', 'bench'], ['bench.pass', 'good'], ['bench.regress', 'bad'], ['bench.fail', 'broken'], ['good.ok', 'done'], ['bad.ok', 'done'], ['broken.ok', 'done']];
+  const run = (b: object, o: Parameters<typeof setup>[2] = {}) =>
+    setup([b, sh('good', { cmd: 'echo "{{nodes.bench.data.ms}} $WF_DATA_BENCH_PASSED ${WF_RESULT_FILE-unset}"' }), sh('bad', { cmd: 'true' }), sh('broken', { cmd: 'true' })], ROUTES, o);
+  const completions = (h: Host, id = 'bench') => readEvents(h.paths.eventsFile).filter((x) => x.t === 'node_completed' && x.node === id);
+  const resultOf = (h: Host, iter = 1) => path.join(h.paths.iterDir('bench', iter), 'shell-result.json');
+  const held = (h: Host, iter = 1) => until(h, 'held', () => h.core.node('bench').iter === iter && holds(h, 'bench').length > 0);
+
+  it('goes on where that says, and later steps read its data', async () => {
+    const { host } = await run(bench(say(PASS)));
+    await over(host, 'good');
+    expect(completions(host)).toEqual([expect.objectContaining({ status: 'ok', verdicts: ['pass'], data: { ms: '12.4', passed: 'true' }, summary: 'fast' })]);
+    expect(log(host, 'good')).toBe('12.4 true unset\n');
+    expect(host.core.node('bad').iter + host.core.node('broken').iter).toBe(0);
+    const b = await run(bench(say({ verdict: 'regress' })));
+    await over(b.host, 'bad');
+    expect(completions(b.host)).toMatchObject([{ verdicts: ['regress'], data: {}, summary: 'regress (exit 0)' }]);
+  });
+
+  it('a nonzero exit or a timeout is `fail`, whatever the file says', async () => {
+    for (const [end, more, summary] of [['exit 3', {}, 'exit 3'], ['sleep 30', { timeout_sec: 1 }, 'timed out after 1s'], ['kill -9 $$', {}, /exit/]] as const) {
+      const { host } = await run(bench(`${say(PASS)}; ${end}`, more));
+      await over(host, 'broken');
+      expect(completions(host), end).toMatchObject([{ verdicts: ['fail'], data: {}, summary: typeof summary === 'string' ? summary : expect.stringMatching(summary) }]);
+      expect(fs.existsSync(resultOf(host))).toBe(true);
+      expect(host.core.node('good').iter).toBe(0);
+    }
+  }, 30_000);
+
+  it('the file alone ends nothing: the command has to', async () => {
+    const { host, repo } = await run(bench(`${say(PASS)}; while [ ! -e go ]; do sleep 0.05; done; ${say({ verdict: 'regress' })}`));
+    await until(host, 'the file', () => fs.existsSync(resultOf(host)));
+    await passes(host, 6);
+    expect([host.core.node('bench').phase, completions(host).length]).toEqual(['active', 0]);
+    fs.writeFileSync(path.join(repo, 'go'), '');
+    await over(host, 'bad');
+    expect(completions(host)).toMatchObject([{ verdicts: ['regress'] }]);
+  });
+
+  it('a result that cannot be used holds the step, once; it is neither a verdict nor a failure', async () => {
+    const cases: [string, RegExp][] = [
+      ['true', /\$WF_RESULT_FILE was not written/],
+      [say('{"verdict":'), /not valid JSON/],
+      [say({ verdict: 'fail' }), /unknown verdict "fail" \(declared: pass, regress\)/],
+      [say({ verdict: 'pass', data: { ms: 'fast' } }), /data.ms must be a finite number/],
+      ['mkfifo "$WF_RESULT_FILE"', /not a regular file/],
+      ['ln -s /etc/hosts "$WF_RESULT_FILE"', /leads out of the folder/],
+      ['head -c 300000 /dev/zero > "$WF_RESULT_FILE"', /larger than 256 KiB/],
+    ];
+    for (const [cmd, why] of cases) {
+      const { host } = await run(bench(cmd));
+      await held(host);
+      await passes(host, 3);
+      expect(holds(host, 'bench'), cmd).toMatchObject([{ reason: 'shell_result_invalid', detail: expect.stringMatching(why) }]);
+      expect(holds(host, 'bench')[0]!.detail).toMatch(/exited 0.*Retry.*shell-result\.json/);
+      expect(completions(host)).toEqual([]);
+      expect(['good', 'bad', 'broken'].map((id) => host.core.node(id).iter)).toEqual([0, 0, 0]);
+      expect(readEvents(host.paths.eventsFile).filter((x) => x.t === 'hold')).toHaveLength(1);
+    }
+  }, 30_000);
+
+  it('a Retry runs it again, without what the last one left', async () => {
+    const { host, repo } = await run(bench(`test ! -e good.json || cp good.json "$WF_RESULT_FILE"`));
+    await held(host);
+    await host.recover('bench', 'retry', {});
+    await held(host, 2);
+    expect(holds(host, 'bench')).toMatchObject([{ iter: 2, detail: expect.stringMatching(/was not written/) }]);
+    fs.writeFileSync(path.join(repo, 'good.json'), JSON.stringify(PASS));
+    await host.recover('bench', 'retry', {});
+    await over(host, 'good');
+    expect(completions(host)).toMatchObject([{ iter: 3, verdicts: ['pass'] }]);
+  });
+
+  it('a corrected file is read again when the hold is cleared; by hand it takes any of its verdicts', async () => {
+    const a = await run(bench('true'));
+    await held(a.host);
+    await a.host.recover('bench', 'clear', {});
+    await held(a.host); // still not there
+    fs.writeFileSync(resultOf(a.host), JSON.stringify(PASS));
+    await a.host.recover('bench', 'clear', {});
+    await over(a.host, 'good');
+    expect(completions(a.host)).toMatchObject([{ iter: 1, verdicts: ['pass'], data: { ms: '12.4' } }]);
+
+    const b = await run(bench('true'));
+    await held(b.host);
+    expect(view(b.host, 'bench').manual_ports).toEqual(['pass', 'regress', 'fail']);
+    await expect(b.host.recover('bench', 'complete', { port: 'ok' })).rejects.toThrow(/pass/);
+    await b.host.recover('bench', 'complete', { port: 'regress' });
+    await over(b.host, 'bad');
+    expect(completions(b.host)).toMatchObject([{ verdicts: ['regress'], manual: true, data: {} }]);
+    expect(holds(b.host, 'bench')).toEqual([]);
+  });
+
+  it('a file from before the command started is not its result', async () => {
+    const { host } = await setup([sh('wait', { cmd: 'while [ ! -e go ]; do sleep 0.05; done' }), bench('true', { verdicts: ['ok'] })], [['start.out', 'wait'], ['wait.ok', 'bench'], ['bench.ok', 'done']]);
+    fs.mkdirSync(resultOf(host), { recursive: true });
+    fs.writeFileSync(path.join(resultOf(host), 'x'), '');
+    fs.writeFileSync(path.join(host.paths.repo, 'go'), '');
+    await held(host);
+    expect(holds(host, 'bench')).toMatchObject([{ detail: expect.stringMatching(/was not written/) }]);
+  });
+
+  it('an engine that takes over after the exit comes to the same, and reads nothing twice', async () => {
+    for (const [text, end] of [[JSON.stringify(PASS), 'good'], ['{', null]] as const) {
+      const c = await run(bench(`while [ ! -e go ]; do sleep 0.05; done; ${say(text)}`));
+      await until(c.host, 'started', () => c.host.core.node('bench').shell === 'started');
+      c.host.dispose();
+      fs.writeFileSync(path.join(c.repo, 'go'), '');
+      await expect.poll(() => fs.existsSync(path.join(c.host.paths.iterDir('bench', 1), 'shell.exit'))).toBe(true);
+      expect(completions(c.host)).toEqual([]);
+      const host = c.open();
+      if (!end) {
+        await held(host);
+        host.dispose();
+        const again = c.open();
+        await passes(again, 3);
+        expect(readEvents(host.paths.eventsFile).filter((x) => x.t === 'hold')).toHaveLength(1);
+        continue;
+      }
+      await over(host, end);
+      expect(completions(host)).toMatchObject([{ verdicts: ['pass'], data: { ms: '12.4', passed: 'true' }, summary: 'fast' }]);
+      host.dispose();
+      fs.writeFileSync(resultOf(host), JSON.stringify({ verdict: 'regress' }));
+      const again = c.open();
+      await passes(again, 3);
+      expect(completions(again)).toHaveLength(1);
+      expect(again.core.node('bench').history[0]).toMatchObject({ verdicts: ['pass'] });
+      expect(again.core.node('bad').iter).toBe(0);
+    }
+  });
+
+  it('what a replaced round reports is never taken', async () => {
+    const { host, repo } = await run(bench(`if [ ! -e once ]; then touch once; ${say({ verdict: 'regress', data: { ms: 1 } })}; while [ ! -e go ]; do sleep 0.05; done; else ${say(PASS)}; fi`));
+    await until(host, 'the first reported', () => fs.existsSync(resultOf(host)));
+    (host as unknown as { emit(e: object): void }).emit({ t: 'node_reactivate', node: 'bench', reason: 'restart' });
+    fs.writeFileSync(path.join(repo, 'go'), '');
+    await over(host, 'good');
+    expect(completions(host)).toMatchObject([{ iter: 2, verdicts: ['pass'] }]);
+    expect(host.core.node('bad').iter).toBe(0);
+  });
+
+  it('a verdict named `error` is a verdict', async () => {
+    const { host } = await setup([bench('true', { verdicts: ['error'], data_schema: undefined })], [['start.out', 'bench'], ['bench.error', 'done']]);
+    await held(host);
+    await host.recover('bench', 'complete', { port: 'error' });
+    expect(completions(host)).toMatchObject([{ status: 'ok', verdicts: ['error'] }]);
+  });
+
+  it('its result is shown with its log, and the run keeps the mode of no other command', async () => {
+    const { host } = await run(bench(say(PASS)));
+    await over(host, 'good');
+    expect(view(host, 'bench').artifacts?.[0]).toBe(resultOf(host));
+    const nodes = JSON.parse(fs.readFileSync(path.join(host.paths.engineDir, 'workflow.json'), 'utf8')).workflow.nodes as { id: string; result_mode?: string }[];
+    expect(nodes.filter((n) => 'result_mode' in n).map((n) => n.id)).toEqual(['bench']);
   });
 });
