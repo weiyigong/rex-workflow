@@ -349,13 +349,14 @@ export class FormView {
     }
     // What was typed takes effect before anything else is used, which may move the controls or rename them.
     // One of another name has its place among them, or, where some came or went, on the screen: a message above it moves only the latter.
+    const focused = this.focus === c.item.key;
     this.model.settle();
     const after = this.layout().placed;
     const now = after.find((q) => q.item.key === c.item.key && q.option === c.option) ?? after[after.length === placed.length ? i : hit(after, m.x - b.x, m.y - b.y + this.scroll)];
     if (!now || now.item.kind !== c.item.kind) return null;
     this.focus = now.item.key;
     if (!isText(now.item)) return this.use(now.item, now.option);
-    editClick(this.edit(now.item), m.x - b.x - now.x, m.y - b.y + this.scroll - now.y, this.size(now.item, now.w));
+    editClick(this.edit(now.item), m.x - b.x - now.x, m.y - b.y + this.scroll - now.y, this.size(now.item, now.w), focused);
     return null;
   }
 

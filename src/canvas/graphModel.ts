@@ -213,13 +213,20 @@ export const atWork = (n: Pick<NodeView, 'status' | 'finished_at'>): boolean => 
 /** Is it waiting for a signal now? Nothing of the run is at work there, and nobody has to do anything in it. */
 export const awaitsSignal = (n: Pick<NodeView, 'type' | 'status' | 'finished_at'>): boolean => n.type === 'wait' && n.status === 'waiting' && !n.finished_at;
 
-/** What a waiting step waits for, and for how much longer; null for any other step. */
-export function waitText(n: Pick<NodeView, 'wait'>, now: number): string | null {
+/**
+ * What a waiting step waits for, and for how much longer; null for any other step. In fewer columns (`w`) than
+ * that takes, the words before the signal go first, then the end of its name: never the time that is left.
+ */
+export function waitText(n: Pick<NodeView, 'wait'>, now: number, w = Infinity): string | null {
   const { wait } = n;
   if (!wait) return null;
-  if (!wait.deadline) return `for signal ${wait.signal} · no time limit`;
-  const left = Date.parse(wait.deadline) - now;
-  return `for signal ${wait.signal} · ${left > 0 ? `${duration({ started_at: new Date(now).toISOString(), finished_at: wait.deadline }, now)} left` : 'its time is up'}`;
+  const ms = wait.deadline ? Date.parse(wait.deadline) - now : null;
+  const left = ms === null ? 'no time limit' : ms > 0 ? `${duration({ started_at: new Date(now).toISOString(), finished_at: wait.deadline }, now)} left` : 'its time is up';
+  const full = `for signal ${wait.signal} · ${left}`;
+  if (textWidth(full) <= w) return full;
+  if (ms === null) return fit(`${wait.signal} · ${left}`, w);
+  const room = w - textWidth(` · ${left}`);
+  return room > 0 ? `${fit(wait.signal, room)} · ${left}` : fit(left, w);
 }
 
 /**

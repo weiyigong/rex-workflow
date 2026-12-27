@@ -586,14 +586,14 @@ describe('a caller of the methods', () => {
 describe('files', () => {
   const withFiles = () => {
     const gate = path.join(tmp, 'gate.md');
-    fs.writeFileSync(gate, '# Gate\n\nIntegration: `abc` (1 commits over main)\n');
+    fs.writeFileSync(gate, '# Gate\n\nIntegration: `abc` (1 commit over main)\n');
     return waiting({ artifact: gate, artifacts: [gate] });
   };
 
   it('open in a pager, and nothing waits for that', async () => {
     const { t, b } = await desk([], { run: withFiles(), view: () => new Promise(() => {}) });
     await b.press('d', D);
-    expect(b.screen()).toContain('Integration: abc (1 commits over main)');
+    expect(b.screen()).toContain('Integration: abc (1 commit over main)');
     await b.press('v');
     expect(t.viewed).toEqual([['Review file', [path.join(tmp, 'gate.md')]]]);
     expect((await b.list()).deciding).toBe(KEY); // block.call still answers

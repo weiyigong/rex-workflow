@@ -710,7 +710,7 @@ export class NodeFormModel extends FormModel {
     if (n.data_schema !== undefined && !isRecord(n.data_schema)) return this.also([row('Data', info('the file has something else than data fields here'), button('clear:data', '✕ Drop it'))], 'data_schema');
     const fields = Object.entries(rawData(n));
     const rows = fields.map(([k, f], i) =>
-      row(i ? '' : 'Data', text(`data:${k}`, k, { width: 16 }), pills(`dtype:${k}`, say(f.type), DATA_TYPES), ...(Array.isArray(f.of) ? [info(`one of ${f.of.map(say).join(', ')}`)] : []), button(`undata:${k}`, '✕')),
+      row(i ? '' : 'Data', text(`data:${k}`, k, { width: 20 }), pills(`dtype:${k}`, say(f.type), DATA_TYPES), ...(Array.isArray(f.of) ? [info(`one of ${f.of.map(say).join(', ')}`)] : []), button(`undata:${k}`, '✕')),
     );
     rows.push(row(fields.length ? '' : 'Data', button('add:data', '+ Add data field'), ...(fields.length ? [] : [info(`later steps read it as {{nodes.${n.id}.data.…}}`)])));
     return this.also(rows, 'data_schema');

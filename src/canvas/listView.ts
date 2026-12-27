@@ -1,6 +1,6 @@
 import { attentionReason, needsAttention } from '../schema/attention.ts';
 import type { NodeView } from '../schema/ipc.ts';
-import { type Screen, type Style, fit } from './buffer.ts';
+import { type Screen, type Style, fit, textWidth } from './buffer.ts';
 import { duration, runBadge, waitText } from './graphModel.ts';
 import { type Palette, badgeStyle, statusStyle } from './renderer.ts';
 import { type ListRow, type ListState, type Rect, drawList } from './widgets.ts';
@@ -19,13 +19,23 @@ export function drawRunRow(scr: Screen, p: Palette, r: Rect, n: NodeView, y: num
   const { color, badge } = statusStyle(n, p);
   const bg = selected ? p.selBg : undefined;
   const label = n.label || n.id;
-  const reason = (needsAttention(n) ? null : waitText(n, now)) ?? attentionReason(n);
-  const text = reason || (r.w < 72 ? badge.slice(2) : '');
+  const waits = needsAttention(n) ? null : waitText(n, now);
+  let text = (waits ?? attentionReason(n)) || (r.w < 72 ? badge.slice(2) : '');
   const labelWidth = text ? Math.max(4, Math.floor(r.w / 4)) : Math.max(4, r.w - 20);
   const state = rowBadge(n, r, p, selected);
+  let time = ` ${elapsed(n, now)} `;
+  if (waits) {
+    const room = r.x + r.w - state.x - textWidth(state.text) - textWidth(fit(label, labelWidth)) - 1;
+    text = waitText(n, now, room - textWidth(time))!;
+    // The name of the signal is worth more than how long it has been waited for.
+    if (!text.includes(n.wait!.signal)) {
+      time = ' ';
+      text = waitText(n, now, room - 1)!;
+    }
+  }
   scr.text(r.x, y, selected ? '› ' : '  ', { fg: p.accent, bg });
   let x = scr.text(state.x, y, state.text, state.style);
-  x = scr.text(x, y, ' ' + elapsed(n, now) + ' ', { fg: p.dim, bg });
+  x = scr.text(x, y, time, { fg: p.dim, bg });
   if (n.provider) x = scr.text(x, y, fit(n.provider, r.w < 44 ? 6 : 14) + ' ', { fg: p.dim, bg });
   if (n.block_id && openPanes?.has(n.block_id)) x = scr.text(x, y, '↗ ', { fg: p.accent, bg });
   x = scr.text(x, y, fit(label, labelWidth), { bold: selected, bg });

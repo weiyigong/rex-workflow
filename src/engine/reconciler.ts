@@ -35,7 +35,7 @@ import { findAgyConversations } from './providers/agy.ts';
 import { findCodexThreads } from './providers/codex.ts';
 import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
-import { approvedTestStatus, landingText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
+import { approvedTestStatus, commitsOver, landingText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
 import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
 import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
@@ -2108,7 +2108,7 @@ export class RunHost {
       const diff = await diffRange(this.paths.repo, this.baseSha(), sha).catch((e: Error) => `(diff failed: ${e.message})\n`);
       writeFileAtomic(this.paths.integrationDiff, diff);
       const count = await commitCount(this.paths.repo, this.baseSha(), sha).catch(() => null);
-      lines.push(`Integration: \`${sha}\` (${count ?? '?'} commits over ${this.meta().base_branch})`);
+      lines.push(`Integration: \`${sha}\` (${commitsOver(count, this.meta().base_branch)})`);
       const t = this.core.state.tests.get(sha);
       lines.push(`Tests at this SHA: ${t === 'skipped' ? 'SKIPPED (no test command ran at this commit)' : (t ?? 'not run')}`);
       for (const o of this.core.state.overrides) lines.push(`Override: ${o.kind} ${o.node}${o.sha ? ` @ ${o.sha.slice(0, 10)}` : ''}${o.note ? ` (${o.note})` : ''}`);

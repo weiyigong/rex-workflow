@@ -63,8 +63,15 @@ const COMPACT: Record<ToolAction, string> = {
 /** Buttons that go first when the toolbar is too narrow (their keys still work); Run goes last. */
 const DROP_ORDER: readonly ToolAction[] = ['help', 'fit', 'layout', 'settings', 'redo', 'validate', 'undo', 'add'];
 
+/** A data field's name, its types and its `✕` take one line of a form this wide. */
+const DRAWER_MAX_W = 90;
 /** Columns of the drawer a step's form opens in; 0 in a pane too narrow for one. */
-const drawerW = (cols: number) => (cols < DRAWER_MIN_COLS ? 0 : Math.min(84, Math.max(66, Math.floor(cols * 0.42))));
+function drawerW(cols: number): number {
+  if (cols < DRAWER_MIN_COLS) return 0;
+  const w = Math.max(66, Math.floor(cols * 0.42));
+  // From 84 to 89 all of that line but the `✕` would fit, which then takes one of its own.
+  return w < 84 ? w : DRAWER_MAX_W;
+}
 
 /** The document's save state, as the header shows it. */
 export type SaveStatus = 'saved' | 'saving' | 'conflict';

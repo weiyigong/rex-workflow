@@ -6,7 +6,7 @@
 import { type Screen, type Style, fit, textWidth } from './buffer.ts';
 import { type BadgeTone, type GraphNode, type GraphViewModel, type RunState, badgeText, edgeText, runBadge } from './graphModel.ts';
 import { type Box, type LEdge, type LNode, LineGrid, type Placement, type Route, exitRun, extent, placeNodes, routeEdges } from './layout.ts';
-import { figureSpan, hits, outlineGlyphs, textSpots } from './shapes.ts';
+import { figureSpan, fillSpan, hits, outlineGlyphs, textSpots } from './shapes.ts';
 
 export interface Palette {
   fg: string | null;
@@ -291,11 +291,15 @@ export function drawGraph(scr: Screen, g: GraphViewModel, scene: Scene, view: Pa
     const bg = sel && !px ? p.selBg : null;
     const outline: Style = { fg: accent, bold: sel, dim: n.muted && !sel, bg };
     if (!px) {
+      const filled = (x: number, y: number) => {
+        const fill = fillSpan(b, y);
+        return fill && x >= fill[0] && x <= fill[1] ? bg : null;
+      };
       for (let y = 0; y < b.h; y++) {
         const span = figureSpan(b, y);
-        if (span) for (let x = span[0]; x <= span[1]; x++) put(b.x + x, b.y + y, ' ', { bg });
+        if (span) for (let x = span[0]; x <= span[1]; x++) put(b.x + x, b.y + y, ' ', { bg: filled(x, y) });
       }
-      for (const o of outlineGlyphs(b)) put(b.x + o.x, b.y + o.y, o.ch, outline);
+      for (const o of outlineGlyphs(b)) put(b.x + o.x, b.y + o.y, o.ch, { ...outline, bg: filled(o.x, o.y) });
     }
     const at = textSpots(b);
     const icon = ICON[n.kind] ?? '·';

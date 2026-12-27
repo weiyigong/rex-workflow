@@ -62,10 +62,10 @@ function app(gate: Partial<NodeView> = {}, rex: Record<string, unknown> = {}) {
 
 describe('what the card shows of the review file', () => {
   it('is read when it opens, and again when the daemon has written it anew', async () => {
-    const file = put('gate.md', '# Gate Land gate (iter 1)\n\nIntegration: `abc` (1 commits over main)\n');
+    const file = put('gate.md', '# Gate Land gate (iter 1)\n\nIntegration: `abc` (1 commit over main)\n');
     const c = app({ artifact: file });
     await c.press('enter');
-    expect(c.text()).toContain('Integration: abc (1 commits over main)');
+    expect(c.text()).toContain('Integration: abc (1 commit over main)');
     put('gate.md', '# Gate Land gate (iter 1)\n\nIntegration: `def` \x1b[31m(2 commits over main)\u{202e}\n');
     c.update();
     expect(c.text()).toContain('Integration: def ^[[31m(2 commits over main)<U+202E>');

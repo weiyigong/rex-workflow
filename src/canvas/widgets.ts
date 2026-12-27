@@ -125,7 +125,7 @@ export function listClick(st: ListState, rows: readonly ListRow[], r: Rect, m: M
  * Draw rows `scroll…` into `r`. The cursor row gets `selBg` across the full width before `draw`
  * paints it; ↑ / ↓ in the right column mark rows hidden above / below.
  */
-export function drawList<T extends ListRow>(scr: Screen, p: Palette, r: Rect, st: ListState, rows: readonly T[], draw: (row: T, y: number, selected: boolean, index: number) => void, o: { focused?: boolean; bg?: string } = {}): void {
+export function drawList<T extends ListRow>(scr: Screen, p: Palette, r: Rect, st: ListState, rows: readonly T[], draw: (row: T, y: number, selected: boolean, index: number) => void, o: { focused?: boolean; bg?: string | ((row: T) => string | undefined) } = {}): void {
   for (let i = 0; i < r.h; i++) {
     const idx = st.scroll + i;
     const row = rows[idx];
@@ -134,9 +134,12 @@ export function drawList<T extends ListRow>(scr: Screen, p: Palette, r: Rect, st
     if (sel) scr.fill(r.x, r.y + i, r.w, 1, ' ', { bg: p.selBg });
     draw(row, r.y + i, sel, idx);
   }
-  const mark: Style = { fg: p.dim, ...(o.bg ? { bg: o.bg } : {}) };
-  if (st.scroll > 0) scr.put(r.x + r.w - 1, r.y, '↑', mark);
-  if (st.scroll + r.h < rows.length) scr.put(r.x + r.w - 1, r.y + r.h - 1, '↓', mark);
+  const mark = (i: number): Style => {
+    const bg = typeof o.bg === 'function' ? o.bg(rows[st.scroll + i]!) : o.bg;
+    return { fg: p.dim, ...(bg ? { bg } : {}) };
+  };
+  if (st.scroll > 0 && rows[st.scroll]) scr.put(r.x + r.w - 1, r.y, '↑', mark(0));
+  if (st.scroll + r.h < rows.length) scr.put(r.x + r.w - 1, r.y + r.h - 1, '↓', mark(r.h - 1));
 }
 
 /**

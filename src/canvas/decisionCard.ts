@@ -499,9 +499,12 @@ export class DecisionCard {
     const live = (id: ControlId) => m.phase.kind !== 'sending' && !(m.phase.kind === 'stale' && id.startsWith('pick:'));
     this.controls = L.controls.filter((c) => live(c.id));
     this.foot = foot.map((c) => ({ ...c, x: b.x + c.x, y: y + h - 1 - footH + c.y }));
+    const { phase } = m;
+    /** It does nothing yet but say what must be acknowledged first. */
+    const held = (id: ControlId) => id === 'confirm' && phase.kind === 'confirming' && phase.audit.ackRequired && !phase.acked;
     const draw = (c: Control, at: { x: number; y: number }, seen: (row: number) => boolean) => c.face.forEach((face, i) => {
       const using = c.id === this.focus && live(c.id);
-      if (seen(c.y + i)) scr.text(at.x + c.x, at.y + c.y + i, face, { ...bg, fg: live(c.id) ? p.accent : p.dim, bold: using, inverse: using });
+      if (seen(c.y + i)) scr.text(at.x + c.x, at.y + c.y + i, face, { ...bg, fg: live(c.id) && !held(c.id) ? p.accent : p.dim, bold: using, inverse: using });
     });
     for (const c of L.controls) {
       if (c.id === 'text') drawEdit(scr, p, { x: b.x + c.x, y: top + c.y, w: c.w, h: c.h }, this.edit, { multiline: true, focused: this.focus === 'text' && live('text'), bg: p.selBg, fg: live('text') ? p.fg : p.dim, clip: b });

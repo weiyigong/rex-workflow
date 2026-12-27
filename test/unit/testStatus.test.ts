@@ -225,7 +225,7 @@ describe('landing untested code needs a commit-pinned acknowledgment', () => {
     const { repo, host, head } = await atGate(pipeline('{{params.test_cmd}}'));
     const first = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null));
     expect(first).toMatchObject({ approved_sha: head, ack_required: true, test_status: 'skipped', tests: 'SKIPPED' });
-    expect(first.text).toMatch(/^Approve: [0-9a-f]{10} \(1 commits over main\); tests: SKIPPED \(no test command ran\); press A to land untested code$/);
+    expect(first.text).toMatch(/^Approve: [0-9a-f]{10} \(1 commit over main\); tests: SKIPPED \(no test command ran\); press A to land untested code$/);
     // Plain confirm (the old `y`): refused again with the same question.
     const plain = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, head));
     expect(plain).toEqual(first);
@@ -599,7 +599,7 @@ const SHA = '1a2b3c4d5e6f';
 /** Opens the card and picks Approve; the daemon answers that it needs this confirm. */
 async function confirm(a: any, info: Partial<ConfirmInfo>): Promise<void> {
   const call = a.ipc.call;
-  a.ipc.call = async () => ({ ok: false, needs_confirm: { choice: 'approved', label: 'Approve', approved_sha: SHA, commit_count: 1, tests: 'passed', overrides: [], text: 'Approve: 1a2b3c4d5e (1 commits over main); tests: passed', ...info } });
+  a.ipc.call = async () => ({ ok: false, needs_confirm: { choice: 'approved', label: 'Approve', approved_sha: SHA, commit_count: 1, tests: 'passed', overrides: [], text: 'Approve: 1a2b3c4d5e (1 commit over main); tests: passed', ...info } });
   await a.onKey(ch('1'));
   later();
   await a.onKey(ch('1'));
@@ -612,7 +612,7 @@ describe('canvas confirm with skipped tests', () => {
 
   it('ack_required: shows the tests SKIPPED, refuses y until A, and sends ack_untested for the shown SHA', async () => {
     const { a, calls } = canvas();
-    const text = 'Approve: 1a2b3c4d5e (1 commits over main); tests: SKIPPED (no test command ran); press A to land untested code';
+    const text = 'Approve: 1a2b3c4d5e (1 commit over main); tests: SKIPPED (no test command ran); press A to land untested code';
     await confirm(a, { tests: 'SKIPPED', test_status: 'skipped', ack_required: true, text });
     for (const s of ['Confirm 1a2b3c4d5e · tests SKIPPED', 'SKIPPED · no test command ran at this commit', '1 commit over main', '[ ] Land untested code at 1a2b3c4d5e']) expect(a.scr.dump()).toContain(s);
     await a.onKey(ch('y'));

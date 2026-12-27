@@ -123,6 +123,12 @@ export function figureSpan(b: ShapeBox, row: number): [number, number] | null {
   }
 }
 
+/** The part of `figureSpan` that a selected node fills: all of it, but only the inside of a pill, whose round sides a full cell would stick out of. */
+export function fillSpan(b: ShapeBox, row: number): [number, number] | null {
+  if (shapeOf(b.type) !== 'pill') return figureSpan(b, row);
+  return row > 0 && row < b.h - 1 ? [1, b.w - 2] : null;
+}
+
 /** Is this cell the node's to click: its figure or its text, not the empty corners of its box? */
 export function hits(b: ShapeBox, x: number, y: number): boolean {
   if (x < 0 || y < 0 || x >= b.w || y >= b.h) return false;

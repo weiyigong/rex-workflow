@@ -3,7 +3,7 @@
  * movement, insertion, deletion and paste, no more (a longer job is for $EDITOR). Pure state + drawing.
  */
 import { parseTemplate } from '../schema/template.ts';
-import { type Screen, clusterWidth, graphemes } from './buffer.ts';
+import { type Screen, clusterWidth, fit, graphemes } from './buffer.ts';
 import type { Palette } from './renderer.ts';
 import { type Key, cleanPaste, isPrintable } from './term.ts';
 import type { Rect } from './widgets.ts';
@@ -134,11 +134,11 @@ function shift(row: TextRow, pos: number, w: number): number {
   return x < w ? 0 : (row.cells.find((c) => c.x > x - w)?.x ?? 0);
 }
 
-/** A click at column `x`, row `y` of the field as last drawn. */
-export function editClick(e: TextEdit, x: number, y: number, o: EditSize): void {
+/** A click at column `x`, row `y` of the field as last drawn: one line that was not `focused` then showed its start. */
+export function editClick(e: TextEdit, x: number, y: number, o: EditSize, focused = true): void {
   const rows = rowsFor(e, o);
   const row = rows[o.multiline ? e.top + y : 0];
-  e.pos = row ? at(row, x + (o.multiline ? 0 : shift(row, e.pos, o.width))) : e.text.length;
+  e.pos = row ? at(row, x + (o.multiline || !focused ? 0 : shift(row, e.pos, o.width))) : e.text.length;
 }
 
 /** The wheel over a long text: true when it moved. */
@@ -156,7 +156,10 @@ export function showCursor(e: TextEdit, h: number, o: EditSize): void {
   e.top = Math.max(0, Math.min(Math.max(i - h + 1, Math.min(e.top, i)), Math.max(0, rows.length - h)));
 }
 
-/** Draw into `r` (rows outside `clip` are left alone). The last column of a wrapped text is the cursor's. */
+/**
+ * Draw into `r` (rows outside `clip` are left alone). The last column of a wrapped text is the cursor's.
+ * One line follows its cursor while `focused`; else it shows its start, and a `…` where it goes on.
+ */
 export function drawEdit(scr: Screen, p: Palette, r: Rect, e: TextEdit, o: { multiline: boolean; focused: boolean; bg: string; fg: string | null; clip?: Rect }): void {
   const size = { multiline: o.multiline, width: o.multiline ? r.w - 1 : r.w };
   const rows = rowsFor(e, size);
@@ -170,6 +173,10 @@ export function drawEdit(scr: Screen, p: Palette, r: Rect, e: TextEdit, o: { mul
     scr.fill(r.x, y, r.w, 1, ' ', { bg: o.bg });
     const row = rows[e.top + i];
     if (!row) continue;
+    if (!o.multiline && !o.focused) {
+      scr.text(r.x, y, fit(row.cells.map((c) => c.g).join(''), r.w), { bg: o.bg, fg: o.fg });
+      continue;
+    }
     for (const c of row.cells) {
       if (c.x < from || c.x - from + c.w > r.w) continue;
       scr.text(r.x + c.x - from, y, c.g, { bg: o.bg, fg: spans.some((s) => c.at >= s.start && c.at < s.end) ? p.accent : o.fg });

@@ -50,6 +50,10 @@ export const stepEntry = (step: Step): Entry => {
   };
 };
 
+/** Below this many columns a button says only where it goes, so that the row keeps its words. */
+const NARROW_W = 60;
+const buttonIn = (e: Entry, w: number): string => (w < NARROW_W ? e.button.replace(/^ (?:go to|open) (?=\S)/, ' ') : e.button);
+
 /** A line of the list. The lines of one entry share it; the first of them is the selectable one. */
 export interface Line {
   selectable: boolean;
@@ -560,7 +564,7 @@ export abstract class StepListBlock implements PluginBlock {
     if (!line?.entry) return null;
     const { key } = line.entry;
     const button = moving || key === this.selected || (!!this.hover && 'key' in this.hover && this.hover.key === key);
-    return { kind: button && line.selectable && m.x >= r.x + r.w - line.entry.button.length ? 'button' : 'entry', key };
+    return { kind: button && line.selectable && m.x >= r.x + r.w - buttonIn(line.entry, r.w).length ? 'button' : 'entry', key };
   }
 
   private onMouse(m: Mouse): void {
@@ -637,10 +641,10 @@ export abstract class StepListBlock implements PluginBlock {
       drawList(scr, p, r, this.list, this.lines, (line, y) => {
         const look = { selected: !!line.entry && line.entry.key === selected, hover: !!line.entry && line.entry.key === hover?.key };
         if (look.selected) scr.fill(r.x, y, r.w, 1, ' ', { bg: p.selBg });
-        const button = line.selectable && line.entry && (look.selected || look.hover) ? line.entry.button : '';
+        const button = line.selectable && line.entry && (look.selected || look.hover) ? buttonIn(line.entry, r.w) : '';
         line.draw({ ...r, w: r.w - (button ? button.length + 1 : 0) }, y, look);
         if (button) scr.text(r.x + r.w - button.length, y, button, hover?.kind === 'button' && look.hover ? { fg: p.onTone, bg: p.accent.replace(/^38;/, '48;') } : { fg: p.accent, bg: p.pillBg });
-      }, { focused: selected !== undefined });
+      }, { focused: selected !== undefined, bg: (line) => (line.entry && line.entry.key === selected ? p.selBg : undefined) });
       if (!this.lines.length) wrap(this.blank(), Math.max(10, r.w - 4)).slice(0, r.h).forEach((l, i) => scr.text(2, r.y + i, l, { fg: p.dim }));
     }
     this.messageLines().forEach((l, i) => scr.text(1, r.y + r.h + i, l, { fg: this.message!.ok ? p.accent : p.quiet }));
