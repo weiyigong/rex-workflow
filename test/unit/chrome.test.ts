@@ -62,20 +62,22 @@ describe('M6 chrome', () => {
     expect(layout(120, 10).toolbar).not.toBe(null);
   });
 
-  it('toolbarButtons: full labels when all eight fit (≥79), compact below with + Add step named down to 42, then ? Fit Layout Redo Validate Undo Add go; Run last', () => {
-    const FULL = '[+ Add step] [ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]';
+  it('toolbarButtons: full labels from 105, all but Fit and Settings from 79, compact below with + Add step named down to 46, then ? Fit Layout Settings Redo Validate Undo Add go; Run last', () => {
+    const FULL = '[+ Add step] [ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Settings ] [ Validate ] [ Run ▶ ] [ ? ]';
     const labels = (w: number, o = {}) => toolbarButtons(w, o).map((b) => b.label).join(' ');
     const full = toolbarButtons(180);
     expect(labels(180)).toBe(FULL);
     expect(full[0]!.x).toBe(1);
     for (let i = 1; i < full.length; i++) expect(full[i]!.x).toBe(full[i - 1]!.x + full[i - 1]!.w + 1);
-    expect(labels(79)).toBe(FULL);
-    for (const w of [78, 60, 42]) expect(labels(w)).toBe('[+ Add step] [u] [U] [L] [0] [V] [R▶] [?]');
-    expect(labels(180, { compact: true })).toBe('[+ Add step] [u] [U] [L] [0] [V] [R▶] [?]');
-    for (const w of [41, 33]) expect(labels(w)).toBe('[+] [u] [U] [L] [0] [V] [R▶] [?]');
+    expect(labels(105)).toBe(FULL);
+    for (const w of [104, 79]) expect(labels(w)).toBe('[+ Add step] [ Undo ] [ Redo ] [ Layout ] [0] [,] [ Validate ] [ Run ▶ ] [ ? ]');
+    for (const w of [78, 60, 46]) expect(labels(w)).toBe('[+ Add step] [u] [U] [L] [0] [,] [V] [R▶] [?]');
+    expect(labels(180, { compact: true })).toBe('[+ Add step] [u] [U] [L] [0] [,] [V] [R▶] [?]');
+    for (const w of [45, 37]) expect(labels(w)).toBe('[+] [u] [U] [L] [0] [,] [V] [R▶] [?]');
     const actions = (w: number) => toolbarButtons(w).map((b) => b.action);
-    expect(actions(32)).toEqual(['add', 'undo', 'redo', 'layout', 'fit', 'validate', 'run']);
-    expect(actions(28)).toEqual(['add', 'undo', 'redo', 'layout', 'validate', 'run']);
+    expect(actions(36)).toEqual(['add', 'undo', 'redo', 'layout', 'fit', 'settings', 'validate', 'run']);
+    expect(actions(32)).toEqual(['add', 'undo', 'redo', 'layout', 'settings', 'validate', 'run']);
+    expect(actions(28)).toEqual(['add', 'undo', 'redo', 'settings', 'validate', 'run']);
     expect(actions(24)).toEqual(['add', 'undo', 'redo', 'validate', 'run']);
     expect(actions(16)).toEqual(['add', 'undo', 'run']);
     expect(actions(12)).toEqual(['add', 'run']);
@@ -107,7 +109,7 @@ describe('M6 chrome', () => {
     // 80 cols: full labels end at 79, no room for the 14-col short form; compact labels make room.
     const L = layout(80, 24, { head: conflict, status: 'conflict' });
     expect(L.header!.text).toBe(' CONFLICT (s) ');
-    expect(L.buttons.map((b) => b.label).join(' ')).toBe('[+ Add step] [u] [U] [L] [0] [V] [R▶] [?]');
+    expect(L.buttons.map((b) => b.label).join(' ')).toBe('[+ Add step] [u] [U] [L] [0] [,] [V] [R▶] [?]');
     // 40 cols: even compact needs 33; buttons go so the conflict shows.
     const N = layout(40, 24, { head: conflict, status: 'conflict' });
     expect(N.header!.text).toBe(' CONFLICT (s) ');

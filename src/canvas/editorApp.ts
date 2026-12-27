@@ -11,7 +11,7 @@
  * the box); drag a `├─●` handle onto a node to connect; drag empty space to pan; `[k]` tokens in
  * boxes and on the bar are clickable.
  * Keys: a add · i insert after · b branch · J/K reorder · d delete · e/Enter edit · c connect · x lines · L auto-layout · 0 fit · t toolbox ·
- * u undo · U redo · V validate · R run · s save · q quit · ? help.
+ * u undo · U redo · , workflow settings · V validate · R run · s save · q quit · ? help.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -32,6 +32,7 @@ import { type BoxScroll, boxScrollKey, boxScrollWheel, drawBox, newBoxScroll } f
 import { type RawNode, WorkflowDoc } from './editor.ts';
 import { type FormEvent, FormView } from './formView.ts';
 import { type Ask, EdgeFormModel, NodeFormModel } from './nodeFormModel.ts';
+import { WorkflowSettingsModel } from './workflowSettingsModel.ts';
 import { agentEntries, installedAgents, projectAgents, readProjectAgent, saveProjectAgent } from './agentLibrary.ts';
 import { AgentPicker, type AgentPick } from './agentPicker.ts';
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
@@ -1498,6 +1499,11 @@ export class EditorApp {
     this.showForm({ view: new FormView(new EdgeFormModel(this.doc, eid, o)), id: eid, near: o.near ?? { x: Math.floor(this.scr.cols / 2) - 32, y: Math.floor(this.scr.rows / 3) } });
   }
 
+  /** What the workflow says about itself, its notification hooks included. `at`: the problem to show first. */
+  private openSettings(at?: string): void {
+    this.showForm({ view: new FormView(new WorkflowSettingsModel(this.doc, at === undefined ? {} : { at })), id: '(workflow)', near: null });
+  }
+
   private showForm(f: OpenForm): void {
     this.form = f;
     this.mode = { kind: 'form' };
@@ -1541,7 +1547,7 @@ export class EditorApp {
     this.changed();
     if (m instanceof NodeFormModel) this.reveal(m.node);
     const bind = m instanceof NodeFormModel ? m.picked : null;
-    this.flash(bind ? `run with --bind ${bind.slot}=${bind.block}` : `updated ${m instanceof NodeFormModel ? m.node : (m as EdgeFormModel).edge} (u undoes)`);
+    this.flash(bind ? `run with --bind ${bind.slot}=${bind.block}` : `updated ${m instanceof NodeFormModel ? m.node : m instanceof EdgeFormModel ? m.edge : 'the workflow settings'} (u undoes)`);
   }
 
   /** What a form leaves to the editor. */
@@ -1549,7 +1555,7 @@ export class EditorApp {
     const m = f.view.model;
     if (ask.kind === 'delete') {
       if (m instanceof NodeFormModel) this.doc.deleteNode(f.id);
-      else this.doc.deleteEdge(f.id);
+      else if (m instanceof EdgeFormModel) this.doc.deleteEdge(f.id);
       this.dropForm();
       this.changed();
       return this.flash(`deleted ${f.id} (u undoes)`);
@@ -1722,7 +1728,8 @@ export class EditorApp {
       if (this.conflict) this.mode = { kind: 'conflict' };
       else if (this.doc.saveIfUnchanged() === 'conflict') this.enterConflict();
       else this.flash(`saved ${this.o.file}`);
-    } else if (k.ch === 'V') this.validateMenu();
+    } else if (k.ch === ',') this.openSettings();
+    else if (k.ch === 'V') this.validateMenu();
     else if (k.ch === 'R') await this.runPrompt();
     this.render();
   }
@@ -1926,6 +1933,7 @@ export class EditorApp {
         run: () => {
           const target = d.at && this.doc.node(d.at) ? d.at : d.at?.includes('->') ? parseEdgeFrom(d.at.split('->')[0]!).node : null;
           if (target && this.doc.node(target)) this.view.selected = target;
+          else if (d.at?.startsWith('notifications')) this.openSettings(d.at);
         },
       })),
     };
@@ -2313,7 +2321,7 @@ export class EditorApp {
 const editorText = (s: string) => s.replace(/\r\n?/g, '\n').replace(/\n$/, '');
 
 const BAR_TAIL = '  q quit  ? help';
-const BAR_HINT = `a add  i insert  b branch  d delete  e edit  c connect  x lines  L layout  0 fit  u undo  U redo  V validate  R run${BAR_TAIL}`;
+const BAR_HINT = `a add  i insert  b branch  d delete  e edit  c connect  x lines  L layout  0 fit  u undo  U redo  , settings  V validate  R run${BAR_TAIL}`;
 
 const ADDED_BY_MOUSE = (id: string) => `added ${id} (click it to edit, drag ● to connect)`;
 
@@ -2334,7 +2342,7 @@ const HELP = [
   'c        connect: pick a port, then the target (a cycle becomes a loop)',
   'x        its lines: where to, label, loop limit, delete',
   'L        auto-layout · 0 fits the graph in view · t toggles the toolbox',
-  'u / U    undo / redo',
+  'u / U    undo / redo · , workflow settings and notification hooks',
   'V        validate (errors show on the nodes too)',
   'R        run it: preview, a pane per attach slot, the task, then confirm',
   's        save now (edits autosave); after a conflict: choose again',

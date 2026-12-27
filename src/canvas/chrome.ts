@@ -27,21 +27,24 @@ import type { Palette } from './renderer.ts';
 /** Below this many screen rows there is no toolbar (the graph starts on row 0). */
 const MIN_TOOLBAR_SCREEN_ROWS = 10;
 /**
- * Full button labels only when all eight fit (79 cols); compact ones below, so a wider toolbar never
- * shows fewer buttons than a narrower one. `+ Add step` keeps its name as long as the others fit beside it.
+ * Full button labels only when all nine fit beside the short header (105 cols). From 79 on, the two that are
+ * needed least go by their key; below, all but `+ Add step` do, which keeps its name as long as the others fit
+ * beside it. So a wider toolbar never shows fewer buttons than a narrower one.
  */
-const FULL_LABELS_W = 79;
-const NAMED_ADD_W = 42;
+const FULL_LABELS_W = 105;
+const MOST_LABELS_W = 79;
+const NAMED_ADD_W = 46;
 /** Minimum gap between the last button and the header. */
 const HEADER_GAP = 2;
 
-const ACTIONS: readonly ToolAction[] = ['add', 'undo', 'redo', 'layout', 'fit', 'validate', 'run', 'help'];
+const ACTIONS: readonly ToolAction[] = ['add', 'undo', 'redo', 'layout', 'fit', 'settings', 'validate', 'run', 'help'];
 const FULL: Record<ToolAction, string> = {
   add: '[+ Add step]',
   undo: '[ Undo ]',
   redo: '[ Redo ]',
   layout: '[ Layout ]',
   fit: '[ Fit ]',
+  settings: '[ Settings ]',
   validate: '[ Validate ]',
   run: '[ Run ▶ ]',
   help: '[ ? ]',
@@ -52,12 +55,13 @@ const COMPACT: Record<ToolAction, string> = {
   redo: '[U]',
   layout: '[L]',
   fit: '[0]',
+  settings: '[,]',
   validate: '[V]',
   run: '[R▶]',
   help: '[?]',
 };
 /** Buttons that go first when the toolbar is too narrow (their keys still work); Run goes last. */
-const DROP_ORDER: readonly ToolAction[] = ['help', 'fit', 'layout', 'redo', 'validate', 'undo', 'add'];
+const DROP_ORDER: readonly ToolAction[] = ['help', 'fit', 'layout', 'settings', 'redo', 'validate', 'undo', 'add'];
 
 /** Columns of the drawer a step's form opens in; 0 in a pane too narrow for one. */
 const drawerW = (cols: number) => (cols < DRAWER_MIN_COLS ? 0 : Math.min(84, Math.max(66, Math.floor(cols * 0.42))));
@@ -124,11 +128,12 @@ export function editorLayout(cols: number, rows: number, o: { toolbox: ToolboxSt
 }
 
 /**
- * Buttons from x = 1, one space apart; full labels when all eight fit (≥ 79 cols), compact ones
- * below. Too narrow even for those: drops `?`, Fit, Layout, Redo, Validate, Undo, Add in that order.
+ * Buttons from x = 1, one space apart; full labels from 105 cols, most of them from 79, compact ones
+ * below. Too narrow even for those: drops `?`, Fit, Layout, Settings, Redo, Validate, Undo, Add in that order.
  */
 export function toolbarButtons(width: number, o: { compact?: boolean } = {}): Button[] {
-  const labels = width >= FULL_LABELS_W && !o.compact ? FULL : { ...COMPACT, ...(width >= NAMED_ADD_W ? { add: FULL.add } : {}) };
+  const named = o.compact ? 0 : width;
+  const labels = named >= FULL_LABELS_W ? FULL : named >= MOST_LABELS_W ? { ...FULL, fit: COMPACT.fit, settings: COMPACT.settings } : { ...COMPACT, ...(width >= NAMED_ADD_W ? { add: FULL.add } : {}) };
   const place = (actions: readonly ToolAction[]): Button[] => {
     const out: Button[] = [];
     let x = 1;

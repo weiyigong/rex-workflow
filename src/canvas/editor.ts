@@ -929,6 +929,15 @@ export class WorkflowDoc {
     });
   }
 
+  /** A field of the workflow itself, but for its steps and lines, which have edits of their own. */
+  setField(key: string, value: unknown): void {
+    if (key === 'nodes' || key === 'edges') throw new Error(`${key} is not a setting`);
+    this.change(`workflow:${key}`, () => {
+      if (value === undefined) delete this.wf[key];
+      else this.wf[key] = value;
+    });
+  }
+
   setEdgeField(id: string, key: string, value: unknown): void {
     const e = this.edge(id);
     if (!e) throw new Error(`no edge ${id}`);

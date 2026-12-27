@@ -1,5 +1,5 @@
 /**
- * What the form of a step or of a line shows and does, without drawing anything: rows of controls, what
+ * What the form of a step or of a line (or of the workflow itself, workflowSettingsModel.ts) shows and does, without drawing anything: rows of controls, what
  * each click or typed text changes, and what is wrong with it. The terminal form (formView.ts) draws it;
  * another renderer, such as a Rex block, can draw the same rows.
  *
@@ -62,14 +62,14 @@ export function parseMaxTraversals(t: string): number {
 }
 
 /** `v` to be read: a file may hold anything where a word is expected, also what cannot be made one. It stays as it is until it is edited. */
-const say = (v: unknown): string => (typeof v === 'string' ? v : v === undefined ? '' : typeof v === 'object' ? '(not a text)' : String(v));
+export const say = (v: unknown): string => (typeof v === 'string' ? v : v === undefined ? '' : typeof v === 'object' ? '(not a text)' : String(v));
 
-const text = (key: string, value: unknown, o: { placeholder?: string; width?: number } = {}): Item => ({ kind: 'text', key, value: say(value), ...o });
-const pills = (key: string, value: string | null, options: readonly Option[]): Item => ({ kind: 'pills', key, value, options });
-const button = (key: string, label: string): Item => ({ kind: 'button', key, label });
-const info = (t: string, tone: 'dim' | 'accent' = 'dim'): Item => ({ kind: 'info', text: t, tone });
-const row = (label: string, ...items: Item[]): FormRow => ({ label, items });
-const opts = (...xs: [string, string][]): Option[] => xs.map(([value, label]) => ({ value, label }));
+export const text = (key: string, value: unknown, o: { placeholder?: string; width?: number } = {}): Item => ({ kind: 'text', key, value: say(value), ...o });
+export const pills = (key: string, value: string | null, options: readonly Option[]): Item => ({ kind: 'pills', key, value, options });
+export const button = (key: string, label: string): Item => ({ kind: 'button', key, label });
+export const info = (t: string, tone: 'dim' | 'accent' = 'dim'): Item => ({ kind: 'info', text: t, tone });
+export const row = (label: string, ...items: Item[]): FormRow => ({ label, items });
+export const opts = (...xs: [string, string][]): Option[] => xs.map(([value, label]) => ({ value, label }));
 
 /** `kind:rest` of a control's key (the rest may be an edge id). */
 const split = (key: string): [string, string] => [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)];

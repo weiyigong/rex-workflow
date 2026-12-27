@@ -21,7 +21,7 @@ export const PAN_KEEP_ROWS = 3;
 export const WHEEL_ROWS = 2;                // as today
 export const DOUBLE_CLICK_MS = 400;         // env REX_WF_DOUBLE_CLICK_MS (clamped 100..3000) overrides
 
-export type ToolAction = 'add' | 'undo' | 'redo' | 'layout' | 'fit' | 'validate' | 'run' | 'help';
+export type ToolAction = 'add' | 'undo' | 'redo' | 'layout' | 'fit' | 'settings' | 'validate' | 'run' | 'help';
 /** The key of each button, which sends it through EditorApp.onKey; `add` also starts on the line after the selected step. */
 export const TOOL_KEYS: Readonly<Record<ToolAction, Key>> = {
   add: { kind: 'char', ch: 'a', ctrl: false, alt: false },
@@ -29,6 +29,7 @@ export const TOOL_KEYS: Readonly<Record<ToolAction, Key>> = {
   redo: { kind: 'char', ch: 'U', ctrl: false, alt: false },
   layout: { kind: 'char', ch: 'L', ctrl: false, alt: false },
   fit: { kind: 'char', ch: '0', ctrl: false, alt: false },
+  settings: { kind: 'char', ch: ',', ctrl: false, alt: false },
   validate: { kind: 'char', ch: 'V', ctrl: false, alt: false },
   run: { kind: 'char', ch: 'R', ctrl: false, alt: false },
   help: { kind: 'char', ch: '?', ctrl: false, alt: false },

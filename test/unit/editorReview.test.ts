@@ -239,7 +239,7 @@ describe('M6 review: regression', () => {
 
   it('the default key bar is the contract text and always keeps "q quit  ? help" in view', () => {
     const wide = open(undefined, { cols: 180, rows: 45 });
-    expect(barLine(wide).trim()).toBe('a add  i insert  b branch  d delete  e edit  c connect  x lines  L layout  0 fit  u undo  U redo  V validate  R run  q quit  ? help');
+    expect(barLine(wide).trim()).toBe('a add  i insert  b branch  d delete  e edit  c connect  x lines  L layout  0 fit  u undo  U redo  , settings  V validate  R run  q quit  ? help');
     for (const cols of [60, 80, 100, 110, 120]) {
       const h = open(undefined, { cols, rows: 24 });
       expect(barLine(h).trimEnd(), `${cols}`).toMatch(/q quit {2}\? help$/);
@@ -313,12 +313,12 @@ describe('M6 review: UX', () => {
     for (let w = 10; w <= 200; w++) {
       const bs = toolbarButtons(w);
       const acts = bs.map((b) => b.action);
-      if (bs.some((b) => b.label === '[ Undo ]')) expect(acts, `${w}`).toHaveLength(8);
+      if (bs.some((b) => b.label === '[ Undo ]')) expect(acts, `${w}`).toHaveLength(9);
       if (acts.includes('validate')) expect(acts, `${w}`).toContain('run');
       for (const b of bs) expect(b.x + b.w).toBeLessThanOrEqual(w);
     }
-    expect(toolbarButtons(79).map((b) => b.label).join(' ')).toBe('[+ Add step] [ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]');
-    expect(toolbarButtons(78).map((b) => b.label).join(' ')).toBe('[+ Add step] [u] [U] [L] [0] [V] [R▶] [?]');
+    expect(toolbarButtons(79).map((b) => b.label).join(' ')).toBe('[+ Add step] [ Undo ] [ Redo ] [ Layout ] [0] [,] [ Validate ] [ Run ▶ ] [ ? ]');
+    expect(toolbarButtons(78).map((b) => b.label).join(' ')).toBe('[+ Add step] [u] [U] [L] [0] [,] [V] [R▶] [?]');
   });
 
   it('hints: a toolbox click flashes like a drop; the fit flash names a real remedy; help names double-click on empty space', async () => {
