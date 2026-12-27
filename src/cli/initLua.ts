@@ -12,7 +12,7 @@ import { checkConfig, rexBinary } from './rexCheck.ts';
  * It adds two Lua lines (between marker comments) to Rex's init.lua:
  *   package.path = "<checkout>/rex/lua/?.lua;<checkout>/rex/lua/?/init.lua;" .. package.path
  *   require("rex_workflow").setup({ bin = "<checkout>/bin/rex-wf", node = "<node>", path = "<dirs>" })
- * With --plugin, a third line registers the opt-in read-only blocks for Rex 1.1 (`rex.plugin`).
+ * With --plugin, a third line registers the opt-in blocks for Rex 1.1 (`rex.plugin`).
  * `path` holds the folders of `rex` and the agent CLIs on the installer's PATH: a Rex server
  * started by launchd has a bare PATH, so rex-wf launched from the palette would find neither.
  * Nothing is written without --yes or a y/N confirmation on a TTY. The file is backed up first.
@@ -44,9 +44,9 @@ workflow_focus_blocked, workflow_return_canvas). Shows the lines and asks first.
                must use; only for a non-default (isolated) server
   --state-dir  the rex-wf state folder to use instead of ~/.local/state/rex-wf (with --plugin,
                the default is $REX_WF_STATE_DIR if that is set)
-  --plugin     add a third line that registers the rex-wf blocks (Needs You and Monitor, both
-               read-only) with Rex 1.1; tested with API revision ${TESTED_API_REVISION} only, and any other Rex
-               works as without it
+  --plugin     add a third line that registers the rex-wf blocks (Home, Needs You and Monitor,
+               with the decision card) with Rex 1.1; tested with API revision ${TESTED_API_REVISION} only, and any
+               other Rex works as without it
 
 The folders of rex, claude, codex and agy on your PATH are recorded too (Rex may run with a bare
 PATH); after installing another agent CLI elsewhere, run init-lua --update.

@@ -710,7 +710,7 @@ Limits of the Rex Lua API (Rex 1.0.2-preview.3):
 - The actions read `runs.json` first. They run `rex-wf status --all --json` only when a run is
   active, so a palette action never starts the daemon for nothing.
 
-## Optional: read-only blocks for Rex 1.1
+## Optional: blocks for Rex 1.1
 
 `rex-wf init-lua --plugin` adds a third line, which registers the rex-wf plugin with Rex:
 
@@ -718,14 +718,16 @@ Limits of the Rex Lua API (Rex 1.0.2-preview.3):
 if rex.plugin then rex.plugin{ name = "rex-wf", command = { "/opt/homebrew/bin/node", …, "plugin" } } end
 ```
 
-After `rex config reload` Rex has two more block types:
+After `rex config reload` Rex has three more block types:
 
 | Block | What it shows |
 |---|---|
+| **Workflow: Home** (`com.rexwf.home`) | What needs you, active runs, saved workflows, ways to create one, and recent runs, of one repository (`{"repo":"<folder>"}`) or of those used last. |
 | **Workflow: Needs You** (`com.rexwf.needs_you`) | Decisions, blocked or quiet agents and holds in all runs. |
 | **Workflow: Monitor** (`com.rexwf.monitor`) | The live steps of one run (`{"run":"<id>"}`), or of all active runs: state, time, provider and what each waits for. A new run gets one below its canvas. |
 
 ```sh
+rex block new com.rexwf.home '{"repo":"~/code/my-app"}'
 rex block new com.rexwf.needs_you
 rex block new com.rexwf.monitor '{"run":"my-run"}'
 rex block call -b <block> list '{}'               # the same as data
@@ -733,21 +735,33 @@ rex block call -b <block> list '{}'               # the same as data
 
 | Key | Action |
 |---|---|
-| `Enter`, `o` | Go to the agent's pane, or to the decision in the run's canvas |
-| `c` | Show the step in the canvas |
+| `Enter`, `o` | Go to the agent's pane, or to the decision in the run's canvas. In Home: open the decision card, the canvas of a run, the launch of a workflow, or the summary of a run that ended |
+| `d` | Open the decision card in the block |
+| `c` | Show the step, or the run, in the canvas |
+| `e` | Home: edit the selected workflow |
 | `↑` `↓` `k` `j` | Select |
-| `f` | Needs You: decisions only. Monitor: all steps |
+| `f` | Needs You: decisions only. Monitor: all steps. Home: runs only |
 | `r` | Read all runs again |
 | `?` | Show the keys |
 
-- Click to select. Click again, or on the button, to open.
+- Click to select. Click again, or on the button, to open. The button of a decision opens its card.
+- **You decide on the card, and nowhere else.** It is the card of the canvas, with the same steps: a landing
+  shows its commit and asks again, untested code has to be accepted for that commit, and a card whose turn is
+  over says `STALE`. While it is open, all keys are for the card, also those that you bound to something else.
+- No action or method of the blocks takes a choice. `decide_selected` only opens the card, and when a script
+  calls it, the first choice key has to be pressed twice. (A program with access to your Rex can still type into
+  any pane, as with `rex send`.)
+- What you write on a card stays in memory. It is gone when the plugin or Rex restarts, and it is never in the
+  state that Rex saves.
+- Home opens a launch, the editor and the demo as the usual terminal programs, each in a new tab. They ask
+  what they always ask before anything runs.
 - All actions are in the Command Palette and `rex actions` as `com.rexwf.<name>`. Change a key with
   `rex.bind("x", "com.rexwf.open_selected")` or `rex.unbind("c", "com.rexwf.focus_selected")`. The
   footer and the help follow.
-- Called from a script, `open_selected` and `focus_selected` answer `opening` at once. The outcome is
+- Called from a script, `open_selected`, `focus_selected` and `edit_selected` answer `opening` at once. The outcome is
   then in `last` of `list`, and in the block's `opened` event.
-- **The blocks decide nothing.** They can read runs and move the focus. Decide in the canvas.
-- They never start the daemon. Without one they show the last list as offline, and reconnect.
+- The blocks never start the daemon. Without one they show the last list as offline, and reconnect. Home then still
+  lists workflows and past runs.
 - A block keeps its selection and filter when Rex or the plugin restarts. Nothing else is saved.
 - The plugin keeps only a short list of environment variables, such as `PATH` and `HOME`. Tokens and
   passwords are not on it.
@@ -758,13 +772,15 @@ rex block call -b <block> list '{}'               # the same as data
 
 Rex does not document this plugin protocol, so the plugin works with the tested API revision only
 (69, Rex 1.1.0-preview.4). With any other Rex, or when the plugin is not running, runs have their
-canvas in a terminal pane as before.
+canvas in a terminal pane as before, you decide there, and `rex-wf` in a terminal is Home.
 
 After you update rex-wf, restart the plugin. `rex config reload` keeps the old one running:
 
 ```sh
 rex api call server.plugin_restart '{"name":"rex-wf"}'
 ```
+
+Blocks that were open before the update keep their old list of actions until Rex restarts or you open them again.
 
 `rex-wf doctor` reports the state of the plugin once it is configured. To remove it, run
 `rex-wf init-lua --update` without `--plugin`, and with the other options you use.
