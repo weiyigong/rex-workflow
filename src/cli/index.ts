@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { RUN_ID_RE } from '../schema/io.ts';
+import { duration, waitText } from '../canvas/graphModel.ts';
 import type { HomeStart } from '../canvas/homeApp.ts';
 import type { DaemonFeature, FocusTarget, RunSnapshot } from '../schema/ipc.ts';
 import { formatDiagnostic, usesRunField } from '../schema/validate.ts';
@@ -22,6 +23,7 @@ import { DoneError, runDone } from './done.ts';
 import { runHooks } from './hooks.ts';
 import { PANEL_SLOT, runNew } from './new.ts';
 import { runInitLua } from './initLua.ts';
+import { runSignal } from './signal.ts';
 import { type Workflow, WorkflowSchema, isJsonShell } from '../schema/workflow.ts';
 import { cleanTargets, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
 import { abandonRun } from './runStart.ts';
@@ -66,6 +68,9 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
                              (no --run and not exactly one active run here: Home)
   rex-wf log <node> [--run <id>] [--iter <n>]   (follow a Command/Script/Test log; closing it stops nothing)
   rex-wf focus [--run <id>] [--canvas <id>] --node <id> --iter <n>  (navigation result as JSON)
+  rex-wf signal --run <id> --node <id> --iter <n> --signal-id <unique> [--data k=v]... [--summary "..."] [--json]
+                             (tell a waiting Wait step that what it waits for has happened; safe to send again
+                             with the same --signal-id; rex-wf status shows the exact command)
   rex-wf pause|resume|stop [--run <id>]
   rex-wf recover --run <id> <node> <resume|restart|retry|complete|clear|reintegrate|rebind> [--port P] [--block B]
   rex-wf done <ticket> [--verdict V]... [--data K=V]... [--summary "..."] [--output-stdin] [--error "..."] [--amend]
@@ -131,8 +136,9 @@ function printSnapshot(s: RunSnapshot): void {
   const lines = [`${s.run_id}  ${s.workflow}  ${s.state}${s.detail ? ` (${s.detail})` : ''}${s.workflow_changed ? '  [workflow changed since run started]' : ''}`];
   for (const n of s.nodes) {
     const tok = n.usage ? `  in ${n.usage.input} cr ${n.usage.cache_read} out ${n.usage.output}` : '';
-    lines.push(`  ${n.id.padEnd(18)} ${n.type.padEnd(7)} ${String(n.status).padEnd(14)} ${n.iter ? `iter ${n.iter}` : ''}${n.provider ? `  ${n.provider}` : ''}${tok}${n.detail ? `  — ${String(n.detail).split('\n')[0]!.slice(0, 80)}` : ''}`);
+    lines.push(`  ${n.id.padEnd(18)} ${n.type.padEnd(7)} ${String(n.status).padEnd(14)} ${n.iter ? `iter ${n.iter}` : ''}${n.provider ? `  ${n.provider}` : ''}${tok}${n.detail && !n.wait ? `  — ${String(n.detail).split('\n')[0]!.slice(0, 80)}` : ''}`);
     for (const h of n.holds ?? []) lines.push(`      hold ${h.reason}: ${h.detail}`);
+    if (n.wait) lines.push(`      waiting ${duration(n, Date.now())} ${waitText(n, Date.now())}`, `      send it: ${n.wait.command}`);
   }
   lines.push(...hookLines(s).map((l) => `  ${l}`));
   for (const w of s.warnings ?? []) lines.push(`  warning: ${w}`);
@@ -264,6 +270,12 @@ async function main(argv: string[]): Promise<number> {
       if (wf.notifications.length && !c.daemon.features.includes(hooks)) {
         c.close();
         throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know the notification hooks of ${wf.name} (${wf.notifications.map((h) => h.id).join(', ')}). Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
+      }
+      const waits = wf.nodes.find((n) => n.type === 'wait');
+      const signals: DaemonFeature = 'wait_signal';
+      if (waits && !c.daemon.features.includes(signals)) {
+        c.close();
+        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know wait steps (${waits.id}). Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
       }
       // The base, instructions files and scripts were previewed (and confirmed) before the daemon was reached:
       // createRun refuses, registering nothing, when they changed in between.
@@ -454,6 +466,9 @@ async function main(argv: string[]): Promise<number> {
 
     case 'hooks':
       return runHooks(rest, { pickRun });
+
+    case 'signal':
+      return runSignal(rest);
 
     case 'pause':
     case 'resume':

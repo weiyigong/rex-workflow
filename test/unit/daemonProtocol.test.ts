@@ -444,6 +444,47 @@ describe('rex-wf run starts from the base it previewed', () => {
     }
   }, 60_000);
 
+  it('a workflow with a wait step is not handed to a daemon that does not know them, nor is a signal', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const { repo } = gitRepo();
+    const run = (node: object, id: string, out: string) => {
+      const wf = { version: 1, name: 'w', nodes: [{ id: 'start', type: 'start' }, { id: 'ci', ...node }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'ci' }, { from: `ci.${out}`, to: 'done' }] };
+      fs.mkdirSync(path.join(repo, '.rex-wf', 'workflows'), { recursive: true });
+      fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'w.json'), JSON.stringify(wf));
+      return runCli(repo, ['run', 'w', '--input', 'x', `--run-id=${id}`]);
+    };
+    const wait = { type: 'wait', signal: 'ci.done' };
+    const signal = (...more: string[]) => runCli(repo, ['signal', '--run', 'new', '--node', 'ci', '--iter', '1', '--signal-id', 's1', ...more]);
+    try {
+      const { features } = (await new Daemon({ idleExitMs: 0 } as never)['handle']('hello', {} as never, null as never)) as { features: string[] };
+      expect(features).toContain('wait_signal');
+      const asked: unknown[] = [];
+      let status = 'delivered';
+      const answer: Handler = (method, params) => (method === 'signal' ? (asked.push(params), { status, node: 'ci', iter: 1, signal: 'ci.done' }) : { ok: true, runs: [] });
+      await fakeDaemon(PROTOCOL_VERSION, 4242, answer, features);
+      expect((await run(wait, 'new', 'received')).stdout).toContain('started new');
+      expect(await signal('--data', 'a=1', '--summary', 'ok')).toEqual({ code: 0, stdout: 'delivered: ci.done to ci iteration 1 of new\n', stderr: '' });
+      expect(asked).toEqual([{ run_id: 'new', node: 'ci', iter: 1, signal_id: 's1', data: { a: '1' }, summary: 'ok' }]);
+      status = 'duplicate';
+      const again = await signal('--json');
+      expect([again.code, JSON.parse(again.stdout)]).toEqual([0, { status: 'duplicate', run_id: 'new', node: 'ci', iter: 1, signal: 'ci.done', signal_id: 's1' }]);
+      for (const c of conns) c.destroy();
+      await new Promise<void>((r) => server!.close(() => r()));
+      await fakeDaemon(PROTOCOL_VERSION, 4242, answer, features.filter((f) => f !== 'wait_signal'));
+      const r = await run(wait, 'refused', 'received');
+      expect(r.code).not.toBe(0);
+      expect(r.stderr).toContain('older version that does not know wait steps (ci). Stop it: kill 4242');
+      expectNotRegistered(repo, 'refused');
+      const old = await signal();
+      expect(old.code).not.toBe(0);
+      expect(old.stderr).toContain('does not know wait steps. Stop it: kill 4242');
+      expect(asked).toHaveLength(2);
+      expect((await run({ type: 'shell', cmd: 'true' }, 'plain', 'ok')).stdout).toContain('started plain');
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it('a workflow with notification hooks is not handed to a daemon that does not know them, nor is a retry', async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
     const { repo } = gitRepo();
