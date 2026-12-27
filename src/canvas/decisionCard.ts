@@ -6,6 +6,7 @@
 import { type ChoiceRow, type DecisionModel, type Evidence, type Phase, shortSha } from './decisionModel.ts';
 import { type Screen, type Style, fit, textWidth, wrap } from './buffer.ts';
 import { DOUBLE_CLICK_MS } from './interaction.ts';
+import { HeldKeys } from './heldKeys.ts';
 import type { Palette } from './renderer.ts';
 import type { Key, Mouse } from './term.ts';
 import { type EditSize, type TextEdit, drawEdit, editClick, editKey, editWheel, newEdit, pasteText, showCursor, textRows } from './textEdit.ts';
@@ -35,8 +36,6 @@ const CARD_W = 90;
 const MIN = { cols: 24, rows: 8 };
 const LABEL_W = 10;
 const TEXT_ROWS = [3, 10] as const;
-/** Where the terminal reports no key releases: a key that comes again sooner may be held down (macOS waits up to 1.8 s before it repeats one). */
-const HELD_MS = 2000;
 const KEY_NAMES: Record<string, string> = { enter: 'Enter', ' ': 'Space', '^s': 'Ctrl-S' };
 
 const keyId = (k: Key) => (k.kind === 'key' ? k.name : (k.ctrl ? '^' : '') + k.ch);
@@ -47,15 +46,15 @@ export class DecisionCard {
   readonly model: DecisionModel;
   /** The control in use. None when a step begins: Enter then decides nothing. */
   private focus: ControlId | null = null;
-  /** Nobody asked for this card, and the user may be typing: a key picks only when it comes twice in a row. */
+  /** Nobody asked for this card, and the user may be typing: a key gives consent only when it comes twice in a row. */
   private guard: { key: string | null } | null;
   private readonly asked: ControlId | null;
   private readonly now: () => number;
   private step: Phase;
   private since: number;
   private press: ControlId | null = null;
-  /** The last key, and when it came: also one that did nothing, or a held key would pass for a new one. */
-  private last: { key: string; at: number } | null = null;
+  /** Of whoever shows the card: also keys pressed before it opened, or that did nothing, may still be down. */
+  private readonly keys: HeldKeys;
   /** The key being handled, when it may still be held down from the step before: it must not take the next one. */
   private held: string | null = null;
   private readonly edit: TextEdit;
@@ -71,17 +70,18 @@ export class DecisionCard {
   private controls: Control[] = [];
   private foot: Control[] = [];
 
-  constructor(model: DecisionModel, o: { guarded?: boolean; key?: string; now?: () => number } = {}) {
+  constructor(model: DecisionModel, o: { guarded?: boolean; key?: string; now?: () => number; keys?: HeldKeys } = {}) {
     this.model = model;
     this.guard = o.guarded ? { key: null } : null;
     this.now = o.now ?? Date.now;
+    this.keys = o.keys ?? new HeldKeys(this.now);
     this.edit = newEdit(model.draft);
     this.step = model.phase;
     this.since = this.now();
     const asked = o.key === undefined ? undefined : model.choiceFor(o.key);
     this.asked = asked ? `pick:${asked.id}` : null;
     if (asked) {
-      this.last = { key: o.key!, at: this.since };
+      this.saw({ kind: 'char', ch: o.key!, ctrl: false, alt: false });
       model.notice = { text: `Press ${o.key} again to pick ${asked.label}`, error: false };
     }
   }
@@ -100,18 +100,21 @@ export class DecisionCard {
 
   /** A key that the host used itself, to open this card or to come back to it: held down, it comes here next. */
   saw(k: Key): void {
-    this.last = { key: keyId(k), at: this.now() };
+    this.keys.press(k);
+  }
+
+  /** Someone else brought this card back: from here on it is as one that opened by itself. */
+  armGuard(): void {
+    this.guard = { key: null };
   }
 
   key(k: Key): CardEvent {
     this.sync();
     this.press = null;
     const m = this.model;
-    const now = this.now();
     const key = keyId(k);
-    this.held = k.repeat || (this.last?.key === key && now - this.last.at < HELD_MS && !k.fresh) ? key : null;
-    this.saw(k);
-    if (this.guard && (k.kind !== 'char' || k.ch !== this.guard.key)) this.guard.key = null;
+    this.held = this.keys.press(k) ? key : null;
+    if (this.guard && key !== this.guard.key) this.guard.key = null;
     if (k.kind === 'key' && k.name === 'esc') return m.back() ? null : { kind: 'close' };
     const step = m.phase.kind;
     if (!this.rect || step === 'sending' || step === 'decided') return null;
@@ -125,7 +128,7 @@ export class DecisionCard {
     // Typed ahead, or pasted into a terminal that does not mark a paste: not a decision.
     if (k.burst) return this.say('Several keys came at once, so none was used: press one at a time');
     if (k.kind === 'char') {
-      if (save && step === 'writing') return this.use('send');
+      if (save && step === 'writing') return this.first(k) ? null : this.use('send');
       if (k.ctrl || k.alt) return null;
       return k.ch === ' ' && step !== 'writing' ? this.activate() : this.letter(k);
     }
@@ -134,6 +137,15 @@ export class DecisionCard {
     else if (k.name === 'backtab' || k.name === 'up' || k.name === 'left') this.move(-1);
     else this.page(k.name);
     return null;
+  }
+
+  /** On a guarded card: this key did not come just before, so it does nothing yet. */
+  private first(k: Key): boolean {
+    const key = keyId(k);
+    if (!this.guard || this.guard.key === key) return false;
+    this.guard.key = key;
+    this.say(`This card opened by itself; press ${KEY_NAMES[key] ?? key} again`);
+    return true;
   }
 
   /** Enter or Space on the control in use: never on one that is out of sight. */
@@ -159,16 +171,13 @@ export class DecisionCard {
     }
     if (step === 'choosing') {
       const c = m.choiceFor(k.ch);
-      if (c && this.guard && this.guard.key !== k.ch) {
-        this.guard.key = k.ch;
-        return this.say(`This card opened by itself; press ${k.ch} again`);
-      }
-      if (c) return this.use(`pick:${c.id}`);
+      if (c) return this.first(k) ? null : this.use(`pick:${c.id}`);
     }
     if (m.phase.kind === 'confirming') {
-      if (k.ch === 'y') return this.use('confirm');
+      if (k.ch === 'y') return this.first(k) ? null : this.use('confirm');
       if (k.ch === 'n') return m.back(), null;
       if (k.ch === 'A' && m.phase.audit.ackRequired) {
+        if (this.first(k)) return null;
         this.go('ack');
         return m.phase.acked ? null : this.use('ack');
       }
@@ -216,7 +225,7 @@ export class DecisionCard {
     return null;
   }
 
-  /** The pane lost the focus: a button held down there is let go somewhere else. */
+  /** The pane lost the focus, or its terminal: a button held down there is let go somewhere else. */
   blur(): void {
     this.press = null;
   }
@@ -438,7 +447,7 @@ export class DecisionCard {
   draw(scr: Screen, p: Palette): void {
     this.sync();
     if (scr.cols < MIN.cols || scr.rows < MIN.rows) {
-      this.rect = null;
+      this.rect = this.press = null;
       scr.fill(0, 0, scr.cols, scr.rows, ' ');
       scr.text(0, 0, fit('pane too small to decide · Esc', scr.cols), { fg: p.needs, bold: true });
       return;
@@ -461,6 +470,8 @@ export class DecisionCard {
     const h = chrome + says.length + Math.min(room, L.height);
     const x = Math.floor((scr.cols - w) / 2);
     const y = Math.floor((scr.rows - 1 - h) / 2);
+    // What the pointer was pressed on is not there any more.
+    if (this.rect && (this.rect.x !== x || this.rect.y !== y || this.rect.w !== w || this.rect.h !== h)) this.press = null;
     this.rect = { x, y, w, h };
     const b = (this.body = { x: x + 2, y: y + (tall ? 3 : 2), w: W, h: Math.min(room, L.height) });
 

@@ -5,7 +5,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { type WorkflowCheck, type WorkflowEntry, WorkflowScan, checkWorkflow } from '../canvas/homeData.ts';
+import { type WorkflowCheck, type WorkflowEntry, WorkflowScan, checkWorkflow, firstLine } from '../canvas/homeData.ts';
 import { type RunIndexEntry, readRunsIndex } from '../engine/runsIndex.ts';
 
 export interface DiscoveryOptions {
@@ -23,9 +23,30 @@ export interface RepoWorkflows {
 const MAX_REPOS = 4;
 const POLL_MS = 3000;
 
+const isFolder = (dir: string): boolean => {
+  try {
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/** Only the entries that have what is shown of them. */
+function sound(index: Record<string, RunIndexEntry>): Record<string, RunIndexEntry> {
+  const out: Record<string, RunIndexEntry> = Object.create(null);
+  for (const [id, e] of Object.entries(index)) {
+    if (e && [e.run_id, e.repo, e.workflow, e.started_at].every((v) => typeof v === 'string')) out[id] = e;
+  }
+  return out;
+}
+
 export class Discovery {
   index: Record<string, RunIndexEntry> = Object.create(null);
   repos: RepoWorkflows[] = [];
+  /** The folder of the option is not there. */
+  missing = false;
+  /** Why what is shown may be old. */
+  warning: string | null = null;
 
   private readonly fixed: string | null;
   private readonly o: Required<DiscoveryOptions>;
@@ -45,18 +66,28 @@ export class Discovery {
     clearInterval(this.timer);
   }
 
-  /** Whether anything changed. */
+  /** Whether anything changed. Never throws: all blocks share this process. What cannot be read stays as it was. */
   read(): boolean {
-    this.index = this.o.readIndex();
-    this.repos = this.repoList().map((repo) => ({ repo, workflows: this.scan(repo).read() }));
-    const now = JSON.stringify([this.index, this.repos]);
+    this.missing = !!this.fixed && !isFolder(this.fixed);
+    this.warning = null;
+    try {
+      this.index = sound(this.o.readIndex());
+    } catch (e) {
+      this.warning = `The registry of runs cannot be read, so runs may be missing or old: ${firstLine((e as Error).message)}`;
+    }
+    try {
+      this.repos = this.repoList().map((repo) => ({ repo, workflows: this.scan(repo).read() }));
+    } catch (e) {
+      this.warning ??= `The saved workflows cannot be read: ${firstLine((e as Error).message)}`;
+    }
+    const now = JSON.stringify([this.index, this.repos, this.missing, this.warning]);
     const changed = now !== this.seen;
     this.seen = now;
     return changed;
   }
 
   private repoList(): string[] {
-    if (this.fixed) return [this.fixed];
+    if (this.fixed) return this.missing ? [] : [this.fixed];
     const runs = Object.values(this.index).filter((e) => e.workspace_kind !== 'non-git').sort((a, b) => b.started_at.localeCompare(a.started_at));
     const out: string[] = [];
     for (const repo of new Set(runs.map((e) => e.repo))) {

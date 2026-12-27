@@ -4,14 +4,11 @@ import { duration } from '../canvas/graphModel.ts';
 import { drawRunRow } from '../canvas/listView.ts';
 import { finishedWell } from '../canvas/motion.ts';
 import { needsAttention } from '../schema/attention.ts';
-import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
-import { type Step, isPendingGate } from './navigator.ts';
+import type { RunSnapshot } from '../schema/ipc.ts';
+import { type Step, isLive, isPendingGate } from './navigator.ts';
 import { byStart } from './needsYou.ts';
 import type { BlockContext } from './rexProtocol.ts';
 import { type BlockDeps, type Line, StepListBlock, stepEntry } from './stepList.ts';
-
-/** Under way, about to start, or waiting for the user. */
-export const isLive = (n: NodeView): boolean => needsAttention(n) || n.status === 'queued' || (!!n.started_at && !n.finished_at);
 
 export function monitorSteps(run: RunSnapshot, all: boolean): Step[] {
   // Follows a step through its iterations. Not a decision: the next one is another, as in Needs You.

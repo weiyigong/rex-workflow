@@ -34,8 +34,8 @@ describe('Needs You', () => {
       ['r2/loop@1', 'fail', false, 'loop exhausted: 3 of 3'],
     ]);
     expect(b.lines()[0]).toMatch(/Needs You +3 waiting · 2 runs.*● live/);
-    expect(b.screen()).toMatch(/› DECISION Plan gate r1 · iter 2/);
-    expect(b.screen()).toMatch(/AGENT Coder r1 · codex/);
+    expect(b.screen()).toMatch(/› DECISION Plan gate wf · r1 · iter 2/);
+    expect(b.screen()).toMatch(/AGENT Coder wf · r1 · codex/);
     expect(b.screen()).toContain('HOLD Tests');
     expect(b.stream.text()).toContain('\x1b[?1003h');
   });
@@ -228,7 +228,8 @@ describe('Needs You', () => {
   it('refuses to select what is not listed, and bad arguments', async () => {
     const t = await setup([r1()]);
     await t.open('b', 'needs_you');
-    for (const key of ['nope', 5, undefined]) expect((await t.rex.call('b', 'select', { key })).error.code).toBe('not_found');
+    expect((await t.rex.call('b', 'select', { key: 'nope' })).error.code).toBe('not_found');
+    for (const key of [5, undefined, null, {}]) expect((await t.rex.call('b', 'select', { key })).error.code).toBe('bad_request');
   });
 
   it('says that the daemon is gone, keeps the last list, and is live again by itself', async () => {

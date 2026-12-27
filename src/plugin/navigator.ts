@@ -26,6 +26,17 @@ export interface Outcome {
 }
 
 export const isPendingGate = (n: NodeView): boolean => n.type === 'gate' && n.status === 'waiting on you';
+/** Under way, about to start, or waiting for the user. */
+export const isLive = (n: NodeView): boolean => needsAttention(n) || n.status === 'queued' || (!!n.started_at && !n.finished_at);
+
+/** The step to show when a whole run is opened: what waits for the user, else what is under way, else what began last. */
+export function stepToShow(run: RunSnapshot): Step | null {
+  const begun = run.nodes.filter((n) => n.iter > 0);
+  const latest = [...begun].sort((a, b) => (b.started_at ?? '').localeCompare(a.started_at ?? ''))[0];
+  const node = begun.find(needsAttention) ?? begun.find(isLive) ?? latest;
+  return node ? { key: `run:${run.run_id}`, run, node } : null;
+}
+
 export const stepName = (s: Step): string => `${s.node.label || s.node.id} · iter ${s.node.iter} of ${s.run.run_id}`;
 
 /** The agent pane that `open` goes to, if the step has one. */

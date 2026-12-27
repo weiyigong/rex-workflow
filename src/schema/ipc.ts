@@ -49,8 +49,11 @@ export type IpcMethods = {
   resume: { params: RunRef; result: { ok: true } };
   stop: { params: RunRef; result: { ok: true } };
   gate_decide: {
-    /** `ack_untested`: the SHA whose skipped tests the user acknowledged (ConfirmInfo.ack_required). */
-    params: RunRef & { node: string; iter: number; choice: string; note?: string | null; confirm_sha?: string | null; ack_untested?: string | null };
+    /**
+     * `ack_untested`: the SHA whose skipped tests the user acknowledged (ConfirmInfo.ack_required).
+     * `expected_*`: of the run that the user saw. The daemon refuses when another one has the id now.
+     */
+    params: RunRef & { node: string; iter: number; choice: string; note?: string | null; confirm_sha?: string | null; ack_untested?: string | null; expected_repo?: string | null; expected_started_at?: string | null };
     result: { ok: true } | { ok: false; needs_confirm: ConfirmInfo };
   };
   recover: {

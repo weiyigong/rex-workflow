@@ -11,19 +11,25 @@ import { ThemeProbe } from '../canvas/theme.ts';
 import type { Submit } from '../canvas/decisionDesk.ts';
 import { type BoxScroll, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, listHit, listKey, listWheel, newBoxScroll, newList } from '../canvas/widgets.ts';
 import { attentionReason } from '../schema/attention.ts';
+import type { RunSnapshot } from '../schema/ipc.ts';
 import { CardPanel } from './cardPanel.ts';
 import type { DaemonFeed } from './daemonFeed.ts';
 import { ACTIONS, type ActionName, Keymap, isAction } from './keymap.ts';
-import { type Navigator, type Outcome, type Step, isPendingGate, paneOf } from './navigator.ts';
+import { type Navigator, type Outcome, type Step, isPendingGate, paneOf, stepToShow } from './navigator.ts';
 import { type BlockContext, type BoundAction, type KeyBinding, MethodError, type PluginBlock, type Size } from './rexProtocol.ts';
+
+/** Goes somewhere. */
+export type Go = () => Promise<Outcome>;
 
 /** What a person can select. */
 export interface Entry {
   /** Names it across updates and restarts. */
   key: string;
   name: string;
-  /** Not for what Home lists besides steps. */
+  /** Not for a run or a workflow. */
   step?: Step;
+  /** Where one without a step leads. A text says why it leads nowhere. */
+  ways?: Partial<Record<Where, Go | string>>;
   /** What its button says. */
   button: string;
   /** What `list` tells about it besides the key. */
@@ -64,8 +70,8 @@ export interface BlockDeps {
   now?: () => number;
 }
 
-/** Who asked: a key, a click, or a caller of the method (a script, the Command Palette). */
-type Asker = Key | 'click' | 'call';
+/** Who asked: a person at the block, or someone else (a script, the Command Palette). */
+type Asker = 'person' | 'call';
 type Hover = { kind: 'entry' | 'button'; key: string } | { kind: 'hint'; action: ActionName } | null;
 
 const MESSAGE_MS = 8000;
@@ -91,6 +97,14 @@ export function boundedSize(cols: number, rows: number): { cols: number; rows: n
 export function readPreferences(saved: unknown): Preferences {
   const s = (saved && typeof saved === 'object' ? saved : {}) as Partial<Record<keyof Preferences, unknown>>;
   return { selected: typeof s.selected === 'string' && s.selected.length <= 512 ? s.selected : null, filter: s.filter === true };
+}
+
+/** Rex passes on whatever a caller gives, whatever `input_schema` says. */
+function checkArgs(action: ActionName, args: unknown): void {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw new MethodError('bad_request', `${action} takes its arguments as an object`);
+  const unknown = Object.keys(args).filter((k) => action !== 'select' || k !== 'key');
+  if (unknown.length) throw new MethodError('bad_request', `${action} does not take ${unknown.join(', ')}`);
+  if (action === 'select' && typeof (args as { key?: unknown }).key !== 'string') throw new MethodError('bad_request', 'select needs a key, as list returns it');
 }
 
 export abstract class StepListBlock implements PluginBlock {
@@ -119,8 +133,8 @@ export abstract class StepListBlock implements PluginBlock {
   private busy: string | null = null;
   /** How the last opening ended. */
   private last: Outcome | null = null;
-  /** What Rex says that the key now coming in is bound to. */
-  private bound: BoundAction[] | undefined;
+  /** What Rex says that the key now coming in is bound to: for that one key, also when it comes in parts. */
+  private bound: { actions: BoundAction[]; used: boolean } | null = null;
   private hints: { action: ActionName; x: number; w: number }[] = [];
   private timer: NodeJS.Timeout | null = null;
 
@@ -161,10 +175,18 @@ export abstract class StepListBlock implements PluginBlock {
   protected readonly worksOffline: boolean = false;
 
   /** How to go where the entry leads, or why that is not possible. */
-  protected way(e: Entry, where: Where): (() => Promise<Outcome>) | string {
+  private way(e: Entry, where: Where): Go | string {
     const { step } = e;
+    const own = e.ways?.[where];
+    if (own) return own;
     if (where === 'edit' || !step) return `${e.name} cannot be ${where === 'edit' ? 'edited: only a saved workflow in Home can' : 'shown in a canvas'}`;
     return () => this.navigator[where](this.ctx.id, step);
+  }
+
+  /** To the canvas of a whole run. */
+  protected toRun(run: RunSnapshot): Go | string {
+    const step = stepToShow(run);
+    return step ? () => this.navigator.canvas(this.ctx.id, step) : 'The run has only just begun: try again in a moment';
   }
 
   /** In a pager, or in the block itself where no pane can be opened. */
@@ -195,6 +217,11 @@ export abstract class StepListBlock implements PluginBlock {
       this.update();
     };
     term.on('key', (k) => this.onKey(k));
+    // A key that has no name here still does what it is bound to.
+    term.on('unknown_key', () => {
+      const [b] = this.take() ?? [];
+      if (b && !this.panel.active) this.run(b.method, 'call', b.args);
+    });
     term.on('mouse', (m) => this.onMouse(m));
     term.on('paste', (text) => {
       this.panel.onPaste(text);
@@ -224,16 +251,24 @@ export abstract class StepListBlock implements PluginBlock {
     const { cols, rows } = boundedSize(w, h);
     if (cols === this.scr.cols && rows === this.scr.rows) return;
     this.scr.resize(cols, rows);
+    this.panel.blur();
     this.draw();
   }
 
   input(data: string, actions?: BoundAction[]): void {
-    this.bound = actions;
+    if (actions) this.bound = { actions, used: false };
+    else if (!this.term?.pending) this.bound = null;
     this.term?.feed(data);
-    const unnamed = this.bound?.[0];
-    this.bound = undefined;
-    // A key that Term does not know, such as F5, still does what it is bound to. A lone ESC only waits for more.
-    if (unnamed && data !== '\x1b' && !this.panel.active) this.run(unnamed.method, 'call', unnamed.args);
+    if (!this.term?.pending) this.bound = null; // it was no key, or it is done
+  }
+
+  /** For the key that is complete now. Undefined: Rex does not say. More keys that came with it are bound to nothing. */
+  private take(): BoundAction[] | undefined {
+    const b = this.bound;
+    if (!b) return undefined;
+    const { used } = b;
+    b.used = true;
+    return used ? [] : b.actions;
   }
 
   keysChanged(keys: KeyBinding[]): void {
@@ -255,6 +290,8 @@ export abstract class StepListBlock implements PluginBlock {
   private closeTerm(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.bound = null;
+    this.panel.blur();
     this.term?.write(HOVER.off);
     this.term?.leave();
     this.term = null;
@@ -262,6 +299,7 @@ export abstract class StepListBlock implements PluginBlock {
 
   call(method: string, args: Record<string, unknown>): unknown {
     if (!isAction(method)) throw new MethodError('not_found', `no method ${method}`);
+    checkArgs(method, args);
     if (this.panel.active && !BESIDE_CARD.has(method)) throw new MethodError('conflict', 'a decision card or a file is open in this block: close it there first');
     return this.act(method, 'call', args);
   }
@@ -402,7 +440,7 @@ export abstract class StepListBlock implements PluginBlock {
     if (this.feed.link !== 'live') return refuse('The rex-wf daemon is not running, so nothing can be decided now');
     this.message = null;
     this.hover = null;
-    this.panel.show(e.step, by === 'call' ? null : by);
+    this.panel.show(e.step, by === 'call');
     this.draw();
     return { status: 'shown', key: e.key };
   }
@@ -439,16 +477,19 @@ export abstract class StepListBlock implements PluginBlock {
   // --- input ----------------------------------------------------------------------------------------
 
   private onKey(k: Key): void {
-    const says = this.bound;
-    if (says) this.bound = [];
+    const says = this.take();
     if (this.panel.onKey(k)) return this.draw();
-    const bound = says ? says[0] && { action: says[0].method, args: says[0].args } : this.keymap.find(k);
-    if (this.help && !bound) {
-      if (k.kind === 'key' && k.name === 'esc') this.help = null;
-      else boxScrollKey(this.help, k);
+    if (this.help && k.kind === 'key' && k.name === 'esc') {
+      this.help = null;
       return this.draw();
     }
-    if (bound) return this.run(bound.action, k, bound.args);
+    const bound = says ? says[0] && { action: says[0].method, args: says[0].args } : this.keymap.find(k);
+    if (this.help && !bound) {
+      boxScrollKey(this.help, k);
+      return this.draw();
+    }
+    // Without a word from Rex it may be a script that writes, so it is taken for a caller.
+    if (bound) return this.run(bound.action, says ? 'person' : 'call', bound.args);
     // The keys no action has: up, down, j and k only work as they are bound.
     if (k.kind === 'key' && ['pgup', 'pgdn', 'home', 'end'].includes(k.name) && listKey(this.list, this.lines, k, this.listRect().h) === 'moved') this.selectCursor();
   }
@@ -456,7 +497,9 @@ export abstract class StepListBlock implements PluginBlock {
   /** For a key or a click: there is no caller to tell about a failure. */
   private run(action: string, by: Asker, args?: Record<string, unknown>): void {
     try {
-      if (isAction(action)) void Promise.resolve(this.act(action, by, args)).catch((e: Error) => this.say(e.message, false));
+      if (!isAction(action)) return;
+      checkArgs(action, args ?? {});
+      void Promise.resolve(this.act(action, by, args)).catch((e: Error) => this.say(e.message, false));
     } catch (e) {
       this.say((e as Error).message, false);
     }
@@ -502,12 +545,12 @@ export abstract class StepListBlock implements PluginBlock {
       return this.draw();
     }
     if (m.release || m.button !== 0 || !at) return;
-    if (at.kind === 'hint') return this.run(at.action, 'click');
+    if (at.kind === 'hint') return this.run(at.action, 'person');
     const again = this.chosen && at.key === this.selected;
     this.select(at.key);
     const e = this.current();
-    if (at.kind === 'button') this.run(e?.step && isPendingGate(e.step.node) ? 'decide_selected' : 'open_selected', 'click');
-    else if (again) this.run('open_selected', 'click');
+    if (at.kind === 'button') this.run(e?.step && isPendingGate(e.step.node) ? 'decide_selected' : 'open_selected', 'person');
+    else if (again) this.run('open_selected', 'person');
   }
 
   // --- drawing --------------------------------------------------------------------------------------

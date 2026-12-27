@@ -350,7 +350,14 @@ export class Daemon {
         return { ok: true };
       case 'gate_decide': {
         const p = params as IpcMethods['gate_decide']['params'];
-        return this.host(p.run_id).gateDecide(p.node, p.iter, p.choice, p.note ?? null, p.confirm_sha ?? null, p.ack_untested ?? null);
+        const h = this.host(p.run_id);
+        if (p.expected_repo || p.expected_started_at) {
+          const now = h.snapshot();
+          if ((p.expected_repo && p.expected_repo !== now.repo) || (p.expected_started_at && p.expected_started_at !== now.started_at)) {
+            throw new Error(`a different run now has the id ${p.run_id}: nothing was decided`);
+          }
+        }
+        return h.gateDecide(p.node, p.iter, p.choice, p.note ?? null, p.confirm_sha ?? null, p.ack_untested ?? null);
       }
       case 'recover': {
         const p = params as IpcMethods['recover']['params'];

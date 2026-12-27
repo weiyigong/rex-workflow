@@ -39,7 +39,7 @@ export function pluginDef(deps: BlockDeps & { discovery?: DiscoveryOptions }): P
         name: HOME,
         title: 'Workflow: Home',
         description: 'What needs you, active runs, saved workflows, new ones, and recent runs.',
-        options_schema: { type: 'object', properties: { repo: { type: 'string', description: 'The repository whose runs and workflows to show. Left out: all runs, and the workflows of the repositories used last.' } }, additionalProperties: false },
+        options_schema: { type: 'object', properties: { repo: { type: 'string', description: 'The repository whose active runs, workflows, new ones and recent runs to show. Left out: all runs, and the workflows of the repositories used last. What needs you is always of all repositories.' } }, additionalProperties: false },
         create: (ctx, options, saved) => new HomeBlock(ctx, deps, options, saved),
       },
     ],
@@ -82,6 +82,6 @@ export function runPlugin(o: PluginOptions = {}): boolean {
   const feed = new DaemonFeed();
   const host = new TerminalPresentationHost({ rex, navigate: (p) => feed.focus(p) });
   const path = process.env.PATH;
-  new PluginConnection(pluginDef({ feed, navigator: new Navigator(rex, host, { bin: binPath(), ...(path ? { path } : {}) }), submit: cardDecider() }), io);
+  new PluginConnection(pluginDef({ feed, navigator: new Navigator(rex, host, { bin: binPath(), ...(path ? { path } : {}) }), submit: cardDecider({ live: () => feed.link === 'live' }) }), io);
   return true;
 }

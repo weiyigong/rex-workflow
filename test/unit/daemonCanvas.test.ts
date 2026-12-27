@@ -92,6 +92,26 @@ const focus = (canvas_id?: string): Promise<CanvasFocusResult> => d.handle('canv
 /** The engine opened its canvas long ago. */
 const later = () => ((host() as any).canvasOpenedAt = 0);
 
+describe('a decision for another run that had the same id', () => {
+  const decide = (over: object) => d.handle('gate_decide', { run_id: 'r1', node: 'gate', iter: 1, choice: 'yes', note: null, confirm_sha: null, ...over }, null);
+
+  it('is refused, and the one for this run is recorded', async () => {
+    const { repo: where, started_at } = host().snapshot();
+    const gate = () => host().snapshot().nodes.find((n) => n.id === 'gate')!.status;
+    for (const other of [{ expected_started_at: '2020-01-01T00:00:00.000Z' }, { expected_repo: '/other' }, { expected_repo: where, expected_started_at: '2020-01-01T00:00:00.000Z' }]) {
+      await expect(decide(other)).rejects.toThrow('a different run now has the id');
+      expect(gate()).toBe('waiting on you');
+    }
+    expect(started_at).toBeTruthy();
+    expect(await decide({ expected_repo: where, expected_started_at: started_at })).toMatchObject({ ok: true });
+    expect(gate()).not.toBe('waiting on you');
+  });
+
+  it('of a client that names neither is taken as before', async () => {
+    expect(await decide({})).toMatchObject({ ok: true });
+  });
+});
+
 describe('a run whose recorded canvas is gone', () => {
   it('gets a new one from the engine when nobody shows it', async () => {
     blocks.clear();

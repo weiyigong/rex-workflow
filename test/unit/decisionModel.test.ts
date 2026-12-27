@@ -9,7 +9,7 @@ import { GATE, RUN, SHA, decision, delivery, edge, needs, node } from './helpers
 
 const at = (iter = 1) => ({ node_id: 'land_gate', iter });
 const open = (snap = decision(), draft?: string) => new DecisionModel(snap, at(), draft);
-const params = (over: object) => ({ run_id: 'r1', node: 'land_gate', iter: 1, choice: 'approved', note: null, confirm_sha: null, ...over });
+const params = (over: object) => ({ run_id: 'r1', node: 'land_gate', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo', ...over });
 
 describe('the choices of a gate', () => {
   it('name a key only where it picks that choice, for the first nine by place', () => {

@@ -37,6 +37,8 @@ export interface Rgb {
 
 export interface TermEvents {
   key: [Key];
+  /** All of a key arrived, and it is none that `Key` has, such as F5. */
+  unknown_key: [];
   mouse: [Mouse];
   resize: [{ cols: number; rows: number }];
   focus: [boolean];
@@ -57,6 +59,10 @@ const ESC = '\x1b';
 const KEYPAD = 57399;
 const KEYPAD_CHARS = '0123456789./*-+\r=,';
 const KEYPAD_KEYS: (KeyName | null)[] = ['left', 'right', 'up', 'down', 'pgup', 'pgdn', 'home', 'end', null, 'delete'];
+/** What a release calls the keys that are characters to the terminal. The others go by their name. */
+const KEY_CHARS: Partial<Record<KeyName, string>> = { enter: '\r', tab: '\t', backtab: '\t', backspace: '\x7f', esc: ESC };
+const CSI_KEYS: Record<string, KeyName> = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end', Z: 'backtab' };
+const TILDE_KEYS: Record<string, KeyName> = { '5': 'pgup', '6': 'pgdn', '3': 'delete', '1': 'home', '4': 'end' };
 const PASTE_END = `${ESC}[201~`;
 /** How long an unfinished escape sequence may wait for its next bytes. */
 const ESC_WAIT_MS = 30;
@@ -113,7 +119,7 @@ export class Term extends EventEmitter<TermEvents> {
   private settling = false;
   private onSettled: (() => void) | null = null;
   private readonly releases: boolean;
-  /** Characters whose key was let go since they last came, in lower case (a release names the unshifted key). */
+  /** Keys that were let go since they last came: characters in lower case (a release names the unshifted key), or names. */
   private readonly letGo = new Set<string>();
 
   /** `releases`: ask for key releases (Kitty keyboard protocol). A terminal without them ignores that. */
@@ -280,6 +286,11 @@ export class Term extends EventEmitter<TermEvents> {
 
   private onData = (d: string): void => this.feed(d);
 
+  /** Part of a key or a report arrived, and the rest may still come. */
+  get pending(): boolean {
+    return this.paste === null && this.buf.length > 0;
+  }
+
   /** Feed raw input (public for tests). Keys, mouse, paste and replies are emitted synchronously. */
   feed(d: string): void {
     this.buf += d;
@@ -369,7 +380,7 @@ export class Term extends EventEmitter<TermEvents> {
       return;
     }
     this.buf = '';
-    this.decoded.push(['key', { kind: 'key', name: 'esc', shift: false }]);
+    this.named('esc');
   }
 
   /** Parse one input unit at the start of `s`; returns chars consumed (0 = incomplete). */
@@ -379,7 +390,7 @@ export class Term extends EventEmitter<TermEvents> {
     const n = s[1]!;
     // ESC ESC…: the first is the Esc key; the second starts the next unit (never Alt+Esc).
     if (n === ESC) {
-      this.decoded.push(['key', { kind: 'key', name: 'esc', shift: false }]);
+      this.named('esc');
       return 1;
     }
     if (n === '[') return this.parseCsi(s);
@@ -394,9 +405,9 @@ export class Term extends EventEmitter<TermEvents> {
     }
     if (n === 'O') {
       if (s.length < 3) return 0;
-      const map: Record<string, KeyName> = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end' };
-      const name = map[s[2]!];
-      if (name) this.decoded.push(['key', { kind: 'key', name, shift: false }]);
+      const name = s[2] === 'Z' ? undefined : CSI_KEYS[s[2]!];
+      if (name) this.named(name);
+      else if (/[\x40-\x7e]/.test(s[2]!)) this.decoded.push(['unknown_key']);
       return 3;
     }
     // Alt+key
@@ -407,37 +418,44 @@ export class Term extends EventEmitter<TermEvents> {
   private plain(s: string, alt: boolean): number {
     const c = s[0]!;
     const code = c.charCodeAt(0);
-    if (c === '\r' || c === '\n') this.decoded.push(['key', { kind: 'key', name: 'enter', shift: false, alt, ...this.fresh('\r') }]);
-    else if (c === '\t') this.decoded.push(['key', { kind: 'key', name: 'tab', shift: false, alt }]);
-    else if (code === 0x7f || code === 0x08) this.decoded.push(['key', { kind: 'key', name: 'backspace', shift: false, alt }]);
+    if (c === '\r' || c === '\n') this.named('enter', { alt });
+    else if (c === '\t') this.named('tab', { alt });
+    else if (code === 0x7f || code === 0x08) this.named('backspace', { alt });
     else if (code < 0x20) {
       const ch = String.fromCharCode(code + 96);
       this.decoded.push(['key', { kind: 'char', ch, ctrl: true, alt, ...this.fresh(ch) }]);
     }
     else {
       const ch = String.fromCodePoint(s.codePointAt(0)!);
-      this.decoded.push(['key', { kind: 'char', ch, ctrl: false, alt, ...this.fresh(ch) }]);
+      this.decoded.push(['key', { kind: 'char', ch, ctrl: false, alt, ...this.fresh(ch.toLowerCase()) }]);
       return ch.length;
     }
     return 1;
   }
 
-  private fresh(ch: string): { fresh?: true } {
-    return this.letGo.delete(ch.toLowerCase()) ? { fresh: true } : {};
+  private fresh(id: string): { fresh?: true } {
+    return this.letGo.delete(id) ? { fresh: true } : {};
+  }
+
+  private named(name: KeyName, o: { shift?: boolean; alt?: boolean } = {}): void {
+    this.decoded.push(['key', { kind: 'key', name, shift: false, ...o, ...this.fresh(KEY_CHARS[name] ?? name) }]);
   }
 
   /** `CSI code;mods u`: a key that is no plain text, which means the same as its old form. */
   private kittyKey(code: number, mods: number): void {
     const alt = !!(mods & 2);
+    const unknown = () => void this.decoded.push(['unknown_key']);
+    if (!code) return;
     // Super, Hyper and Meta are not for us; from 57344 on are keys without a character.
-    if (!code || mods & 0b111000) return;
-    const keypad = KEYPAD_KEYS[code - KEYPAD - KEYPAD_CHARS.length];
-    if (keypad) return void this.decoded.push(['key', { kind: 'key', name: keypad, shift: !!(mods & 1), alt }]);
-    if (code >= 57344 && code <= 63743) return;
-    if (code === 27 || (code === 91 && mods & 4)) this.decoded.push(['key', { kind: 'key', name: 'esc', shift: false }]);
-    else if (code === 9 && mods & 1) this.decoded.push(['key', { kind: 'key', name: 'backtab', shift: true, alt }]);
+    if (mods & 0b111000) return unknown();
+    const keypad = keypadKey(code);
+    if (keypad) return this.named(keypad, { shift: !!(mods & 1), alt });
+    if (code >= 57344 && code <= 63743) return unknown();
+    if (code === 27 || (code === 91 && mods & 4)) this.named('esc');
+    else if (code === 9 && mods & 1) this.named('backtab', { shift: true, alt });
     else if (mods & 4 && code !== 9 && code !== 13 && code !== 127) {
       if (code === 32 || (code >= 64 && code < 127)) this.plain(String.fromCharCode(code & 0x1f), alt);
+      else unknown();
     } else {
       const ch = String.fromCodePoint(code);
       this.plain(mods & 1 ? ch.toUpperCase() : ch, alt);
@@ -518,28 +536,22 @@ export class Term extends EventEmitter<TermEvents> {
     const mods = (mod || 1) - 1;
     const first = parseInt(params, 10) || 0;
     const code = KEYPAD_CHARS.codePointAt(first - KEYPAD) ?? first;
+    const named = final === '~' ? TILDE_KEYS[code] : CSI_KEYS[final];
     if (event === 3) {
-      if (final === 'u' && code <= 0x10ffff) this.letGo.add(String.fromCodePoint(code).toLowerCase());
+      const id = final !== 'u' ? named : (keypadKey(code) ?? (code <= 0x10ffff ? String.fromCodePoint(code).toLowerCase() : undefined));
+      if (id) this.letGo.add(id);
       return;
     }
     if (final === 'u' && !priv) {
       return void (code <= 0x10ffff && this.kittyKey(code, mods));
     }
-    const shift = !!(mods & 1);
-    const alt = !!(mods & 2);
-    const names: Record<string, KeyName> = { A: 'up', B: 'down', C: 'right', D: 'left', H: 'home', F: 'end', Z: 'backtab' };
-    const named = names[final];
-    if (named) {
-      this.decoded.push(['key', { kind: 'key', name: named, shift, alt }]);
-      return;
-    }
-    if (final === '~') {
-      const map: Record<string, KeyName> = { '5': 'pgup', '6': 'pgdn', '3': 'delete', '1': 'home', '4': 'end' };
-      const name = map[code];
-      if (name) this.decoded.push(['key', { kind: 'key', name, shift, alt }]);
-    }
+    if (named) this.named(named, { shift: !!(mods & 1), alt: !!(mods & 2) });
+    // Function keys and such. Other sequences are reports.
+    else if (!priv && /[~EPQRS]/.test(final) && params !== '201') this.decoded.push(['unknown_key']);
   }
 }
+
+const keypadKey = (code: number): KeyName | null => KEYPAD_KEYS[code - KEYPAD - KEYPAD_CHARS.length] ?? null;
 
 /** Relative luminance check used to pick the light or dark palette. */
 export function isDark(bg: Rgb | null): boolean {

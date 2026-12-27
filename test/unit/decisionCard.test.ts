@@ -56,7 +56,7 @@ function show(o: { size?: [number, number]; snap?: RunSnapshot; guarded?: boolea
   draw();
   return { model, card, scr, sent, viewed, press, mouse, click, at, wait, answer, draw, closed: () => closed, text: () => scr.dump(), last: () => sent.at(-1) };
 }
-const approved = { run_id: 'r1', node: 'land_gate', iter: 1, choice: 'approved', note: null, confirm_sha: null };
+const approved = { run_id: 'r1', node: 'land_gate', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo' };
 
 describe('choosing', () => {
   it('shows the gate, what to read, and where every choice leads', () => {
@@ -77,6 +77,7 @@ describe('choosing', () => {
     c.press('enter', 'enter', ' ', 'enter');
     expect(c.sent).toEqual([]);
     expect(c.text()).toContain('Pick a choice with its key');
+    c.wait();
     c.press('down', 'enter');
     expect(c.sent).toEqual([approved]);
   });
@@ -86,6 +87,7 @@ describe('choosing', () => {
     expect(c.text()).toContain('Press t again to pick Run the tests again');
     c.press('enter');
     expect(c.model.phase.kind).toBe('choosing');
+    c.wait();
     c.press('down', 'enter');
     expect(c.model.phase).toMatchObject({ kind: 'writing', choice: { id: 'retry' } });
   });
@@ -99,6 +101,7 @@ describe('choosing', () => {
     expect(c.sent).toEqual([]);
     expect(c.model.phase.kind).toBe('choosing');
     expect(c.text()).toContain('press one at a time');
+    c.wait();
     term.feed('y');
     expect(c.sent).toEqual([approved]);
   });
@@ -275,6 +278,7 @@ describe('the confirm', () => {
     for (const s of ['Confirm 1a2b3c4d5e · tests FAILED', 'Land changes onto main?', SHA, '3 commits over main', 'Tests     FAILED', 'Override  test_override test @ 1a2b3c4d5e: flaky CI', 'Override  manual_complete lint', '[ Confirm: Approve ]', '[ Back ]']) expect(c.text()).toContain(s);
     c.press('enter', ' ', 'A', 'x', '1');
     expect(c.sent).toHaveLength(1);
+    c.wait();
     c.press('y');
     expect(c.last()).toEqual({ ...approved, confirm_sha: SHA });
   });
@@ -307,6 +311,7 @@ describe('the confirm', () => {
     c.press('y', 'a');
     expect(c.sent).toHaveLength(1);
     expect(c.text()).toContain('No tests ran at this commit: press A to accept that, then y');
+    c.wait();
     c.press('A');
     expect(c.text()).toContain('[x] Land untested code');
     expect(c.sent).toHaveLength(1);
@@ -434,6 +439,7 @@ describe('a key held down', () => {
     c.wait(60_000);
     c.press(char('A', { repeat: true }), 'x');
     expect(c.model.phase).toMatchObject({ kind: 'confirming', acked: false });
+    c.wait();
     c.press('A');
     c.wait(60_000);
     c.press(char('y', { repeat: true }));
@@ -451,7 +457,7 @@ describe('a key held down', () => {
     c.press('down', 'end', 'enter', named('enter', { fresh: true })); // the first one only brings it into view
     expect(c.sent).toEqual([approved]);
     c.answer({ test_status: 'skipped', ack_required: true });
-    c.press('down', 'enter');
+    c.press('down', named('enter', { fresh: true }));
     expect(c.model.phase).toMatchObject({ acked: true });
     c.press(named('enter', { fresh: true }));
     expect(c.model.phase).toMatchObject({ acked: false });
@@ -484,17 +490,25 @@ describe('a key held down', () => {
     expect(c.sent).toEqual([approved]);
   });
 
-  it('is no matter where the terminal reports that it was let go, or where another key came between', () => {
+  it('is no matter where the terminal reports that it was let go', () => {
     const c = show({ key: 'y' });
     c.press(char('y', { fresh: true }));
     c.answer();
     c.press(char('y', { fresh: true }));
     expect(c.last()).toEqual({ ...approved, confirm_sha: SHA });
-    const other = show({ key: 'y' });
-    other.press('1');
-    other.answer();
-    other.press('y');
-    expect(other.last()).toEqual({ ...approved, confirm_sha: SHA });
+  });
+
+  // It counted as let go before UX.4b: only the last key was remembered.
+  it('is still held down after another key came between', () => {
+    const c = show({ key: 'y' });
+    c.press('1');
+    c.answer({ test_status: 'skipped', ack_required: true });
+    c.press('A', 'y');
+    expect(c.sent).toEqual([approved]);
+    expect(c.text()).toContain('Let go of y');
+    c.wait();
+    c.press('y');
+    expect(c.last()).toEqual({ ...approved, confirm_sha: SHA, ack_untested: SHA });
   });
 
   it.each([{ key: 'y' }, { guarded: true }])('picks nothing on a card that it opened, or that opened under it: %j', (o) => {
@@ -610,6 +624,7 @@ describe('a stale card', () => {
     expect(c.text()).toContain('the integration branch moved');
     c.press('x');
     expect(c.text()).toContain('the integration branch moved');
+    c.wait();
     c.press('y');
     expect(c.sent).toHaveLength(2);
   });
@@ -709,6 +724,7 @@ describe('small panes', () => {
     expect(c.closed()).toBe(1);
     c.scr.resize(80, 24);
     c.draw();
+    c.wait();
     c.press('y');
     expect(c.sent).toHaveLength(1);
   });

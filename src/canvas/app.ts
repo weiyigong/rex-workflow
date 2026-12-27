@@ -325,7 +325,7 @@ export class CanvasApp {
     // (core.derived checks the pause flag first); while nodes run the state says 'running' either way.
     if (s.state === 'paused') this.pauseRequested = s.detail === 'you paused';
     else if (s.state === 'ended') this.pauseRequested = false;
-    this.desk.observe(s, this.card());
+    this.desk.observe(s.run_id, s, this.card());
     this.emitRecords();
     if (this.initialFocus) {
       const target = this.initialFocus;
@@ -742,6 +742,7 @@ export class CanvasApp {
     this.lastInputAt = Date.now();
     this.gesture.cancel();
     const m = this.mode;
+    if (m.kind !== 'card') this.desk.saw(k); // it may still be down when a card opens
     if (k.kind === 'char' && k.ctrl && k.ch === 'c') return this.quit();
     if (m.kind === 'help') {
       this.touch();
@@ -767,7 +768,6 @@ export class CanvasApp {
     }
     if (m.kind === 'file') {
       this.touch();
-      this.card()?.saw(k);
       if (m.view.key(k) === 'close') this.mode = m.back;
       return this.render();
     }

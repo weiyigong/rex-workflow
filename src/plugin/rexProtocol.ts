@@ -194,9 +194,11 @@ class TerminalStream {
       const body = this.buf.subarray(5, 5 + len);
       this.buf = this.buf.subarray(5 + len);
       if (type === 1) {
+        const text = this.text.write(body);
+        if (!text) continue; // the first bytes of a character: what it is bound to is still to be used
         const { actions } = this;
         this.actions = undefined;
-        this.on.input(this.text.write(body), actions);
+        this.on.input(text, actions);
       } else if (type === 5) this.actions = boundActions(body.toString('utf8'));
       else if (type === 2 && len >= 16) this.on.resize({ cols: body.readUInt32BE(0), rows: body.readUInt32BE(4), cellW: body.readUInt32BE(8), cellH: body.readUInt32BE(12) });
       // 3 is a flag, and 4 names the client that the next input is from: not needed.

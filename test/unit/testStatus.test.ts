@@ -597,7 +597,7 @@ describe('canvas confirm with skipped tests', () => {
     expect(calls).toEqual([]);
     later();
     await a.onKey(ch('y'));
-    expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: SHA, ack_untested: SHA } }]);
+    expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: SHA, ack_untested: SHA, expected_repo: '/repo' } }]);
     expect(a.mode.kind).toBe('normal');
   });
 
@@ -609,7 +609,7 @@ describe('canvas confirm with skipped tests', () => {
     await a.onKey(ch('A'));
     expect(calls).toEqual([]);
     await a.onKey(ch('y'));
-    expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: SHA } }]);
+    expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: SHA, expected_repo: '/repo' } }]);
   });
 
   it('the help mentions A', () => {

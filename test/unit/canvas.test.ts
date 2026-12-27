@@ -478,7 +478,7 @@ describe('CanvasApp', () => {
       expect(calls).toEqual([]);
       later();
       await a.onKey(ch('y'));
-      expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: null } }]);
+      expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo' } }]);
       expect(a.mode.kind).toBe('normal');
       expect(a.message.text).toBe('g: Approve');
     }
@@ -497,6 +497,7 @@ describe('CanvasApp', () => {
     for (const key of [ch('y'), ch('1'), named('enter'), ch('s', { ctrl: true })]) await a.onKey(key);
     expect(calls).toEqual([]);
     await a.onKey(named('esc'));
+    later();
     // Opened on iter 2: a new card, without that text, and the decision carries iter 2.
     await a.onKey(named('enter'));
     await a.onKey(ch('n'));
@@ -518,6 +519,7 @@ describe('CanvasApp', () => {
     await a.onKey(named('esc'));
     expect(a.mode.kind).toBe('normal');
     a.update(snap([gate()]));
+    later();
     await a.onKey(named('enter'));
     await a.onKey(ch('n'));
     expect(shown(a)).toContain('1. tests');
@@ -536,6 +538,7 @@ describe('CanvasApp', () => {
     await a.onKey(ch('v'));
     expect(a.mode.kind).toBe('normal');
     await a.onKey(named('enter'));
+    later();
     await a.onKey(ch('v'));
     expect(calls).toMatchObject([{ method: 'gate_decide', params: { choice: 'view' } }]);
   });

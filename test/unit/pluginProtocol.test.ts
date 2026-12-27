@@ -198,7 +198,6 @@ describe('a terminal', () => {
     expect(blocks[0]!.got).toEqual([
       ['open', { cols: 80, rows: 24, cellW: 9, cellH: 18 }],
       ['resize', { cols: 120, rows: 40, cellW: 9, cellH: 18 }],
-      ['input', ''],
       ['input', '漢'],
     ]);
   });

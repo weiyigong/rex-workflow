@@ -2,7 +2,7 @@
  * One pending gate as the person who decides it sees it: the choices, what to read first, what landing
  * would do, and how far the decision has come. No terminal, file system or Rex in here, so it runs in
  * any host. It decides nothing itself: it only makes the params of `gate_decide`, and always for the one
- * (node, iter) it was opened on.
+ * (node, iter) it was opened on, of the one run: another run may get the same id once the first is deleted.
  */
 import { attentionNode } from '../schema/attention.ts';
 import type { ConfirmInfo, EdgeDelivery, FocusTarget, IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
@@ -58,8 +58,17 @@ const usedUp = (e: RunSnapshot['edges'][number]) => e.loop && e.traversals >= (e
 const sources = (d: EdgeDelivery): EdgeDelivery[] => d.via?.flatMap(sources) ?? [d];
 const baseName = (file: string) => file.slice(file.lastIndexOf('/') + 1);
 
+const OTHER_RUN = 'a different run now has this id';
+
+/** Not only the same id. The start is not known of a run that has only just begun. */
+export function sameRun(a: Pick<RunSnapshot, 'run_id' | 'repo' | 'started_at'>, b: Pick<RunSnapshot, 'run_id' | 'repo' | 'started_at'>): boolean {
+  return a.run_id === b.run_id && a.repo === b.repo && (!a.started_at || !b.started_at || a.started_at === b.started_at);
+}
+
 export class DecisionModel {
   readonly runId: string;
+  readonly repo: string;
+  readonly startedAt: string | null;
   readonly node: string;
   readonly iter: number;
   phase: Phase = { kind: 'choosing' };
@@ -70,6 +79,8 @@ export class DecisionModel {
 
   constructor(snap: RunSnapshot, target: Pick<FocusTarget, 'node_id' | 'iter'>, draft = '') {
     this.runId = snap.run_id;
+    this.repo = snap.repo;
+    this.startedAt = snap.started_at;
     this.node = target.node_id;
     this.iter = target.iter;
     this.draft = draft;
@@ -169,17 +180,26 @@ export class DecisionModel {
     return detail && !this.review?.includes(detail.replace(/^discussion: /, '')) ? [detail, ...told] : told;
   }
 
-  observe(snap: RunSnapshot): void {
+  /** Whether `snap` is of the very run that this was opened on. */
+  isOf(snap: Pick<RunSnapshot, 'run_id' | 'repo' | 'started_at'>): boolean {
+    return sameRun({ run_id: this.runId, repo: this.repo, started_at: this.startedAt }, snap);
+  }
+
+  /** Null: the daemon does not have the run any more. */
+  observe(snap: RunSnapshot | null): void {
     const p = this.phase;
     if (p.kind === 'stale' || p.kind === 'decided') return;
-    const waits = attentionNode(snap, { node_id: this.node, iter: this.iter, pending_gate: true });
+    const waits = snap && this.isOf(snap) && attentionNode(snap, { node_id: this.node, iter: this.iter, pending_gate: true });
     if (waits) this.lastWaiting = snap;
     const why = waits ? null : this.whyGone(snap);
-    if (p.kind === 'sending') p.goneWhy = why; // the answer settles it
+    // Once it is another run, what that one says later is not about this decision.
+    if (p.kind === 'sending') p.goneWhy = p.goneWhy === OTHER_RUN ? OTHER_RUN : why; // the answer settles it
     else if (why) this.phase = { kind: 'stale', why };
   }
 
-  private whyGone(snap: RunSnapshot): string {
+  private whyGone(snap: RunSnapshot | null): string {
+    if (!snap) return 'the run has ended';
+    if (!this.isOf(snap)) return OTHER_RUN;
     if (snap.state === 'ended') return `the run has ended${snap.detail ? ` (${snap.detail})` : ''}`;
     const n = snap.nodes.find((x) => x.id === this.node);
     if (!n) return 'this gate is no longer in the run';
@@ -227,6 +247,7 @@ export class DecisionModel {
     return {
       run_id: this.runId, node: this.node, iter: this.iter, choice: choice.id, note: this.noteFor(choice),
       confirm_sha: audit?.token ?? null, ...(audit?.ackRequired ? { ack_untested: audit.token } : {}),
+      expected_repo: this.repo, ...(this.startedAt ? { expected_started_at: this.startedAt } : {}),
     };
   }
 
