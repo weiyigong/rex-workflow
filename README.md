@@ -287,6 +287,41 @@ coming from Script Editor and may first ask you to allow them. A notification th
 in the state folder; the run goes on. What you have been told is written to the run's folder first. While that
 is not possible, nothing is sent; it is tried again as the run goes on. A hold that is cleared and raised again is told again.
 
+#### Notification hooks
+
+A workflow can also tell a program or a web address. Hooks belong to the workflow, not to a step: add them
+under `[ Settings ]` (`,`) in the editor, or in the file:
+
+```json
+"notifications": [
+  { "id": "pager", "events": ["gate", "hold"], "target": { "type": "command", "argv": ["./notify.sh", "--now"] } },
+  { "id": "chat", "events": ["finish"], "idempotent": true, "max_retries": 3,
+    "target": { "type": "webhook", "url": "https://example.com/hook", "headers": { "X-Team": "core" } } }
+]
+```
+
+- **Events**: `gate` (a gate waits for you), `hold` (a step is held, a loop ran out, an output leads nowhere, or
+  the run stalled), `finish` (the run completed, failed or was stopped).
+- **Command**: `argv` runs as it is written, in the project folder, with no shell and no `{{…}}`. The
+  notification is JSON on stdin; `WF_HOOK_DELIVERY_ID`, `WF_HOOK_EVENT`, `WF_HOOK_ID`, `WF_RUN_ID` and
+  `WF_WORKFLOW` are in the environment. `env` adds more. `timeout_sec` is 30 unless you set it (up to 300).
+- **Webhook**: the same JSON as a `POST`. Any 2xx answer is a delivery; redirects are not followed.
+  `timeout_sec` is 15 unless you set it.
+- **Sent once**: a delivery that failed is not repeated by itself, and one that was cut short is `unknown`,
+  because it may have arrived. If the receiver takes the same delivery id twice as one, set `idempotent` and
+  `max_retries` (up to 5): rex-wf then repeats it under the same id (`Idempotency-Key`, or `idempotency_header`).
+- **Never in the way**: the run does not wait for hooks, and one that fails does not fail the run. `rex-wf status`
+  and the canvas say so.
+
+```sh
+rex-wf hooks --run <id> [--json]                    # what became of each, also after the run ended
+rex-wf hooks retry --run <id> <delivery_id | --all> # send again what failed or is unknown
+```
+
+The preview and the launch confirmation list the hooks and the script files they run, and the names (not the
+values) of `env` and `headers`. Those values are plain text in the workflow file: do not commit a secret there; let a
+command read it from where you keep it.
+
 ### Live logs
 
 Click a running Command, Script or Test (or press `Enter` on it) to follow its log in a floating pane,
@@ -312,8 +347,10 @@ key; `?` lists both.
 The editor lays the graph out for you after every change. Positions are worked out when the graph is
 drawn, to suit the width of the pane, and are not saved: opening or resizing never changes the file.
 
-- **Toolbar** (top row): `[+ Add step] [ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Validate ] [ Run ▶ ] [ ? ]`.
-  Each button is its key (`a` `u` `U` `L` `0` `V` `R` `?`). A button acts when you release on it.
+- **Toolbar** (top row): `[+ Add step] [ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Settings ] [ Validate ] [ Run ▶ ] [ ? ]`.
+  Each button is its key (`a` `u` `U` `L` `0` `,` `V` `R` `?`), and shows only that in a narrow pane. A button acts when you release on it.
+- **Workflow settings** (`[ Settings ]` or `,`): name, description, how agents are laid out, how many run at
+  once, and the [notification hooks](#notification-hooks). `Ctrl-S` applies them as one undo step.
 - **Set up a step**: click it (or `e` / `Enter`). Its form opens, as a popup, or beside the graph from
   145 columns. See [Setting up a step](#setting-up-a-step).
 - **Insert**: click a `+` on a line to put a step there, or the `+` under a box to add a branch
