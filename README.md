@@ -164,7 +164,7 @@ rex-wf status [--run <id>] [--json]      # runs, node states, holds, token usage
 rex-wf canvas [--run <id>]               # open the canvas (text mode with --once / --text); Home unless exactly one run is active
 rex-wf canvas --run <id> --node <id> --iter <n>  # select an exact pending item
 rex-wf canvas --edit <workflow>          # author a workflow on the canvas (created if missing)
-rex-wf signal --run <id> --node <id> --iter <n> --signal-id <unique> [--data k=v]...   # tell a Wait step to go on
+rex-wf signal --run <id> [--started-at <iso>] --node <id> --iter <n> --signal-id <unique> [--data k=v]...   # tell a Wait step to go on
 rex-wf pause|resume|stop [--run <id>]    # stop never kills running agents
 rex-wf clean [--run <id>] [--yes]        # close the run's spawned panes; keeps branches, worktrees, attached panes
 rex-wf ref <node> | refs <join> | branch <node>   # snapshot SHAs and branches (inside a run)
@@ -505,17 +505,24 @@ rex-wf signal --run <id> --node job --iter 1 --signal-id "$JOB_ID" --data energy
 ```
 
 `rex-wf status`, the canvas (`Enter` on the step) and the Monitor block show that command for the step that waits.
+In a small pane, scroll it with `↑` `↓` in the canvas, and with `PgUp` `PgDn` or the wheel in the Monitor.
 It starts the daemon if none runs, and has to be run on the same machine.
 
 - **Two ways on**: `received`, and `timeout` once `timeout_sec` seconds have passed (`0`, the default: no limit).
   The time counts from the start of the step, also while no daemon runs.
 - **Once**: give each signal an id of its own. The same id for the same iteration again answers `duplicate`,
   exits 0 and changes nothing, so a sender may repeat it. The same id for another step or iteration is refused.
+- **Never the wrong run**: the command that is shown has `--started-at`, the time at which the run began. With it,
+  a signal is refused when a later run has the same id by then. It may be left out: then the run that has the id
+  now is meant.
 - **Never the wrong round**: a signal for an iteration that does not wait now (not reached yet, over, timed out)
   is refused with the reason and a nonzero exit. It is not kept for later.
-- **Data** is checked against `data_schema`; without one, any key goes. Bad data is refused and the step waits on.
+- **Data** is checked against `data_schema`. Without one, any key goes that matches `^[a-z][a-z0-9_]{0,31}$`: a
+  lower-case letter, then up to 31 lower-case letters, digits or `_`, as in `--data final_energy_ev=-12.4` (not
+  `finalEnergy` or `final-energy`). Each key once; its value is any text. Bad data is refused and the step waits on.
   A field that the signal leaves out is not an error. Later steps read `{{nodes.job.data.energy}}` or
-  `$WF_DATA_JOB_ENERGY`, and those with `{{arrivals}}` are told the summary.
+  `$WF_DATA_JOB_ENERGY`, and those with `{{arrivals}}` are told the summary. If such a variable may stand for the
+  data of two steps (`$WF_DATA_A_B_C`: `b_c` of `a`, or `c` of `a_b`), validation says so: write `{{nodes.a.data.b_c}}`.
 - **By hand**: `r` on the step completes it on either way.
 
 ### Custom agents
