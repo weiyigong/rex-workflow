@@ -64,6 +64,7 @@ describe('toolbox presets', () => {
       expect(n).toMatchObject({ type: p.type, ...p.fields });
       expect(n.ui).toBeUndefined();
       expect(JSON.stringify(n)).not.toContain('preset');
+      if (p.type === 'shell') expect(Object.keys(n).filter((k) => k === 'cmd' || k === 'argv')).toHaveLength(1);
     }
     expect(PRESETS.map((p) => p.label)).toEqual(['Agent', 'Custom Agent', 'Existing Agent', 'Command', 'Script', 'Test', 'Human Gate', 'Join', 'Report', 'End']);
     expect(presetOf('existing').fields).toMatchObject({ target: 'attach' });

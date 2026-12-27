@@ -1,0 +1,310 @@
+/**
+ * Phase 4a in the editor: the form of a command. Its three ways to write one, that no argument is lost
+ * between them, where it runs, its environment, and references to steps that are renamed or deleted.
+ */
+import { describe, expect, it } from 'vitest';
+import { FormView } from '../../src/canvas/formView.ts';
+import { type RawWorkflow, WorkflowDoc } from '../../src/canvas/editor.ts';
+import { type FormModel, type Item, NodeFormModel, type NodeFormOptions, argsText, envText, parseArgs, parseEnv } from '../../src/canvas/nodeFormModel.ts';
+import { presetOf } from '../../src/canvas/presets.ts';
+import { WorkflowSchema } from '../../src/schema/workflow.ts';
+import { opts, savedFile } from './helpers/editorHarness.ts';
+
+const agent = (id: string, o: object = {}) => ({ id, type: 'agent', agent: 'lead', prompt: 'P', ...o });
+const wf = (sh: object) => ({
+  version: 1,
+  name: 'mine',
+  params: { p: 'x' },
+  agents: { lead: { provider: 'claude' } },
+  nodes: [{ id: 'start', type: 'start' }, agent('code'), agent('more', { session: 'reuse:code' }), agent('look', { workspace: 'scratch' }), { id: 'sh', type: 'shell', ...sh }, { id: 'done', type: 'end' }, agent('late')],
+  edges: [
+    { from: 'start.out', to: 'code' },
+    { from: 'code.done', to: 'more' },
+    { from: 'more.done', to: 'look' },
+    { from: 'look.done', to: 'sh' },
+    { from: 'sh.ok', to: 'done' },
+    { from: 'sh.fail', to: 'late' },
+    { from: 'late.done', to: 'done' },
+  ],
+});
+const load = (sh: object) => WorkflowDoc.load(savedFile(wf(sh)), { ...opts });
+const form = (sh: object | WorkflowDoc, o: Partial<NodeFormOptions> = {}) => new NodeFormModel(sh instanceof WorkflowDoc ? sh : load(sh), 'sh', { natives: () => [], ...o });
+const items = (m: FormModel): Item[] => m.rows().flatMap((r) => r.items);
+const keys = (m: FormModel): string[] => items(m).flatMap((i) => ('key' in i ? [i.key] : []));
+const val = (m: FormModel, key: string): unknown => (items(m).find((x) => 'key' in x && x.key === key) as { value?: unknown } | undefined)?.value;
+const rowOf = (m: FormModel, key: string) => m.rows().find((r) => r.items.some((i) => 'key' in i && i.key === key))!;
+const node = (m: NodeFormModel) => m.draft.node('sh')!;
+const put = (m: NodeFormModel, key: string, text: string) => (m.type(key, text), m.settle());
+const NASTY = ['a b', '', ' lead', 'trail ', '"quoted"', "it's", 'x\ny', '\t', '$HOME; rm', '{{nodes.code.path}}', '"', '\\', '--x=1', 'é'];
+
+describe('arguments and variables as lines', () => {
+  it('any list of arguments is the same after a round trip', () => {
+    for (const a of [NASTY, [], [''], ['', ''], ['[]', '""', '"\\n"'], ['\r', '\0x'.slice(1)]]) expect(parseArgs(argsText(a)), JSON.stringify(a)).toEqual(a);
+    expect(argsText(['--name', 'a b', '$X'])).toBe('--name\na b\n$X'); // as they are, where a line can show them
+    expect(parseArgs('a\n\n  \n""\n"b c"\n"not json')).toEqual(['a', '', 'b c', '"not json']);
+  });
+  it('and so is any environment', () => {
+    const env = { A: '', B: 'x=y', C: ' pad ', D: 'l1\nl2', E: '"q"', F: 'a b' };
+    expect(parseEnv(envText(env))).toEqual(env);
+    expect(envText({ A: '', B: 'x=y' })).toBe('A=\nB=x=y');
+    expect(() => parseEnv('A')).toThrow('NAME=value');
+    expect(() => parseEnv('A=1\nA=2')).toThrow('twice');
+    expect(() => parseEnv('1A=2')).toThrow('environment variable name');
+    expect(() => parseEnv('WF_REF_X=2')).toThrow('reserved');
+  });
+});
+
+describe('how a command is written', () => {
+  it('opens as what the step has, and saving without a change changes nothing', () => {
+    const cases: [object, string, string][] = [
+      [{ cmd: 'a && b' }, 'inline', 'cmd'],
+      [{ argv: ['./scripts/run.sh', ...NASTY] }, 'script', 'script'],
+      [{ argv: ['python3', 'scripts/b.py', '-u'] }, 'script', 'script'],
+      [{ argv: ['python3.12', 'b.py'] }, 'script', 'script'],
+      [{ argv: ['python3', '-u', 'scripts/b.py'] }, 'args', 'prog'],
+      [{ argv: ['npm', 'test', ...NASTY] }, 'args', 'prog'],
+      [{ argv: ['env', 'node', 'x.mjs'] }, 'args', 'prog'],
+      [{ argv: ['bash', '-c', 'x\ny'] }, 'args', 'prog'],
+    ];
+    for (const [sh, mode, start] of cases) {
+      const doc = load(sh);
+      const before = doc.text();
+      const m = form(doc);
+      expect([m.runMode, m.start, val(m, 'how')], JSON.stringify(sh)).toEqual([mode, start, mode]);
+      expect(keys(m)).toContain(start);
+      expect(m.dirty).toBe(false);
+      // Every text typed as it stands is the same step.
+      for (const k of ['cmd', 'script', 'prog', 'args']) if (typeof val(m, k) === 'string') put(m, k, val(m, k) as string);
+      expect(node(m)).toEqual(expect.objectContaining(sh));
+      expect(m.apply(doc)).toBeNull();
+      expect(doc.text()).toBe(before);
+    }
+  });
+
+  it('a script: its file, what runs it, its arguments; one undo step', () => {
+    const doc = load({ cmd: 'true' });
+    const before = doc.text();
+    const m = form(doc);
+    m.set('how', 'script');
+    expect(node(m)).toMatchObject({ argv: [''] });
+    expect(node(m)).not.toHaveProperty('cmd');
+    expect(rowOf(m, 'script').problem).toMatchObject({ level: 'error', text: 'write something here' });
+    put(m, 'script', 'scripts/bench.py');
+    expect(node(m).argv).toEqual(['python3', 'scripts/bench.py']);
+    expect(val(m, 'via')).toBe('auto');
+    put(m, 'args', '--size\n10 000\n""');
+    expect(node(m).argv).toEqual(['python3', 'scripts/bench.py', '--size', '10 000', '']);
+    put(m, 'script', 'run'); // auto goes along with the file
+    expect(node(m).argv).toEqual(['./run', '--size', '10 000', '']);
+    m.set('via', 'bash');
+    expect(node(m).argv).toEqual(['bash', './run', '--size', '10 000', '']);
+    expect(val(m, 'via')).toBe('bash');
+    put(m, 'script', 'other.py'); // what was chosen stays
+    expect(node(m).argv![0 as never]).toBe('bash');
+    m.set('via', '');
+    expect(node(m).argv).toEqual(['./other.py', '--size', '10 000', '']);
+    expect(val(m, 'via')).toBe('');
+    m.set('via', 'node');
+    put(m, 'script', ''); // emptied, and written again
+    put(m, 'script', 'z.py');
+    expect(node(m).argv).toEqual(['node', 'z.py', '--size', '10 000', '']);
+    m.type('script', '~/x.sh');
+    expect(rowOf(m, 'script').problem!.text).toMatch(/~ is not your home/);
+    m.type('script', 'z.py');
+    expect(m.apply(doc)).toBeNull();
+    expect(doc.node('sh')).toEqual({ id: 'sh', type: 'shell', argv: ['node', 'z.py', '--size', '10 000', ''] });
+    expect(WorkflowSchema.safeParse(doc.json).success).toBe(true);
+    doc.undo();
+    expect(doc.text()).toBe(before);
+  });
+
+  it('auto lets a file run itself that says how', () => {
+    const asked: string[] = [];
+    const m = form({ cmd: '', subdir: 'pkg' }, { runsItself: (f) => (asked.push(f), f === 'pkg/a.sh' || f === 'b.sh') });
+    m.set('how', 'script');
+    put(m, 'script', 'a.sh');
+    expect(node(m).argv).toEqual(['./a.sh']);
+    expect(val(m, 'via')).toBe('auto');
+    put(m, 'script', '{{run.repo}}/b.sh');
+    expect(node(m).argv).toEqual(['{{run.repo}}/b.sh']);
+    put(m, 'script', 'c.sh');
+    expect(node(m).argv).toEqual(['bash', 'c.sh']);
+    expect(asked).toContain('pkg/a.sh');
+  });
+
+  it('a script is picked from the repository, from where the step runs', () => {
+    const scripts = () => ['pkg/a.sh', 'tools/b.py'];
+    const list = (sh: object) => form({ argv: ['bash', 'x.sh'], ...sh }, { scripts }).choices('pick:script')!.list.map((c) => c.value);
+    expect(list({})).toEqual(['pkg/a.sh', 'tools/b.py']);
+    expect(list({ subdir: 'pkg' })).toEqual(['a.sh']);
+    expect(list({ cwd: 'run' })).toEqual(['{{run.repo}}/pkg/a.sh', '{{run.repo}}/tools/b.py']);
+    const m = form({ argv: ['bash', 'x.sh', 'arg'] }, { scripts });
+    m.set('pick:script', 'tools/b.py');
+    expect(node(m).argv).toEqual(['python3', 'tools/b.py', 'arg']);
+  });
+
+  it('a program and its arguments, one per line', () => {
+    const m = form({ argv: ['npm', 'test'] });
+    put(m, 'prog', ' make ');
+    put(m, 'args', NASTY.map((a) => argsText([a])).join('\n'));
+    expect(node(m).argv).toEqual(['make', ...NASTY]);
+    m.type('prog', '-x');
+    expect(rowOf(m, 'prog').problem!.text).toMatch(/options go under Arguments/);
+    put(m, 'prog', '');
+    expect(rowOf(m, 'prog').problem!.text).toBe('write something here');
+    put(m, 'prog', 'npm test');
+    expect(rowOf(m, 'prog').problem).toMatchObject({ level: 'warning' });
+    put(m, 'args', 'ok\n{{nodes.nope.path}}');
+    expect(rowOf(m, 'args').problem).toMatchObject({ level: 'error' });
+  });
+
+  it('from one way to another and back nothing is lost', () => {
+    const m = form({ cmd: 'bash scripts/x.sh "a b" \'\'' });
+    m.set('how', 'script'); // a plain call is taken over
+    expect(node(m).argv).toEqual(['bash', 'scripts/x.sh', 'a b', '']);
+    m.set('how', 'args');
+    expect([val(m, 'prog'), val(m, 'args')]).toEqual(['bash', 'scripts/x.sh\na b\n""']);
+    m.set('how', 'inline');
+    expect(node(m).cmd).toBe('bash scripts/x.sh "a b" \'\''); // as it was written
+    m.set('how', 'args');
+    put(m, 'args', 'scripts/x.sh\nnew one');
+    m.set('how', 'inline'); // changed since: not the old text
+    expect(node(m).cmd).toBe("bash scripts/x.sh 'new one'");
+
+    const long = 'set -e\nfor f in *; do echo "$f"; done';
+    const n = form({ cmd: long });
+    n.set('how', 'script'); // needs a shell: nothing to take over
+    expect(node(n).argv).toEqual(['']);
+    n.set('how', 'args');
+    n.set('how', 'inline');
+    expect(node(n)).toEqual({ id: 'sh', type: 'shell', cmd: long });
+    expect(n.dirty).toBe(false);
+  });
+
+  it('variables: templates for argv and env, shell names for cmd; one goes in at the cursor, also on a new line', () => {
+    const m = form({ argv: ['npm', 'test'] });
+    const offered = (k: string) => m.choices(`var:${k}`)!.list.map((c) => c.value);
+    expect(offered('args')).toContain('{{nodes.code.path}}');
+    expect(offered('env').some((v) => v.startsWith('$'))).toBe(false);
+    expect(form({ cmd: 'x' }).choices('var:cmd')!.list.map((c) => c.value)).toContain('$WF_REF_CODE');
+    const v = new FormView(m);
+    v.focus = 'args';
+    for (const ch of [{ kind: 'key', name: 'end' }, { kind: 'key', name: 'enter' }] as const) v.key(ch as never);
+    v.key({ kind: 'key', name: 'tab' } as never);
+    expect(v.focus).toBe('var:args');
+    v.key({ kind: 'key', name: 'enter' } as never);
+    v.paste('nodes.code.path');
+    v.key({ kind: 'key', name: 'enter' } as never);
+    m.settle();
+    expect(node(m).argv).toEqual(['npm', 'test', '{{nodes.code.path}}']);
+    m.press('preview:args');
+    expect(items(m).some((i) => i.kind === 'info' && /‹(?!✗)/.test(i.text))).toBe(true);
+  });
+
+  it('long texts go to $EDITOR and back', () => {
+    const m = form({ argv: ['npm', 'a b', ''], env: { A: '1' } }, { canEdit: true });
+    expect(m.press('editor:args')).toEqual({ kind: 'editor', key: 'args' });
+    expect([m.textOf('args'), m.textOf('env')]).toEqual(['a b\n""', 'A=1']);
+  });
+
+  it('the Script preset opens as a script file', () => {
+    const doc = load({ cmd: 'x' });
+    const id = doc.addPreset(presetOf('script'));
+    const m = new NodeFormModel(doc, id, { natives: () => [] });
+    expect([m.runMode, m.start, val(m, 'via')]).toEqual(['script', 'script', 'auto']);
+    expect(rowOf(m, 'script').problem).toBeUndefined();
+  });
+});
+
+describe('where it runs', () => {
+  it('in one of five places; a worktree is that of an agent which has one', () => {
+    const m = form({ cmd: 'x' });
+    for (const cwd of ['integration', 'run', 'iteration']) {
+      m.set('cwd', cwd);
+      expect(node(m).cwd).toBe(cwd);
+    }
+    m.set('cwd', 'worktree');
+    expect(node(m).cwd).toBe('worktree:code');
+    expect(val(m, 'cwd')).toBe('worktree');
+    expect(m.choices('tree')!.list.map((c) => c.value)).toEqual(['code', 'more', 'late']);
+    m.set('tree', 'more');
+    m.set('cwd', 'repo');
+    expect(node(m)).not.toHaveProperty('cwd');
+    expect(keys(m)).not.toContain('tree');
+    m.set('cwd', 'worktree'); // back to the one it had
+    expect(node(m).cwd).toBe('worktree:more');
+    m.set('tree', 'late');
+    expect(rowOf(m, 'cwd').problem).toMatchObject({ level: 'warning', text: expect.stringMatching(/does not come after/) });
+  });
+
+  it('a subfolder of it, relative and inside', () => {
+    const m = form({ cmd: 'x' });
+    put(m, 'subdir', './pkg/web/');
+    expect(node(m).subdir).toBe('pkg/web');
+    for (const bad of ['/etc', '../x', 'a/../..', '/']) {
+      m.type('subdir', bad);
+      expect(rowOf(m, 'subdir').problem?.text, bad).toMatch(/relative path/);
+    }
+    put(m, 'subdir', '');
+    expect(node(m)).not.toHaveProperty('subdir');
+  });
+
+  it('a test stays in the merged results, landing in the root of the repository', () => {
+    const m = form({ argv: ['make'], subdir: 'pkg', cwd: 'run' });
+    m.set('role', 'test');
+    expect(node(m)).toMatchObject({ cwd: 'integration', subdir: 'pkg' });
+    expect(keys(m)).toContain('subdir');
+    expect(keys(m)).not.toContain('cwd');
+    m.set('role', 'land');
+    expect(node(m).cwd).toBe('repo');
+    expect(node(m)).not.toHaveProperty('subdir');
+    expect(keys(m)).not.toContain('subdir');
+  });
+
+  it('without such an agent it says so', () => {
+    const w = wf({ cmd: 'x' }) as unknown as RawWorkflow;
+    for (const n of w.nodes) if (n.type === 'agent' && !n.session) n.workspace = 'scratch';
+    const m = form(WorkflowDoc.load(savedFile(w), { ...opts }));
+    m.set('cwd', 'worktree');
+    expect(rowOf(m, 'cwd').problem!.text).toMatch(/no agent step before this one has a worktree/);
+    expect(node(m)).not.toHaveProperty('cwd');
+  });
+});
+
+describe('advanced', () => {
+  it('its environment, one per line; what is wrong with a line', () => {
+    const m = form({ cmd: 'x' });
+    m.press('sec:more');
+    put(m, 'env', 'MODE=fast mode\nOUT={{nodes.code.path}}\n');
+    expect(node(m).env).toEqual({ MODE: 'fast mode', OUT: '{{nodes.code.path}}' });
+    expect(val(m, 'env')).toBe('MODE=fast mode\nOUT={{nodes.code.path}}\n'); // as it was typed
+    m.type('env', 'REX_WF_NODE=1');
+    expect(rowOf(m, 'env').problem!.text).toMatch(/reserved/);
+    put(m, 'env', 'A={{nodes.nope.path}}');
+    m.press('sec:more');
+    expect(m.rows().find((r) => r.items.some((i) => i.kind === 'section'))!.problem!.level).toBe('error');
+    m.press('sec:more');
+    put(m, 'env', '');
+    expect(m.dirty).toBe(false);
+  });
+});
+
+describe('steps it refers to', () => {
+  const sh = { argv: ['sh', '-c', 'cat "$WF_REF_CODE"', '$WF_REF_CODE', '{{nodes.code.path}}'], env: { P: '{{nodes.code.diff}}' }, cwd: 'worktree:code' };
+  it('a rename goes along, but not into text that no shell reads', () => {
+    const doc = load(sh);
+    doc.renameNode('code', 'coder');
+    expect(doc.node('sh')).toMatchObject({ argv: ['sh', '-c', 'cat "$WF_REF_CODER"', '$WF_REF_CODE', '{{nodes.coder.path}}'], env: { P: '{{nodes.coder.diff}}' }, cwd: 'worktree:coder' });
+    doc.undo();
+    expect(doc.node('sh')).toMatchObject(sh);
+  });
+  it('a deleted worktree is reported, and never becomes the repository', () => {
+    const doc = load({ cmd: 'rm -rf build', cwd: 'worktree:late' });
+    doc.deleteNode('late');
+    expect(doc.node('sh')!.cwd).toBe('worktree:late');
+    const m = form(doc);
+    expect(rowOf(m, 'cwd').problem).toMatchObject({ level: 'error', text: expect.stringMatching(/unknown node/) });
+    m.set('tree', 'code');
+    expect(rowOf(m, 'cwd').problem).toBeUndefined();
+  });
+});

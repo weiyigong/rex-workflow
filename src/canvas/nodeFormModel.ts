@@ -10,9 +10,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { type PaneInfo, paneAgent } from '../engine/panes.ts';
 import { type AgentDefinition, type AgentDefinitionInput, type AgentOverride, type AgentRef, type Provider, agentRefName, effortsOf, resolveAgent } from '../schema/agents.ts';
 import type { Reference } from '../schema/references.ts';
+import { argvOf, commandText, interpreterFor, isScriptCall, plainWords, scriptArgv, scriptCall } from '../schema/shell.ts';
 import { parseTemplate } from '../schema/template.ts';
 import type { Diagnostic } from '../schema/validate.ts';
-import { DEFAULT_GATE_CHOICES, type GateChoice, type GateShow, NODE_ID_RE, type VerdictSpec, WorkflowNodeSchema, edgeId, parseEdgeFrom, parseSession } from '../schema/workflow.ts';
+import { DEFAULT_GATE_CHOICES, type GateChoice, type GateShow, NODE_ID_RE, type VerdictSpec, WorkflowNodeSchema, edgeId, envNameProblem, parseCwd, parseEdgeFrom, parseSession } from '../schema/workflow.ts';
 import { type NativeAgents, PERMISSIONS, nativeWord } from './agentLibrary.ts';
 import { DEFAULT_MAX_TRAVERSALS, type RawEdge, type RawNode, type RawWorkflow, type WorkflowDoc, mergeWorkflow, roleOf } from './editor.ts';
 
@@ -344,9 +345,51 @@ export class EdgeFormModel extends FormModel {
 
 export type RunIn = 'new' | 'pane' | 'reuse';
 
+/** How a command is written: `inline` is its `cmd`, the others are two ways to read its `argv`. */
+export type RunMode = 'inline' | 'script' | 'args';
+
+/** `s`, or, where a line cannot show it as it is, a JSON string of it. */
+function lineOf(s: string, plain = s !== '' && s === s.trim()): string {
+  return plain && !/[\x00-\x1f\x7f]/.test(s) && unquoted(s) === null ? s : JSON.stringify(s);
+}
+/** The string that line `s` writes in JSON; null when it is none, and so stands for itself. */
+function unquoted(s: string): string | null {
+  if (!/^".*"$/.test(s)) return null;
+  try {
+    return JSON.parse(s) as string;
+  } catch {
+    return null;
+  }
+}
+
+/** Arguments, one per line. */
+export const argsText = (args: readonly string[]): string => args.map((a) => lineOf(a)).join('\n');
+export const parseArgs = (t: string): string[] => t.split(/\r?\n/).flatMap((l) => (l.trim() ? [unquoted(l.trim()) ?? l] : []));
+
+/** Environment variables, a `NAME=value` per line. */
+export const envText = (env: unknown): string => Object.entries((env ?? {}) as Record<string, unknown>).map(([k, v]) => `${k}=${lineOf(String(v), String(v) === String(v).trim())}`).join('\n');
+export function parseEnv(t: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const l of t.split(/\r?\n/).filter((x) => x.trim())) {
+    const at = l.indexOf('=');
+    const name = l.slice(0, at).trim();
+    if (at < 0) throw new Error(`"${l.trim()}": write NAME=value`);
+    const bad = envNameProblem(name);
+    if (bad) throw new Error(bad);
+    if (Object.hasOwn(out, name)) throw new Error(`${name} is there twice`);
+    const v = l.slice(at + 1);
+    out[name] = unquoted(v.trim()) ?? v;
+  }
+  return out;
+}
+
 export interface NodeFormOptions {
   /** Installed native agents of a provider (may run a command: asked only for the list). */
   natives: NativeAgents;
+  /** The script files of the repository, to pick one from (asked only for the list). */
+  scripts?: () => readonly string[];
+  /** Whether a file of the repository is executable and has a `#!` line. */
+  runsItself?: (file: string) => boolean;
   /** There is a pane to open $EDITOR in. */
   canEdit?: boolean;
   /** Just added, so its agent is only a default: a picked pane brings its own instead of inheriting the role. */
@@ -367,6 +410,7 @@ const ABOUT: [RegExp, string][] = [
   [/^(reserved_verdict|requires_data_|data_ref_|duplicate_choice)/, 'outs'],
   [/^show_/, 'show'],
   [/^(land_|test_cwd)/, 'role'],
+  [/^cwd_/, 'cwd'],
   [/^dispatch/, 'dispatcher'],
 ];
 
@@ -377,6 +421,10 @@ const SPAWN_ONLY = ['native', 'model', 'effort', 'mode'] as const;
 const MODEL_ALIASES: Partial<Record<Provider, readonly string[]>> = { claude: ['opus', 'sonnet', 'haiku'] };
 
 const PROVIDER_PILLS = opts(['claude', 'Claude'], ['codex', 'Codex'], ['agy', 'Agy']);
+/** Where a command runs. */
+const CWDS = opts(['repo', 'Repository'], ['integration', 'Merged results'], ['worktree', 'Agent worktree'], ['run', 'Run folder'], ['iteration', 'Step iteration']);
+/** What runs a script: `auto` goes by the file, `` is the file itself. */
+const VIA = opts(['auto', 'Auto'], ['', 'Itself (#!)'], ['sh', 'sh'], ['bash', 'bash'], ['python3', 'python3'], ['node', 'node']);
 /** The checkout an agent works in. */
 const PLACES = opts(['worktree', 'Own worktree'], ['scratch', 'Scratch copy'], ['integration', 'Merged results'], ['shared', 'Your checkout']);
 
@@ -400,6 +448,17 @@ export class NodeFormModel extends FormModel {
   private readonly open = new Set<string>();
   /** The template shown with its variables explained. */
   private preview: string | null = null;
+  /** How the command is shown: as its fields have it, until another way is chosen here. */
+  private how: RunMode;
+  /** What each way of writing the command had when it was left (`from`: what the next one made of it). */
+  private readonly wrote = new Map<RunMode, { cmd: unknown; argv: unknown }>();
+  private entered: { cmd: unknown; argv: unknown } | null = null;
+  /** What runs the script, as it was or as chosen here: `auto` and what it comes to look the same in the step. */
+  private via = 'auto';
+  /** Arguments and variables as they were typed, while they still say what the step has. */
+  private readonly lines = new Map<string, string>();
+  /** The agent step in whose worktree the command ran before it was sent elsewhere. */
+  private tree: string | null = null;
   /** The step as it was when each place to run in was left, to come back to. */
   private readonly left = new Map<RunIn, RawNode>();
   /** The agent it had with each provider, likewise. */
@@ -418,6 +477,8 @@ export class NodeFormModel extends FormModel {
     super(doc);
     this.node = id;
     this.o = o;
+    this.how = this.inferred();
+    this.via = this.viaNow();
     this.unset = o.fresh ? { agent: structuredClone(this.n?.agent) } : null;
   }
 
@@ -436,7 +497,8 @@ export class NodeFormModel extends FormModel {
     const t = this.n?.type;
     if (t === 'agent') return { new: 'agent', pane: 'run_in', reuse: 'session' }[this.runIn];
     if (t === 'gate') return `label:${this.gateChoices()[0]?.id}`;
-    return ({ shell: 'cmd', report: 'template', join: 'mode', end: 'outcome' } as Record<string, string>)[t ?? ''] ?? 'id';
+    if (t === 'shell') return { inline: 'cmd', script: 'script', args: 'prog' }[this.runMode];
+    return ({ report: 'template', join: 'mode', end: 'outcome' } as Record<string, string>)[t ?? ''] ?? 'id';
   }
 
   get remove(): string | null {
@@ -467,14 +529,16 @@ export class NodeFormModel extends FormModel {
         rows.push(...this.agentRows(n));
         break;
       case 'shell':
-        rows.push(...this.area('Command', 'cmd', n.cmd), row('Use', pills('role', String(n.role ?? 'normal'), opts(['normal', 'Any command'], ['test', 'Test'], ['land', 'Land']))));
+        rows.push(...this.commandRows(n), row('Use', pills('role', String(n.role ?? 'normal'), opts(['normal', 'Any command'], ['test', 'Test'], ['land', 'Land']))));
         rows.push(
-          (n.role ?? 'normal') === 'normal'
-            ? row('Runs in', pills('cwd', String(n.cwd ?? 'repo'), opts(['repo', 'Repository'], ['integration', 'Merged results'])))
-            : { ...row('Runs in', info(n.role === 'test' ? 'the merged results: its exit code decides whether they can land' : 'your repository, once a gate approved it')), about: ['cwd'] },
+          ...this.whereRows(n),
           ...this.port('If it works', 'ok'),
           ...this.port('If it fails', 'fail'),
-          ...this.section('more', 'Advanced', '', [row('Time limit', text('timeout_sec', n.timeout_sec, { placeholder: '600', width: 8 }), info('seconds')), this.labelRow(n)]),
+          ...this.section('more', 'Advanced', this.extras(n), [
+            row('Time limit', text('timeout_sec', n.timeout_sec, { placeholder: '600', width: 8 }), info('seconds')),
+            ...this.area('Environment', 'env', this.kept('env', n), { placeholder: '(none) NAME=value, one per line' }),
+            this.labelRow(n),
+          ]),
         );
         break;
       case 'gate':
@@ -498,6 +562,133 @@ export class NodeFormModel extends FormModel {
     return rows;
   }
 
+  // --- commands ---------------------------------------------------------------
+
+  private inferred(): RunMode {
+    const argv = argvOf(this.n ?? {});
+    return !argv ? 'inline' : isScriptCall(argv) ? 'script' : 'args';
+  }
+
+  get runMode(): RunMode {
+    // The file may have been changed to the other field under the form.
+    return (this.how === 'inline') === !argvOf(this.n ?? {}) ? this.how : this.inferred();
+  }
+
+  /** Which of the ways to run a script the step has. */
+  private viaNow(): string {
+    const argv = argvOf(this.n ?? {});
+    const c = argv && scriptCall(argv);
+    if (!c?.script) return this.via; // an empty path has no place for it
+    const auto = this.autoVia(c.script, this.n!);
+    return c.via === (this.via === 'auto' ? auto : this.via) ? this.via : c.via === auto ? 'auto' : c.via;
+  }
+
+  /** Where `argv` starts to be arguments: past the program, or past the script and what runs it. */
+  private argsAt(argv: readonly string[]): number {
+    return this.runMode === 'script' && scriptCall(argv).via ? 2 : 1;
+  }
+
+  /** The text of `args` or `env`: as typed here, while the step still has just that. */
+  private kept(key: 'args' | 'env', n: RawNode): string {
+    const typed = this.lines.get(key);
+    const argv = argvOf(n) ?? [];
+    const has = key === 'args' ? argv.slice(this.argsAt(argv)) : (n.env ?? {});
+    if (typed !== undefined && isDeepStrictEqual(key === 'args' ? parseArgs(typed) : parseEnv(typed), has)) return typed;
+    return key === 'args' ? argsText(has as string[]) : envText(has);
+  }
+
+  private commandRows(n: RawNode): FormRow[] {
+    const mode = this.runMode;
+    const rows = [row('Run', pills('how', mode, opts(['inline', 'Inline script'], ['script', 'Script file'], ['args', 'Command + arguments'])))];
+    if (mode === 'inline') return [...rows, ...this.area('Command', 'cmd', n.cmd)];
+    const argv = argvOf(n)!;
+    if (mode === 'args') rows.push(row('Program', text('prog', argv[0], { placeholder: 'npm', width: 34 }), button('var:prog', '+ Insert variable')));
+    else {
+      const { via, script } = scriptCall(argv);
+      const now = this.viaNow();
+      const known = VIA.some((o) => o.value === now) ? VIA : [...VIA, { value: now, label: now }];
+      rows.push(row('Script file', text('script', script, { placeholder: 'scripts/check.sh', width: 34 }), { kind: 'pick', key: 'pick:script', value: '' }));
+      // Nothing of the repository is in the folders that a run makes.
+      if (['run', 'iteration'].includes(String(n.cwd)) && script && !/^(\/|\{\{)/.test(script)) rows.push(row('', info(`looked for in the folder it runs in; the repository's is {{run.repo}}/${script}`)));
+      rows.push(row('Run with', pills('via', now, known), ...(now === 'auto' && script ? [info(via ? `runs with ${via}` : 'runs by itself: it needs a #! line and chmod +x')] : [])));
+    }
+    rows.push(...this.area('Arguments', 'args', this.kept('args', n), { placeholder: '(none) one per line, without quotes' }));
+    return rows;
+  }
+
+  /** The folder of the repository that relative paths of the command start from; null: not in the repository. */
+  private from(n: RawNode): string | null {
+    return ['run', 'iteration'].includes(String(n.cwd)) ? null : typeof n.subdir === 'string' ? `${n.subdir.replace(/\/+$/, '')}/` : '';
+  }
+
+  /** What `auto` runs `script` with ('': itself). */
+  private autoVia(script: string, n: RawNode): string {
+    const repo = /^\{\{\s*run\.repo\s*\}\}\/(.*)$/.exec(script)?.[1];
+    const from = this.from(n);
+    const file = repo ?? (from === null ? null : `${script.startsWith('/') ? '' : from}${script.replace(/^(\.\/+)+/, '')}`);
+    return file && !file.includes('{{') && this.o.runsItself?.(file) ? '' : (interpreterFor(script) ?? '');
+  }
+
+  private whereRows(n: RawNode): FormRow[] {
+    const sub = row('Subfolder', text('subdir', n.subdir, { placeholder: '(none)', width: 34 }));
+    if (n.role === 'test') return [{ ...row('Runs in', info('the merged results: its exit code decides whether they can land')), about: ['cwd'] }, sub];
+    if (n.role === 'land') return [{ ...row('Runs in', info('your repository, once a gate approved it')), about: ['cwd', 'subdir'] }];
+    const cwd = parseCwd(n.cwd as string | undefined);
+    return [
+      row('Runs in', pills('cwd', cwd.kind, CWDS)),
+      ...(cwd.kind === 'worktree' ? [row('', info('the worktree of'), { kind: 'pick', key: 'tree', value: cwd.node }, info('(never while it works there)'))] : []),
+      sub,
+    ];
+  }
+
+  private extras(n: RawNode): string {
+    const vars = Object.keys((n.env ?? {}) as object).length;
+    return [n.timeout_sec === undefined ? '' : `${n.timeout_sec} s`, vars ? `${vars} variable${vars > 1 ? 's' : ''}` : ''].filter(Boolean).join(' · ');
+  }
+
+  /** Write the command another way. What the way it leaves had comes back with it, unless it was changed since. */
+  private rewrite(d: WorkflowDoc, to: RunMode): void {
+    const from = this.runMode;
+    if (from === to) return;
+    const n = d.node(this.node)!;
+    const now = { cmd: structuredClone(n.cmd), argv: structuredClone(n.argv) };
+    const argv = argvOf(n) ?? plainWords(String(n.cmd ?? ''));
+    const back = this.wrote.get(to);
+    let made: { cmd?: unknown; argv?: unknown } | null;
+    if (to === 'inline') made = argv?.[0] ? { cmd: commandText({ argv }) } : null;
+    else made = argv?.[0] && (to === 'args' || isScriptCall(argv)) ? { argv } : null;
+    if (back && (!made || isDeepStrictEqual(now, this.entered))) made = back;
+    made ??= to === 'inline' ? { cmd: '' } : { argv: [''] };
+    this.wrote.set(from, now);
+    d.setNodeField(this.node, 'cmd', made.cmd);
+    d.setNodeField(this.node, 'argv', structuredClone(made.argv));
+    this.entered = { cmd: structuredClone(made.cmd), argv: structuredClone(made.argv) };
+    this.how = to;
+    this.via = 'auto';
+    if (d === this.draft) this.via = this.viaNow();
+    this.lines.delete('args');
+  }
+
+  /** The parts of `argv`: the program, the script, what runs it, the arguments. */
+  private writeArgv(d: WorkflowDoc, key: string, value: string): void {
+    const n = d.node(this.node)!;
+    const argv = argvOf(n);
+    if (!argv) throw new Error('this step has an inline script now');
+    const t = value.trim();
+    const set = (next: string[]) => d.setNodeField(this.node, 'argv', next);
+    if (key === 'args') return set([...argv.slice(0, this.argsAt(argv)), ...parseArgs(value)]);
+    if (key === 'prog') {
+      if (t.startsWith('-')) throw new Error('the program to run: options go under Arguments');
+      return set([t, ...argv.slice(1)]);
+    }
+    const c = scriptCall(argv);
+    const script = key === 'script' ? t : c.script;
+    if (script.startsWith('~')) throw new Error('no shell reads this path, so ~ is not your home here: write it out');
+    const via = key === 'via' ? value : this.viaNow();
+    if (key === 'via') this.via = value;
+    set(scriptArgv({ via: via === 'auto' ? this.autoVia(script, n) : via, script, args: c.args }));
+  }
+
   private labelRow(n: RawNode): FormRow {
     return row('Title', text('label', n.label, { placeholder: `(${n.id})`, width: 34 }));
   }
@@ -518,15 +709,15 @@ export class NodeFormModel extends FormModel {
     ];
     const rows: FormRow[] = [row(label, { kind: 'area', key, value: value === undefined ? '' : String(value), ...(o.placeholder ? { placeholder: o.placeholder } : {}) })];
     if (buttons.length) rows.push(row('', ...buttons));
-    if (this.preview === key) rows.push(row('', info(this.explained(String(value ?? '')))));
+    if (this.preview === key) rows.push(row('', info(this.explained(String(value ?? ''), key))));
     return rows;
   }
 
   /** The template as the step will read it, each variable replaced by what it stands for. */
-  private explained(t: string): string {
+  private explained(t: string, key: string): string {
     let refs: Reference[];
     try {
-      refs = this.draft.references(this.node);
+      refs = this.draft.references(this.node, key);
     } catch (e) {
       return (e as Error).message;
     }
@@ -737,6 +928,7 @@ export class NodeFormModel extends FormModel {
         if (rest === 'instructions') d.setAgentSetting(id, 'instructions_file', undefined);
         return;
       case 'pick':
+        if (rest === 'script') return this.writeArgv(d, 'script', value);
         return d.setAgentSetting(id, rest as 'model', value || undefined);
       case 'only':
       case 'drop':
@@ -777,8 +969,31 @@ export class NodeFormModel extends FormModel {
         return field(key, value, 'worktree');
       case 'role':
         return field(key, value, 'normal');
-      case 'cwd':
-        return field(key, value, 'repo');
+      case 'how':
+        return this.rewrite(d, value as RunMode);
+      case 'prog':
+      case 'script':
+      case 'via':
+      case 'args':
+        return this.writeArgv(d, key, value);
+      case 'env': {
+        const env = parseEnv(value);
+        return field(key, Object.keys(env).length ? env : undefined);
+      }
+      case 'subdir':
+        return field(key, value.trim().replace(/^\.\/+/, '').replace(/\/+$/, '') || (value.trim().startsWith('/') ? '/' : ''));
+      case 'cwd': {
+        const was = parseCwd(n.cwd as string | undefined);
+        if (was.kind === value) return;
+        if (was.kind === 'worktree') this.tree = was.node;
+        if (value !== 'worktree') return field(key, value, 'repo');
+        const all = d.worktreeChoices(id);
+        const to = all.find((c) => c.node === this.tree) ?? all.find((c) => c.before);
+        if (!to) throw new Error('no agent step before this one has a worktree of its own');
+        return field(key, `worktree:${to.node}`);
+      }
+      case 'tree':
+        return field('cwd', `worktree:${value}`);
       case 'on_reentry':
         return field(key, value, 'continue');
       case 'outcome':
@@ -827,6 +1042,7 @@ export class NodeFormModel extends FormModel {
   protected override settled(key: string, value: string): void {
     if (key === 'id') this.node = value.trim();
     if (key === 'slot') this.pick = null;
+    if (key === 'args' || key === 'env') this.lines.set(key, value);
   }
 
   /** Another agent, chosen by the host's picker (`def`: added to the workflow where the name is new). */
@@ -868,6 +1084,7 @@ export class NodeFormModel extends FormModel {
   /** The text of `key` as the draft has it; null when there is no such step. */
   textOf(key: string): string | null {
     if (!this.n) return null;
+    if (key === 'args' || key === 'env') return this.kept(key, this.n);
     return key === 'instructions' ? (this.agent?.instructions ?? '') : String(this.n[key] ?? '');
   }
 
@@ -1050,7 +1267,20 @@ export class NodeFormModel extends FormModel {
     if (kind === 'to') return { title: `Where ${portOf(rest)} goes`, noun: 'steps', list: [...this.targets(id, portOf(rest)), none], current: targetOf(rest) };
     if (kind === 'new' || kind === 'also') return { title: `Where ${rest} goes`, noun: 'steps', list: this.targets(id, rest) };
     if (kind === 'ex') return this.exhausted(rest);
-    if (kind === 'var') return { title: `Insert a variable into ${id}.${rest}`, noun: 'variables', list: this.draft.references(id).map((r) => ({ ...r, value: r.text })) };
+    if (kind === 'var') return { title: `Insert a variable into ${id}.${rest}`, noun: 'variables', list: this.draft.references(id, rest).map((r) => ({ ...r, value: r.text })) };
+    if (key === 'pick:script') {
+      const from = this.from(this.n!);
+      const all = this.o.scripts?.() ?? [];
+      const list = from === null ? all.map((f) => ({ f, value: `{{run.repo}}/${f}` })) : all.filter((f) => f.startsWith(from)).map((f) => ({ f, value: f.slice(from.length) }));
+      return { title: `Script for ${id}`, noun: 'scripts', list: list.map(({ f, value }) => ({ value, text: f, group: 'In the repository', detail: '' })) };
+    }
+    if (key === 'tree')
+      return {
+        title: `In whose worktree ${id} runs`,
+        noun: 'steps',
+        list: this.draft.worktreeChoices(id).map((c) => ({ value: c.node, text: c.node, group: c.before ? 'Earlier steps' : 'Not before this step', detail: c.root === c.node ? '' : `the one of ${c.root}` })),
+        current: String(this.n?.cwd ?? '').slice('worktree:'.length),
+      };
     if (key === 'pick:native') {
       const provider = this.agent!.provider;
       const list = this.o.natives(provider).map((x) => ({ value: x, text: x, group: `Installed for ${provider}`, detail: nativeWord(provider) }));
@@ -1094,15 +1324,25 @@ export class NodeFormModel extends FormModel {
     const m = /^nodes\.(\d+)(?:\.([a-z_]+))?/.exec(at);
     if (m) {
       if (this.draft.json.nodes[Number(m[1])]?.id !== id) return null;
-      return m[2] ?? 'id';
+      return this.control(at.slice(at.indexOf('.', 'nodes.'.length) + 1), m[2] ?? 'id');
     }
-    if (at.startsWith(`${id}.`)) return at.slice(id.length + 1); // a templated field
+    if (at.startsWith(`${id}.`)) return this.control(at.slice(id.length + 1)); // a templated field
     if (at !== id) return null;
     if (d.code === 'unconnected_port') return `out:${/"[^"]*\.([a-z0-9_]+)"/.exec(d.message)?.[1]}`;
     return ABOUT.find(([re]) => re.test(d.code))?.[1] ?? 'id';
   }
 
+  /** The control of `field`, or of one element of it (`argv.2`, `env.NAME`). */
+  private control(path: string, field = path.split('.')[0]!): string {
+    if (field !== 'argv') return field;
+    const argv = argvOf(this.n ?? {}) ?? [];
+    const i = Number(path.split('.')[1] ?? 0);
+    if (i >= this.argsAt(argv)) return 'args';
+    return this.runMode === 'script' ? 'script' : 'prog';
+  }
+
   protected override wording(d: Diagnostic): string {
+    if (/^nodes\.\d+\.argv\.0$/.test(d.at ?? '') && argvOf(this.n ?? {})?.[0] === '') return 'write something here';
     return this.n?.[/^nodes\.\d+\.([a-z_]+)$/.exec(d.at ?? '')?.[1] ?? ''] === '' ? 'write something here' : d.message;
   }
 }

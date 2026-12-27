@@ -27,7 +27,7 @@ export const PRESETS: readonly Preset[] = [
   { id: 'custom', group: 'AI', label: 'Custom Agent', icon: '◈', type: 'agent', base: 'agent', ask: 'agent' },
   { id: 'existing', group: 'AI', label: 'Existing Agent', icon: '↗', type: 'agent', base: 'agent', fields: { target: 'attach' }, ask: 'slot' },
   { id: 'command', group: 'Automation', label: 'Command', icon: '>_', type: 'shell', base: 'command' },
-  { id: 'script', group: 'Automation', label: 'Script', icon: '#!', type: 'shell', base: 'script', fields: { cmd: 'set -eu\n# one command per line\ntrue' } },
+  { id: 'script', group: 'Automation', label: 'Script', icon: '#!', type: 'shell', base: 'script', fields: { argv: ['bash', 'scripts/run.sh'] } },
   { id: 'test', group: 'Automation', label: 'Test', icon: '✓', type: 'shell', base: 'test', fields: { role: 'test', cwd: 'integration', cmd: 'echo "set this step\'s test command" >&2; exit 1' } },
   { id: 'gate', group: 'Control', label: 'Human Gate', icon: '◇', type: 'gate', base: 'gate' },
   { id: 'join', group: 'Control', label: 'Join', icon: '⊕', type: 'join', base: 'join' },

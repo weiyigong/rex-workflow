@@ -15,7 +15,8 @@ export { shellRefDiagnostics } from '../schema/validate.ts';
 import { AGENT_SCALAR_OVERRIDE_KEYS, type AgentDefinition, type AgentDefinitionInput, AgentDefinitionSchema, type AgentOverride, type AgentRef, type Provider, agentRefName, launchSignature, resolveAgent } from '../schema/agents.ts';
 import { Graph } from '../schema/graph.ts';
 import { type Reference, referencesFor } from '../schema/references.ts';
-import { DEFAULT_GATE_CHOICES, FAILURE_PORT, NODE_ID_RE, type NodeType, PORT_ID_RE, type Workflow, WorkflowNodeSchema, WorkflowSchema, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
+import { shellTextAt } from '../schema/shell.ts';
+import { type AgentNode, DEFAULT_GATE_CHOICES, FAILURE_PORT, NODE_ID_RE, type NodeType, PORT_ID_RE, type Workflow, WorkflowNodeSchema, WorkflowSchema, agentWorkspace, edgeId, nodePorts, parseEdgeFrom } from '../schema/workflow.ts';
 import { toolProblem } from './agentLibrary.ts';
 import { isManualLayout } from './autoLayout.ts';
 import { History } from './history.ts';
@@ -70,7 +71,10 @@ function parseWorkflow(text: string): RawWorkflow | null {
 const canonical = (wf: RawWorkflow): string => JSON.stringify(wf, null, 2) + '\n';
 
 /** `n` with a space in each empty templated field: "nothing written yet" is no reason to not read the rest. */
-const filled = (n: RawNode): RawNode => ({ ...n, ...Object.fromEntries((TEMPLATED_FIELDS[n.type] ?? []).filter((f) => n[f] === '').map((f) => [f, ' '])) });
+const filled = (n: RawNode): RawNode => {
+  const argv = Array.isArray(n.argv) && n.argv[0] === '' ? { argv: ['true', ...n.argv.slice(1)] } : {};
+  return { ...n, ...Object.fromEntries((TEMPLATED_FIELDS[n.type] ?? []).filter((f) => n[f] === '').map((f) => [f, ' '])), ...argv };
+};
 
 /**
  * The lines of `wf` that stand where line `e` of `base` was: the one in its place among the lines of that
@@ -326,7 +330,8 @@ export class WorkflowDoc {
     if (this.node(nid)) throw new Error(`node "${nid}" already exists`);
     if (type === 'start' && this.wf.nodes.some((n) => n.type === 'start')) throw new Error('a workflow has exactly one start node');
     this.restructure(() => {
-      const n: RawNode = { ...newNodeTemplate(type, nid), ...fields };
+      const n: RawNode = { ...newNodeTemplate(type, nid), ...structuredClone(fields) };
+      if (fields.argv) delete n.cmd; // the template's: a step has one of them
       if (this.manualLayout) n.ui = { x: Math.round(at.x), y: Math.round(at.y) };
       if (type === 'agent') n.agent = this.defaultAgent();
       this.wf.nodes.push(n);
@@ -643,11 +648,25 @@ export class WorkflowDoc {
       });
   }
 
+  /** The agent steps in whose worktree command `id` could run, those that come before it first. */
+  worktreeChoices(id: string): { node: string; root: string; before: boolean }[] {
+    const g = new Graph(this.wf as unknown as Workflow);
+    const own = (x: RawNode | undefined) => x?.type === 'agent' && x.target !== 'attach' && agentWorkspace(x as unknown as AgentNode) === 'worktree';
+    return this.wf.nodes
+      .filter((n) => own(n) && own(this.node(g.sessionRoot(n.id))))
+      .map((n) => ({ node: n.id, root: g.sessionRoot(n.id), before: g.fullReach(g.sessionRoot(n.id)).has(id) }))
+      .sort((a, b) => Number(b.before) - Number(a.before));
+  }
+
   private errors(): string[] {
     return this.validate().diagnostics.filter((d) => d.level === 'error').map((d) => d.message);
   }
 
-  /** Delete a node with its edges and every reference to it (on_exhausted, session, at, dispatcher). */
+  /**
+   * Delete a node with its edges and every reference to it (on_exhausted, session, at, dispatcher). Not the
+   * `cwd` of a command that ran in its worktree: without it that would run in the repository, so it is
+   * reported instead.
+   */
   deleteNode(id: string): void {
     this.need(id);
     this.restructure(() => {
@@ -686,7 +705,13 @@ export class WorkflowDoc {
         if (x.at === id) x.at = to;
         if (x.dispatcher === id) x.dispatcher = to;
         if (Array.isArray(x.show)) for (const s of x.show as { node?: string }[]) if (typeof s === 'object' && s && s.node === id) s.node = to;
-        for (const k of TEMPLATE_FIELDS) if (typeof x[k] === 'string') x[k] = renameShellRefs(renameTemplateRefs(x[k], id, to), id, to, keys);
+        if (x.cwd === `worktree:${id}`) x.cwd = `worktree:${to}`;
+        const both = (t: string) => renameShellRefs(renameTemplateRefs(t, id, to), id, to, keys);
+        for (const k of TEMPLATE_FIELDS) if (typeof x[k] === 'string') x[k] = both(x[k]);
+        // Of `argv` a shell reads one element at most: only there is `$WF_REF_…` a reference.
+        const text = x.type === 'shell' && Array.isArray(x.argv) ? shellTextAt(x.argv.map(String)) : -1;
+        if (Array.isArray(x.argv)) x.argv = x.argv.map((a, i) => (typeof a !== 'string' ? a : i === text ? both(a) : renameTemplateRefs(a, id, to)));
+        if (typeof x.env === 'object' && x.env !== null) x.env = Object.fromEntries(Object.entries(x.env).map(([k, v]) => [k, typeof v === 'string' ? renameTemplateRefs(v, id, to) : v]));
         const schema = x.data_schema;
         if (typeof schema === 'object' && schema !== null)
           for (const f of Object.values(schema as Record<string, unknown>))
@@ -719,7 +744,10 @@ export class WorkflowDoc {
           n.agent = Object.keys(own).length ? { use, ...own } : use;
         }
       } else if (n.type === 'agent' && key === 'target') delete n.slot;
-      if (n.type === 'shell' && key === 'role' && (value === 'test' || value === 'land')) n.cwd = value === 'test' ? 'integration' : 'repo';
+      if (n.type === 'shell' && key === 'role' && (value === 'test' || value === 'land')) {
+        n.cwd = value === 'test' ? 'integration' : 'repo';
+        if (value === 'land') delete n.subdir;
+      }
     });
   }
 
@@ -963,10 +991,10 @@ export class WorkflowDoc {
    * What can be inserted into a templated field of node `id`. An empty prompt or command is no reason to
    * offer nothing (that is when it is wanted most); any other schema error is, and is thrown.
    */
-  references(id: string): Reference[] {
+  references(id: string, field?: string): Reference[] {
     const r = WorkflowSchema.safeParse({ ...this.wf, nodes: this.wf.nodes.map(filled) });
     if (!r.success) throw new Error(`fix this first: ${r.error.issues[0]!.path.join('.')}: ${r.error.issues[0]!.message}`);
-    return referencesFor(r.data, id);
+    return referencesFor(r.data, id, field);
   }
 
   /** Diagnostics grouped by the node or edge they point at (`at`), for inline markers. */

@@ -17,10 +17,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Diagnostic, ValidateOptions } from '../schema/validate.ts';
+import { commandText } from '../schema/shell.ts';
 import { edgeId, parseEdgeFrom } from '../schema/workflow.ts';
 import { type AgentDefinition, type AgentDefinitionInput, type AgentRef, PROVIDERS, agentRefName, resolveAgent } from '../schema/agents.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { listPanes, recheckPane } from '../engine/panes.ts';
+import { listScripts, runsItself } from '../engine/scriptFiles.ts';
 import type { ProviderProbe } from '../engine/providers/detect.ts';
 import { launcherArgv, runEnv } from '../cli/launch.ts';
 import { type LaunchPreview, buildPreview, previewArgs } from '../cli/preview.ts';
@@ -455,7 +457,7 @@ export class EditorApp {
       case 'agent':
         return `${n.agent ? agentRefName(n.agent as AgentRef) : 'no agent'}${n.target === 'attach' ? ' (attach)' : ''}`;
       case 'shell':
-        return `$ ${String(n.cmd ?? '').split('\n')[0]}`;
+        return `$ ${commandText(n).split('\n')[0]}`;
       case 'gate':
         return `${Array.isArray(n.choices) ? n.choices.length : 2} choices`;
       case 'join':
@@ -1482,7 +1484,7 @@ export class EditorApp {
   private openForm(id: string, o: { fresh?: boolean } = {}): void {
     if (!this.doc.node(id)) return;
     this.refreshLibrary();
-    const model = new NodeFormModel(this.doc, id, { natives: installedAgents(this.o.repo), canEdit: !!process.env.REX_BLOCK, ...o });
+    const model = new NodeFormModel(this.doc, id, { natives: installedAgents(this.o.repo), scripts: () => listScripts(this.o.repo), runsItself: (f) => runsItself(path.resolve(this.o.repo, f)), canEdit: !!process.env.REX_BLOCK, ...o });
     const locked = (key: string) => (this.inEditor.has(`${id}.${key}`) ? 'open in your editor: save and close it there first' : null);
     this.showForm({ view: new FormView(model, { locked }), id, near: null });
     // The drawer may have come over the step.
