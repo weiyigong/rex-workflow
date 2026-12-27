@@ -155,7 +155,7 @@ describe('what is offered', () => {
     };
     expect(at('{{nodes.check.path}}')).toEqual([true, 'template_no_field']);
     expect(at('{{nodes.plan.diff}}')).toEqual([true, 'template_no_snapshot']);
-    expect(at('{{nodes.check.data.x}}')).toEqual([true, 'template_data_key']);
+    expect(at('{{nodes.check.data.x}}')).toEqual([false, 'template_data_key']); // judged by its exit code
     expect(at('{{nodes.code.diff}} {{nodes.check.log}}')).toEqual([true]);
   });
 

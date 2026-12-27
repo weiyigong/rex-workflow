@@ -104,7 +104,7 @@ function finishProtocol(p: PromptParts): string {
   if (data.length) {
     lines.push('');
     lines.push('Data fields:');
-    for (const [k, f] of data) lines.push(`- \`--data ${k}=<${f.type === 'node_ref' ? (f.of ?? []).join('|') || 'node id' : f.of?.join('|') || 'text'}>\``);
+    for (const [k, f] of data) lines.push(`- \`--data ${k}=<${f.type === 'node_ref' ? (f.of ?? []).join('|') || 'node id' : f.type === 'number' ? 'number' : f.type === 'boolean' ? 'true|false' : f.of?.join('|') || 'text'}>\``);
   }
   lines.push('');
   if (p.attached) lines.push('If your output is in a file already, pipe that instead: end the command with `--output-stdin < <file>`.');

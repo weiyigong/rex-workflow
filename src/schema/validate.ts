@@ -12,10 +12,12 @@ import {
 } from './agents.ts';
 import { Graph } from './graph.ts';
 import { argvOf, nodeArg, shellTexts, testCmdParam } from './shell.ts';
-import { type NodeField, type TemplateRef, parseTemplate } from './template.ts';
+import { type NodeField, SHELL_RESULT_VAR, type TemplateRef, parseTemplate } from './template.ts';
 import {
   type AgentNode,
+  type DataField,
   type ShellNode,
+  type VerdictSpec,
   type Workflow,
   type WorkflowNode,
   RESERVED_NODE_IDS,
@@ -23,9 +25,11 @@ import {
   agentVerdicts,
   agentWorkspace,
   gateChoices,
+  isJsonShell,
   nodePorts,
   parseCwd,
   parseSession,
+  shellVerdicts,
 } from './workflow.ts';
 
 export interface Diagnostic {
@@ -85,6 +89,8 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): Va
   }
 
   const g = new Graph(wf);
+  // Before the edges, whose ports depend on it.
+  for (const n of wf.nodes) if (n.type === 'shell') validateShellResult(n, g, err);
 
   // ---- edges ------------------------------------------------------------------
   const edgeKeys = new Set<string>();
@@ -245,7 +251,7 @@ export function cliNodeArgIsLocal(runBefore: string | undefined, after: string):
 }
 
 /** The part of a workflow the shell-reference checks read (a parsed Workflow or the editor's raw JSON). */
-type ShellRefInput = { nodes: readonly { id: string; type: string; cmd?: unknown; argv?: unknown; data_schema?: unknown }[] };
+type ShellRefInput = { nodes: readonly { id: string; type: string; cmd?: unknown; argv?: unknown; result_mode?: unknown; data_schema?: unknown }[] };
 
 /** Data keys a node declares (`data_schema`), i.e. the `<KEY>`s of its `WF_DATA_<ID>_<KEY>` vars. */
 const declaredKeys = (n: ShellRefInput['nodes'][number]): string[] =>
@@ -256,7 +262,8 @@ const declaredKeys = (n: ShellRefInput['nodes'][number]): string[] =>
  * `$WF_REF_X` / `$WF_BRANCH_X` / `$WF_DATA_X_K` with no node `x` (declaring `k`), or
  * `rex-wf ref|refs|branch x` with no node `x`. These are blocking: the variable would be unset, or
  * the command would fail, only once the run reaches it. An agent without a data_schema accepts any
- * data key (`rex-wf done --data`), so every `$WF_DATA_<ID>_<KEY>` of such a node is accepted.
+ * data key (`rex-wf done --data`), and so does a command with `result_mode: "json"`, so every
+ * `$WF_DATA_<ID>_<KEY>` of such a node is accepted.
  *
  * Also reported: declared data fields whose env names coincide (node `a` key `b_c` and node `a_b` key
  * `c` are both `WF_DATA_A_B_C`), since the engine sets one and silently drops the other. An error when
@@ -272,7 +279,7 @@ export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
       envOwners.set(name, [...(envOwners.get(name) ?? []), `${n.id}.${k}`]);
     }
   }
-  const anyKey = wf.nodes.filter((n) => n.type === 'agent' && !declaredKeys(n).length).map((n) => `${n.id.toUpperCase()}_`);
+  const anyKey = wf.nodes.filter((n) => (n.type === 'agent' || (n.type === 'shell' && n.result_mode === 'json')) && !declaredKeys(n).length).map((n) => `${n.id.toUpperCase()}_`);
   const out: Diagnostic[] = [];
   const used = new Set<string>();
   for (const n of wf.nodes) {
@@ -314,8 +321,36 @@ export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
   return out;
 }
 
+/** The rules of `verdicts` and `data_schema` that agents and commands share. */
+function validateOutcomes(n: { id: string; data_schema?: Record<string, DataField> }, verdicts: Record<string, VerdictSpec>, g: Graph, err: Report) {
+  const schema = n.data_schema;
+  for (const [v, spec] of Object.entries(verdicts)) {
+    for (const k of spec.requires_data) {
+      if (schema && !Object.hasOwn(schema, k)) err('requires_data_unknown', `verdict "${v}" requires data "${k}" not declared in data_schema`, n.id);
+    }
+  }
+  for (const [k, f] of Object.entries(schema ?? {})) {
+    if (f.type !== 'node_ref') continue;
+    for (const ref of f.of ?? []) if (!g.nodes.has(ref)) err('data_ref_unknown', `data_schema.${k}.of names unknown node "${ref}"`, n.id);
+  }
+}
+
+/** Whether a command may report verdicts and data, and what it declares of them. */
+function validateShellResult(n: ShellNode, g: Graph, err: Report) {
+  if (n.result_mode !== 'json') {
+    for (const k of ['verdicts', 'data_schema'] as const) if (n[k] !== undefined) err(`${k}_without_json`, `${k} needs result_mode: "json": a command that is judged by its exit code only has ok and fail`, n.id);
+    return;
+  }
+  if (n.role !== 'normal') return err('result_mode_role', `role: "${n.role}" goes by the exit code alone: result_mode: "json" is not allowed`, n.id);
+  const verdicts = shellVerdicts(n);
+  if (!Object.keys(verdicts).length) err('no_verdict', 'verdicts is empty: declare one, or leave it out for "ok"', n.id);
+  if (Object.hasOwn(verdicts, 'fail')) err('reserved_verdict', '"fail" is a reserved port (a nonzero exit or a timeout)', n.id);
+  validateOutcomes(n, verdicts, g, err);
+}
+
 /** A `$WF_…` that a person meant a shell to fill in. */
 const SHELL_VAR_RE = /\$\{?(WF_[A-Z][A-Z0-9_]*)/;
+const RESULT_VAR_RE = new RegExp(`(?<![A-Za-z0-9_])${SHELL_RESULT_VAR}(?![A-Za-z0-9_])`);
 
 function validateShellNode(n: ShellNode, g: Graph, err: Report, warn: Report) {
   const cwd = parseCwd(n.cwd);
@@ -336,12 +371,13 @@ function validateShellNode(n: ShellNode, g: Graph, err: Report, warn: Report) {
     const ref = /\$(\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)/.exec(v)?.[0];
     if (ref) warn('env_no_shell', `${ref} stays as written: no shell reads the values of env. Use a {{…}} variable, or set it in cmd`, `${n.id}.env.${name}`);
   }
+  const read = new Set(shellTexts(n));
+  if (!isJsonShell(n) && [...read].some((t) => RESULT_VAR_RE.test(t))) warn('result_file_unset', `$${SHELL_RESULT_VAR} is not set: only a step with result_mode: "json" has one`, n.id);
   const argv = n.argv;
   if (!argv) return;
-  const read = new Set(shellTexts(n));
   argv.forEach((a, i) => {
     const v = SHELL_VAR_RE.exec(a);
-    if (v && !read.has(a)) warn('argv_no_shell', `${v[0]}${v[0].includes('{') ? '}' : ''} stays as written: no shell reads argv. Use a {{…}} variable, or cmd`, `${n.id}.argv.${i}`);
+    if (v && !read.has(a)) warn('argv_no_shell', `${v[0]}${v[0].includes('{') ? '}' : ''} stays as written: no shell reads argv. ${v[1] === SHELL_RESULT_VAR ? 'The program finds it in its environment' : 'Use a {{…}} variable, or cmd'}`, `${n.id}.argv.${i}`);
   });
   if (/\s/.test(argv[0]!.replace(/\{\{[^{}]*\}\}/g, '')) && !argv[0]!.includes('/')) warn('argv_program_spaces', `"${argv[0]}" is run as the name of one program: put each argument in an element of its own`, `${n.id}.argv.0`);
   if (argv.length === 1 && testCmdParam(n)) warn('argv_one_param', `${argv[0]!.trim()} is run as the name of one program: a value with arguments (npm test) is not found. Use cmd for a command line`, `${n.id}.argv.0`);
@@ -446,19 +482,7 @@ function validateAgentNode(
   // verdicts & data
   const verdicts = agentVerdicts(n);
   if ('error' in verdicts) err('reserved_verdict', '"error" is a reserved port (rex-wf done --error)', n.id);
-  const schema = n.data_schema ?? {};
-  for (const [v, spec] of Object.entries(verdicts)) {
-    for (const k of spec.requires_data) {
-      if (n.data_schema && !Object.hasOwn(schema, k)) err('requires_data_unknown', `verdict "${v}" requires data "${k}" not declared in data_schema`, n.id);
-    }
-  }
-  for (const [k, f] of Object.entries(schema)) {
-    if (f.type === 'node_ref') {
-      for (const ref of f.of ?? []) if (!g.nodes.has(ref)) err('data_ref_unknown', `data_schema.${k}.of names unknown node "${ref}"`, n.id);
-    } else if (f.of) {
-      // string with enumerated values: fine
-    }
-  }
+  validateOutcomes(n, verdicts, g, err);
   if (n.writes_brief && ws === null) warn('brief_attach', 'writes_brief on an attach node relies on the attached agent following the finish protocol', n.id);
 }
 
@@ -517,7 +541,7 @@ function validateJoin(n: Extract<WorkflowNode, { type: 'join' }>, g: Graph, err:
 /**
  * Can one completion of `nodeId` fire both `p` and `q`? A port always fires all its edges; distinct ports
  * fire together only on an agent, and only non-exclusive verdicts (never with `error`). A gate fires one
- * choice, a shell one of ok/fail; other nodes have a single port.
+ * choice, a shell one verdict or `fail`; other nodes have a single port.
  */
 function coFire(g: Graph, nodeId: string, p: string, q: string): boolean {
   if (p === q) return true;
@@ -670,7 +694,8 @@ export function refProblems(ref: TemplateRef, raw: string, n: WorkflowNode, g: G
       else warn('template_no_field', `{{${raw}}}: a ${src.type} node leaves no ${ref.field}${src.type === 'shell' ? ' (use log)' : ''}`);
     }
     if (ref.kind === 'nodes_data') {
-      if (src.type !== 'agent') warn('template_data_key', `{{${raw}}}: only agents report data`);
+      if (src.type === 'shell' && !isJsonShell(src)) err('template_data_key', `{{${raw}}}: "${ref.node}" reports no data: that takes result_mode: "json"`);
+      else if (src.type !== 'agent' && src.type !== 'shell') warn('template_data_key', `{{${raw}}}: only agents and commands report data`);
       else if (src.data_schema && !Object.hasOwn(src.data_schema, ref.key)) warn('template_data_key', `{{${raw}}}: "${ref.key}" is not in ${ref.node}.data_schema`);
     }
   }

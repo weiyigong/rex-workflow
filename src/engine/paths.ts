@@ -104,6 +104,8 @@ export const ITER_FILES = {
   shellLog: 'shell.log',
   shellExit: 'shell.exit',
   shellPid: 'shell.pid',
+  /** `$WF_RESULT_FILE`. Not `result.json`, which is what `rex-wf done` writes and the daemon looks out for. */
+  shellResult: 'shell-result.json',
   feedback: 'feedback.md',
   report: 'report.md',
   superseded: 'SUPERSEDED',

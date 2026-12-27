@@ -22,11 +22,19 @@ export const VerdictSpecSchema = z.strictObject({
 });
 export type VerdictSpec = z.infer<typeof VerdictSpecSchema>;
 
-export const DataFieldSchema = z.strictObject({
-  type: z.enum(['string', 'node_ref']),
-  of: z.array(z.string()).optional(),
-});
+/**
+ * One field of what a step reports. Whatever its type, a run keeps its value as text (`{{nodes.<id>.data.<key>}}`,
+ * `$WF_DATA_<ID>_<KEY>`): a number as JavaScript writes it, a boolean as `true` or `false`.
+ */
+export const DataFieldSchema = z
+  .strictObject({
+    type: z.enum(['string', 'number', 'boolean', 'node_ref']),
+    of: z.array(z.string()).optional(),
+  })
+  .refine((f) => !f.of || f.type === 'string' || f.type === 'node_ref', { path: ['of'], message: 'of lists the texts or steps to choose from: a number or boolean has none' });
 export type DataField = z.infer<typeof DataFieldSchema>;
+/** Keys that `shell` steps may report: they become parts of variable names. */
+export const DATA_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/;
 
 const PackItem = z.enum(['instruction_bridge', 'repo_map', 'brief', 'arrivals']);
 export type PackItemName = z.infer<typeof PackItem>;
@@ -88,6 +96,10 @@ export const ShellNodeSchema = z
     env: z.record(z.string(), z.string().refine(noNul, 'must not contain NUL')).optional(),
     role: z.enum(['normal', 'test', 'land']).default('normal'),
     timeout_sec: z.number().int().positive().default(600),
+    /** `json`: after exit 0, what the command wrote to `$WF_RESULT_FILE` says where the run goes on and with which data. */
+    result_mode: z.enum(['exit_code', 'json']).default('exit_code'),
+    verdicts: z.union([z.array(PortId).min(1), z.record(PortId, VerdictSpecSchema)]).optional(),
+    data_schema: z.record(z.string().regex(DATA_KEY_RE, 'a data key must match ^[a-z][a-z0-9_]{0,31}$'), DataFieldSchema).optional(),
   })
   .superRefine((n, ctx) => {
     const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: 'custom', path, message });
@@ -221,14 +233,24 @@ export function agentWorkspace(node: AgentNode): AgentWorkspace | null {
   return node.workspace ?? 'worktree';
 }
 
-/** Normalized verdict map for an agent node (shorthand list → objects, default `["done"]`). */
-export function agentVerdicts(node: AgentNode): Record<string, VerdictSpec> {
-  const v = node.verdicts;
-  if (!v) return { done: { exclusive: false, requires_data: [], requires_files: [] } };
-  if (Array.isArray(v)) {
-    return Object.fromEntries(v.map((k) => [k, { exclusive: false, requires_data: [], requires_files: [] }]));
-  }
-  return v;
+/** Verdicts as a map: a shorthand list becomes objects. */
+function verdictMap(v: AgentNode['verdicts'], byDefault: string): Record<string, VerdictSpec> {
+  if (v && !Array.isArray(v)) return v;
+  return Object.fromEntries((v ?? [byDefault]).map((k) => [k, { exclusive: false, requires_data: [], requires_files: [] }]));
+}
+
+/** Normalized verdict map for an agent node (default `["done"]`). */
+export const agentVerdicts = (node: AgentNode): Record<string, VerdictSpec> => verdictMap(node.verdicts, 'done');
+
+/** Those of a shell node with `result_mode: "json"` (default `["ok"]`). A run of it has exactly one. */
+export const shellVerdicts = (node: ShellNode): Record<string, VerdictSpec> => verdictMap(node.verdicts, 'ok');
+
+/**
+ * Whether `node` is a command that reports its verdict and data in `$WF_RESULT_FILE`. Never a test or a
+ * landing: what those did is told from their exit code and Git alone, also where nothing validated the file.
+ */
+export function isJsonShell(node: WorkflowNode | undefined): node is ShellNode & { result_mode: 'json'; role: 'normal' } {
+  return node?.type === 'shell' && node.result_mode === 'json' && node.role === 'normal';
 }
 
 export function gateChoices(node: GateNode): GateChoice[] {
@@ -277,7 +299,7 @@ export function nodePorts(node: WorkflowNode): { main: string[]; optional: strin
     case 'agent':
       return { main: Object.keys(agentVerdicts(node)), optional: [FAILURE_PORT.agent!] };
     case 'shell':
-      return { main: ['ok'], optional: [FAILURE_PORT.shell!] };
+      return { main: isJsonShell(node) ? Object.keys(shellVerdicts(node)) : ['ok'], optional: [FAILURE_PORT.shell!] };
     case 'join':
       return { main: ['out'], optional: [] };
     case 'gate':

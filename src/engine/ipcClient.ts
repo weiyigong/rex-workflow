@@ -185,7 +185,7 @@ export async function connectDaemon(opts: { autostart?: boolean } = {}): Promise
 export function daemonEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(env)) {
-    if (/^(CLAUDECODE|CLAUDE_CODE_|ANTIGRAVITY_|CODEX_(THREAD|SESSION|SANDBOX|TOOL|CI)|REX_BLOCK$|REX_WF_(NODE|TICKET|RUN)$)/.test(k)) continue;
+    if (/^(CLAUDECODE|CLAUDE_CODE_|ANTIGRAVITY_|CODEX_(THREAD|SESSION|SANDBOX|TOOL|CI)|REX_BLOCK$|REX_WF_(NODE|TICKET|RUN)$|WF_RESULT_FILE$)/.test(k)) continue;
     out[k] = v;
   }
   return out;

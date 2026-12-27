@@ -38,6 +38,8 @@ export const SHELL_RUN_VARS = [
   'WF_APPROVED_SHA',
 ] as const;
 export type ShellRunVar = (typeof SHELL_RUN_VARS)[number];
+/** Only set for a step with `result_mode: "json"`: the file in which it reports its result. */
+export const SHELL_RESULT_VAR = 'WF_RESULT_FILE';
 
 /** The shell variable that carries the same value as `{{nodes.<id>.ref|branch|data.<key>}}`; null for the others. */
 export function nodeShellVar(ref: TemplateRef): string | null {
