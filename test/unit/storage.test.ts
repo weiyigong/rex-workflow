@@ -712,7 +712,7 @@ describe('shellRunner', () => {
     expect(log).toEqual(expect.arrayContaining(['out', 'err', 'bar']));
     expect(fs.realpathSync(log[3]!)).toBe(cwd);
     // no leftover temp file from the wrapper's atomic write
-    expect(fs.readdirSync(iterDir).sort()).toEqual(['shell.exit', 'shell.log']);
+    expect(fs.readdirSync(iterDir).sort()).toEqual(['shell.exit', 'shell.log', 'shell.pid']);
   });
 
   it('success writes 0; a re-run clears the previous exit file and log first', async () => {

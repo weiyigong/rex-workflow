@@ -10,7 +10,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { previewLines } from '../../src/canvas/launchBox.ts';
 import { buildPreview, formatPreview, planSha } from '../../src/cli/preview.ts';
-import { listScripts, runsItself, scriptDigests } from '../../src/engine/scriptFiles.ts';
+import { listScripts, runsItself, scriptDigests, scriptDrift } from '../../src/engine/scriptFiles.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
 
 const BIN = path.join(import.meta.dirname, '..', '..', 'bin', 'rex-wf');
@@ -36,7 +36,9 @@ function repo(files: Record<string, string | Buffer> = {}): string {
   return dir;
 }
 const wf = (sh: object) => ({ version: 1, name: 'w', params: { s: 'scripts/x.sh' }, nodes: [{ id: 'start', type: 'start' }, { id: 's', type: 'shell', ...sh }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 's' }, { from: 's.ok', to: 'done' }, { from: 's.fail', to: 'done' }] });
-const digests = (dir: string, sh: object) => scriptDigests(WorkflowSchema.parse(wf(sh)), { s: 'scripts/x.sh' }, dir).s;
+const digests = (dir: string, sh: object, base: string | null = null, more: object = {}) => scriptDigests(WorkflowSchema.parse({ ...wf(sh), ...more }), { s: 'scripts/x.sh' }, dir, base).s;
+const head = (dir: string) => git(dir, 'rev-parse', 'HEAD');
+const commit = (dir: string) => (git(dir, 'add', '-A'), git(dir, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'more'));
 async function preview(dir: string, sh: object) {
   const file = path.join(dir, '.rex-wf', 'workflows', 'w.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -70,6 +72,66 @@ describe('what is known of a script file', () => {
     expect(digests(dir, { cmd: 'bash x.sh', cwd: 'worktree:a' })![0]!.status).toBe('file');
     expect(digests(dir, { cmd: 'bash x.sh', cwd: 'run' })![0]!.status).toBe('later');
     expect(digests(dir, { argv: ['bash', '{{run.repo}}/x.sh'], cwd: 'run' })![0]).toMatchObject({ path: 'x.sh', status: 'file' });
+  });
+
+  it('`..` leads out of the folder a link leads to, as it does when the step runs', () => {
+    const dir = repo({ 'x.sh': 'root', 'tools/x.sh': 'tools', 'tools/build/f': '' });
+    fs.symlinkSync('tools/build', path.join(dir, 'alias'));
+    commit(dir);
+    const want = [{ path: 'tools/x.sh', status: 'file', sha256: sha('tools') }];
+    expect(execFileSync('/bin/cat', ['alias/../x.sh'], { cwd: dir, encoding: 'utf8' })).toBe('tools');
+    for (const cwd of ['repo', 'integration', 'worktree:a']) {
+      expect(digests(dir, { argv: ['bash', 'alias/../x.sh'], cwd }, head(dir)), cwd).toEqual(want);
+      expect(digests(dir, { argv: ['bash', '../x.sh'], cwd, subdir: 'alias' }, head(dir)), cwd).toEqual(want);
+    }
+    expect(digests(dir, { argv: ['bash', '{{run.repo}}/alias/../x.sh'], cwd: 'run' }, head(dir))).toEqual(want);
+  });
+
+  it('a checkout gets what is committed, not the edits beside it', async () => {
+    const dir = repo({ 'x.sh': 'old', 'pkg/y.sh': 'y', '.gitignore': 'local\n' });
+    fs.symlinkSync('pkg/y.sh', path.join(dir, 'link.sh'));
+    fs.symlinkSync('../pkg', path.join(dir, 'pkg', 'self'));
+    fs.symlinkSync('/etc/hosts', path.join(dir, 'abs.sh'));
+    fs.symlinkSync('loop.sh', path.join(dir, 'loop.sh'));
+    commit(dir);
+    const base = head(dir);
+    fs.writeFileSync(path.join(dir, 'x.sh'), 'new');
+    fs.writeFileSync(path.join(dir, 'fresh.sh'), 'f');
+    fs.mkdirSync(path.join(dir, 'local'));
+    fs.writeFileSync(path.join(dir, 'local', 'z.sh'), 'z');
+    const one = (file: string, o: object = {}, more: object = {}) => digests(dir, { argv: ['bash', file], cwd: 'integration', ...o }, base, more)![0];
+    for (const cwd of ['integration', 'worktree:a']) expect(one('x.sh', { cwd }), cwd).toEqual({ path: 'x.sh', status: 'file', sha256: sha('old') });
+    expect(one('x.sh', { cwd: 'repo' })).toMatchObject({ sha256: sha('new') });
+    expect(one('{{run.repo}}/x.sh')).toMatchObject({ sha256: sha('new') }); // the repository's own, wherever it runs
+    expect(one('fresh.sh')).toEqual({ path: 'fresh.sh', status: 'later', sha256: null });
+    expect(one('link.sh')).toEqual({ path: 'link.sh', status: 'file', sha256: sha('y'), target: 'pkg/y.sh' });
+    expect(one('self/y.sh', { subdir: 'pkg' })).toEqual({ path: 'pkg/y.sh', status: 'file', sha256: sha('y') });
+    expect(one('abs.sh')).toMatchObject({ path: 'abs.sh', target: '/etc/hosts', sha256: sha(fs.readFileSync('/etc/hosts')) });
+    expect(one('loop.sh')).toMatchObject({ status: 'later' });
+    expect(one('./pkg')).toMatchObject({ path: 'pkg', status: 'not_a_file' });
+    expect(one('../beside.sh')).toMatchObject({ status: 'later' });
+    expect(one('local/z.sh')).toMatchObject({ status: 'later' });
+    for (const c of ['local', 'local/z.sh']) expect(one('local/z.sh', {}, { workspace_setup: { copy_untracked: [c] } }), c).toEqual({ path: 'local/z.sh', status: 'file', sha256: sha('z') });
+    expect(one('x.sh', {}, { workspace_setup: { copy_untracked: ['x.sh'] } })).toMatchObject({ sha256: sha('new') });
+
+    // The preview says so, and an edit that does not count does not change the plan.
+    const p = await preview(dir, { cmd: 'bash x.sh; bash fresh.sh', cwd: 'integration' });
+    expect(p.diagnostics.filter((d) => d.code === 'script_uncommitted').map((d) => [d.level, d.message])).toEqual([
+      ['warning', expect.stringMatching(/^x\.sh has changes that are not committed/)],
+      ['warning', expect.stringMatching(/^fresh\.sh is not committed/)],
+    ]);
+    fs.writeFileSync(path.join(dir, 'x.sh'), 'newer');
+    expect((await preview(dir, { cmd: 'bash x.sh; bash fresh.sh', cwd: 'integration' })).plan_sha).toBe(p.plan_sha);
+  });
+
+  it('losing or getting the permission to run is a change', () => {
+    const dir = repo({ 'x.sh': 'x' });
+    const at = (mode: number) => (fs.chmodSync(path.join(dir, 'x.sh'), mode), digests(dir, { argv: ['./x.sh'] })!);
+    const [no, yes] = [at(0o644), at(0o755)];
+    expect(scriptDrift(yes, no)).toEqual({ path: 'x.sh', was: `sha256 ${sha('x').slice(0, 12)}`, now: `sha256 ${sha('x').slice(0, 12)}, not executable` });
+    expect(scriptDrift(no, yes)).not.toBeNull();
+    commit(dir); // 0755
+    expect(digests(dir, { argv: ['./x.sh'], cwd: 'integration' }, head(dir))![0]).not.toHaveProperty('not_executable');
   });
 
   it('programs of the machine are no scripts; a script elsewhere on it is', () => {
@@ -123,9 +185,14 @@ describe('the plan', () => {
     expect(p.ok).toBe(true);
   });
 
-  it('run --expect-plan refuses with exit 3 once a script changed', async () => {
+  it.each<[string, object]>([
+    ['argv', { argv: ['bash', 'scripts/x.sh'] }],
+    ['a command line in argv with a variable', { argv: ['sh', '-c', 'bash scripts/x.sh "{{run.input}}"'] }],
+    ['a command line in argv with the repository', { argv: ['sh', '-c', 'bash "{{run.repo}}/scripts/x.sh"'] }],
+    ['the repository in single quotes', { cmd: "bash '{{run.repo}}/scripts/x.sh'" }],
+  ])('run --expect-plan refuses with exit 3 once a script changed: %s', async (_, sh) => {
     const dir = repo({ 'scripts/x.sh': 'echo one' });
-    await preview(dir, { argv: ['bash', 'scripts/x.sh'] });
+    expect((await preview(dir, sh)).script_digests).toEqual({ s: [{ path: 'scripts/x.sh', status: 'file', sha256: sha('echo one') }] });
     const env = { ...process.env, REX_WF_STATE_DIR: path.join(tmp, 'state'), REX_WF_REX_BIN: '/nonexistent/rex', REX_WF_REX_SERVER: '/nonexistent/rex.sock' };
     const cli = (...a: string[]) => spawnSync(BIN, a, { cwd: dir, env, encoding: 'utf8', timeout: 30_000 });
     const plan = JSON.parse(cli('preview', 'w', '--json').stdout) as { plan_sha: string };

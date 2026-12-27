@@ -383,8 +383,8 @@ describe('rex-wf run starts from the base it previewed', () => {
   it('a command that an older daemon cannot run is not handed to it; any other still is', async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
     const { repo } = gitRepo();
-    const run = async (sh: object, id: string) => {
-      const wf = { version: 1, name: 'w', nodes: [{ id: 'start', type: 'start' }, { id: 'bench', type: 'shell', ...sh }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'bench' }, { from: 'bench.ok', to: 'done' }] };
+    const run = async (sh: object, id: string, report?: { id: string; type: string; template: string }) => {
+      const wf = { version: 1, name: 'w', nodes: [{ id: 'start', type: 'start' }, { id: 'bench', type: 'shell', ...sh }, ...(report ? [report] : []), { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'bench' }, { from: 'bench.ok', to: report?.id ?? 'done' }, ...(report ? [{ from: `${report.id}.out`, to: 'done' }] : [])] };
       fs.mkdirSync(path.join(repo, '.rex-wf', 'workflows'), { recursive: true });
       fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'w.json'), JSON.stringify(wf));
       return runCli(repo, ['run', 'w', '--input', 'x', `--run-id=${id}`]);
@@ -397,11 +397,43 @@ describe('rex-wf run starts from the base it previewed', () => {
         expect(r.stderr).toMatch(/older version that does not know how bench is to be run.*kill 4242/);
         expect(fs.existsSync(path.join(repo, '.rex-wf', 'runs', `new${i}`))).toBe(false);
       }
-      expect((await run({ cmd: 'true', cwd: 'integration' }, 'old')).stdout).toContain('started old');
+      // Nor is a variable that it would leave as it is written, in any text of any step.
+      for (const [who, r] of [
+        ['bench', await run({ cmd: 'ls "{{run.repo}}"' }, 'var')],
+        ['say', await run({ cmd: 'true' }, 'var', { id: 'say', type: 'report', template: 'in {{ run.repo }}' })],
+      ] as const) {
+        expect(r.code, who).not.toBe(0);
+        expect(r.stderr).toContain(`older version that does not know {{run.repo}}, which ${who} uses. Stop it: kill 4242`);
+        expectNotRegistered(repo, 'var');
+      }
+      expect((await run({ cmd: 'echo "{{run.input}} {{run.id}}"', cwd: 'integration' }, 'old')).stdout).toContain('started old');
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it('a script that lost its permission to run while the daemon is reached: exit 3, nothing registered', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const { repo } = gitRepo();
+    try {
+      const script = path.join(repo, 'x.sh');
+      fs.writeFileSync(script, '#!/bin/sh\n');
+      fs.mkdirSync(path.join(repo, '.rex-wf', 'workflows'), { recursive: true });
+      fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'w.json'), JSON.stringify({ version: 1, name: 'w', nodes: [{ id: 'start', type: 'start' }, { id: 's', type: 'shell', argv: ['./x.sh'] }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 's' }, { from: 's.ok', to: 'done' }] }));
+      const { features } = (await new Daemon({ idleExitMs: 0 } as never)['handle']('hello', {} as never, null as never)) as { features: string[] };
+      let mode = 0;
+      await fakeDaemon(PROTOCOL_VERSION, 4242, (method) => (method === 'hello' && fs.chmodSync(script, mode), {}), features);
+      for (const [from, to, why] of [[0o755, 0o644, /x\.sh.* now sha256 \w+, not executable/], [0o644, 0o755, /x\.sh.*was sha256 \w+, not executable/]] as const) {
+        fs.chmodSync(script, from);
+        mode = to;
+        const r = await runCli(repo, ['run', 'w', '--input', 'x', '--run-id=r-mode']);
+        expect([r.code, r.stderr]).toEqual([3, expect.stringMatching(why)]);
+        expectNotRegistered(repo, 'r-mode');
+      }
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   const cases: [string, (repo: string, git: (...a: string[]) => void) => void, RegExp][] = [
     ['a branch switch', (_r, git) => git('switch', '-q', '-c', 'elsewhere'), /\(was main, now elsewhere\)/],

@@ -27,7 +27,7 @@ import { instructionsFilePath } from '../engine/prompt.ts';
 import { isShellName } from '../engine/procs.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { type RunInput, type RunInputInfo, inputInfos, inputLine, readIncludes, sourceRefusal } from '../engine/runInputs.ts';
-import { type ScriptDigest, scriptDigests, scriptLine } from '../engine/scriptFiles.ts';
+import { type ScriptDigest, scriptDigests, scriptLine, uncommittedScripts } from '../engine/scriptFiles.ts';
 import { type LaunchTemplate, MAX_CODERS, NewError, type NewOptions, PANEL_SLOT, TEMPLATE_NAMES, generateWorkflow, isLaunchTemplate, isTemplateRole, parseMaxRounds, setParamDefaults } from './new.ts';
 import { CliError, kv, loadRepoAgents, resolveWorkflowFile } from './workflowFiles.ts';
 
@@ -669,8 +669,14 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     diagnostics.push({ level: 'warning', code: 'tests_skipped', message: skippedTestsNote(tests, workflow), ...(tests.node ? { at: tests.node } : {}) });
   }
 
-  const scripts = workflow ? scriptDigests(workflow, effective, repo) : {};
+  const scripts = workflow ? scriptDigests(workflow, effective, repo, sha) : {};
   for (const [node, ds] of Object.entries(scripts)) for (const d of ds) diagnostics.push(...scriptProblem(workflow!, node, d));
+  for (const x of workflow && sha ? uncommittedScripts(workflow, effective, repo, scripts) : []) {
+    const message = x.committed
+      ? `${x.path} has changes that are not committed: this step runs in a checkout, which gets the committed file`
+      : `${x.path} is not committed, so the checkout this step runs in does not get it: commit it, or list it under workspace_setup.copy_untracked`;
+    diagnostics.push({ level: 'warning', code: 'script_uncommitted', message, at: x.node });
+  }
 
   const target = branch ?? 'HEAD';
   let landing: LaunchPreview['landing'] = null;

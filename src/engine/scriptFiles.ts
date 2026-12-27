@@ -10,6 +10,17 @@ import path from 'node:path';
 import { type ScriptRef, scriptRefs } from '../schema/shell.ts';
 import { type ShellNode, type Workflow, parseCwd } from '../schema/workflow.ts';
 
+/** Where the files that a step names are looked for. */
+export interface ScriptPlaces {
+  repo: string;
+  /** The commit a checkout of the run starts from; without one its files are taken from `repo`. */
+  base?: string | null;
+  /** Files the run copies from `repo` into every checkout. */
+  copied?: readonly string[];
+  /** The checkout the step is about to run in, as it is now. */
+  checkout?: string;
+}
+
 /**
  * `file`: its content is in `sha256`. `missing`: not in the repository, where the step expects it.
  * `later`: not there yet, in a folder that the run fills. `not_a_file`: a folder, a pipe, a device.
@@ -56,21 +67,144 @@ function digest(file: string): Pick<ScriptDigest, 'status' | 'sha256'> & { mode:
   }
 }
 
-function inspect(n: ShellNode, ref: ScriptRef, repo: string): ScriptDigest | null {
+function real(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+/**
+ * `rel` from folder `base` as the system finds it: `..` leads out of the folder that a symbolic link before
+ * it leads to, not back to where the link is. The last name is not followed; what is not there stays as written.
+ */
+function physical(base: string, rel: string): string {
+  let at = path.isAbsolute(rel) ? '/' : real(base);
+  const names = rel.split('/').filter((x) => x && x !== '.');
+  names.forEach((name, i) => {
+    at = name === '..' ? path.dirname(at) : path.join(at, name);
+    if (name !== '..' && i < names.length - 1) at = real(at);
+  });
+  return at;
+}
+
+type Entry = { kind: 'file'; oid: string; exec: boolean } | { kind: 'link'; target: string } | { kind: 'dir' | 'other' };
+
+/** The files of one commit, by path. */
+class Tree {
+  private readonly dirs = new Map<string, Map<string, Entry>>();
+  private readonly repo: string;
+  private readonly commit: string;
+
+  constructor(repo: string, commit: string) {
+    this.repo = repo;
+    this.commit = commit;
+  }
+
+  private git(...args: string[]): Buffer {
+    return execFileSync('git', args, { cwd: this.repo, timeout: 20_000, maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+  }
+
+  private dir(dir: string): Map<string, Entry> {
+    let d = this.dirs.get(dir);
+    if (d) return d;
+    d = new Map();
+    this.dirs.set(dir, d);
+    for (const l of this.git('ls-tree', '-z', '--full-tree', this.commit, ...(dir ? ['--', `${dir}/`] : [])).toString('utf8').split('\0')) {
+      const m = /^(\d+) (\w+) (\w+)\t([^]*)$/.exec(l);
+      if (!m) continue;
+      const [, mode, type, oid, name] = m as unknown as string[];
+      d.set(name!, type === 'tree' ? { kind: 'dir' } : type !== 'blob' ? { kind: 'other' } : mode === '120000' ? { kind: 'link', target: this.git('cat-file', 'blob', oid!).toString('utf8') } : { kind: 'file', oid: oid!, exec: mode === '100755' });
+    }
+    return d;
+  }
+
+  look(p: string): Entry | null {
+    return this.dir(p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '').get(p) ?? null;
+  }
+
+  /** The bytes a checkout has for it (line ends and filters are the repository's settings). */
+  read(p: string, oid: string): Buffer {
+    try {
+      return this.git('cat-file', '--filters', `--path=${p}`, oid);
+    } catch {
+      return this.git('cat-file', 'blob', oid);
+    }
+  }
+}
+
+/**
+ * The same as `inspect` finds in a folder, of a file in a checkout that is yet to be made from the commit:
+ * edits and new files of the repository's folder that are not committed do not get there.
+ */
+function fromCommit(tree: Tree, ref: ScriptRef, start: string, at: ScriptPlaces): ScriptDigest | null {
+  const none = (p: string, target?: string): ScriptDigest | null => (ref.maybe ? null : { path: p, status: 'later', sha256: null, ...(target === undefined ? {} : { target }) });
+  const copied = (p: string) => (at.copied ?? []).some((c) => {
+    const f = path.normalize(c).replace(/\/+$/, '');
+    return (p === f || p.startsWith(`${f}/`)) && fs.existsSync(path.join(at.repo, p));
+  });
+  const names = `${start}/${ref.path}`.split('/').filter((x) => x && x !== '.');
+  const dir: string[] = [];
+  /** The name the file was asked for by, when that is a link. */
+  let link: { path: string; target: string } | null = null;
+  for (let links = 0; names.length; ) {
+    const name = names.shift()!;
+    if (name === '..') {
+      if (!dir.length) return none(path.normalize(ref.path)); // beside the checkout
+      dir.pop();
+      continue;
+    }
+    const p = [...dir, name].join('/');
+    if (copied(p)) return inspectFile(physical(at.repo, [p, ...names].join('/')), at.repo, ref, true);
+    const e = tree.look(p);
+    if (e?.kind === 'link') {
+      if (!names.length) link ??= { path: p, target: e.target };
+      if (path.isAbsolute(e.target)) {
+        const d = inspectFile(physical('/', [e.target, ...names].join('/')), at.repo, ref, true);
+        return d && link ? { ...d, ...link } : d;
+      }
+      if (++links > 40) return none(link?.path ?? p, link?.target);
+      names.unshift(...e.target.split('/').filter((x) => x && x !== '.'));
+      continue;
+    }
+    if (!e && at.copied?.some((c) => path.normalize(c).startsWith(`${p}/`)) && names.length) {
+      dir.push(name); // a folder that only holds copied files
+      continue;
+    }
+    if (!e || (names.length && e.kind !== 'dir')) return none(link?.path ?? path.join(p, ...names), link?.target);
+    if (names.length || e.kind === 'dir') {
+      dir.push(name);
+      continue;
+    }
+    if (e.kind !== 'file') return { path: p, status: 'not_a_file', sha256: null };
+    const sha256 = crypto.createHash('sha256').update(tree.read(p, e.oid)).digest('hex');
+    return { path: link?.path ?? p, status: 'file', sha256, ...(link ? { target: link.target } : {}), ...(ref.direct && !e.exec ? { not_executable: true as const } : {}) };
+  }
+  return { path: link?.path ?? (dir.join('/') || '.'), status: 'not_a_file', sha256: null };
+}
+
+function inspect(n: ShellNode, ref: ScriptRef, at: ScriptPlaces, tree: Tree | null): ScriptDigest | null {
   const cwd = parseCwd(n.cwd).kind;
   const fixed = path.isAbsolute(ref.path) || !!ref.in;
   // The run's own folders are empty now: only the run can put a file there.
   if (!fixed && (cwd === 'run' || cwd === 'iteration')) return ref.maybe ? null : { path: path.normalize(ref.path), status: 'later', sha256: null };
-  // A worktree and the merged results start as the repository's files, so those are what is confirmed.
-  const base = ref.in === 'repo' ? repo : ref.in === 'home' ? os.homedir() : path.join(repo, n.subdir ?? '');
-  const file = path.resolve(base, ref.path);
-  const rel = path.relative(repo, file);
-  const inRepo = rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  const own = !fixed && cwd !== 'repo'; // in a checkout of the run
+  if (own && !at.checkout && tree) return fromCommit(tree, ref, n.subdir ?? '', at);
+  const root = own && at.checkout ? at.checkout : at.repo;
+  const file = ref.in === 'home' ? physical(os.homedir(), ref.path) : physical(root, ref.in ? ref.path : path.isAbsolute(ref.path) ? ref.path : `./${n.subdir ?? ''}/${ref.path}`);
+  return inspectFile(file, root, ref, own);
+}
+
+/** What is at `file`, named from `root` when it is in there. `own`: in a checkout, which the run may still fill. */
+function inspectFile(file: string, root: string, ref: ScriptRef, own: boolean): ScriptDigest | null {
+  const rel = path.relative(real(root), file);
+  const inside = rel !== '' && !/^\.\.(\/|$)/.test(rel) && !path.isAbsolute(rel);
   // A program elsewhere on this machine (`/usr/bin/make`) is no script of the workflow.
-  if (fixed && ref.direct && !inRepo && !isScript(file)) return null;
+  if (!inside && ref.direct && (path.isAbsolute(ref.path) || ref.in) && !isScript(file)) return null;
   const d = digest(file);
   if (d.status === 'missing' && ref.maybe) return null;
-  const status = d.status === 'missing' && cwd !== 'repo' && !fixed ? 'later' : d.status;
+  const status = d.status === 'missing' && own ? 'later' : d.status;
   let target: string | undefined;
   try {
     if (fs.lstatSync(file).isSymbolicLink()) target = fs.readlinkSync(file);
@@ -78,7 +212,7 @@ function inspect(n: ShellNode, ref: ScriptRef, repo: string): ScriptDigest | nul
     /* not there */
   }
   return {
-    path: inRepo ? rel : file,
+    path: inside ? rel : file,
     status,
     sha256: d.sha256,
     ...(target === undefined ? {} : { target }),
@@ -100,27 +234,44 @@ function isScript(file: string): boolean {
 }
 
 /** The script files of one shell step, as they are now. */
-export function stepScripts(n: ShellNode, params: Record<string, string>, repo: string): ScriptDigest[] {
-  return scriptRefs(n, params).flatMap((r) => inspect(n, r, repo) ?? []);
+export function stepScripts(n: ShellNode, params: Record<string, string>, at: ScriptPlaces): ScriptDigest[] {
+  return stepFiles(n, params, at, at.base ? new Tree(at.repo, at.base) : null);
 }
+const stepFiles = (n: ShellNode, params: Record<string, string>, at: ScriptPlaces, tree: Tree | null) => scriptRefs(n, params).flatMap((r) => inspect(n, r, at, tree) ?? []);
 
-/** The script files of every shell step that names any, by node id. */
-export function scriptDigests(wf: Pick<Workflow, 'nodes'>, params: Record<string, string>, repo: string): Record<string, ScriptDigest[]> {
+/**
+ * The script files of every shell step that names any, by node id. `base`: the commit the run starts from,
+ * whose files are the ones in its checkouts; those of a step in the repository are read there.
+ */
+export function scriptDigests(wf: Pick<Workflow, 'nodes' | 'workspace_setup'>, params: Record<string, string>, repo: string, base: string | null = null): Record<string, ScriptDigest[]> {
+  const at = { repo, base, copied: wf.workspace_setup.copy_untracked };
+  const tree = base ? new Tree(repo, base) : null;
   const out: Record<string, ScriptDigest[]> = {};
   for (const n of wf.nodes) {
     if (n.type !== 'shell') continue;
-    const found = stepScripts(n, params, repo);
+    const found = stepFiles(n, params, at, tree);
     if (found.length) out[n.id] = found;
   }
   return out;
 }
 
+/** Scripts of steps in a checkout that are otherwise in the repository's folder, whose edits do not get there. */
+export function uncommittedScripts(wf: Pick<Workflow, 'nodes' | 'workspace_setup'>, params: Record<string, string>, repo: string, digests: Record<string, ScriptDigest[]>): { node: string; path: string; committed: boolean }[] {
+  const mine = scriptDigests({ ...wf, nodes: wf.nodes.filter((n) => n.type === 'shell' && Object.hasOwn(digests, n.id) && ['integration', 'worktree'].includes(parseCwd(n.cwd).kind)) }, params, repo);
+  return Object.entries(mine).flatMap(([node, ds]) =>
+    ds.flatMap((d) => {
+      const base = digests[node]!.find((x) => x.path === d.path);
+      return base && d.status === 'file' && scriptDrift([base], [d]) ? [{ node, path: d.path, committed: base.status === 'file' }] : [];
+    }),
+  );
+}
+
 /** What `now` has otherwise than `was`, in words: `scripts/a.sh (sha256 1234…, was 5678…)`; null when nothing. */
 export function scriptDrift(was: readonly ScriptDigest[], now: readonly ScriptDigest[]): { path: string; was: string; now: string } | null {
-  const word = (d: ScriptDigest | undefined) => (!d ? 'not named' : d.sha256 ? `sha256 ${d.sha256.slice(0, 12)}${d.target ? ` through ${d.target}` : ''}` : d.status);
+  const word = (d: ScriptDigest | undefined) => (!d ? 'not named' : d.sha256 ? `sha256 ${d.sha256.slice(0, 12)}${d.target ? ` through ${d.target}` : ''}${d.not_executable ? ', not executable' : ''}` : d.status);
   for (const p of new Set([...was, ...now].map((d) => d.path))) {
     const [a, b] = [was.find((d) => d.path === p), now.find((d) => d.path === p)];
-    if (a?.status !== b?.status || a?.sha256 !== b?.sha256 || a?.target !== b?.target) return { path: p, was: word(a), now: word(b) };
+    if (a?.status !== b?.status || a?.sha256 !== b?.sha256 || a?.target !== b?.target || a?.not_executable !== b?.not_executable) return { path: p, was: word(a), now: word(b) };
   }
   return null;
 }

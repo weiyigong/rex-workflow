@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type ShellSpec, groupAlive, killGroup, readShellExit, startShell } from '../../src/engine/shellRunner.ts';
+import { type ShellSpec, groupAlive, killGroup, readShellExit, readShellPid, shellToken, startShell, voidShell } from '../../src/engine/shellRunner.ts';
 import { gitNeeds } from '../../src/schema/gitNeeds.ts';
 import { Graph } from '../../src/schema/graph.ts';
 import { referencesFor } from '../../src/schema/references.ts';
@@ -298,6 +298,56 @@ describe('running it', () => {
     expect((await run({ cmd: 'exit 6' }, { PATH: '/nonexistent:/bin' })).exit?.exitCode).toBe(6);
   });
 
+  it('no PATH of the step’s keeps the wrapper from its work, and the command gets that PATH', async () => {
+    const bad = path.join(tmp, 'bad');
+    fs.mkdirSync(bad);
+    for (const p of ['mv', 'sh', 'printf', 'pwd']) fs.writeFileSync(path.join(bad, p), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    for (const PATH of ['/nonexistent', `${bad}:/usr/bin:/bin`]) {
+      expect(await run({ cmd: 'echo "$PATH"; exit 6' }, { PATH }), PATH).toMatchObject({ log: `${PATH}\n`, exit: { exitCode: 6 } });
+      expect(await run({ argv: ['/bin/sh', '-c', 'echo "$PATH"; exit 5'] }, { PATH }), PATH).toMatchObject({ log: `${PATH}\n`, exit: { exitCode: 5 } });
+    }
+  });
+
+  it('every variable of the step arrives as it was given, also one named like the wrapper’s', async () => {
+    const env = { rc: 'custom', _rex_wf_rc: 'mine', d: 'x' };
+    const show = 'echo "$rc $_rex_wf_rc $d [$REX_WF_SHELL_ROOT]"; exit 3';
+    for (const o of [{ cmd: show }, { argv: ['/bin/sh', '-c', show] }]) expect(await run(o, env)).toMatchObject({ log: 'custom mine x []\n', exit: { exitCode: 3 } });
+    expect((await run({ argv: ['/bin/sh', '-c', 'exit 4'] }, { SHELLOPTS: 'errexit' })).exit?.exitCode).toBe(4);
+  });
+
+  it('a folder that is no longer inside the one it was to be in runs nothing', async () => {
+    const base = path.join(tmp, 'base');
+    for (const d of ['base/in', 'base-out']) fs.mkdirSync(path.join(tmp, d), { recursive: true });
+    fs.symlinkSync('../base-out', path.join(base, 'link'));
+    const at = async (cwd: string) => {
+      const iterDir = path.join(tmp, `within${++n}`);
+      await startShell({ cmd: 'touch ran', cwd: path.join(base, cwd), within: base, iterDir, env: {}, timeoutSec: 5 }).done;
+      return readShellExit(iterDir);
+    };
+    expect(await at('in')).toEqual({ exitCode: 0, timedOut: false });
+    expect(await at('link')).toEqual({ exitCode: 126, timedOut: false, outside: true });
+    expect(fs.readdirSync(path.join(tmp, 'base-out'))).toEqual([]);
+  });
+
+  it('it says who it is before anything runs, or, when that was ruled out first, runs nothing', async () => {
+    const r = await run({ cmd: 'cat ../i*/shell.pid | grep "^$PPID "' });
+    const iterDir = path.join(tmp, `i${n}`);
+    expect(r.log).toBe(`${r.pid} ${shellToken(iterDir)}\n`);
+    expect(readShellPid(iterDir)).toBe(r.pid);
+    expect(voidShell(iterDir)).toBe(false);
+    expect(shellToken(path.join(tmp, 'i1'))).not.toBe(shellToken(path.join(tmp, 'i10')));
+    fs.copyFileSync(path.join(iterDir, 'shell.pid'), path.join(tmp, 'shell.pid'));
+    expect(readShellPid(tmp)).toBeNull(); // another command's
+
+    const late = path.join(tmp, 'late');
+    const h = startShell({ cmd: 'touch ran', cwd: tmp, iterDir: late, env: {}, timeoutSec: 5 });
+    const first = voidShell(late); // whoever is first, only one of the two holds
+    await h.done;
+    expect(fs.existsSync(path.join(tmp, 'ran'))).toBe(!first);
+    expect(readShellPid(late)).toBe(first ? null : h.pid);
+    expect(voidShell(late)).toBe(first);
+  });
+
   it('the wrapper’s own variables are not the step’s to set', async () => {
     const other = path.join(tmp, 'elsewhere');
     const r = await run({ argv: ['/bin/sh', '-c', 'echo "[$REX_WF_SHELL_CMD]"'] }, { REX_WF_SHELL_EXIT: other, REX_WF_SHELL_CMD: 'touch pwned' });
@@ -316,21 +366,32 @@ describe('running it', () => {
     expect(groupAlive(-1)).toBe(false);
   });
 
-  it('a timeout ends the program and what it started', async () => {
+  it('a timeout ends the program and what it started, and is over only then', async () => {
     const r = await run({ argv: ['sh', '-c', 'sleep 60 & echo $!; wait'] }, {}, 1);
     expect(r).toMatchObject({ timedOut: true, exit: { timedOut: true } });
-    await expect.poll(() => groupAlive(r.pid), { timeout: 5000 }).toBe(false);
-  });
+    expect(groupAlive(r.pid)).toBe(false);
+    // One that goes on writing for as long as it can.
+    const w = await run({ argv: ['sh', '-c', "trap '' TERM; while :; do echo x >> beat; sleep 0.05; done"] }, {}, 1);
+    expect(w).toMatchObject({ timedOut: true, exit: { timedOut: true } });
+    expect(groupAlive(w.pid)).toBe(false);
+    const size = () => fs.statSync(path.join(w.cwd, 'beat')).size;
+    const then = size();
+    await new Promise((res) => setTimeout(res, 300));
+    expect(size()).toBe(then);
+  }, 20_000);
 
   it('the status is recorded when the engine that started it is gone', async () => {
     const iterDir = path.join(tmp, 'crash');
+    const [ready, go] = [path.join(tmp, 'crash-ready'), path.join(tmp, 'crash-go')];
     const src = `import { startShell } from ${JSON.stringify(path.resolve('src/engine/shellRunner.ts'))};
-startShell({ argv: ['sh', '-c', 'sleep 0.7; echo "$1"; exit 9', '_', 'late * $HOME'], cwd: ${JSON.stringify(tmp)}, iterDir: ${JSON.stringify(iterDir)}, env: { PATH: process.env.PATH }, timeoutSec: 30 });
+startShell({ argv: ['sh', '-c', 'touch "$2"; until [ -e "$3" ]; do sleep 0.05; done; echo "$1"; exit 9', '_', 'late * $HOME', ${JSON.stringify(ready)}, ${JSON.stringify(go)}], cwd: ${JSON.stringify(tmp)}, iterDir: ${JSON.stringify(iterDir)}, env: { PATH: process.env.PATH }, timeoutSec: 30 });
 process.exit(0);`;
     const f = path.join(tmp, 'starter.ts');
     fs.writeFileSync(f, src);
     expect(spawnSync(process.execPath, [f], { encoding: 'utf8' }).status).toBe(0);
+    await expect.poll(() => fs.existsSync(ready), { timeout: 8000 }).toBe(true);
     expect(readShellExit(iterDir)).toBeNull();
+    fs.writeFileSync(go, '');
     await expect.poll(() => readShellExit(iterDir), { timeout: 8000 }).toEqual({ exitCode: 9, timedOut: false });
     expect(fs.readFileSync(path.join(iterDir, 'shell.log'), 'utf8')).toBe('late * $HOME\n');
   });

@@ -48,7 +48,7 @@ function sh(cwd: string, ...args: string[]): string {
 }
 
 let seq = 0;
-async function setup(raw: object, params: Record<string, string> = {}) {
+async function setup(raw: object, params: Record<string, string> = {}, input = 'x') {
   const dir = path.join(tmp, `case-${++seq}`);
   const repo = path.join(dir, 'repo');
   fs.mkdirSync(repo, { recursive: true });
@@ -60,7 +60,7 @@ async function setup(raw: object, params: Record<string, string> = {}) {
   sh(repo, 'commit', '-qm', 'init');
   const runId = `r-ts-${seq}`;
   const workflow = WorkflowSchema.parse(raw);
-  await createRun({ repo, runId, workflow, agents: {}, source: null, input: 'x', params, bindings: {}, worktreesRoot: path.join(dir, 'wt') });
+  await createRun({ repo, runId, workflow, agents: {}, source: null, input, params, bindings: {}, worktreesRoot: path.join(dir, 'wt') });
   const host = RunHost.open(repo, runId, { rex: fakeRex });
   return { repo, host, integ: host.paths.integrationDir, branch: host.paths.integrationBranch };
 }
@@ -111,8 +111,8 @@ function pipeline(testCmd: string | null, defaults: Record<string, string> = { t
   };
 }
 
-async function atGate(raw: object, params: Record<string, string> = {}) {
-  const ctx = await setup(raw, params);
+async function atGate(raw: object, params: Record<string, string> = {}, input?: string) {
+  const ctx = await setup(raw, params, input);
   await until(ctx.host, 'land gate', () => pending(ctx.host, 'land_gate'));
   return { ...ctx, head: sh(ctx.repo, 'rev-parse', ctx.branch) };
 }
@@ -248,6 +248,35 @@ describe('landing untested code needs a commit-pinned acknowledgment', () => {
     const report = fs.readFileSync(path.join(host.paths.iterDir('report', 1), 'report.md'), 'utf8');
     expect(report).toContain('- **Tests:** SKIPPED (acknowledged untested)');
     expect(snapshotOverrides(host)).toEqual([expect.stringContaining('untested_ack land_gate')]);
+  });
+
+  // Phase 4a review, 1: a trailing argument, or a launcher in front, hid that nothing is run.
+  const withArgv = (test: object) => {
+    const wf = pipeline('x');
+    return { ...wf, nodes: wf.nodes.map((n) => (n.id === 'test' ? { id: 'test', type: 'shell', cwd: 'integration', role: 'test', ...test } : n)) };
+  };
+  it.each<[object, string]>([
+    [{ argv: ['sh', '-c', '{{params.test_cmd}}', '_', '{{run.input}}'] }, 'x'],
+    [{ argv: ['true', '{{run.input}}'] }, 'x'],
+    [{ argv: ['env', 'true'] }, 'x'],
+    // Only the run can tell of these.
+    [{ argv: ['sh', '-c', '{{run.input}}'] }, 'true'],
+    [{ argv: ['env', '{{run.input}}', 'a'] }, 'true'],
+    [{ cmd: 'true {{run.input}}' }, 'x'],
+  ])('%j with the task %j tests nothing: skipped, and landing it takes the ack, also after a restart', async (test, input) => {
+    const { host, repo, head } = await atGate(withArgv(test), {}, input);
+    const done = events(host).find((e) => e.t === 'node_completed' && e.node === 'test');
+    expect(done).toMatchObject({ test_status: 'skipped', test_sha: head });
+    const again = RunHost.open(repo, host.paths.runId, { rex: fakeRex });
+    for (const h of [host, again]) expect(needsConfirm(await h.gateDecide('land_gate', 1, 'approved', null, null))).toMatchObject({ approved_sha: head, ack_required: true, test_status: 'skipped' });
+    expect(needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, head)).ack_required).toBe(true);
+  });
+  it('the same forms with a real test need no ack', async () => {
+    for (const argv of [['sh', '-c', 'test -f "$1"', '_', '{{run.input}}'], ['env', 'A={{run.input}}', 'test', '-f', 'f.txt']]) {
+      const { host } = await atGate(withArgv({ argv }), {}, 'f.txt');
+      const c = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null));
+      expect([c.test_status, c.ack_required]).toEqual(['passed', undefined]);
+    }
   });
 
   it('a user note on the ack is recorded as the override note', async () => {

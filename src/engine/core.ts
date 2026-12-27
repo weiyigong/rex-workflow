@@ -814,15 +814,7 @@ export class RunCore {
 
   /** Root of a `session: reuse:` chain (the node itself when it owns its session). */
   sessionRootId(nodeId: string): string {
-    let cur = nodeId;
-    for (let i = 0; i < 32; i++) {
-      const d = this.def(cur);
-      if (d.type !== 'agent') return cur;
-      const m = parseSession(d.session);
-      if (m.kind !== 'reuse' || this.def(m.target).type !== 'agent') return cur;
-      cur = m.target;
-    }
-    return cur;
+    return this.graph.sessionRoot(nodeId);
   }
 
   /** A reuse-chain member's pane/session is the chain's: keep the root (which later members consult) current. */

@@ -14,7 +14,7 @@ import type { Arrival, HoldReason, NewEvent, RunEvent, TestStatus, Usage, Worksp
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, formatTicket } from '../schema/io.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../schema/ipc.ts';
-import { testCommand } from '../schema/shell.ts';
+import { commandText, runsNothing, testCommand } from '../schema/shell.ts';
 import { type ShellRunVar, parseTemplate } from '../schema/template.ts';
 import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, parseCwd, parseSession, portPriority } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
@@ -39,7 +39,7 @@ import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunI
 import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { type HostCheck, checkHost } from './sameHost.ts';
 import { type ScriptDigest, scriptDigests, scriptDrift, stepScripts } from './scriptFiles.ts';
-import { type ShellCommandSpec, groupAlive, killGroup, readShellExit, startShell } from './shellRunner.ts';
+import { type ShellCommandSpec, groupAlive, groupGone, killGroup, readShellExit, readShellPid, shellToken, startShell, voidShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
 
 export interface HostOptions {
@@ -245,7 +245,9 @@ export class RunHost {
 
   private applyLocal(ev: RunEvent): void {
     if (ev.t === 'spawn_intent') this.spawnAttempts.set(`${ev.node}:${ev.iter}`, (this.spawnAttempts.get(`${ev.node}:${ev.iter}`) ?? 0) + 1);
+    if (ev.t === 'shell_intent') this.launched.add(`${ev.node}:${ev.iter}`);
     if (ev.t === 'shell_started') {
+      this.launched.add(`${ev.node}:${ev.iter}`);
       this.shells.set(`${ev.node}:${ev.iter}`, ev.pid);
       this.shellStartedAt.set(`${ev.node}:${ev.iter}`, Date.parse(ev.at));
     }
@@ -426,15 +428,7 @@ export class RunHost {
 
   /** Node whose session/pane/checkout this node uses (session: reuse:<x>, transitively). */
   private sessionRoot(node: AgentNode): AgentNode {
-    let cur = node;
-    for (let i = 0; i < 32; i++) {
-      const s = parseSession(cur.session);
-      if (s.kind !== 'reuse') return cur;
-      const t = this.core.def(s.target);
-      if (t.type !== 'agent') return cur;
-      cur = t;
-    }
-    return cur;
+    return this.core.def(this.core.sessionRootId(node.id)) as AgentNode;
   }
 
   private isAttach(node: AgentNode): boolean {
@@ -1408,15 +1402,7 @@ export class RunHost {
       }
       l.pid = fg!.pid;
       if (!n.sessionId && n.spawn === 'done') await this.discoverSession(n.id, n.iter, def, fg!.pid, ps);
-      // Records owned by another (dead) process are stale (M0-1, M0-7). An attached pane is the user's
-      // own (ARCH §3.4): only a record of the foreground process itself, and only while that process is
-      // this provider's agent, counts there (the agent may have handed the terminal to $EDITOR, say).
-      const recordOf = (all: ProgramRecord[], front: { pid: number; name: string }) =>
-        ownRecord(all, (r) =>
-          this.isAttach(node)
-            ? r.owner?.pid === front.pid && adapter.processNames.includes(baseName(front.name))
-            : !r.owner || r.owner.pid === front.pid || adapter.processNames.includes(r.owner.name),
-        );
+      const recordOf = (all: ProgramRecord[], front: { pid: number; name: string }) => this.statusRecord(node, all, front);
       const rec = recordOf(records, fg!);
       const key = rec ? `${rec.state}|${rec.updated_at}|${rec.msg ?? ''}` : '';
       if (rec) l.sawRecord = true;
@@ -1493,6 +1479,19 @@ export class RunHost {
         l.detail = rec?.msg ?? null;
       }
     }
+  }
+
+  /**
+   * What the agent of `node` last said of itself, with process `front` in its pane. Records owned by
+   * another (dead) process are stale (M0-1, M0-7). An attached pane is the user's own (ARCH §3.4): only a
+   * record of the foreground process itself, and only while that process is this provider's agent, counts
+   * there (the agent may have handed the terminal to $EDITOR, say).
+   */
+  private statusRecord(node: AgentNode, all: ProgramRecord[], front: { pid: number; name: string }): ProgramRecord | null {
+    const { processNames } = adapterFor(this.agentDef(node).provider);
+    return ownRecord(all, (r) =>
+      this.isAttach(node) ? r.owner?.pid === front.pid && processNames.includes(baseName(front.name)) : !r.owner || r.owner.pid === front.pid || processNames.includes(r.owner.name),
+    );
   }
 
   /**
@@ -1610,44 +1609,95 @@ export class RunHost {
     return env;
   }
 
-  /**
-   * Make sure that no command of an earlier iteration still runs in the worktree of `rootId`: one that a
-   * loop or a Retry replaced is only no longer waited for, and one that timed out may take a moment to
-   * die. Throws when it cannot be ended. (What a command that finished left in the background is its own.)
-   */
+  /** Make sure that no command of an earlier iteration still runs in the worktree of `rootId`. */
   private async clearWorktree(rootId: string): Promise<void> {
     const group = `session:${rootId}`;
-    for (const d of this.wf.nodes) {
-      if (d.type !== 'shell' || this.core.workspaceGroup(d.id) !== group) continue;
-      const n = this.core.node(d.id);
-      for (const h of n.history) {
-        const key = `${d.id}:${h.iter}`;
-        const pid = this.shells.get(key);
-        if (!pid || pid < 0 || this.strays.has(key)) continue;
-        if (n.phase === 'active' && n.iter === h.iter) continue; // the scheduler keeps the others away from it
-        const exit = readShellExit(this.paths.iterDir(d.id, h.iter));
-        if ((exit && !exit.timedOut) || !(await this.ownGroup(key, pid))) {
-          this.strays.add(key);
-          continue;
-        }
-        this.say(`${key}: ending its command (pid ${pid}) before the worktree of ${rootId} is used again`);
-        killGroup(pid);
-        for (let i = 0; i < 100 && groupAlive(pid); i++) await new Promise((r) => setTimeout(r, 50));
-        if (groupAlive(pid)) throw new Error(`an earlier command of ${d.id} (process group ${pid}) still runs in the worktree of ${rootId} and could not be ended: end it, then Retry`);
-        this.strays.add(key);
+    await this.endEarlier(this.wf.nodes.filter((d) => d.type === 'shell' && this.core.workspaceGroup(d.id) === group).map((d) => d.id), `the worktree of ${rootId}`);
+  }
+
+  /**
+   * End what earlier iterations of shell steps `ids` still run: a command that a loop or a Retry replaced is
+   * only no longer waited for, and one that timed out may take a moment to die. Throws when one cannot be
+   * ended, or cannot be told from another program. (What a command that finished left in the background is its own.)
+   */
+  private async endEarlier(ids: readonly string[], where: string): Promise<void> {
+    for (const id of ids) {
+      const n = this.core.node(id);
+      for (const { iter } of [...n.history]) {
+        if (n.phase === 'active' && n.iter === iter) continue; // the scheduler keeps the others away from it
+        const c = await this.commandOf(id, iter);
+        if (c.is === 'over') continue;
+        if (c.is === 'unsure') throw new Error(`${this.unsure(id, iter, c.pid)}. Nothing else is started in ${where} until it is gone: end it if it is, then Retry`);
+        this.say(`${id}:${iter}: ending its command (pid ${c.pid}) before ${where} is used again`);
+        killGroup(c.pid);
+        if (!(await groupGone(c.pid, 6000))) throw new Error(`an earlier command of ${id} (process group ${c.pid}) still runs in ${where} and could not be ended: end it, then Retry`);
+        this.over.add(`${id}:${iter}`);
       }
     }
   }
 
-  /** `node:iter` of the commands in a worktree that are known to be over. */
-  private readonly strays = new Set<string>();
+  private unsure(id: string, iter: number, pid: number | null): string {
+    return pid === null
+      ? `cannot tell whether the command that ${id} was starting in iteration ${iter} is running: the list of processes is not available`
+      : `cannot tell whether process group ${pid} is still the command that ${id} started in iteration ${iter} (its first process is gone, or the list of processes is not available)`;
+  }
 
-  /** Whether process group `pid` is still the one of command `key`, and not one that got its number since. */
-  private async ownGroup(key: string, pid: number): Promise<boolean> {
-    if (!groupAlive(pid)) return false;
-    if (this.ownShells.has(key)) return true;
-    // Started by an earlier daemon: its wrapper is told by what it records.
-    return !!(await this.procSnapshot())?.get(pid)?.args.includes('REX_WF_SHELL_EXIT');
+  /** `node:iter` of the commands whose start was logged, or was about to be. */
+  private readonly launched = new Set<string>();
+  /** Those that are known to be over: their number may be another program's by now. */
+  private readonly over = new Set<string>();
+  /** Those of an earlier daemon whose process group was seen to be theirs. */
+  private readonly verified = new Set<string>();
+
+  /**
+   * What is known of the command of one iteration. A group number is only taken for it when this daemon
+   * started it, or its first process still has the mark of that very command (`shellToken`); when that
+   * process is gone and others of the group are not, or `ps` says nothing, it is `unsure`.
+   */
+  private async commandOf(id: string, iter: number): Promise<{ is: 'over' } | { is: 'running'; pid: number } | { is: 'unsure'; pid: number | null }> {
+    const key = `${id}:${iter}`;
+    if (this.over.has(key) || !this.launched.has(key)) return { is: 'over' };
+    const over = () => (this.over.add(key), { is: 'over' as const });
+    const dir = this.paths.iterDir(id, iter);
+    const exit = readShellExit(dir);
+    if (exit && !exit.timedOut) return over();
+    let pid = this.shells.get(key) ?? readShellPid(dir);
+    // The daemon died while it started it. It has not begun, and now never will, unless it was first.
+    if (pid === null) {
+      if (voidShell(dir)) return over();
+      pid = readShellPid(dir);
+    }
+    if (pid !== null) {
+      if (!groupAlive(pid)) return over();
+      if (this.ownShells.has(key) || this.verified.has(key)) return { is: 'running', pid };
+    }
+    const ps = await this.procSnapshot();
+    if (!ps) return { is: 'unsure', pid };
+    const token = shellToken(dir);
+    pid ??= [...ps.values()].find((r) => r.args.includes(token) && groupAlive(r.pid))?.pid ?? null;
+    if (pid === null) return over();
+    const args = ps.get(pid)?.args;
+    if (args?.includes(token)) this.verified.add(key);
+    if (!groupAlive(pid)) return over();
+    if (this.verified.has(key)) return { is: 'running', pid }; // maybe by another look at it, which has begun to end it
+    // A wrapper of an older version has no mark; one that just ended is shown as `(sh)` or `<defunct>`.
+    const legacy = args?.includes('REX_WF_SHELL_EXIT') && !args.includes('rex-wf-shell:');
+    if (args === undefined || legacy || /^\(.*\)$|<defunct>/.test(args)) return { is: 'unsure', pid };
+    return over(); // the number is another program's
+  }
+
+  /** Commands that are being ended, and those that would not end. */
+  private readonly ending = new Map<string, 'ending' | 'stuck'>();
+
+  /** End a command without holding up the pass: its step goes on in the one after no process of it is left. */
+  private endLater(key: string, pid: number, kill: boolean): void {
+    if (this.ending.has(key)) return;
+    this.ending.set(key, 'ending');
+    if (kill) killGroup(pid);
+    void groupGone(pid, 10_000).then((gone) => {
+      if (!gone) this.ending.set(key, 'stuck');
+      void this.kick();
+    });
   }
 
   /**
@@ -1655,16 +1705,20 @@ export class RunHost {
    * agent may still be in the turn in which it said so, or in that of a round that a loop replaced.
    */
   private async turnUnderway(rootId: string): Promise<{ status: 'working' | 'blocked'; detail: string } | null> {
+    const agent = this.core.def(rootId) as AgentNode;
     const block = this.core.node(rootId).blockId;
     if (!block) return null;
     try {
       if (!(await this.rex.blockExists(block))) return null;
       const fg = (await this.rex.process(block)).foreground ?? null;
       if (!fg || isShellName(fg.name)) return null;
-      const state = ownRecord(await this.rex.programStatus(block), (r) => r.owner?.pid === fg.pid)?.state;
-      if (state === 'working') return { status: 'working', detail: `waiting for the agent of ${rootId} to finish its turn: both use one worktree` };
-      if (state === 'blocked') return { status: 'blocked', detail: `the agent of ${rootId} waits for an answer in its pane; this step uses its worktree and starts once that is given` };
-      return null;
+      const state = this.statusRecord(agent, await this.rex.programStatus(block), fg)?.state;
+      // One that has not said a word may not be able to: it gets the time it would take to start.
+      const turns = [...this.core.state.nodes.values()].filter((x) => x.type === 'agent' && this.core.workspaceGroup(x.id) === `session:${rootId}`).flatMap((x) => x.history);
+      const since = Math.max(0, ...turns.map((h) => Date.parse(h.completedAt ?? h.activatedAt)));
+      if (state === 'idle' || state === 'done' || (state === undefined && Date.now() - since > this.timing.deadGraceMs)) return null;
+      if (state !== 'blocked') return { status: 'working', detail: `waiting for the agent of ${rootId} to finish its turn: both use one worktree` };
+      return { status: 'blocked', detail: `the agent of ${rootId} waits for an answer in its pane; this step uses its worktree and starts once that is given` };
     } catch (e) {
       return { status: 'working', detail: `cannot tell whether the agent of ${rootId} is still at work: ${(e as Error).message.split('\n')[0]}` };
     }
@@ -1704,22 +1758,24 @@ export class RunHost {
     if (this.core.isHeld(node.id)) return;
     if (n.shell === 'none') {
       const group = this.core.workspaceGroup(node.id);
-      if (group) {
+      /** Whether somebody else is at work in the worktree it is to run in: every pass looks again. */
+      const busy = async (): Promise<boolean> => {
+        if (!group) return false;
         const user = this.core.worktreeUser(node.id);
-        const busy = user ? { status: 'working' as const, detail: `waiting for ${user}: both use one worktree` } : await this.turnUnderway(group.slice('session:'.length));
-        if (busy) {
-          this.live.set(node.id, { ...this.freshLive(), ...busy });
-          return; // every pass looks again
-        }
-        this.live.delete(node.id);
-      }
+        const why = user ? { status: 'working' as const, detail: `waiting for ${user}: both use one worktree` } : await this.turnUnderway(group.slice('session:'.length));
+        if (why) this.live.set(node.id, { ...this.freshLive(), ...why });
+        else this.live.delete(node.id);
+        return !!why;
+      };
+      if (await busy()) return;
       fs.mkdirSync(iterDir, { recursive: true });
       let base: string;
       let cwd: string;
       try {
+        if (!group) await this.endEarlier([node.id], node.cwd === 'repo' ? 'the repository' : 'its folder'); // never two copies of a command
         base = await this.shellBase(node, iter);
         // The step's own folder is new and empty: a subfolder can only be made.
-        if (node.cwd === 'iteration' && node.subdir) fs.mkdirSync(path.join(base, node.subdir), { recursive: true });
+        if (node.cwd === 'iteration' && node.subdir) makeSubfolder(base, node.subdir);
         cwd = node.subdir ? subfolder(base, node.subdir) : base;
       } catch (e) {
         this.hold(node.id, iter, 'workspace_failed', (e as Error).message);
@@ -1757,53 +1813,85 @@ export class RunHost {
           return;
         }
       }
-      // A Retry, a Stop or a loop may have come while the folder was made ready.
+      // The agent may have been given a new turn, and a Retry, a Stop or a loop may have come, while the folder was made ready.
+      if (await busy()) return;
       const now = this.core.node(node.id);
       if (this.core.state.ended || now.phase !== 'active' || now.iter !== iter || now.shell !== 'none' || (group && this.core.worktreeUser(node.id))) return;
       const fill = (t: string) => render(t, { core: this.core, paths: this.paths, node, iter, arrivals: n.arrivals });
       let command: ShellCommandSpec = node.argv ? { argv: node.argv.map(fill) } : { cmd: fill(node.cmd ?? '') };
       const env = this.shellEnv(node, iter, Object.fromEntries(Object.entries(node.env ?? {}).map(([k, v]) => [k, fill(v)])));
       // A no-op test command (`true`, unset/empty param) proves nothing: record SKIPPED, never "passed".
-      // Only for params-only commands, so an unresolved {{nodes…}} ref is not misread as unset.
-      const test = node.role === 'test' && node.cwd === 'integration' ? testCommand(node, this.meta().params) : null;
-      if (test?.noop) {
-        const shown = test.text.trim();
+      // What only became one with a step's result or the task in it is told from the command as it is now.
+      const isTest = node.role === 'test' && node.cwd === 'integration';
+      const test = isTest ? testCommand(node, this.meta().params) : null;
+      if (test?.noop || (isTest && runsNothing(command))) {
+        const shown = (test?.noop ? test.text : commandText(command)).trim();
         writeFileAtomic(path.join(iterDir, TEST_SKIPPED_FILE), shown + '\n');
         command = { cmd: `printf 'rex-wf: no test command configured (test_cmd=%s): tests SKIPPED\\n' ${shellQuote(shown)}` };
       }
-      // Only of the repository's own files: a checkout of the run changes as its agents work.
-      const drift = node.cwd === 'repo' && Object.hasOwn(this.frozenScripts, node.id) ? scriptDrift(this.frozenScripts[node.id]!, stepScripts(node, this.meta().params, this.paths.repo)) : null;
-      if (drift) this.warn([`${node.id}: ${drift.path} changed since the run was started (was ${drift.was}, now ${drift.now})`]);
+      if (Object.hasOwn(this.frozenScripts, node.id)) {
+        // What the run was to put there has no earlier content to differ from.
+        const was = this.frozenScripts[node.id]!.filter((d) => d.status !== 'later');
+        const there = stepScripts(node, this.meta().params, { repo: this.paths.repo, checkout: base });
+        const drift = scriptDrift(was, node.cwd === 'repo' ? there : there.filter((d) => was.some((w) => w.path === d.path)));
+        if (drift) this.warn([`${node.id}: ${drift.path} changed since the run was started (was ${drift.was}, now ${drift.now})`]);
+      }
+      try {
+        // Links in it may lead elsewhere by now. No await from here to the start; the wrapper looks once more.
+        if (node.subdir) cwd = subfolder(base, node.subdir);
+      } catch (e) {
+        this.hold(node.id, iter, 'workspace_failed', (e as Error).message);
+        return;
+      }
       this.emit({ t: 'shell_intent', node: node.id, iter });
-      const h = startShell({ ...command, cwd, env, iterDir, timeoutSec: node.timeout_sec });
+      const h = startShell({ ...command, cwd, env, iterDir, timeoutSec: node.timeout_sec, ...(node.subdir ? { within: fs.realpathSync.native(base) } : {}) });
       this.ownShells.add(key);
       this.emit({ t: 'shell_started', node: node.id, iter, pid: h.pid });
-      h.done.then(() => void this.kick());
+      h.done.then(() => {
+        if (!groupAlive(h.pid)) this.over.add(key); // its number is free for others from now on
+        void this.kick();
+      });
       return;
     }
     if (n.shell === 'intent') {
       // Crash between intent and start: we cannot know whether it ran. Ask.
       if (!readShellExit(iterDir)) {
-        this.hold(node.id, iter, 'shell_unknown', 'the engine crashed while starting this command; Retry to run it again');
+        const pid = readShellPid(iterDir);
+        this.hold(node.id, iter, 'shell_unknown', `the engine crashed while starting this command${pid === null ? '' : `, which did start (process group ${pid})`}; Retry to run it again${pid === null ? '' : ': that ends the first one if it still runs'}`);
         return;
       }
     }
-    const exit = readShellExit(iterDir);
-    if (!exit) {
+    let exit = readShellExit(iterDir);
+    if (!exit || exit.timedOut) {
       const pid = this.shells.get(key) ?? n.shellPid;
-      if (pid && (pid < 0 ? !this.ownShells.has(key) : !pidAliveSafe(pid))) {
-        // Wrapper died without writing shell.exit (killed): treat as failure.
-        this.finishShell(node, iter, { exitCode: null, timedOut: false });
-        return;
-      }
+      const own = this.ownShells.has(key);
+      if (!exit && (!pid || (pid < 0 && own))) return; // it could not be started: that is about to be recorded
       // Started by an earlier daemon: its timeout timer died with it, so enforce timeout_sec here.
       const since = this.shellStartedAt.get(key);
-      if (pid && pid > 0 && !this.ownShells.has(key) && node.timeout_sec > 0 && since && Date.now() - since > node.timeout_sec * 1000) {
-        killGroup(pid);
-        fs.appendFileSync(path.join(iterDir, ITER_FILES.shellLog), `\n[rex-wf] timed out after ${node.timeout_sec}s; process group killed\n`);
-        writeFileAtomic(path.join(iterDir, ITER_FILES.shellExit), 'timeout\n');
-        this.finishShell(node, iter, { exitCode: null, timedOut: true });
+      const due = !exit && !own && node.timeout_sec > 0 && !!since && Date.now() - since > node.timeout_sec * 1000;
+      const goesOn = !exit && !due && !!pid && pid > 0 && pidAliveSafe(pid);
+      if (goesOn && (own || this.verified.has(key))) return;
+      const c = await this.commandOf(node.id, iter);
+      if (this.core.state.ended || n.phase !== 'active' || n.iter !== iter) return;
+      if (c.is !== 'over') {
+        if (goesOn) return;
+        // Nobody else gets the folder, and the step does not go on, while something of the command may still write there.
+        if (c.is === 'unsure') this.hold(node.id, iter, 'shell_unknown', `${exit || due ? `the command timed out after ${node.timeout_sec}s, but ` : ''}${this.unsure(node.id, iter, c.pid)}. End it if it is, then Retry`);
+        else if (this.ending.get(key) === 'stuck') this.hold(node.id, iter, 'shell_unknown', `the command (process group ${c.pid}) could not be ended: end it, then Retry`);
+        else {
+          this.endLater(key, c.pid, !(own && exit)); // its own timer has done that
+          if (due) {
+            fs.appendFileSync(path.join(iterDir, ITER_FILES.shellLog), `\n[rex-wf] timed out after ${node.timeout_sec}s; process group killed\n`);
+            writeFileAtomic(path.join(iterDir, ITER_FILES.shellExit), 'timeout\n');
+          }
+        }
+        return;
       }
+      // Without a status its wrapper was killed: a failure.
+      exit = readShellExit(iterDir) ?? { exitCode: null, timedOut: false };
+    }
+    if (exit.outside) {
+      this.hold(node.id, iter, 'workspace_failed', `subdir "${node.subdir}" led out of the folder this step runs in by the time it was started: nothing was run`);
       return;
     }
     this.finishShell(node, iter, exit);
@@ -2422,12 +2510,19 @@ export class RunHost {
     );
   }
 
-  /** Kill the running command of a shell node's current iteration, if any. */
+  /**
+   * Kill the running command of a shell node's current iteration, if any. One of an earlier daemon first has
+   * to be told from a program that has its number now; whoever needs its folder next waits for that
+   * (`endEarlier`).
+   */
   private killShell(nodeId: string): void {
     const n = this.core.node(nodeId);
-    if (n.phase !== 'active' || n.shell !== 'started') return;
-    const pid = this.shells.get(`${nodeId}:${n.iter}`) ?? n.shellPid;
-    if (pid) killGroup(pid);
+    if (n.phase !== 'active' || (n.shell !== 'started' && n.shell !== 'intent')) return;
+    const key = `${nodeId}:${n.iter}`;
+    const pid = this.shells.get(key);
+    if (this.ownShells.has(key)) {
+      if (pid && !this.over.has(key)) killGroup(pid);
+    } else void this.commandOf(nodeId, n.iter).then((c) => c.is === 'running' && killGroup(c.pid));
   }
 
   // ---------------------------------------------------------------------------
@@ -2734,6 +2829,20 @@ function baseName(name: string): string {
   return name.slice(name.lastIndexOf('/') + 1);
 }
 
+/** Make `sub` in `base`, one folder after the other: nothing is made behind a link that leads out. */
+function makeSubfolder(base: string, sub: string): void {
+  let at = '';
+  for (const name of sub.split('/').filter((x) => x && x !== '.')) {
+    at = path.join(at, name);
+    try {
+      fs.mkdirSync(path.join(base, at));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+    subfolder(base, at); // throws when it is no folder inside
+  }
+}
+
 /** `sub` of `base`: an existing folder that is really inside it, wherever symbolic links lead. The path has none left, so one that is changed later leads nowhere else. */
 function subfolder(base: string, sub: string): string {
   const dir = path.join(base, sub);
@@ -2852,7 +2961,7 @@ export async function createRun(o: {
       const got = bytes ? sha256(bytes) : null;
       if (want !== undefined && want !== got) throw new PlanDriftError(`instructions file of node "${n.id}" (${f})`, want ? `sha256 ${want.slice(0, 12)}` : 'missing', got ? `sha256 ${got.slice(0, 12)}` : 'missing');
     }
-    const scripts = scriptDigests(o.workflow, { ...o.workflow.params, ...o.params }, o.repo);
+    const scripts = scriptDigests(o.workflow, { ...o.workflow.params, ...o.params }, o.repo, baseSha || null);
     if (o.expect?.scripts) {
       for (const id of new Set([...Object.keys(o.expect.scripts), ...Object.keys(scripts)])) {
         const d = scriptDrift(o.expect.scripts[id] ?? [], scripts[id] ?? []);

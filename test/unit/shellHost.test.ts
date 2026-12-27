@@ -2,14 +2,14 @@
  * Phase 4a in the engine, with an in-memory Rex: where a shell step runs, that it has an agent's worktree to
  * itself, what its environment holds, and which script files a run was confirmed with.
  */
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { readEvents } from '../../src/engine/eventLog.ts';
-import { groupAlive, killGroup } from '../../src/engine/shellRunner.ts';
-import { type ExpectedPlan, PlanDriftError, RunHost, createRun } from '../../src/engine/reconciler.ts';
+import { groupAlive, killGroup, readShellPid } from '../../src/engine/shellRunner.ts';
+import { type ExpectedPlan, type HostOptions, PlanDriftError, RunHost, createRun } from '../../src/engine/reconciler.ts';
 import type { LayoutNode, ProgramRecord, RexClient } from '../../src/engine/rexClient.ts';
 import { type AgentDefinition, AgentDefinitionSchema } from '../../src/schema/agents.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
@@ -40,7 +40,9 @@ afterAll(() => {
 /** Panes whose agent is in the state a test gives it. */
 class FakeRex {
   server = undefined;
-  panes = new Map<string, { label: string; pid: number; name: string; state: ProgramRecord['state'] }>();
+  panes = new Map<string, { label: string; pid: number; name: string; state: ProgramRecord['state']; records?: Partial<ProgramRecord>[] }>();
+  /** Called whenever the engine asks what a pane's agent says of itself. */
+  asked: () => void = () => {};
   private pid = 70000;
   broken = false;
   async createSession() {
@@ -59,6 +61,8 @@ class FakeRex {
   }
   async programStatus(b: string) {
     const p = this.panes.get(b);
+    this.asked();
+    if (p?.records) return p.records.map((r) => ({ updated_at: new Date().toISOString(), ...r }));
     return p ? [{ state: p.state, updated_at: new Date().toISOString(), owner: { pid: p.pid, name: p.name } }] : [];
   }
   async sendSubmit() {}
@@ -109,7 +113,7 @@ async function setup(nodes: object[], edges: [string, string, object?][], o: { f
   const rex = new FakeRex();
   const start = () => createRun({ repo, runId, workflow, agents: AGENTS, source: null, input: 'do it', params: {}, bindings: {}, worktreesRoot: path.join(dir, 'wt'), ...(o.expect ? { expect: o.expect } : {}) });
   await start();
-  const open = () => RunHost.open(repo, runId, { rex: rex as unknown as RexClient, timing: { deadGraceMs: 0 } });
+  const open = (more: Partial<HostOptions> = {}) => RunHost.open(repo, runId, { rex: rex as unknown as RexClient, timing: { deadGraceMs: 0 }, ...more });
   return { repo, rex, runId, host: open(), open };
 }
 type Host = RunHost;
@@ -194,13 +198,44 @@ describe('where a shell step runs', () => {
     expect(await held('in/up')).toBeNull(); // to the root of it
   });
 
-  it('a test step in a subfolder still tests the whole merged tree', async () => {
-    const { host } = await setup([sh('t', { argv: ['pwd', '-P'], role: 'test', cwd: 'integration', subdir: 'pkg' })], line('t'), { files: { 'pkg/f': '' } });
+  it('its own folder is never left while the subfolder is made, wherever a link in it leads', async () => {
+    const outside = path.join(tmp, 'outside-iter');
+    fs.mkdirSync(outside);
+    const { host } = await setup([sh('s', { cmd: 'touch ran', cwd: 'iteration', subdir: 'in/out/new/deep' })], line('s'));
+    const dir = host.paths.iterDir('s', 1);
+    fs.mkdirSync(path.join(dir, 'in'), { recursive: true });
+    fs.symlinkSync(outside, path.join(dir, 'in', 'out'));
+    await until(host, 'held', () => holds(host, 's').length > 0);
+    expect(holds(host, 's')[0]).toMatchObject({ reason: 'workspace_failed', detail: expect.stringMatching(/leads out of/) });
+    expect(fs.readdirSync(outside)).toEqual([]);
+  });
+
+  it('a folder that is swapped for a link while the tested commit is recorded runs nothing', async () => {
+    const outside = path.join(tmp, 'outside-swap');
+    fs.mkdirSync(outside);
+    const { host } = await setup([sh('t', { cmd: 'touch ran', role: 'test', cwd: 'integration', subdir: 'pkg' })], line('t'), { files: { 'pkg/f': '' } });
+    const h = host as unknown as { commitDirty(...a: unknown[]): Promise<string> };
+    const commitDirty = h.commitDirty.bind(host);
+    h.commitDirty = async (...a) => {
+      const sha = await commitDirty(...a);
+      fs.renameSync(path.join(host.paths.integrationDir, 'pkg'), path.join(host.paths.integrationDir, 'was'));
+      fs.symlinkSync(outside, path.join(host.paths.integrationDir, 'pkg'));
+      return sha;
+    };
+    await until(host, 'held', () => holds(host, 't').length > 0);
+    expect(holds(host, 't')[0]).toMatchObject({ reason: 'workspace_failed', detail: expect.stringMatching(/leads out of/) });
+    expect(host.core.node('t').shell).toBe('none');
+    expect(fs.readdirSync(outside)).toEqual([]);
+  });
+
+  it('a test step in a subfolder still tests the whole merged tree, edits outside the subfolder too', async () => {
+    const { host } = await setup([sh('edit', { cmd: 'echo edited >> a.txt', cwd: 'integration' }), sh('t', { argv: ['pwd', '-P'], role: 'test', cwd: 'integration', subdir: 'pkg' })], [['start.out', 'edit'], ['edit.ok', 't'], ['t.ok', 'done']], { files: { 'pkg/f': '' } });
     await over(host, 't');
     expect(log(host, 't').trim()).toBe(path.join(host.paths.integrationDir, 'pkg'));
     const e = readEvents(host.paths.eventsFile).find((x) => x.t === 'node_completed' && x.node === 't') as { test_sha: string; test_status: string };
     expect(e.test_status).toBe('passed');
     expect(e.test_sha).toBe(git(host.paths.integrationDir, 'rev-parse', 'HEAD'));
+    expect(git(host.paths.integrationDir, 'show', `${e.test_sha}:a.txt`)).toBe('hello\nedited');
   });
 
   it('a no-op test in argv form is skipped, not passed', async () => {
@@ -213,13 +248,14 @@ describe('where a shell step runs', () => {
 
 describe('what it is given', () => {
   it('argv and env are filled in, element by element, and the engine’s own names stand', async () => {
-    const dump = 'console.log(JSON.stringify({ a: process.argv.slice(1), e: process.env }))';
+    // Only what is looked at: the rest of the environment is the caller's, and may hold secrets.
+    const dump = 'const { MSG, EMPTY, P, REX_WF_RUN } = process.env; console.log(JSON.stringify({ a: process.argv.slice(1), e: { MSG, EMPTY, P, REX_WF_RUN }, cmd: "REX_WF_SHELL_CMD" in process.env }))';
     const { host, runId, repo } = await setup([sh('s', { argv: ['node', '-e', dump, '--', '{{run.input}} $HOME; x', '{{params.p}}', '{{run.repo}}/a'], env: { MSG: 'in: {{run.input}}', EMPTY: '', P: '{{params.p}}' } })], line('s'), { params: { p: 'a "b"\n$(touch pwned)' } });
     await over(host, 's');
-    const out = JSON.parse(log(host, 's')) as { a: string[]; e: Record<string, string> };
+    const out = JSON.parse(log(host, 's')) as { a: string[]; e: Record<string, string>; cmd: boolean };
     expect(out.a).toEqual(['do it $HOME; x', 'a "b"\n$(touch pwned)', `${repo}/a`]);
     expect(out.e).toMatchObject({ MSG: 'in: do it', EMPTY: '', P: 'a "b"\n$(touch pwned)', REX_WF_RUN: runId });
-    expect(out.e).not.toHaveProperty('REX_WF_SHELL_CMD');
+    expect(out.cmd).toBe(false);
     expect(fs.existsSync(path.join(repo, 'pwned'))).toBe(false);
   });
 });
@@ -250,6 +286,47 @@ describe('in the worktree of an agent', () => {
     expect(log(host, 's').trim()).toBe(fs.realpathSync(wt));
     expect(fs.existsSync(path.join(wt, 'made.txt'))).toBe(true);
     expect(fs.existsSync(path.join(repo, 'made.txt'))).toBe(false);
+  });
+
+  it('what the agent says of itself counts as it does while its step runs: also without an owner, or in a word not known here', async () => {
+    const { host, rex } = await setup([agent('a'), sh('s', { cmd: 'true', cwd: 'worktree:a' })], TREE);
+    await spawned(host, 'a');
+    const pane = rex.panes.get(host.core.node('a').blockId!)!;
+    pane.records = [{ state: 'working' }];
+    finish(host, 'a');
+    await until(host, 's active', () => host.core.node('s').phase === 'active');
+    const seen = async (records: Partial<ProgramRecord>[]) => {
+      pane.records = records;
+      await passes(host, 2);
+      expect(host.core.node('s').shell, JSON.stringify(records)).toBe('none');
+      return view(host, 's').status;
+    };
+    expect(await seen([{ state: 'working' }])).toBe('queued');
+    expect(await seen([{ state: 'blocked' }])).toBe('needs you');
+    expect(await seen([{ state: 'idle', owner: { pid: 1, name: 'gone' } }, { state: 'working', owner: { pid: 2, name: 'claude' } }])).toBe('queued'); // its own, by name
+    expect(await seen([{ state: 'compacting', owner: { pid: pane.pid, name: 'claude' } }])).toBe('queued');
+    pane.records = [{ state: 'idle' }];
+    await over(host, 's');
+  });
+
+  it('a new turn that starts while the folder is made ready is waited for, also one of a round that a loop replaced', async () => {
+    const { host, rex } = await setup([agent('a'), sh('s', { cmd: 'true', cwd: 'worktree:a' })], TREE);
+    await spawned(host, 'a');
+    const pane = rex.panes.get(host.core.node('a').blockId!)!;
+    pane.state = 'working';
+    finish(host, 'a');
+    await until(host, 's active', () => host.core.node('s').phase === 'active');
+    let asked = 0;
+    rex.asked = () => void (pane.state = ++asked === 1 ? 'idle' : 'working');
+    await until(host, 'asked again', () => asked >= 2);
+    expect(host.core.node('s').shell).toBe('none');
+    // The step that turn belongs to is not the one that runs now.
+    rex.asked = () => {};
+    (host as unknown as { emit(e: object): void }).emit({ t: 'node_reactivate', node: 's', reason: 'retry' });
+    await passes(host, 2);
+    expect(host.core.node('s')).toMatchObject({ iter: 2, shell: 'none' });
+    pane.state = 'idle';
+    await over(host, 's', 2);
   });
 
   it('nobody else of that worktree runs meanwhile: a reuse of the agent and a second command queue', async () => {
@@ -330,6 +407,134 @@ describe('in the worktree of an agent', () => {
     }
   });
 
+  // The engine that started these is gone: another process starts them, and only the log knows of them.
+  const orphan = (h: Host, cmd: string, o: { logged: boolean; dir?: string }): number => {
+    const f = path.join(tmp, `orphan-${++seq}.ts`);
+    fs.writeFileSync(f, `import { startShell } from ${JSON.stringify(path.resolve('src/engine/shellRunner.ts'))};
+const h = startShell({ cmd: ${JSON.stringify(cmd)}, cwd: ${JSON.stringify(h.paths.checkoutDir('a'))}, iterDir: ${JSON.stringify(o.dir ?? h.paths.iterDir('s', 1))}, env: { PATH: process.env.PATH }, timeoutSec: 0 });
+console.log(h.pid);
+process.exit(0);`);
+    const pid = Number(spawnSync(process.execPath, [f], { encoding: 'utf8' }).stdout);
+    pids.push(pid);
+    const log = h as unknown as { emit(e: object): void };
+    log.emit({ t: 'shell_intent', node: 's', iter: 1 });
+    if (o.logged) log.emit({ t: 'shell_started', node: 's', iter: 1, pid });
+    return pid;
+  };
+  /** `s` is about to run in the worktree of `a`; `b`, which reuses that agent, is next when it fails. */
+  const crashed = async (s: object) => {
+    const c = await setup([agent('a'), sh('s', { cwd: 'worktree:a', ...s }), agent('b', { session: 'reuse:a' })], [['start.out', 'a'], ['a.done', 's'], ['s.ok', 'done'], ['s.fail', 'b'], ['b.done', 'done']]);
+    await spawned(c.host, 'a');
+    const pane = c.rex.panes.get(c.host.core.node('a').blockId!)!;
+    pane.state = 'working';
+    finish(c.host, 'a');
+    await until(c.host, 's active', () => c.host.core.node('s').phase === 'active');
+    const wt = c.host.paths.checkoutDir('a');
+    return { ...c, wt, reopen: (more?: Partial<HostOptions>) => ((pane.state = 'idle'), c.host.dispose(), c.open(more)), exists: (f: string) => fs.existsSync(path.join(wt, f)) };
+  };
+  const STUBBORN = "echo first >> who; trap '' TERM; while :; do echo x >> beat; sleep 0.05; done";
+  const noPs = { procs: { snapshot: async () => new Map() } };
+
+  it('one that times out after a restart holds the worktree until the last of it is gone', async () => {
+    const c = await crashed({ cmd: 'true', timeout_sec: 1 });
+    const pid = orphan(c.host, STUBBORN, { logged: true });
+    /** Whether something of it was still there when its step was over. */
+    let left: boolean | null = null;
+    const host = c.reopen();
+    const log = host as unknown as { emit(e: { t: string; node?: string }): void };
+    const emit = log.emit.bind(host);
+    log.emit = (e) => {
+      if (e.t === 'node_completed' && e.node === 's') left = groupAlive(pid);
+      emit(e);
+    };
+    await expect.poll(() => c.exists('beat')).toBe(true);
+    const seen: boolean[] = [];
+    for (const t0 = Date.now(); host.core.node('b').iter === 0 && Date.now() - t0 < 12_000; await sleep(20)) {
+      const alive = groupAlive(pid);
+      await host.kick();
+      if (host.core.node('s').phase !== 'active' || host.core.node('b').iter > 0) expect(groupAlive(pid)).toBe(false);
+      else seen.push(alive && fs.existsSync(path.join(host.paths.iterDir('s', 1), 'shell.exit')));
+    }
+    expect(seen).toContain(true); // timed out, and still waited for
+    expect(left).toBe(false);
+    expect(readEvents(host.paths.eventsFile).find((x) => x.t === 'node_completed' && x.node === 's')).toMatchObject({ verdicts: ['fail'], summary: 'timed out after 1s' });
+    expect(host.core.node('b').iter).toBe(1);
+    const beats = fs.statSync(path.join(c.wt, 'beat')).size;
+    await sleep(200);
+    expect(fs.statSync(path.join(c.wt, 'beat')).size).toBe(beats);
+  }, 30_000);
+
+  it('one that cannot be told from another program is neither ended nor passed over: it is held, a Retry too', async () => {
+    for (const how of ['no ps', 'its first process gone']) {
+      const c = await crashed({ cmd: 'echo second >> who', timeout_sec: 1 });
+      const pid = orphan(c.host, STUBBORN, { logged: true });
+      await expect.poll(() => c.exists('beat')).toBe(true);
+      if (how !== 'no ps') process.kill(pid, 'SIGKILL'); // the wrapper alone
+      const host = c.reopen(how === 'no ps' ? noPs : {});
+      await until(host, 'held', () => holds(host, 's').length > 0);
+      expect(holds(host, 's')[0], how).toMatchObject({ reason: 'shell_unknown', detail: expect.stringContaining(`process group ${pid} is still the command that s started in iteration 1`) });
+      expect([groupAlive(pid), host.core.node('b').iter, host.core.node('s').phase]).toEqual([true, 0, 'active']);
+      await host.recover('s', 'retry', {});
+      await until(host, 'held again', () => host.core.node('s').iter === 2 && holds(host, 's').length > 0);
+      expect(holds(host, 's')[0], how).toMatchObject({ reason: 'workspace_failed', detail: expect.stringMatching(/Nothing else is started in the worktree of a until it is gone/) });
+      expect(groupAlive(pid)).toBe(true);
+      process.kill(-pid, 'SIGKILL');
+      await expect.poll(() => groupAlive(pid)).toBe(false);
+      await host.recover('s', 'retry', {});
+      await over(host, 's', 3);
+      expect(fs.readFileSync(path.join(c.wt, 'who'), 'utf8')).toBe('first\nsecond\n');
+    }
+  }, 40_000);
+
+  it('the wrapper of another command that has its number by now is left alone', async () => {
+    const c = await crashed({ cmd: 'true', timeout_sec: 1 });
+    const pid = orphan(c.host, 'sleep 30', { logged: true, dir: path.join(tmp, 'other-run', 's', 'iter-1') });
+    const host = c.reopen();
+    await over(host, 's');
+    expect(readEvents(host.paths.eventsFile).find((x) => x.t === 'node_completed' && x.node === 's')).toMatchObject({ verdicts: ['fail'], summary: 'exit killed' });
+    await until(host, 'the next goes on', () => host.core.node('b').send === 'done');
+    expect(groupAlive(pid)).toBe(true);
+  });
+
+  it('one that was started when the engine died, before that was logged, is ended by a Retry before the next one starts', async () => {
+    const c = await crashed({ cmd: 'echo second >> who' });
+    const pid = orphan(c.host, STUBBORN, { logged: false });
+    await expect.poll(() => c.exists('beat')).toBe(true);
+    const host = c.reopen();
+    await until(host, 'held', () => holds(host, 's').length > 0);
+    expect(holds(host, 's')[0]).toMatchObject({ reason: 'shell_unknown', detail: expect.stringContaining(`process group ${pid}`) });
+    await host.recover('s', 'retry', {});
+    await until(host, 'the second started', () => host.core.node('s').iter === 2 && host.core.node('s').shell !== 'none');
+    expect(groupAlive(pid)).toBe(false);
+    await over(host, 's', 2);
+    expect(fs.readFileSync(path.join(c.wt, 'who'), 'utf8')).toBe('first\nsecond\n');
+  }, 30_000);
+
+  it('one that had not begun when the engine died can no longer begin once a Retry goes on, with or without ps', async () => {
+    const c = await crashed({ cmd: 'echo second >> who' });
+    fs.mkdirSync(c.host.paths.iterDir('s', 1), { recursive: true });
+    (c.host as unknown as { emit(e: object): void }).emit({ t: 'shell_intent', node: 's', iter: 1 });
+    const host = c.reopen(noPs);
+    await until(host, 'held', () => holds(host, 's').length > 0);
+    await host.recover('s', 'retry', {});
+    await over(host, 's', 2);
+    expect(readShellPid(host.paths.iterDir('s', 1))).toBeNull();
+    expect(fs.readFileSync(path.join(host.paths.iterDir('s', 1), 'shell.pid'), 'utf8')).toBe('void\n');
+  });
+
+  it('a Retry of a running command, in any folder, ends it first', async () => {
+    const { host, repo, open } = await setup([sh('s', { cmd: `echo "$$" >> who; test ! -e once || exit 0; touch once; trap '' TERM; while :; do sleep 0.05; done` })], line('s'));
+    await until(host, 'it runs', () => fs.existsSync(path.join(repo, 'once')));
+    const pid = shellPid(host, 's');
+    host.dispose();
+    const again = open();
+    await again.recover('s', 'retry', {});
+    await until(again, 'the second started', () => again.core.node('s').iter === 2 && again.core.node('s').shell !== 'none');
+    expect(groupAlive(pid)).toBe(false);
+    await over(again, 's', 2);
+    expect(fs.readFileSync(path.join(repo, 'who'), 'utf8').trim().split('\n')).toHaveLength(2);
+  }, 20_000);
+
   it('a process that only has the number of an old command is left alone', async () => {
     const { host } = await setup([agent('a'), sh('s', { cmd: 'true', cwd: 'worktree:a' })], TREE);
     const other = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
@@ -357,6 +562,26 @@ describe('script files', () => {
     await over(again, 's');
     expect(log(again, 's')).toBe('two\n');
     expect((again.snapshot().warnings ?? []).join('\n')).toMatch(/s: scripts\/x\.sh changed since the run was started/);
+  });
+
+  it('the repository’s own are looked at again wherever the step runs; those of a checkout as they are there', async () => {
+    for (const cwd of ['run', 'iteration']) {
+      const { host, repo, open } = await setup([sh('s', { argv: ['bash', '{{run.repo}}/scripts/x.sh'], cwd })], line('s'), { files });
+      fs.writeFileSync(path.join(repo, 'scripts/x.sh'), 'echo two\n');
+      host.dispose();
+      const again = open();
+      await over(again, 's');
+      expect(log(again, 's')).toBe('two\n');
+      expect((again.snapshot().warnings ?? []).join('\n'), cwd).toMatch(/s: scripts\/x\.sh changed since the run was started/);
+    }
+    const inTree = async (cmd: string) => {
+      const { host, repo } = await setup([sh('w', { cmd, cwd: 'integration' }), sh('s', { argv: ['bash', 'scripts/x.sh'], cwd: 'integration' })], [['start.out', 'w'], ['w.ok', 's'], ['s.ok', 'done']], { files });
+      fs.writeFileSync(path.join(repo, 'scripts/x.sh'), 'echo beside\n'); // does not get into the checkout
+      await over(host, 's');
+      return [log(host, 's'), (host.snapshot().warnings ?? []).join('\n')];
+    };
+    expect(await inTree('true')).toEqual(['one\n', expect.not.stringContaining('changed since')]);
+    expect(await inTree('echo "echo three" > scripts/x.sh')).toEqual(['three\n', expect.stringMatching(/s: scripts\/x\.sh changed since/)]);
   });
 
   it('a run is refused when they are not what was confirmed', async () => {

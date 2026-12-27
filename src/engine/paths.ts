@@ -103,6 +103,7 @@ export const ITER_FILES = {
   diff: 'diff.patch',
   shellLog: 'shell.log',
   shellExit: 'shell.exit',
+  shellPid: 'shell.pid',
   feedback: 'feedback.md',
   report: 'report.md',
   superseded: 'SUPERSEDED',
