@@ -651,7 +651,7 @@ describe('Home navigation and actions', () => {
       a.message = { text: '', error: false };
       await a.onKey(key);
       expect(a.message).toMatchObject({ error: true, text: expect.stringContaining(file) });
-      expect(a.message.text).toContain('Repair it in a text editor');
+      expect(a.message.text).toContain(`Repair ${file} in a text editor`);
     }
     expect(a.closed).toBe(false);
   });

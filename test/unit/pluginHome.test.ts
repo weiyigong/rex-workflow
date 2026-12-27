@@ -249,9 +249,19 @@ describe('files that are not as they should be', () => {
       expect(status).toBe('failed');
       expect(message).toContain(file);
       expect(message).toContain(why);
-      expect(message).toContain('text editor');
+      expect(message).toContain(`Repair ${file} in a text editor`);
     }
     expect(t.started).toEqual([]);
+  });
+
+  it('says which file to repair, and how, within 80 columns, however long the path is', async () => {
+    const file = save('a-name-that-is-rather-long', '{');
+    const { t } = await home();
+    const b = await t.open('narrow', 'home', { repo }, 80, 24);
+    await b.call('select', { key: `wf:${file}` });
+    await b.go('edit_selected');
+    // The path is broken over lines.
+    expect(b.screen().replace(/\s/g, ''), b.screen()).toContain(`Repair${file}inatexteditor`);
   });
 
   it.each(['missing', 'a file'])('a repository that is %s offers nothing to make there', async (how) => {

@@ -35,8 +35,8 @@ export interface WorkflowEntry extends WorkflowCheck {
   editable: boolean;
 }
 
-/** For a file that only a text editor can mend. */
-export const repairHint = (w: WorkflowEntry): string => `The canvas cannot open ${w.file}: ${w.error ?? 'not a workflow'}. Repair it in a text editor`;
+/** For a file that only a text editor can mend. What to do comes first: a small pane cuts off the end. */
+export const repairHint = (w: WorkflowEntry): string => `Repair ${w.file} in a text editor — the canvas cannot open it: ${w.error ?? 'not a workflow'}`;
 
 export const TEMPLATE_HINTS: Record<TemplateName, string> = {
   solo: 'one agent in a worktree → checks → land gate',
