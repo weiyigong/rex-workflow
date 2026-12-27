@@ -3,7 +3,7 @@
  * plus the small rules both share: which errors stop a launch before any pane is picked and which
  * attach slots still need a pane. The run flags come from previewArgs (src/cli/preview.ts).
  */
-import { type LaunchPreview, scriptLines, testCmdParam } from '../cli/preview.ts';
+import { type LaunchPreview, hookPreviewLines, scriptLines, testCmdParam } from '../cli/preview.ts';
 import { inputLine } from '../engine/runInputs.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 
@@ -94,6 +94,8 @@ export function previewLines(p: LaunchPreview, labels: Readonly<Record<string, s
   }
   const scripts = scriptLines(p);
   if (scripts.length) lines.push('Scripts:', ...scripts.map((x) => `  ${x}`));
+  const hooks = hookPreviewLines(p);
+  if (hooks.length) lines.push('Notification hooks:', ...hooks.map((x) => `  ${x}`));
   if (p.inputs?.length) lines.push('Given to the run:', ...p.inputs.map((x) => `  ${inputLine(x)}`));
   if (p.tests.status === 'none') lines.push('Tests: none (no test step)');
   else if (p.tests.status === 'skipped') lines.push(`Tests: SKIPPED, ${p.tests.reason}; landing asks you to acknowledge untested code`);

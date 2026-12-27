@@ -19,6 +19,7 @@ import { dropDraft } from '../engine/replies.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { findRunRepo, readRunsIndex, runPathsOf } from '../engine/runsIndex.ts';
 import { DoneError, runDone } from './done.ts';
+import { runHooks } from './hooks.ts';
 import { PANEL_SLOT, runNew } from './new.ts';
 import { runInitLua } from './initLua.ts';
 import { type Workflow, WorkflowSchema, isJsonShell } from '../schema/workflow.ts';
@@ -59,6 +60,8 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
                              --any-host: also those on other hosts, which replies can only read)
   rex-wf status [--run <id>] [--json]
   rex-wf notify [--gate rex,macos,sound|none] [--hold ...] [--finish ...]   (how you are told; no flags: show)
+  rex-wf hooks [--run <id>] [--json] | hooks retry [--run <id>] <delivery_id | --all>
+                             (what became of the workflow's notification hooks; send those again that failed or are unknown)
   rex-wf canvas [--run <id> [--node <id> --iter <n>]] | canvas --edit <workflow>
                              (no --run and not exactly one active run here: Home)
   rex-wf log <node> [--run <id>] [--iter <n>]   (follow a Command/Script/Test log; closing it stops nothing)
@@ -131,9 +134,22 @@ function printSnapshot(s: RunSnapshot): void {
     lines.push(`  ${n.id.padEnd(18)} ${n.type.padEnd(7)} ${String(n.status).padEnd(14)} ${n.iter ? `iter ${n.iter}` : ''}${n.provider ? `  ${n.provider}` : ''}${tok}${n.detail ? `  — ${String(n.detail).split('\n')[0]!.slice(0, 80)}` : ''}`);
     for (const h of n.holds ?? []) lines.push(`      hold ${h.reason}: ${h.detail}`);
   }
+  lines.push(...hookLines(s).map((l) => `  ${l}`));
   for (const w of s.warnings ?? []) lines.push(`  warning: ${w}`);
   process.stdout.write(lines.join('\n') + '\n');
 }
+
+/** What a run's notifications came to, when it has any: they never change its state, so this is where one that failed shows. */
+function hookLines({ hooks: h, run_id }: RunSnapshot): string[] {
+  if (!h) return [];
+  const n = HOOK_STATES.filter((k) => h.counts[k]).map((k) => `${h.counts[k]} ${k}`);
+  const lines = [`notifications: ${n.join(', ') || 'none yet'}`];
+  for (const d of h.problems) lines.push(`    ${d.state} ${d.hook_id} ${d.transition_id}: ${d.error ?? ''}${d.next_retry_at ? ` (sent again at ${d.next_retry_at})` : ''}`);
+  if (h.blocked) lines.push(`    ${h.blocked}`);
+  if (h.problems.some((d) => !d.next_retry_at)) lines.push(`    send again: rex-wf hooks retry --run ${run_id} --all`);
+  return lines;
+}
+const HOOK_STATES = ['delivered', 'attempting', 'pending', 'failed', 'unknown'] as const;
 
 async function main(argv: string[]): Promise<number> {
   const cmd = argv[0];
@@ -243,6 +259,11 @@ async function main(argv: string[]): Promise<number> {
         c.close();
         const what = isJsonShell(structured) ? `the JSON result of ${structured.id} (result_mode)` : `the number and boolean data fields of ${structured.id}`;
         throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know ${what}. Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
+      }
+      const hooks: DaemonFeature = 'notify_hooks';
+      if (wf.notifications.length && !c.daemon.features.includes(hooks)) {
+        c.close();
+        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know the notification hooks of ${wf.name} (${wf.notifications.map((h) => h.id).join(', ')}). Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
       }
       // The base, instructions files and scripts were previewed (and confirmed) before the daemon was reached:
       // createRun refuses, registering nothing, when they changed in between.
@@ -430,6 +451,9 @@ async function main(argv: string[]): Promise<number> {
       await runLogView(new LogView(runPathsOf(repo, runId), node, iter, def.label ?? node));
       return 0;
     }
+
+    case 'hooks':
+      return runHooks(rest, { pickRun });
 
     case 'pause':
     case 'resume':

@@ -16,7 +16,7 @@ import { Graph } from '../schema/graph.ts';
 import { commandText, testCmdParam, testCommand } from '../schema/shell.ts';
 import { parseTemplate } from '../schema/template.ts';
 import { type Diagnostic, formatDiagnostic, validateWorkflow } from '../schema/validate.ts';
-import { type Workflow, agentWorkspace } from '../schema/workflow.ts';
+import { type NotificationHook, type Workflow, agentWorkspace } from '../schema/workflow.ts';
 import { currentBranch, revParse, workspaceAt } from '../engine/git.ts';
 import { type ProviderProbe, detectProviders, noProviderReason, providerOverride, providerOverrideWarning } from '../engine/providers/detect.ts';
 import { FORK_PROVIDERS, adapterFor } from '../engine/providers/index.ts';
@@ -27,7 +27,7 @@ import { instructionsFilePath } from '../engine/prompt.ts';
 import { isShellName } from '../engine/procs.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { type RunInput, type RunInputInfo, inputInfos, inputLine, readIncludes, sourceRefusal } from '../engine/runInputs.ts';
-import { type ScriptDigest, scriptDigests, scriptLine, uncommittedScripts } from '../engine/scriptFiles.ts';
+import { type ScriptDigest, hookOfKey, scriptDigests, scriptLine, uncommittedScripts } from '../engine/scriptFiles.ts';
 import { type LaunchTemplate, MAX_CODERS, NewError, type NewOptions, PANEL_SLOT, TEMPLATE_NAMES, generateWorkflow, isLaunchTemplate, isTemplateRole, parseMaxRounds, setParamDefaults } from './new.ts';
 import { CliError, kv, loadRepoAgents, resolveWorkflowFile } from './workflowFiles.ts';
 
@@ -118,6 +118,22 @@ export interface PreviewTests {
   editable: { node: string; param: string; declared: string }[];
 }
 
+/** One notification hook as a confirmation shows it: what is run or called, and never the value of a header or variable. */
+export interface PreviewHook {
+  id: string;
+  label: string | null;
+  enabled: boolean;
+  events: string[];
+  type: 'command' | 'webhook';
+  /** The command as it could be typed, or the address. */
+  target: string;
+  /** Names of the variables or headers it is given. */
+  given: string[];
+  timeout_sec: number;
+  /** How often it is sent again by itself (only what its receiver takes twice as one). */
+  max_retries: number;
+}
+
 export interface LaunchPreview {
   version: 1;
   ok: boolean;
@@ -145,10 +161,12 @@ export interface LaunchPreview {
    */
   instructions_digests: Record<string, string>;
   /**
-   * The local script files each shell node names, with the sha256 of what they hold (absent for a node
+   * The local script files each shell node (or hook, as `hook:<id>`) names, with the sha256 of what they hold (absent for a node
    * that names none): the workflow holds only their paths.
    */
   script_digests: Record<string, ScriptDigest[]>;
+  /** What the run tells the outside, by a command or a web request, besides its steps (absent from older previews). */
+  hooks?: PreviewHook[];
   /** What the run is given besides its task (the texts themselves are not here); empty for most runs. */
   inputs: RunInputInfo[];
   summary: string;
@@ -713,6 +731,7 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     agents: nodeAgents,
     instructions_digests: instructionsDigests,
     script_digests: scripts,
+    ...(workflow?.notifications.length ? { hooks: workflow.notifications.map(previewHook) } : {}),
     inputs: inputInfos(inputs),
     summary: summarize({ template: i.source.kind === 'template' ? i.source.name : name, replies: inputs.filter((x) => x.kind === 'reply').length, maxRounds: i.source.kind === 'template' ? i.source.opts.maxRounds : undefined, roles, attach, tests, landing, landsCode, target }),
     diagnostics,
@@ -744,7 +763,7 @@ function canonicalJson(v: unknown): string {
 /**
  * sha256 of what a confirmation agreed to: the working directory and its kind, the workflow, effective params, pane bindings, base
  * commit, each agent node's resolved definition and instructions file contents, the script files that shell
- * nodes name, the roles, and what the run is given besides its task. A
+ * nodes and notification hooks name, the roles, and what the run is given besides its task. A
  * launcher passes it to `run --expect-plan`, which refuses if a saved workflow, repo agent,
  * instructions file, script, base commit or detected provider changed in between. Works on a preview read
  * back from JSON.
@@ -782,6 +801,7 @@ function stripProviders(o: NewOptions): NewOptions {
 function scriptProblem(wf: Workflow, at: string, d: ScriptDigest): Diagnostic[] {
   const n = wf.nodes.find((x) => x.id === at);
   const warn = (code: string, message: string): Diagnostic[] => [{ level: 'warning', code, message, at }];
+  if (hookOfKey(at) !== null && d.status === 'missing') return warn('script_missing', `${d.path} does not exist: this notification fails unless a step creates it`);
   if (d.status === 'missing') return warn('script_missing', `${d.path} does not exist: this step fails unless an earlier one creates it`);
   if (d.status === 'not_a_file') return warn('script_not_a_file', `${d.path} is not a file`);
   if (d.status === 'unreadable') return warn('script_unreadable', `${d.path} cannot be read, so a change of it would not be noticed`);
@@ -921,6 +941,22 @@ export function refusalCode(p: LaunchPreview): number {
   return p.diagnostics.some((d) => d.level === 'error' && USAGE_CODES.has(d.code)) ? 2 : 1;
 }
 
+function previewHook(h: NotificationHook): PreviewHook {
+  const t = h.target;
+  const [target, given] = t.type === 'command' ? [commandText({ argv: t.argv }), Object.keys(t.env ?? {})] : [t.url, Object.keys(t.headers ?? {})];
+  return { id: h.id, label: h.label ?? null, enabled: h.enabled, events: [...h.events], type: t.type, target, given, timeout_sec: t.timeout_sec, max_retries: h.max_retries };
+}
+
+/** The notification hooks, one line each: `ping on gate, finish: runs ./ping.sh --now`. */
+export function hookPreviewLines(p: Pick<LaunchPreview, 'hooks'>): string[] {
+  return (p.hooks ?? []).map((h) => {
+    const does = h.type === 'command' ? `runs ${h.target}` : `sends to ${h.target}`;
+    const with_ = h.given.length ? ` (with ${h.given.join(', ')})` : '';
+    const more = h.max_retries ? ` · up to ${h.max_retries} ${h.max_retries === 1 ? 'retry' : 'retries'}` : '';
+    return `${h.id} on ${h.events.join(', ')}: ${h.enabled ? does : `off (${does})`}${with_}${more}`.replace(/[\x00-\x1f\x7f-\x9f]|\p{Bidi_Control}/gu, '�');
+  });
+}
+
 /** The script files the run executes, one line each (a preview of an older rex-wf has none). */
 export function scriptLines(p: Pick<LaunchPreview, 'workflow_json'> & Partial<Pick<LaunchPreview, 'script_digests'>>): string[] {
   return Object.entries(p.script_digests ?? {}).flatMap(([node, ds]) => ds.map((d) => scriptLine(node, d)));
@@ -942,6 +978,8 @@ export function formatPreview(p: LaunchPreview): string {
   for (const a of p.attach) lines.push(`attach ${a.slot} (${a.nodes.join(', ')}): ${a.status}${a.block_id ? ` ${a.block_id}` : ''}${a.foreground ? ` (${a.foreground})` : ''}`);
   const scripts = scriptLines(p);
   if (scripts.length) lines.push('scripts:', ...scripts.map((x) => `  ${x}`));
+  const hooks = hookPreviewLines(p);
+  if (hooks.length) lines.push('notification hooks:', ...hooks.map((x) => `  ${x}`));
   if (p.inputs.length) lines.push('given to the run:', ...p.inputs.map((x) => `  ${inputLine(x)}`));
   if (p.tests.status === 'none') lines.push('tests: none (no test step)');
   else if (p.tests.status === 'skipped') lines.push(`tests: SKIPPED, ${p.tests.reason}`);

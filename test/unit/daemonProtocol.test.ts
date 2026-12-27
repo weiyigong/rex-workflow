@@ -444,6 +444,42 @@ describe('rex-wf run starts from the base it previewed', () => {
     }
   }, 60_000);
 
+  it('a workflow with notification hooks is not handed to a daemon that does not know them, nor is a retry', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const { repo } = gitRepo();
+    const run = (id: string, notifications: object[]) => {
+      const wf = { version: 1, name: 'w', nodes: [{ id: 'start', type: 'start' }, { id: 's', type: 'shell', cmd: 'true' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 's' }, { from: 's.ok', to: 'done' }], notifications };
+      fs.mkdirSync(path.join(repo, '.rex-wf', 'workflows'), { recursive: true });
+      fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'w.json'), JSON.stringify(wf));
+      return runCli(repo, ['run', 'w', `--run-id=${id}`]);
+    };
+    const hook = { id: 'ping', events: ['finish'], target: { type: 'command', argv: ['true'] } };
+    try {
+      const { features } = (await new Daemon({ idleExitMs: 0 } as never)['handle']('hello', {} as never, null as never)) as { features: string[] };
+      const asked: unknown[] = [];
+      const answer: Handler = (method, params) => (method === 'hook_retry' && asked.push(params), { ok: true, runs: [], queued: [] });
+      const stop = () => (conns.forEach((c) => c.destroy()), new Promise<void>((r) => server!.close(() => r())));
+      await fakeDaemon(PROTOCOL_VERSION, 4242, answer, features);
+      expect((await run('new', [hook])).stdout).toContain('started new');
+      expect(await runCli(repo, ['hooks', 'retry', '--run', 'new', '--all'])).toMatchObject({ code: 0, stdout: 'nothing failed and nothing is unknown\n' });
+      expect(asked).toEqual([{ run_id: 'new', all: true }]);
+      await stop();
+      await fakeDaemon(PROTOCOL_VERSION, 4242, answer, features.filter((f) => f !== 'notify_hooks'));
+      const r = await run('refused', [hook]);
+      expect(r.code).not.toBe(0);
+      expect(r.stderr).toContain('older version that does not know the notification hooks of w (ping). Stop it: kill 4242');
+      expectNotRegistered(repo, 'refused');
+      const again = await runCli(repo, ['hooks', 'retry', '--run', 'new', '--all']);
+      expect(again.code).not.toBe(0);
+      expect(again.stderr).toContain('does not know notification hooks. Stop it: kill 4242');
+      expect(asked).toHaveLength(1);
+      expect((await runCli(repo, ['hooks', '--run', 'new'])).stdout).toBe('nothing to tell yet\n');
+      expect((await run('plain', [])).stdout).toContain('started plain');
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it('a script that lost its permission to run while the daemon is reached: exit 3, nothing registered', async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
     const { repo } = gitRepo();

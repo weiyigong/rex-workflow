@@ -65,6 +65,15 @@ const VIEW_TOGGLE = '[ Graph | List ]';
 const DOUBLE_CLICK_MS = 400;
 const CLOSED = Symbol('canvas closed');
 
+/** What is wrong with the run's notifications, in one line; null when nothing is. */
+export function hookTrouble({ hooks: h, run_id }: Pick<RunSnapshot, 'hooks' | 'run_id'>): string | null {
+  if (!h) return null;
+  const n = (['failed', 'unknown'] as const).filter((k) => h.counts[k]).map((k) => `${h.counts[k]} ${k}`);
+  if (!n.length) return h.blocked ? `notifications: ${h.blocked}` : null;
+  const last = h.problems.at(-1);
+  return `notifications: ${n.join(', ')} · rex-wf hooks --run ${run_id}${last ? ` · ${last.hook_id}: ${last.error ?? last.state}` : ''}`;
+}
+
 export class CanvasApp {
   private term: Term;
   private scr: Screen;
@@ -556,6 +565,9 @@ export class CanvasApp {
     const p = this.p;
     const n = this.selected();
     scr.fill(0, row, scr.cols, 1, '─', { fg: p.dim });
+    // They change nothing about the run, so no step and not the run's own state can show them.
+    const told = this.snap && hookTrouble(this.snap);
+    if (told) scr.text(1, row, fit(` ! ${told} `, scr.cols - 2), { fg: p.needs, bold: true });
     if (!n) return;
     const { color, badge } = statusStyle(n, p);
     let x = scr.text(1, row + 1, ` ${n.label} `, { bold: true });
