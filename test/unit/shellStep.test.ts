@@ -199,8 +199,11 @@ describe('which script files a step names', () => {
 
   it('a plain command line is the same argv; one that needs a shell is not', () => {
     expect(plainWords('npm run "a b" \'$x\' ""')).toEqual(['npm', 'run', 'a b', '$x', '']);
+    expect(plainWords(' a b\\  \n')).toEqual(['a', 'b ']);
+    expect(plainWords('a "~" x~ \\~')).toEqual(['a', '~', 'x~', '~']);
+    expect(plainWords('find . -exec ls {} +')).toEqual(['find', '.', '-exec', 'ls', '{}', '+']);
     expect(plainWords('bash x.sh {{nodes.a.path}}')).toEqual(['bash', 'x.sh', '{{nodes.a.path}}']);
-    for (const c of ['a && b', 'a | b', 'a > b', 'A=1 b', 'echo $X', 'ls *.ts', 'a\nb', 'cd x', 'a {{params.x}}.txt', '{{params.x}}', 'cat ~/x', '', "a 'b", 'a & b', '`x`']) expect(plainWords(c), c).toBeNull();
+    for (const c of ['a && b', 'a | b', 'a > b', 'A=1 b', 'echo $X', 'ls *.ts', 'a\nb', 'cd x', 'a {{params.x}}.txt', '{{params.x}}', 'cat ~/x', 'cat ~', 'cat ~bob/x', 'ls {a,b}', 'ls x{,y}', 'a \\', 'a \\\n', '  ', '', "a 'b", 'a & b', '`x`']) expect(plainWords(c), c).toBeNull();
     for (const argv of [['a', "it's", '', '$x `y`', 'p\nq'], ['npm', 'test']]) if (!argv.some((a) => a.includes('\n'))) expect(plainWords(commandText({ argv }))).toEqual(argv);
     expect(argvOf({ cmd: 'x' })).toBeNull();
   });

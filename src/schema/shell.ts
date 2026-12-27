@@ -299,6 +299,7 @@ function tokens(text: string): Token[] {
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!;
     if (c === '\\') {
+      if (i + 1 === text.length) return [...out, CUT];
       if (text[i + 1] !== '\n') add(text[i + 1] ?? '');
       i++;
     } else if (c === "'") {
@@ -331,8 +332,11 @@ function tokens(text: string): Token[] {
       while (/[<>&|]/.test(text[i + 1] ?? '')) i++;
       skip = true;
     } else {
-      if (/[*?[]/.test(c)) open = true;
-      add(c === '~' && word === null && text[i + 1] === '/' ? HOME : c);
+      const tilde = c === '~' && word === null;
+      const home = tilde && text[i + 1] === '/';
+      // `~` and `~name` are somebody's home too; `{a,b}` is two words to bash.
+      if (/[*?[]/.test(c) || (tilde && !home) || (c === '{' && /[^\s}]/.test(text[i + 1] ?? ''))) open = true;
+      add(home ? HOME : c);
     }
   }
   end();
@@ -405,11 +409,11 @@ export function scriptRefs(n: ShellCommand, params: Record<string, string>): Scr
 
 /** The words of a command that is one plain program call, which `argv` can hold as it is; else null. */
 export function plainWords(cmd: string): string[] | null {
-  const t = cmd.trim();
+  const t = cmd.replace(/\n+$/, ''); // the spaces at its end may be escaped
   // A variable is one argument there, and text of the command here: only one that is a word by itself is the same.
   const vars: string[] = [];
   const held = t.replace(/(?<=^|\s)\{\{[^{}]*\}\}(?=\s|$)/g, (v) => `\x01${vars.push(v) - 1}\x01`);
-  if (held === '' || held.includes('{{') || /[<>\n#]/.test(held)) return null;
+  if (held.trim() === '' || held.includes('{{') || /[<>\n#]/.test(held)) return null;
   const ts = tokens(held);
   if (ts.some((x) => !('word' in x) || x.word === null || x.word.includes('\0'))) return null;
   const words = ts.map((x) => (x as { word: string }).word.replace(/\x01(\d+)\x01/g, (_, i) => vars[Number(i)]!));
