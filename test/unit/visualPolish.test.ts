@@ -362,20 +362,21 @@ describe('the confirmation of a landing', () => {
       return () => {
         scr.clear();
         card.draw(scr, P);
-        const fg = (text: string) => {
+        const style = (text: string) => {
           const lines = scr.dump().split('\n');
           const y = lines.findIndex((l) => l.includes(text));
-          return sgrAt(scr, lines[y]!.indexOf(text), y).find((s) => s.startsWith('38;'));
+          const sgr = sgrAt(scr, lines[y]!.indexOf(text), y);
+          return { fg: sgr.find((s) => s.startsWith('38;')), dim: sgr.includes('2') };
         };
-        return { m, card, confirm: fg('[ Confirm: '), back: fg('[ Back ]') };
+        return { m, card, confirm: style('[ Confirm: '), back: style('[ Back ]') };
       };
     };
     const look = show({ test_status: 'skipped', ack_required: true });
-    expect(look()).toMatchObject({ confirm: P.dim, back: P.accent });
+    expect(look()).toMatchObject({ confirm: { fg: P.dim, dim: true }, back: { fg: P.accent, dim: false } });
     look().m.acknowledge(true);
-    expect(look()).toMatchObject({ confirm: P.accent, back: P.accent });
+    expect(look()).toMatchObject({ confirm: { fg: P.accent, dim: false }, back: { fg: P.accent, dim: false } });
     look().m.acknowledge(false);
-    expect(look().confirm).toBe(P.dim);
-    expect(show({})().confirm).toBe(P.accent); // nothing to accept
+    expect(look().confirm).toEqual({ fg: P.dim, dim: true });
+    expect(show({})().confirm).toEqual({ fg: P.accent, dim: false }); // nothing to accept
   });
 });
