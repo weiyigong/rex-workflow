@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { RunEvent } from '../../src/schema/events.ts';
+import { groupAlive } from '../../src/engine/shellRunner.ts';
 import { BIN, type Env, SERVER, cli, daemonPid, events, isolatedServerOk, makeEnv, outsideGit, status, teardown, waitFor } from './harness.ts';
 
 const ok = isolatedServerOk();
@@ -43,7 +44,8 @@ async function ended(e: Env, run: string, ms = 60_000): Promise<void> {
 describe.skipIf(!ok)('Phase 4a acceptance (isolated Rex)', () => {
   it('4a.1 · argv arrives as it is, with its environment, in each folder of a run', async () => {
     const args = ['a b', "it's", '"q"', '$(touch pwned)', '; touch pwned', '&&', '*', '', 'l1\nl2', 'FOO=bar', '$HOME', '{{run.input}}', '{{params.p}}'];
-    const dump = 'console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), env: process.env }))';
+    // Only what is looked at: the rest of the environment is the caller's, and may hold secrets.
+    const dump = 'const { MSG, EMPTY, REX_WF_RUN } = process.env; console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), env: { MSG, EMPTY, REX_WF_RUN } }))';
     const argv = ['node', '{{run.repo}}/tools/dump.mjs', ...args];
     const env = { MSG: 'for {{run.input}}; $X', EMPTY: '' };
     const e = makeEnv('argv', flow(
@@ -81,7 +83,10 @@ describe.skipIf(!ok)('Phase 4a acceptance (isolated Rex)', () => {
       const at = (t: string) => evs.findIndex((x) => x.t === t && 'node' in x && x.node === id);
       return { id, from: at(id === 'more' ? 'node_activated' : 'shell_started'), to: at('node_completed') };
     }).sort((a, b) => a.from - b.from);
-    for (const s of span) expect(s.from, s.id).toBeGreaterThan(-1);
+    for (const s of span) {
+      expect(s.from, s.id).toBeGreaterThan(-1);
+      expect(s.to, s.id).toBeGreaterThan(s.from);
+    }
     for (let i = 1; i < span.length; i++) expect(span[i]!.from, JSON.stringify(span)).toBeGreaterThan(span[i - 1]!.to);
     expect(log(e, 'tree', 'one')).toMatch(/edit by tree:code:1/);
     const wt = log(e, 'tree', 'one').split('\n')[0]!;
@@ -132,7 +137,44 @@ describe.skipIf(!ok)('Phase 4a acceptance (isolated Rex)', () => {
     expect(log(e, 'crash', 'slow')).toBe('end a  b\n');
   }, 90_000);
 
-  it('4a.5 · a subfolder that leads out is held before anything runs, and a Retry goes on once it is put right', async () => {
+  // Its first process ends when it is told to; what that started goes on writing for as long as it can.
+  const STUBBORN = "echo $$ >> pids; test ! -e once || exit 0; touch once; trap '' TERM; while :; do echo x >> beat; sleep 0.05; done";
+  const started = (e: Env, run: string, id: string) => (events(e, run).find((x) => x.t === 'shell_started' && x.node === id) as { pid: number } | undefined)?.pid;
+  const killDaemon = async (e: Env) => {
+    const pid = daemonPid(e)!;
+    process.kill(pid, 'SIGKILL');
+    await waitFor('the daemon is gone', () => daemonPid(e) !== pid);
+  };
+
+  it('4a.5 · a command whose daemon was killed times out under the next one, and the worktree is only then used again', async () => {
+    const e = makeEnv('late', flow(
+      [agent('code'), sh('slow', { cmd: STUBBORN, cwd: 'worktree:code', timeout_sec: 4 }), sh('after', { cmd: 'a=$(wc -c < beat); sleep 1; test "$a" = "$(wc -c < beat)"', cwd: 'worktree:code' })],
+      [['start.out', 'code'], ['code.done', 'slow'], ['slow.ok', 'done'], ['slow.fail', 'after'], ['after.ok', 'done']],
+    ), { code: { delay: 0.2 } });
+    await start(e, 'late');
+    const pid = await waitFor('it runs', () => started(e, 'late', 'slow'));
+    await killDaemon(e);
+    expect(groupAlive(pid)).toBe(true);
+    await status(e, 'late'); // starts a new daemon
+    await ended(e, 'late');
+    expect(groupAlive(pid)).toBe(false);
+    expect(completed(e, 'late', 'slow')).toMatchObject({ verdicts: ['fail'], summary: 'timed out after 4s' });
+    expect(completed(e, 'late', 'after')).toMatchObject({ verdicts: ['ok'] });
+  }, 90_000);
+
+  it('4a.6 · a Retry after the daemon was killed ends the first command before it starts the second', async () => {
+    const e = makeEnv('again', flow([agent('code'), sh('s', { cmd: STUBBORN, cwd: 'worktree:code' })], [['start.out', 'code'], ['code.done', 's'], ['s.ok', 'done']]), { code: { delay: 0.2 } });
+    await start(e, 'again');
+    const pid = await waitFor('it runs', () => started(e, 'again', 's'));
+    await killDaemon(e);
+    const r = await cli(e, ['recover', '--run', 'again', 's', 'retry']);
+    expect(r.code, r.stderr).toBe(0);
+    await ended(e, 'again');
+    expect(groupAlive(pid)).toBe(false);
+    expect(completed(e, 'again', 's')).toMatchObject({ iter: 2, verdicts: ['ok'] });
+  }, 90_000);
+
+  it('4a.7 · a subfolder that leads out is held before anything runs, and a Retry goes on once it is put right', async () => {
     const e = makeEnv('sub', flow([sh('s', { cmd: 'touch ran; pwd -P', subdir: 'pkg' })], [['start.out', 's'], ['s.ok', 'done']]), {}, {}, (repo) => {
       fs.mkdirSync(path.join(repo, '..', 'outside'));
       fs.symlinkSync('../outside', path.join(repo, 'pkg'));
@@ -148,7 +190,7 @@ describe.skipIf(!ok)('Phase 4a acceptance (isolated Rex)', () => {
     expect(fs.existsSync(path.join(e.repo, 'pkg', 'ran'))).toBe(true);
   }, 90_000);
 
-  it('4a.6 · without Git a workflow of commands runs in the folder, the run folder and its own', async () => {
+  it('4a.8 · without Git a workflow of commands runs in the folder, the run folder and its own', async () => {
     const wf = flow([sh('a', { argv: ['pwd', '-P'] }), sh('b', { argv: ['pwd', '-P'], cwd: 'run' }), sh('c', { argv: ['pwd', '-P'], cwd: 'iteration' })], [['start.out', 'a'], ['a.ok', 'b'], ['b.ok', 'c'], ['c.ok', 'done']]);
     const e = outsideGit(makeEnv('plain', wf));
     cleanups.push(() => fs.rmSync(path.dirname(e.repo), { recursive: true, force: true }));
@@ -161,7 +203,7 @@ describe.skipIf(!ok)('Phase 4a acceptance (isolated Rex)', () => {
     expect(['a', 'b', 'c'].map((id) => fs.readFileSync(path.join(iter(id), 'shell.log'), 'utf8').trim())).toEqual([e.repo, dir, iter('c')]);
   }, 90_000);
 
-  it('4a.7 · a script chosen in the form, with an argument that has a space, is saved as argv and runs', async () => {
+  it('4a.9 · a script chosen in the form, with an argument that has a space, is saved as argv and runs', async () => {
     const e = makeEnv('form', flow([sh('say', { cmd: 'true' })], [['start.out', 'say'], ['say.ok', 'done']]), {}, {}, (repo) => {
       fs.mkdirSync(path.join(repo, 'scripts'));
       fs.writeFileSync(path.join(repo, 'scripts', 'say.sh'), 'printf "<%s>" "$@"\n');
@@ -176,12 +218,17 @@ describe.skipIf(!ok)('Phase 4a acceptance (isolated Rex)', () => {
     const type = (t: string) => rex(['send', '-s', block, '-b', block, t]);
     const shows = (what: string | RegExp) => waitFor(`${what} on screen`, () => (typeof what === 'string' ? screen().includes(what) : what.test(screen())), 20_000).catch((err: Error) => { throw new Error(`${err.message}\n${screen()}`); });
     await shows('Validate');
+    // From step to step until the form of this one opens; each key is given once the last one shows.
+    const changes = (from: string) => waitFor('the screen to change', () => (screen() === from ? undefined : screen()), 10_000);
     for (let i = 0; i < 6 && !screen().includes('say · command'); i++) {
+      let was = screen();
       key('tab');
+      was = await changes(was);
       key('enter');
-      await new Promise((r) => setTimeout(r, 400));
-      if (!screen().includes('say · command')) key('escape');
-      await new Promise((r) => setTimeout(r, 400));
+      was = await changes(was);
+      if (was.includes('say · command')) break;
+      key('escape');
+      await changes(was);
     }
     await shows('● Inline script');
     key('shift+tab'); // from the command to how it is written
@@ -205,7 +252,7 @@ describe.skipIf(!ok)('Phase 4a acceptance (isolated Rex)', () => {
     await shows('updated say (u undoes)');
     const saved = () => (JSON.parse(fs.readFileSync(path.join(e.repo, '.rex-wf', 'workflows', 'wf.json'), 'utf8')) as { nodes: Record<string, unknown>[] }).nodes.find((n) => n.id === 'say')!;
     const want = { id: 'say', type: 'shell', argv: ['bash', 'scripts/say.sh', 'a b', '$HOME'] };
-    await waitFor('the edit saved', () => 'argv' in saved()).catch(() => undefined);
+    await waitFor('the edit saved', () => 'argv' in saved()).catch((err: Error) => { throw new Error(`${err.message}\n${JSON.stringify(saved())}\n${screen()}`); });
     expect(saved()).toEqual(want);
     await start(e, 'form');
     await ended(e, 'form');

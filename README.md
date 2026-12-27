@@ -382,7 +382,9 @@ A command step runs one of these. Its form shows them as **Run**:
 ```
 
 No shell reads `argv` or `env`: spaces, quotes, `$` and `*` arrive as they are, so `{{…}}` works there and
-`$WF_…` does not. In the form, a line in double quotes is a JSON string: `""` is an empty argument.
+`$WF_…` does not. In the form, a line in double quotes is a JSON string: `""` is an empty argument. A
+command with `{{…}}` is not converted between an inline script and arguments, since its values would then be
+read as shell text, or no longer be; the form starts an empty one, and has the old one when you go back.
 
 | Runs in | `cwd` | |
 |---|---|---|
@@ -396,9 +398,14 @@ No shell reads `argv` or `env`: spaces, quotes, `$` and `*` arrive as they are, 
 command never runs at the same time as that agent, a step that reuses its session or another command there:
 the later one shows `queued`. What a command changes there is part of the agent's next result.
 
+A command that timed out, or that a Retry replaces, is ended before its step goes on or starts again, also
+when the daemon was restarted meanwhile. If rex-wf cannot tell whether a process is still that command, it
+holds the step and names the process instead of ending it.
+
 Script files that a command names are part of the launch plan. The preview lists them with their SHA-256,
-and `run --expect-plan` refuses (exit 3) when one changed since. A script edited while the run is under way
-is still run, with a warning. This reads the command, not the script: files that a script loads itself,
+and `run --expect-plan` refuses (exit 3) when one changed since. For a step in the merged results or an
+agent's worktree that is the committed file, because the checkout is made from the commit; the preview warns
+of edits that are not committed. A script edited while the run is under way is still run, with a warning. This reads the command, not the script: files that a script loads itself,
 and names that only a run can fill in, are not covered.
 
 ### Custom agents
