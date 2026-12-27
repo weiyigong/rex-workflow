@@ -6,7 +6,7 @@
  */
 import { argvOf, commandText } from '../schema/shell.ts';
 import type { Diagnostic } from '../schema/validate.ts';
-import { DEFAULT_IDEMPOTENCY_HEADER, HOOK_EVENTS, HOOK_ID_RE, HOOK_TIMEOUT, type HookEvent, headerNameProblem, hookUrlProblem } from '../schema/workflow.ts';
+import { DEFAULT_IDEMPOTENCY_HEADER, HOOK_EVENTS, HOOK_ID_RE, HOOK_TIMEOUT, type HookEvent, hookHeaderProblem, hookUrlProblem } from '../schema/workflow.ts';
 import type { RawWorkflow, WorkflowDoc } from './editor.ts';
 import { type Ask, type Choice, FormModel, type FormRow, type Item, argsText, button, envText, info, opts, parseArgs, parseEnv, pills, row, say, text } from './nodeFormModel.ts';
 
@@ -18,21 +18,21 @@ const KINDS = opts(['command', 'Command'], ['webhook', 'Webhook']);
 /** The number fields of the workflow itself, with what holds when they are left empty. */
 const NUMBERS = { max_parallel: { max: Infinity, normal: 4 }, max_panes_per_tab: { max: 8, normal: 3 } } as const;
 
-/** Request headers, a `Name: value` per line. */
+/** Request headers, a `Name: value` per line. `key`: the header that the delivery id goes in. */
 export const headersText = (h: unknown): string => (isObject(h) ? Object.entries(h).map(([k, v]) => `${k}: ${say(v)}`).join('\n') : '');
-export function parseHeaders(t: string): Record<string, string> {
-  const out: Record<string, string> = {};
+export function parseHeaders(t: string, key?: string): Record<string, string> {
+  const out: [string, string][] = [];
   const seen = new Set<string>();
   for (const l of t.split(/\r?\n/).filter((x) => x.trim())) {
     const at = l.indexOf(':');
     if (at < 0) throw new Error(`"${l.trim()}": write Name: value`);
     const name = l.slice(0, at).trim();
-    const bad = headerNameProblem(name) ?? (seen.has(name.toLowerCase()) ? `${name} is there twice` : null);
+    const bad = hookHeaderProblem(name, key) ?? (seen.has(name.toLowerCase()) ? `${name} is there twice` : null);
     if (bad) throw new Error(bad);
     seen.add(name.toLowerCase());
-    out[name] = l.slice(at + 1).trim();
+    out.push([name, l.slice(at + 1).trim()]);
   }
-  return out;
+  return Object.fromEntries(out);
 }
 
 /** A whole number as typed; empty: nothing, so that the default holds. */
@@ -105,7 +105,8 @@ export class WorkflowSettingsModel extends FormModel {
     const open = this.open.has(n);
     if (!isObject(h)) return [row('', { kind: 'section', key: k(''), label: `hook ${i + 1}`, open, summary: 'not a hook' }), ...(open ? [row('', info(`the file has ${JSON.stringify(h)} here`), button(k('delete'), 'Delete'))] : [])];
     const head = row('', { kind: 'section', key: k(''), label: say(h.id) || `hook ${i + 1}`, open, summary: summary(h) });
-    if (!open) return [head];
+    // Folded, a hook shows on its one line what was refused in it.
+    if (!open) return [{ ...head, about: this.refusals.filter((key) => key.startsWith(k(''))) }];
     const t = isObject(h.target) ? h.target : {};
     const argv = argvOf(t) ?? [];
     const events = Array.isArray(h.events) ? h.events : [];
@@ -180,7 +181,7 @@ export class WorkflowSettingsModel extends FormModel {
       const bad = v && hookUrlProblem(v);
       if (bad) throw new Error(bad);
       target().url = v;
-    } else if (field === 'headers') put(target(), 'headers', some(parseHeaders(value)));
+    } else if (field === 'headers') put(target(), 'headers', some(parseHeaders(value, typeof target().idempotency_header === 'string' ? (target().idempotency_header as string) : undefined)));
     else if (field === 'key') put(target(), 'idempotency_header', v || undefined);
     else if (field === 'timeout') put(target(), 'timeout_sec', wholeNumber(value, 1, 300));
     else if (field === 'idempotent') {
@@ -188,6 +189,25 @@ export class WorkflowSettingsModel extends FormModel {
       if (!value) delete h.max_retries; // which is for these only
     } else if (field === 'retries') put(h, 'max_retries', wholeNumber(value, 0, 5) || undefined);
     d.setField('notifications', hooks);
+  }
+
+  protected override controls(): Set<string> {
+    const open = [...this.open];
+    this.names.forEach((n) => this.open.add(n));
+    try {
+      return super.controls();
+    } finally {
+      this.open.clear();
+      for (const n of open) this.open.add(n);
+    }
+  }
+
+  /** What keeps the form from being applied is shown, also when its hook was folded away. */
+  override apply(doc: WorkflowDoc): string | null {
+    const why = super.apply(doc);
+    const [, name] = /^h:(\d+):/.exec(this.stuck ?? '') ?? [];
+    if (why && name !== undefined) this.open.add(Number(name));
+    return why;
   }
 
   /** `from` as a hook of another kind: what it was as that before, or an empty one with the same time limit. */

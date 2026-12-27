@@ -191,6 +191,18 @@ describe('the settings form', () => {
     expect(hooks(d)).toHaveLength(2);
   });
 
+  it('a header that cannot be is refused and stays, never dropped', () => {
+    const web = { id: 'web', events: ['finish'], target: { type: 'webhook', url: 'https://x.test/h', idempotency_header: 'X-Id' } };
+    for (const [line, why] of [['__proto__: test', /__proto__/], ['content-type: text/plain', /always JSON/], ['idempotency-KEY: 1', /delivery id/], ['x-id: 1', /delivery id/]] as const) {
+      const { m, d } = model({ notifications: [web] }, 'h:0:');
+      if (!keys(m).includes('h:0:headers')) m.press('h:0:');
+      type(m, 'h:0:headers', `X-Team: core\n${line}`);
+      expect(rowOf(m, 'h:0:headers').problem?.text, line).toMatch(why);
+      expect(m.apply(d)).toBe('fix what is marked first');
+      expect(hooks(d)).toEqual([web]);
+    }
+  });
+
   it('headers are written as they are read', () => {
     const h = { Authorization: 'Bearer a:b', 'X-Empty': '' };
     expect(parseHeaders(headersText(h))).toEqual(h);
@@ -255,6 +267,29 @@ describe('in the editor', () => {
     await h.esc();
     expect(h.a.form).toBeNull();
     expect(h.a.doc.json.notifications).toBeUndefined();
+  });
+
+  it('what was refused in a hook is neither lost nor passed over when the hook is folded away', async () => {
+    const web = { id: 'web', events: ['finish'], target: { type: 'webhook', url: 'https://x.test/h' } };
+    const h = open({ ...WF, notifications: [web, PING] });
+    const before = h.a.doc.text();
+    await h.key(ch(','));
+    await h.use('h:0:');
+    await h.fill('h:0:url', 'https://');
+    await h.use('h:0:');
+    expect(h.formText()).not.toContain('URL');
+    expect(h.formText()).toMatch(/http/); // the closed hook says that something is wrong in it
+    await h.fill('name', 'renamed');
+    const apply = () => h.key({ kind: 'char', ch: 's', ctrl: true, alt: false });
+    await apply();
+    expect(h.a.form).not.toBeNull();
+    expect(h.a.doc.text()).toBe(before);
+    expect(h.a.form.view.focus).toBe('h:0:url');
+    expect(h.dump()).toContain('fix what is marked first');
+    await h.fill('h:0:url', 'https://y.test/h');
+    await apply();
+    expect(h.a.form).toBeNull();
+    expect(h.a.doc.json).toMatchObject({ name: 'renamed', notifications: [{ target: { url: 'https://y.test/h' } }, PING] });
   });
 
   it('V leads from a problem of a hook to that hook', async () => {

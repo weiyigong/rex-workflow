@@ -132,11 +132,21 @@ export abstract class FormModel {
     }
     // Refused text whose control is gone (its line went elsewhere) goes with it.
     if (!this.typed.size) return;
-    const known = new Set(this.build().flatMap(keysOf));
+    const known = this.controls();
     for (const key of [...this.typed.keys()]) if (!known.has(key)) this.typed.delete(key);
   }
 
   protected settled(_key: string, _value: string): void {}
+
+  /** The keys of all controls that there are, also of those that are folded away. */
+  protected controls(): Set<string> {
+    return new Set(this.build().flatMap(keysOf));
+  }
+
+  /** The controls whose text is refused, in the order it was typed. */
+  protected get refusals(): string[] {
+    return [...this.typed.keys()].filter((k) => this.refused.has(k));
+  }
 
   /** A pill, a pick or a check was changed. What was refused before stays refused only while it is still typed. */
   set(key: string, value: string): void {
