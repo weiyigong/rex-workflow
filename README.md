@@ -431,7 +431,7 @@ os.replace(out + ".tmp", out)
 ```
 
 - `verdict` is one of `verdicts` (without any: `ok`), and each has its own line to a next step. `data` and
-  `summary` may be left out.
+  `summary` may be left out. A step that has `{{arrivals}}` is told the summary, unless the command failed.
 - `data_schema` names the fields and their types: `string`, `number`, `boolean`, or `node_ref` (the id of a
   step). Agents may use them too. Later steps read a value as text: `{{nodes.bench.data.latency_ms}}`, or
   `$WF_DATA_BENCH_LATENCY_MS` in shell text.

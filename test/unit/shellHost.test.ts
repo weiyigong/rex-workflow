@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { readEvents } from '../../src/engine/eventLog.ts';
 import { groupAlive, killGroup, readShellPid } from '../../src/engine/shellRunner.ts';
 import { type ExpectedPlan, type HostOptions, PlanDriftError, RunHost, createRun } from '../../src/engine/reconciler.ts';
+import { formatArrivals } from '../../src/engine/render.ts';
 import type { LayoutNode, ProgramRecord, RexClient } from '../../src/engine/rexClient.ts';
 import { type AgentDefinition, AgentDefinitionSchema } from '../../src/schema/agents.ts';
 import { needsAttention } from '../../src/schema/attention.ts';
@@ -919,6 +920,43 @@ process.exit(0);`);
     fs.writeFileSync(path.join(host.paths.repo, 'go'), '');
     await over(host, 'next');
   });
+
+  it('the next step is told its summary with the results that started it, but never one of a command that failed', async () => {
+    const reports = (b: object) =>
+      setup([b, ...['good', 'bad', 'broken'].map((id) => ({ id, type: 'report', template: '{{arrivals}}' }))], [['start.out', 'bench'], ['bench.pass', 'good'], ['bench.regress', 'bad'], ['bench.fail', 'broken'], ['good.out', 'done'], ['bad.out', 'done'], ['broken.out', 'done']]);
+    const told = async (h: Host, id: string) => (await over(h, id), fs.readFileSync(path.join(h.paths.iterDir(id, 1), 'report.md'), 'utf8'));
+    const head = (h: Host, port: string) => `- **bench** (iter 1) → ${port}\n  - log: ${path.join(h.paths.iterDir('bench', 1), 'shell.log')}`;
+
+    const a = await reports(bench(say(PASS)));
+    expect(await told(a.host, 'good')).toBe(`${head(a.host, 'pass')}\n    summary:\n    fast`);
+    // From the log: the same for another engine, and whatever becomes of the file.
+    fs.writeFileSync(resultOf(a.host), JSON.stringify({ ...PASS, summary: 'LEAK' }));
+    const again = a.open();
+    expect(formatArrivals(again.core, again.paths, again.core.node('good').arrivals)).toBe(`${head(again, 'pass')}\n    summary:\n    fast`);
+
+    const long = await reports(bench(say({ verdict: 'regress', summary: `one\ntwo ${'é'.repeat(3000)}` })));
+    const text = await told(long.host, 'bad');
+    expect(text).toMatch(/\n {4}summary:\n {4}one\n {4}two é+\n {4}… \(truncated; full text: .*shell-result\.json\)$/);
+    expect(Buffer.byteLength(/one[^]*é/.exec(text)![0].replace('\n    ', '\n'))).toBeLessThanOrEqual(2000);
+
+    const LEAK = say({ ...PASS, summary: 'LEAK' });
+    for (const b of [bench(`${LEAK}; exit 3`), bench(`${LEAK}; sleep 30`, { timeout_sec: 1 }), bench(LEAK, { result_mode: 'exit_code' })]) {
+      const { host } = await reports(b);
+      const port = (b as { result_mode?: string }).result_mode === 'exit_code' ? 'ok' : 'fail';
+      if (port === 'ok') {
+        await over(host, 'bench');
+        expect(formatArrivals(host.core, host.paths, [{ from: 'bench', iter: 1, verdicts: ['ok'], port: 'ok' } as never])).toBe(head(host, 'ok'));
+      } else expect(await told(host, 'broken')).toBe(head(host, port));
+    }
+
+    for (const [port, id] of [['regress', 'bad'], ['fail', 'broken']] as const) {
+      const { host } = await reports(bench('true')); // completed by hand: what the file says by then was not used
+      await held(host);
+      fs.writeFileSync(resultOf(host), JSON.stringify({ ...PASS, summary: 'LEAK' }));
+      await host.recover('bench', 'complete', { port });
+      expect(await told(host, id)).toBe(head(host, port));
+    }
+  }, 30_000);
 
   it('data that was not reported is `(none)`, also under a name that every object has', async () => {
     const { host } = await setup([bench(say(PASS)), sh('good', { cmd: 'echo "{{nodes.bench.data.constructor}} {{nodes.bench.data.ms}}"' }), sh('bad', { cmd: 'true' }), sh('broken', { cmd: 'true' })], ROUTES);

@@ -43,6 +43,9 @@ export interface IterRecord {
   activatedAt: string;
   completedAt: string | null;
   verdicts: string[] | null;
+  /** What its completion was logged with; `manual`: by hand, so that `summary` is not the step's own. */
+  summary?: string | null;
+  manual?: boolean;
   status: 'active' | 'ok' | 'error' | 'superseded' | 'cancelled';
   arrivals: Arrival[];
   usage: Usage | null;
@@ -348,6 +351,8 @@ export class RunCore {
         if (rec) {
           rec.completedAt = ev.at;
           rec.verdicts = ev.verdicts;
+          rec.summary = ev.summary ?? null;
+          rec.manual = !!ev.manual;
           rec.status = ev.status;
           rec.usage = ev.usage ?? null;
         }

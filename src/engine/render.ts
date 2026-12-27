@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Arrival } from '../schema/events.ts';
 import { NONE, renderTemplate, type TemplateRef } from '../schema/template.ts';
-import { type WorkflowNode, agentWorkspace } from '../schema/workflow.ts';
+import { FAILURE_PORT, type WorkflowNode, agentWorkspace, isJsonShell } from '../schema/workflow.ts';
 import type { RunCore } from './core.ts';
 import { discussionOf, exchangesText } from './discussion.ts';
 import { ITER_FILES, type RunPaths } from './paths.ts';
@@ -64,9 +64,24 @@ export function handoffOf(file: string, maxBytes = 2000): string | null {
     const next = /^#{1,3}\s+\S/m.exec(body);
     if (next) body = body.slice(0, next.index);
   }
-  body = body.trim();
-  if (Buffer.byteLength(body) > maxBytes) body = Buffer.from(body).subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/, '') + `\n… (truncated; full text: ${file})`;
-  return body || null;
+  return bounded(body.trim(), maxBytes, file) || null;
+}
+
+/** `text`, cut to `maxBytes` where it is longer, with the file that has all of it. */
+function bounded(text: string, maxBytes: number, file: string): string {
+  if (Buffer.byteLength(text) <= maxBytes) return text;
+  return Buffer.from(text).subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/, '') + `\n… (truncated; full text: ${file})`;
+}
+
+/**
+ * What a command said of itself in the iteration that arrived, as the log has it. Never from its result file:
+ * one that failed or timed out may have written a summary too, and that counts for nothing.
+ */
+function shellSummary(core: RunCore, a: Arrival): string | null {
+  if (!isJsonShell(core.def(a.from))) return null;
+  const rec = core.node(a.from).history.find((h) => h.iter === a.iter);
+  if (!rec?.verdicts || rec.status !== 'ok' || rec.manual || rec.verdicts.includes(FAILURE_PORT.shell!)) return null;
+  return rec.summary ?? null;
 }
 
 /** Flatten join pass-through arrivals into their underlying inputs. */
@@ -90,6 +105,8 @@ export function formatArrivals(core: RunCore, paths: RunPaths, arrivals: Arrival
         if (handoff) lines.push(indent(`handoff:\n${handoff}`, '    '));
       } else if (def.type === 'shell') {
         lines.push(`  - log: ${path.join(dir, ITER_FILES.shellLog)}`);
+        const summary = shellSummary(core, a);
+        if (summary) lines.push(indent(`summary:\n${bounded(summary, maxBytesEach, path.join(dir, ITER_FILES.shellResult))}`, '    '));
       } else if (def.type === 'gate') {
         const fb = path.join(dir, ITER_FILES.feedback);
         if (fs.existsSync(fb)) lines.push(`  - human note: ${fb}`);
