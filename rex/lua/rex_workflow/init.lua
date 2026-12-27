@@ -1334,8 +1334,35 @@ end
 
 local SCRIPT_STATUS = { missing = "does not exist", later = "not there yet: the run creates it", not_a_file = "not a file", unreadable = "cannot be read" }
 
+-- The commands and web addresses that the run tells of a gate, a hold or its end: what somebody who picks Start
+-- agrees to. Of env and headers only the names, which are all the preview has here.
+local function hook_items(p)
+  local items = {}
+  local clean = function(s) return (tostring(s):gsub("[%z\1-\31\127]", " ")) end
+  local list = function(xs)
+    local out = {}
+    for _, x in ipairs(type(xs) == "table" and xs or {}) do out[#out + 1] = clean(x) end
+    return table.concat(out, ", ")
+  end
+  for i, h in ipairs(type(p.hooks) == "table" and p.hooks or {}) do
+    if type(h) == "table" and str(h.id) ~= nil then
+      local what = (h.type == "webhook" and "sends to " or "runs ") .. clean(str(h.target) or "?")
+      if h.enabled == false then what = "off (" .. what .. ")" end
+      local sub = { "on " .. list(h.events) }
+      if str(h.label) ~= nil then table.insert(sub, 1, clean(h.label)) end
+      local given = list(h.given)
+      if given ~= "" then sub[#sub + 1] = (h.type == "webhook" and "headers " or "env ") .. given end
+      local n = tonumber(h.max_retries) or 0
+      if n > 0 then sub[#sub + 1] = "up to " .. n .. (n == 1 and " retry" or " retries") end
+      items[#items + 1] = { id = "hook:" .. i, title = "hook " .. clean(h.id) .. ": " .. what, subtitle = table.concat(sub, " · ") }
+    end
+  end
+  return items
+end
+
 -- The confirmation pick, titled with the preview's summary: Start (only when ready, with the
 -- tests line), errors and warnings, one row per role, one per test step (when there are several),
+-- one per script file and per notification hook,
 -- Edit settings, Save as workflow (templates), Cancel. Role, test and diagnostic rows do nothing
 -- when picked.
 local function confirm_items(L, p)
@@ -1376,6 +1403,7 @@ local function confirm_items(L, p)
       end
     end
   end
+  for _, it in ipairs(hook_items(p)) do items[#items + 1] = it end
   local edits = {}
   if can_pick_provider(L, p) then edits[#edits + 1] = "agents" end
   if test_param(p) ~= nil then edits[#edits + 1] = "test command" end

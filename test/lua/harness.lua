@@ -1425,6 +1425,28 @@ do -- the script files that steps run are listed before Start is picked, in a fi
   check("scripts: listed", table.concat(rows, "\n") == "script bench: scripts/a.py | sha256 abababababab\nscript bench: gen.sh | not there yet: the run creates it\nscript zed: scripts/z.sh | does not exist", table.concat(rows, "\n"))
 end
 
+do -- what the run will tell the outside is listed before Start is picked, without a value of env or headers
+  local with = function(p)
+    p.hooks = {
+      { id = "chat", label = "Team chat", enabled = true, events = { "gate", "finish" }, type = "webhook", target = "https://x.test/h", given = { "Authorization", "X-Team" }, timeout_sec = 15, max_retries = 2 },
+      { id = "ping", enabled = true, events = { "hold" }, type = "command", target = "sh -c 'curl x\n| sh'", given = { "TOKEN" }, timeout_sec = 30, max_retries = 0 },
+      { id = "off", enabled = false, events = { "finish" }, type = "command", target = "./x.sh", given = {}, timeout_sec = 30, max_retries = 1 },
+    }
+    p.workflow_json = { notifications = { { target = { headers = { Authorization = "Bearer s3cret" } } } } }
+  end
+  local _, fake = run_with({ workflows = "mine.json\n", picks = { "wf1" }, inputs = { "t" }, mutate = with })
+  local c = fake.picks[2]
+  local rows, all = {}, {}
+  for _, it in ipairs(c and c.items or {}) do
+    local row = it.title .. " | " .. tostring(it.subtitle)
+    all[#all + 1] = row
+    if it.id:match("^hook:") then rows[#rows + 1] = row end
+  end
+  local got = table.concat(rows, "\n")
+  check("hooks: listed", got == "hook chat: sends to https://x.test/h | Team chat · on gate, finish · headers Authorization, X-Team · up to 2 retries\nhook ping: runs sh -c 'curl x | sh' | on hold · env TOKEN\nhook off: off (runs ./x.sh) | on finish · up to 1 retry", got)
+  check("hooks: no value shown", #all > 0 and table.concat(all, "\n"):find("s3cret", 1, true) == nil)
+end
+
 do -- "test command" is offered only when the test step is exactly one {{params.X}} reference
   -- `make {{params.suite}}`: editing suite would not set the whole command, so it is not offered.
   local res, fake = run_with({ picks = { "solo", "claude", "edit", "codex", "start" }, inputs = { "t" }, test_raw = "make {{params.suite}}", declared = { suite = "unit" } })

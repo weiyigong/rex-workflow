@@ -305,10 +305,14 @@ under `[ Settings ]` (`,`) in the editor, or in the file:
 - **Command**: `argv` runs as it is written, in the project folder, with no shell and no `{{…}}`. The
   notification is JSON on stdin; `WF_HOOK_DELIVERY_ID`, `WF_HOOK_EVENT`, `WF_HOOK_ID`, `WF_RUN_ID` and
   `WF_WORKFLOW` are in the environment. `env` adds more. `timeout_sec` is 30 unless you set it (up to 300).
-- **Webhook**: the same JSON as a `POST`. Any 2xx answer is a delivery; redirects are not followed.
-  `timeout_sec` is 15 unless you set it.
-- **Sent once**: a delivery that failed is not repeated by itself, and one that was cut short is `unknown`,
-  because it may have arrived. If the receiver takes the same delivery id twice as one, set `idempotent` and
+- **Webhook**: the same JSON as one `POST`. Any 2xx answer is a delivery; redirects are not followed.
+  `timeout_sec` is 15 unless you set it. `Content-Type`, `Idempotency-Key` and your `idempotency_header` are
+  the hook's own: `headers` cannot set them.
+- **In order**: a hook is told one thing after the other. While one waits to be repeated, the next waits too;
+  other hooks go on.
+- **Sent once**: a delivery that failed (the program could not start or ended with another exit code than 0, the
+  address refused) is not repeated by itself. One that was cut short, that took too long after it was begun, or
+  whose command was ended by a signal is `unknown`, because it may have arrived. If the receiver takes the same delivery id twice as one, set `idempotent` and
   `max_retries` (up to 5): rex-wf then repeats it under the same id (`Idempotency-Key`, or `idempotency_header`).
 - **Never in the way**: the run does not wait for hooks, and one that fails does not fail the run. `rex-wf status`
   and the canvas say so.
@@ -318,9 +322,11 @@ rex-wf hooks --run <id> [--json]                    # what became of each, also 
 rex-wf hooks retry --run <id> <delivery_id | --all> # send again what failed or is unknown
 ```
 
-The preview and the launch confirmation list the hooks and the script files they run, and the names (not the
-values) of `env` and `headers`. Those values are plain text in the workflow file: do not commit a secret there; let a
-command read it from where you keep it.
+The preview, the launch confirmation and the one of Rex's command palette list the hooks, and the names (not the
+values) of `env` and `headers`. `rex-wf preview --json` also has the whole workflow in `workflow_json`, values
+included, because `plan_sha` covers it: treat that output as secret when a hook holds one. The values are plain text
+in the workflow file and in the run's folder (which only you can read): do not commit a secret there; let a command
+read it from where you keep it.
 
 ### Live logs
 
