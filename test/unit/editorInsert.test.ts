@@ -146,9 +146,9 @@ describe('WorkflowDoc M6 model (transact, pin, connect/insert checks, abandonMov
     expect(d.text()).toBe(t);
   });
 
-  it('insertOnEdge start.out->done with agent/shell/gate/join/report → ports done/ok/approved/out/out; at original index; label kept, ui dropped; validate().ok unchanged', () => {
-    const want: Record<string, string> = { agent: 'done', shell: 'ok', gate: 'approved', join: 'out', report: 'out' };
-    for (const type of ['agent', 'shell', 'gate', 'join', 'report'] as NodeType[]) {
+  it('insertOnEdge start.out->done with agent/shell/gate/join/report/wait → ports done/ok/approved/out/out/received; at original index; label kept, ui dropped; validate().ok unchanged', () => {
+    const want: Record<string, string> = { agent: 'done', shell: 'ok', gate: 'approved', join: 'out', report: 'out', wait: 'received' };
+    for (const type of ['agent', 'shell', 'gate', 'join', 'report', 'wait'] as NodeType[]) {
       const d = load({
         nodes: [
           { id: 'start', type: 'start', ui: { x: 16, y: 40 } },
@@ -206,7 +206,7 @@ describe('WorkflowDoc M6 model (transact, pin, connect/insert checks, abandonMov
     expect(d.insertCheck(`start.out->${sh}`, { node: 'ghost' })).toBe('no node "ghost"');
     // the fine ones
     expect(d.insertCheck(`start.out->${sh}`, { node: lone })).toBeNull();
-    for (const t of ['agent', 'shell', 'gate', 'join', 'report'] as NodeType[]) expect(d.insertCheck(`${sh}.ok->${ag}`, { type: t })).toBeNull();
+    for (const t of ['agent', 'shell', 'gate', 'join', 'report', 'wait'] as NodeType[]) expect(d.insertCheck(`${sh}.ok->${ag}`, { type: t })).toBeNull();
     // insertOnEdge throws the reason and changes nothing
     const t0 = d.text();
     expect(() => d.insertOnEdge(back, lone)).toThrow("can't insert into a loop edge");

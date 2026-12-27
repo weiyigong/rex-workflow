@@ -13,7 +13,7 @@ import type { Reference } from '../schema/references.ts';
 import { argvOf, commandText, interpreterFor, isScriptCall, plainWords, scriptArgv, scriptCall } from '../schema/shell.ts';
 import { parseTemplate } from '../schema/template.ts';
 import type { Diagnostic } from '../schema/validate.ts';
-import { DEFAULT_GATE_CHOICES, FAILURE_PORT, type GateChoice, type GateShow, NODE_ID_RE, type VerdictSpec, WorkflowNodeSchema, edgeId, envNameProblem, parseCwd, parseEdgeFrom, parseSession } from '../schema/workflow.ts';
+import { DEFAULT_GATE_CHOICES, FAILURE_PORT, type GateChoice, type GateShow, NODE_ID_RE, SIGNAL_NAME_RE, type VerdictSpec, WorkflowNodeSchema, edgeId, envNameProblem, parseCwd, parseEdgeFrom, parseSession } from '../schema/workflow.ts';
 import { type NativeAgents, PERMISSIONS, nativeWord } from './agentLibrary.ts';
 import { DEFAULT_MAX_TRAVERSALS, type RawEdge, type RawNode, type RawWorkflow, type WorkflowDoc, mergeWorkflow, rawData, rawVerdicts, roleOf } from './editor.ts';
 
@@ -281,7 +281,7 @@ export abstract class FormModel {
   }
 }
 
-const KIND: Record<string, string> = { agent: 'agent', shell: 'command', gate: 'human gate', join: 'join', report: 'report', end: 'end', start: 'start' };
+const KIND: Record<string, string> = { agent: 'agent', shell: 'command', gate: 'human gate', join: 'join', wait: 'wait for a signal', report: 'report', end: 'end', start: 'start' };
 
 // -----------------------------------------------------------------------------
 // The form of a line
@@ -434,6 +434,7 @@ const ABOUT: [RegExp, string][] = [
   [/^(land_|test_cwd)/, 'role'],
   [/^cwd_/, 'cwd'],
   [/^dispatch/, 'dispatcher'],
+  [/^wait_timeout/, 'timeout_sec'],
 ];
 
 /** Settings an existing pane cannot be given: its agent is already running. */
@@ -532,7 +533,7 @@ export class NodeFormModel extends FormModel {
     if (t === 'agent') return { new: 'agent', pane: 'run_in', reuse: 'session' }[this.runIn];
     if (t === 'gate') return `label:${this.gateChoices()[0]?.id}`;
     if (t === 'shell') return { inline: 'cmd', script: 'script', args: 'prog' }[this.runMode];
-    return ({ report: 'template', join: 'mode', end: 'outcome' } as Record<string, string>)[t ?? ''] ?? 'id';
+    return ({ report: 'template', join: 'mode', wait: 'signal', end: 'outcome' } as Record<string, string>)[t ?? ''] ?? 'id';
   }
 
   get remove(): string | null {
@@ -585,6 +586,17 @@ export class NodeFormModel extends FormModel {
         rows.push(...this.port('Then', 'out'), ...this.section('more', 'Advanced', '', [this.labelRow(n)]));
         break;
       }
+      case 'wait':
+        rows.push(
+          row('Waits for', text('signal', n.signal, { placeholder: 'deploy.finished', width: 34 }), info('a name for what happens outside')),
+          row('', info('rex-wf signal tells the step that it has happened; rex-wf status shows the exact command')),
+          row('Time limit', text('timeout_sec', n.timeout_sec, { placeholder: '0', width: 8 }), info('seconds; 0: as long as it takes')),
+          ...this.dataRows(n),
+          ...this.port('When received', 'received'),
+          ...this.port('If timed out', FAILURE_PORT.wait!, [], n.timeout_sec ? [] : [info('only with a time limit')]),
+          this.labelRow(n),
+        );
+        break;
       case 'report':
         rows.push(...this.area('Report', 'template', n.template), ...this.port('Then', 'out'), ...this.section('more', 'Advanced', '', [this.labelRow(n)]));
         break;
@@ -1098,8 +1110,16 @@ export class NodeFormModel extends FormModel {
       case 'cmd':
       case 'template':
         return d.setNodeField(id, key, value); // empty is a problem to show, not a field to drop
+      case 'signal': {
+        const name = value.trim();
+        if (!SIGNAL_NAME_RE.test(name)) throw new Error(name ? 'up to 64 letters, digits and . _ : -, starting with a letter or digit' : 'a signal needs a name');
+        return d.setNodeField(id, key, name);
+      }
       case 'timeout_sec':
-        return count(key, 1);
+        if (n.type !== 'wait') return count(key, 1);
+        count(key, 0);
+        if (d.node(id)![key] === 0) d.setNodeField(id, key, undefined); // that is what it is without one
+        return;
       case 'quiet_after_sec':
         return count(key, 0);
       case 'requires_files': {

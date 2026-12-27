@@ -130,7 +130,7 @@ describe('M6 chrome', () => {
       expect(L.toolbox.h).toBe(rows - 3);
       PRESETS.slice(0, L.toolbox.h).forEach((t, i) => expect(hitChrome(L, 1, L.toolbox.y + i)).toEqual({ kind: 'tool', preset: t.id }));
     }
-    const T = layout(100, 15); // 11 rows: the toggle and all ten items, no headings
+    const T = layout(100, 16); // 12 rows: the toggle and all eleven items, no headings
     expect(hitChrome(T, 1, T.toolbox.y)).toEqual({ kind: 'toolboxToggle' });
     PRESETS.forEach((t, i) => expect(hitChrome(T, 1, T.toolbox.y + 1 + i)).toEqual({ kind: 'tool', preset: t.id }));
   });
@@ -191,12 +191,12 @@ describe('M6 chrome', () => {
     const L = layout(180, 45);
     const scr = new Screen(180, 45);
     drawChrome(scr, p, L, ST);
-    const tb = scr.dump().split('\n').slice(1, 19).map((l) => l.slice(0, 19).trimEnd());
+    const tb = scr.dump().split('\n').slice(1, 20).map((l) => l.slice(0, 19).trimEnd());
     expect(tb).toEqual([
       ' Add nodes «',
       ' AI', ' ◉  Agent', ' ◈  Custom Agent', ' ↗  Existing Agent',
       ' Automation', ' >_ Command', ' #! Script', ' ✓  Test',
-      ' Control', ' ◇  Human Gate', ' ⊕  Join',
+      ' Control', ' ◇  Human Gate', ' ⊕  Join', ' ◷  Wait / Signal',
       ' Output', ' ≡  Report', ' ◎  End',
       '', ' drag onto a line', ' or click a +',
     ]);
@@ -267,7 +267,7 @@ describe('M6 chrome', () => {
           const tools = got.flatMap((t) => (t.kind === 'tool' ? [t.preset] : []));
           expect(tools).toEqual(PRESETS.slice(0, tools.length).map((t) => t.id));
           expect(got.filter((t) => t.kind === 'addPlace')).toHaveLength(line ? 2 : 0);
-          a.rows.forEach((r, i) => r.kind === 'item' && expect(rowText(scr, y + 1 + i)).toContain(`[${r.digit}] `));
+          a.rows.forEach((r, i) => r.kind === 'item' && expect(rowText(scr, y + 1 + i)).toContain(`[${r.preset.key}] `));
           if (rows >= 24) expect(tools).toHaveLength(PRESETS.length);
           expect(hitAddList(a, x, y)).toEqual({ kind: 'inert' });
           expect(hitAddList(a, x - 1, y)).toEqual({ kind: 'outside' });

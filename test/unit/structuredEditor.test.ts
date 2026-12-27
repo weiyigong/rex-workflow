@@ -66,7 +66,7 @@ describe('toolbox presets', () => {
       expect(JSON.stringify(n)).not.toContain('preset');
       if (p.type === 'shell') expect(Object.keys(n).filter((k) => k === 'cmd' || k === 'argv')).toHaveLength(1);
     }
-    expect(PRESETS.map((p) => p.label)).toEqual(['Agent', 'Custom Agent', 'Existing Agent', 'Command', 'Script', 'Test', 'Human Gate', 'Join', 'Report', 'End']);
+    expect(PRESETS.map((p) => p.label)).toEqual(['Agent', 'Custom Agent', 'Existing Agent', 'Command', 'Script', 'Test', 'Human Gate', 'Join', 'Wait / Signal', 'Report', 'End']);
     expect(presetOf('existing').fields).toMatchObject({ target: 'attach' });
     expect(presetOf('test').fields).toMatchObject({ role: 'test' });
   });

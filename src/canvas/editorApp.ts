@@ -463,6 +463,8 @@ export class EditorApp {
         return `${Array.isArray(n.choices) ? n.choices.length : 2} choices`;
       case 'join':
         return String(n.mode ?? 'all');
+      case 'wait':
+        return `for ${n.signal ?? 'no signal yet'}`;
       default:
         return n.type;
     }
@@ -715,7 +717,7 @@ export class EditorApp {
       const v = this.form!.view;
       text = v.picker?.title ?? `${v.model.title}  ·  Ctrl-S apply · Esc close`;
     } else if (m.kind === 'add') {
-      text = `Add step: its digit adds it${m.line ? ' · Tab where it goes' : ''} · Esc cancel`;
+      text = `Add step: its key adds it${m.line ? ' · Tab where it goes' : ''} · Esc cancel`;
     } else if (hint) {
       text = hint.text;
       style = { ...bar, fg: hint.fg, bold: true };
@@ -1369,7 +1371,7 @@ export class EditorApp {
           this.hotClick = { x, y, at: this.now(), mode: m };
           return this.addPick(m, presetOf(t.preset));
         }
-        // A click adds next to the selection as `a` + its digit, but never over another box (a double
+        // A click adds next to the selection as `a` + its key, but never over another box (a double
         // click adds once).
         if (count === 1) {
           const id = this.addNodeOf(presetOf(t.preset), this.defaultAddCell());
@@ -1792,8 +1794,8 @@ export class EditorApp {
     if (k.kind === 'key') {
       if (k.name === 'esc') this.mode = { kind: 'normal' };
       else if (m.line && ['tab', 'backtab', 'up', 'down', 'left', 'right'].includes(k.name)) m.place = m.place === 'line' ? 'canvas' : 'line';
-    } else if (/^[0-9]$/.test(k.ch) && !k.ctrl) {
-      const preset = PRESETS[(Number(k.ch) + 9) % 10];
+    } else if (!k.ctrl) {
+      const preset = PRESETS.find((p) => p.key === k.ch);
       if (preset) this.addPick(m, preset);
     }
   }

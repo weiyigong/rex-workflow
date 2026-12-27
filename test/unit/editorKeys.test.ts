@@ -132,13 +132,14 @@ for (const pref of ['open', 'closed'] as const) {
       expect(h.a.message).toMatchObject({ text: 'the start node cannot be deleted', error: true });
     });
 
-    it('a + 1..9, 0 adds each preset; in a hand-placed layout, right of the selection as before M6', async () => {
+    it('a + its key adds each preset (1..9 and 0 as before there was a wait); in a hand-placed layout, right of the selection as before M6', async () => {
       const h = open();
-      for (const [i, t] of PRESETS.entries()) {
+      expect(PRESETS.filter((t) => t.id !== 'wait').map((t) => t.key).join('')).toBe('1234567890');
+      for (const t of PRESETS) {
         h.a.view.selected = 'a';
         h.a.render();
         const b = h.a.scene.boxes.get('a');
-        await keys(h, ch('a'), ch(String((i + 1) % 10)));
+        await keys(h, ch('a'), ch(t.key));
         const n = h.a.doc.json.nodes.at(-1);
         expect(n).toMatchObject({ type: t.type, ...t.fields });
         if (t.ask) while (h.a.mode.kind !== 'normal') await h.key(named('esc')); // the agent / slot question

@@ -218,8 +218,8 @@ export function hitChrome(L: EditorLayout, x: number, y: number): Target | null 
   return null;
 }
 
-/** The open Add step list: where the step goes (when there is a choice), then every preset, each with its digit. */
-export type AddRow = { kind: 'place'; place: 'line' | 'canvas'; text: string } | { kind: 'group'; name: string } | { kind: 'item'; preset: Preset; digit: string } | { kind: 'text'; text: string };
+/** The open Add step list: where the step goes (when there is a choice), then every preset, each with its key. */
+export type AddRow = { kind: 'place'; place: 'line' | 'canvas'; text: string } | { kind: 'group'; name: string } | { kind: 'item'; preset: Preset } | { kind: 'text'; text: string };
 export interface AddList {
   /** The box, its frame included. */
   rect: Rect;
@@ -235,11 +235,9 @@ export function addList(L: EditorLayout, line: string | null, near?: { x: number
   const room = L.ruleRow - top - 2;
   const places: AddRow[] = line ? [{ kind: 'place', place: 'line', text: `into ${line}` }, { kind: 'place', place: 'canvas', text: 'on the canvas, to connect' }] : [];
   // As the toolbox: headings and the hint go first where rows are short.
-  let digit = 0;
   const items = toolboxRows(room - places.length + 1)
     .filter((r) => r.kind !== 'toggle' && r.kind !== 'hint')
-    .slice(0, Math.max(0, room - places.length)) // its digit adds what has no room
-    .map((r): AddRow => (r.kind === 'item' ? { ...r, digit: String(++digit % 10) } : (r as AddRow)));
+    .slice(0, Math.max(0, room - places.length)) as AddRow[]; // its key adds what has no room
   const rows = [...places, ...items];
   if (rows.length + 2 <= room) rows.push({ kind: 'text', text: '' }, { kind: 'text', text: line ? 'click or drag one · Tab where · Esc' : 'click one, or drag it onto a line' });
   const w = Math.min(L.cols, 2 + Math.max(...rows.map((r) => (r.kind === 'place' ? textWidth(r.text) + 4 : 0)), 37));
@@ -262,7 +260,7 @@ export function drawAddList(scr: Screen, p: Palette, a: AddList, place: 'line' |
     if (r.kind !== 'item') return void scr.text(x + 2, ry, r.kind === 'group' ? r.name : r.text, { ...bg, fg: p.dim, bold: r.kind === 'group' }, w - 4);
     const st: Style = { bg: r.preset.id === active ? p.selBg : p.barBg, fg: p.fg };
     scr.fill(x + 1, ry, w - 2, 1, ' ', st);
-    scr.text(x + 2, ry, `[${r.digit}]`, { ...st, fg: p.dim }, w - 3);
+    scr.text(x + 2, ry, `[${r.preset.key}]`, { ...st, fg: p.dim }, w - 3);
     scr.text(x + 6, ry, r.preset.icon, { ...st, fg: p.accent, bold: true }, w - 7);
     scr.text(x + 9, ry, r.preset.label, st, w - 10);
   });
