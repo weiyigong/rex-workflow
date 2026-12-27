@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { RUN_ID_RE } from '../schema/io.ts';
+import type { HomeStart } from '../canvas/homeApp.ts';
 import type { DaemonFeature, FocusTarget, RunSnapshot } from '../schema/ipc.ts';
 import { formatDiagnostic } from '../schema/validate.ts';
 import { replay } from '../engine/core.ts';
@@ -38,6 +39,8 @@ function exactTarget(node: string | undefined, iter: string | undefined, pending
 const USAGE = `rex-wf — visual multi-agent workflows in Rex
 
   rex-wf                     Home: what needs you, runs, workflows, templates (in a terminal)
+  rex-wf home [--run <workflow> | --new | --template]   (Home, also while one run is active; or begin a launch,
+                             a new workflow, or a template)
   rex-wf demo [--fast]       Practice recovery and approval with no agents or repo edits
   rex-wf doctor [--json] [--config <path>]   Check the environment without making changes
   rex-wf preview <workflow|template> [template flags] [--param k=v]... [--bind slot=block]... [--json] | preview --last
@@ -66,7 +69,7 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf ref <node> | refs <join> | branch <node>   (inside a run: REX_WF_RUN or --run)
   rex-wf clean [--run <id>] [--yes]
   rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--state-dir <dir>] [--plugin] [--update | --uninstall | --rollback [backup-path]]
-  rex-wf plugin              (the read-only Rex 1.1 blocks; Rex starts it, see init-lua --plugin)
+  rex-wf plugin              (the Rex 1.1 blocks: Home, Needs You, Monitor; Rex starts it, see init-lua --plugin)
   rex-wf daemon
 `;
 
@@ -103,13 +106,13 @@ async function pickRun(explicit: string | undefined): Promise<{ runId: string; r
 const isTty = () => !!(process.stdout.isTTY && process.stdin.isTTY);
 
 /** The Home screen and whatever it opens, in this terminal, until the user quits Home. */
-async function openHome(): Promise<number> {
+async function openHome(start?: HomeStart): Promise<number> {
   const repo = await repoRoot(process.cwd()).catch(() => null);
   const branch = repo ? await currentBranch(repo).catch(() => null) : null;
   const { HomeApp, defaultHomeSteps, runHome } = await import('../canvas/homeApp.ts');
   const bin = binPath();
   const workdir = await workspaceAt(process.cwd()).then((w) => w.dir, () => undefined);
-  const sig = await runHome(new HomeApp({ repo, branch, bin, ...(workdir ? { workdir } : {}) }), defaultHomeSteps({ repo, bin }));
+  const sig = await runHome(new HomeApp({ repo, branch, bin, ...(workdir ? { workdir } : {}), ...(start ? { start } : {}) }), defaultHomeSteps({ repo, bin }));
   return sig ? 128 + (os.constants.signals[sig] ?? 0) : 0;
 }
 
@@ -149,6 +152,16 @@ async function main(argv: string[]): Promise<number> {
 
     case 'new':
       return runNew(rest);
+
+    case 'home': {
+      const { values } = parseArgs({ args: rest, options: { run: { type: 'string' }, new: { type: 'boolean' }, template: { type: 'boolean' } } });
+      if (!isTty()) throw new CliError('rex-wf home needs a terminal', 2);
+      if ([values.run, values.new, values.template].filter((v) => v !== undefined).length > 1) throw new CliError('use one of --run, --new and --template', 2);
+      if (values.new) return openHome({ kind: 'new' });
+      if (values.template) return openHome({ kind: 'template' });
+      if (values.run === undefined) return openHome();
+      return openHome({ kind: 'run', file: resolveWorkflowFile(await repoRoot(process.cwd()), values.run) });
+    }
 
     case 'demo': {
       const { runDemo } = await import('./demo.ts');

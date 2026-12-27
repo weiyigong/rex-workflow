@@ -1617,3 +1617,34 @@ describe('a pane on another host', () => {
     expect(await offered('Discuss between open agents…')).toEqual(['b-cl']);
   });
 });
+
+describe('Home that begins with something (rex-wf home --run, --new, --template)', () => {
+  const begin = async (start: HomeOptions['start'], over: { repo?: null } = {}) => {
+    const c = home({ ...over, opts: { start, detect: only('claude', 'codex') } });
+    c.a.begin();
+    await vi.waitFor(() => expect(c.a.mode.kind === 'busy').toBe(false));
+    return c;
+  };
+
+  it('shows the preview of the workflow, and starts nothing by itself', async () => {
+    gitRepo();
+    const file = writeWorkflow('plan', generateWorkflow('solo'));
+    const { a } = await begin({ kind: 'run', file });
+    await vi.waitFor(() => expect(a.mode.kind).toBe('launch'));
+    expect(a.closed).toBe(false);
+    await a.onKey(named('esc'));
+    expect(selectedText(a)).toBe('plan'); // back in the list, on it
+    a.begin(); // once only: Home comes back here after each step
+    expect(a.mode.kind).toBe('normal');
+  });
+
+  it('asks for a name, or lists the templates', async () => {
+    expect((await begin({ kind: 'new' })).a.mode).toMatchObject({ kind: 'input', title: 'New workflow name' });
+    expect((await begin({ kind: 'template' })).a.mode).toMatchObject({ kind: 'menu', title: 'New workflow from a template' });
+  });
+
+  it('says why it cannot', async () => {
+    expect(dump((await begin({ kind: 'run', file: '/nowhere.json' })).a).at(-1)).toContain('/nowhere.json is not one of');
+    expect(dump((await begin({ kind: 'new' }, { repo: null })).a).at(-1)).toContain('needs a Git repository');
+  });
+});

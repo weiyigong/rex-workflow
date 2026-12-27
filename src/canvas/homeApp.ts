@@ -12,19 +12,19 @@ import path from 'node:path';
 import { attentionReason, needsAttention } from '../schema/attention.ts';
 import type { FocusTarget, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
-import type { RunPaths } from '../engine/paths.ts';
 import { recheckPane } from '../engine/panes.ts';
 import type { ProviderProbe } from '../engine/providers/detect.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { type Capture, type ReplyRex, captureReply, dropDraft, newDraftDir, saveReplies } from '../engine/replies.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { MAX_REPLIES } from '../engine/runInputs.ts';
-import { type RunIndexEntry, entryPaths, readRunsIndex } from '../engine/runsIndex.ts';
+import { type RunIndexEntry, entryPaths, readRunsIndex, sameDir } from '../engine/runsIndex.ts';
 import { type AgentDefinitionInput, PROVIDERS } from '../schema/agents.ts';
 import { type LaunchTemplate, MAX_CODERS, TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName } from '../cli/new.ts';
 import { type LaunchFiles, type LaunchPreview, type PreviewSource, buildPreview, previewArgs } from '../cli/preview.ts';
-import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId, validateFile } from '../cli/workflowFiles.ts';
+import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId } from '../cli/workflowFiles.ts';
 import { Screen, fit, fitTail, textWidth } from './buffer.ts';
+import { TEMPLATE_HINTS, type WorkflowCheck, type WorkflowEntry, WorkflowScan, age, firstLine, progress, recentRuns, runFiles } from './homeData.ts';
 import { blockingErrors, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
 import { type AgentEntry, agentEntries, installedAgents, projectAgents, saveProjectAgent } from './agentLibrary.ts';
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
@@ -45,6 +45,9 @@ export type HomeExit =
   /** `runId`: the id passed to `rex-wf run --run-id`, so `then: 'canvas'` knows which canvas to open. */
   | { kind: 'exec'; argv: string[]; cwd: string; then?: 'canvas'; runId?: string };
 
+/** `run`: preview and launch a saved workflow; `new`: name one and draw it; `template`: pick a template. */
+export type HomeStart = { kind: 'run'; file: string } | { kind: 'new' } | { kind: 'template' };
+
 export type HomeIpc = Pick<IpcClient, 'call' | 'onEvent' | 'close'>;
 
 export interface HomeOptions {
@@ -59,6 +62,8 @@ export interface HomeOptions {
   readIndex?: () => Record<string, RunIndexEntry>;
   now?: () => number;
   term?: Term;
+  /** Begin with this, as if it had been picked from the list. */
+  start?: HomeStart;
   /** ✓/✗ for a saved workflow (default: the CLI's validateFile). */
   validate?: (file: string) => WorkflowCheck;
   /** runs.json re-poll interval (ms). */
@@ -69,14 +74,6 @@ export interface HomeOptions {
   detect?: () => ProviderProbe[];
   /** Rex for the pane picker and pane checks (default: a RexClient, made when first needed). */
   panes?: ReplyRex;
-}
-
-export interface WorkflowCheck {
-  ok: boolean;
-  /** The workflow's `name` (for the run id), when it parsed. */
-  name?: string;
-  /** First error, for a ✗ row. */
-  error?: string;
 }
 
 type Section = 'needs' | 'running' | 'workflows' | 'create' | 'recent';
@@ -137,26 +134,7 @@ interface Launch {
   task: string | null;
 }
 
-interface WorkflowEntry extends WorkflowCheck {
-  file: string;
-  base: string;
-}
-
-const RECENT_MAX = 10;
 const CLOSED = Symbol('home closed');
-const TEMPLATE_HINTS: Record<TemplateName, string> = {
-  solo: 'one agent in a worktree → checks → land gate',
-  pair: 'coder + reviewer on another model → land gate',
-  discuss: 'two agents trade rounds → synthesis report',
-  panel: 'several agents in parallel → synthesized report',
-  team: 'planner → parallel coders → reviewer → land',
-  race: 'several models race; a judge picks the winner',
-  lead: 'a lead agent dispatches a helper pool each round',
-  gated: 'team with plan, escalation and land gates',
-};
-
-const firstLine = (s: string | null | undefined) => (s ?? '').split('\n')[0]!.trim();
-
 /** Keep the leading repo name and the trailing run suffix / #iter visible in narrow inbox rows. */
 function fitDestination(sub: string, width: number): string {
   if (textWidth(sub) <= width) return sub;
@@ -184,7 +162,7 @@ export class HomeApp {
   private readonly rex: { blockExists(block: string): Promise<boolean> };
   private readonly readIndex: () => Record<string, RunIndexEntry>;
   private readonly now: () => number;
-  private readonly validate: (file: string) => WorkflowCheck;
+  private readonly scan: WorkflowScan | null;
   private p: Palette = palette(true);
   private readonly themes = new ThemeProbe();
   private mode: Mode = { kind: 'normal' };
@@ -195,7 +173,6 @@ export class HomeApp {
   private index: Record<string, RunIndexEntry> = Object.create(null);
   private snaps = new Map<string, RunSnapshot>();
   private workflows: WorkflowEntry[] = [];
-  private readonly checked = new Map<string, { stamp: string; check: WorkflowCheck }>();
   private ipc: HomeIpc | null = null;
   private connecting = false;
   private daemonError: string | null = null;
@@ -211,6 +188,8 @@ export class HomeApp {
   private draft: string | null = null;
   /** Bumped by Esc while a preview is being built: its result is then dropped. */
   private launchSeq = 0;
+  /** What to begin with, once. */
+  private first: HomeStart | null;
 
   constructor(o: HomeOptions) {
     this.o = o;
@@ -219,7 +198,8 @@ export class HomeApp {
     this.rex = o.rex ?? new RexClient();
     this.readIndex = o.readIndex ?? readRunsIndex;
     this.now = o.now ?? Date.now;
-    this.validate = o.validate ?? ((file) => defaultCheck(o.repo ?? path.dirname(file), file));
+    this.scan = o.repo ? new WorkflowScan(o.repo, o.validate) : null;
+    this.first = o.start ?? null;
   }
 
   /** Show a message the next time Home is drawn (a sub-step that failed reports here). */
@@ -269,6 +249,7 @@ export class HomeApp {
       this.refresh();
       this.render();
       this.maybeConnect();
+      this.begin();
       timers.push(setInterval(() => void this.tick().catch((e: Error) => this.flash(e.message, true)), this.o.pollMs ?? 2000));
       timers.push(
         setInterval(
@@ -362,66 +343,7 @@ export class HomeApp {
     this.index = this.readIndex();
     const live = new Set(this.active(null).map((e) => e.run_id));
     for (const id of [...this.snaps.keys()]) if (!live.has(id)) this.snaps.delete(id);
-    this.workflows = this.scanWorkflows();
-  }
-
-  private scanWorkflows(): WorkflowEntry[] {
-    if (!this.o.repo) return [];
-    const dir = path.join(this.o.repo, '.rex-wf', 'workflows');
-    let names: string[];
-    try {
-      names = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
-    } catch {
-      return [];
-    }
-    const out: WorkflowEntry[] = [];
-    const agents = this.agentsStamp();
-    for (const f of names) {
-      const file = path.join(dir, f);
-      let stamp: string;
-      try {
-        const st = fs.statSync(file);
-        if (!st.isFile()) continue;
-        stamp = `${st.mtimeMs}:${st.size}|${agents}`;
-      } catch {
-        continue;
-      }
-      let c = this.checked.get(file);
-      if (!c || c.stamp !== stamp) {
-        let check: WorkflowCheck;
-        try {
-          check = this.validate(file);
-        } catch (e) {
-          // validateFile prefixes parse errors with the path; the row already names the file.
-          check = { ok: false, error: firstLine((e as Error).message).replace(`${file}: `, '') };
-        }
-        c = { stamp, check };
-        this.checked.set(file, c);
-      }
-      out.push({ file, base: f.slice(0, -5), ...c.check });
-    }
-    return out;
-  }
-
-  /** The version of .rex-wf/agents/ (validation resolves agent names there): a change revalidates every workflow. */
-  private agentsStamp(): string {
-    const dir = path.join(this.o.repo!, '.rex-wf', 'agents');
-    try {
-      return fs
-        .readdirSync(dir)
-        .sort()
-        .map((f) => {
-          try {
-            const st = fs.statSync(path.join(dir, f));
-            return `${f}:${st.mtimeMs}:${st.size}`;
-          } catch {
-            return f;
-          }
-        })
-        .join(',');
-    } catch {
-      return '';
-    }
+    this.workflows = this.scan?.read() ?? [];
   }
 
   /** Connect to the daemon in the background, only while an active run exists (never autostart it otherwise). */
@@ -583,10 +505,7 @@ export class HomeApp {
     item({ key: 'create:demo', section: 'create', text: 'Try demo', sub: 'a sample run with fake agents', enter: () => ({ kind: 'exec', argv: [this.o.bin, 'demo'], cwd: repo ?? process.cwd() }) });
 
     // 5. Recent
-    const recent = Object.values(this.index)
-      .filter((e) => e.status === 'ended' && (!repo || e.repo === repo))
-      .sort((a, b) => b.started_at.localeCompare(a.started_at))
-      .slice(0, RECENT_MAX);
+    const recent = recentRuns(this.index, repo);
     header('recent', 'Recent', recent.length);
     for (const e of recent) {
       const sub = [e.run_id, repo ? null : repoName(e.repo), age(this.now() - Date.parse(e.started_at))].filter(Boolean).join(' · ');
@@ -625,12 +544,27 @@ export class HomeApp {
   // Actions
   // ---------------------------------------------------------------------------
 
+  private begin(): void {
+    const start = this.first;
+    this.first = null;
+    if (!start) return;
+    void this.act(() => {
+      if (!this.o.repo) return this.flash('this needs a Git repository', true);
+      if (start.kind === 'new') return this.newWorkflow();
+      if (start.kind === 'template') return this.templateMenu();
+      const w = this.workflows.find((x) => sameDir(x.file, start.file));
+      if (!w) return this.flash(`${start.file} is not one of this repository's workflows`, true);
+      this.selKey = `wf:${w.file}`;
+      return this.runFlow(w);
+    }).catch((e: Error) => this.flash(e.message, true));
+  }
+
   private runFlow(w: WorkflowEntry): Promise<ActResult> | void {
     if (!w.ok) {
       // Validation also depends on things outside the file (native agent profiles): check again
       // before refusing, so a fix made elsewhere counts without restarting Home.
-      this.checked.delete(w.file);
-      this.workflows = this.scanWorkflows();
+      this.scan?.forget(w.file);
+      this.workflows = this.scan?.read() ?? [];
       w = this.workflows.find((x) => x.file === w.file) ?? w;
     }
     if (!w.ok) return this.flash(`${w.base} is invalid${w.error ? `: ${w.error}` : ''} (e edits it)`, true);
@@ -1144,7 +1078,7 @@ export class HomeApp {
 
   private viewRecent(e: RunIndexEntry): HomeExit | void {
     const paths = entryPaths(e);
-    const files = [paths.summaryFile, ...reportFiles(paths)].filter((f) => fs.existsSync(f));
+    const files = runFiles(e);
     if (!files.length) return this.flash(`${e.run_id}: no summary yet (${e.artifacts_dir ? paths.summaryFile : path.relative(e.repo, paths.summaryFile)})`, true);
     return { kind: 'pager', files };
   }
@@ -1442,60 +1376,6 @@ function launchKeys(l: Launch): string {
   if (l.source.kind === 'template' && !l.replies && l.preview.workspace_kind === 'git') keys.push('[W] Save as workflow');
   keys.push('[Esc] cancel');
   return keys.join(' · ');
-}
-
-/** `done/total` over the work nodes (start / end markers do not count). */
-function progress(s: RunSnapshot, p: Palette): string {
-  const work = s.nodes.filter((n: NodeView) => n.type !== 'start' && n.type !== 'end');
-  const done = work.filter((n) => statusStyle(n, p).badge.startsWith('✓')).length;
-  return `${done}/${work.length} done`;
-}
-
-function age(ms: number): string {
-  if (!Number.isFinite(ms)) return '';
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return 'just now';
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
-}
-
-/** The latest report.md of every report node of a run. */
-function reportFiles(paths: RunPaths): string[] {
-  const out: string[] = [];
-  let nodes: string[];
-  try {
-    nodes = fs.readdirSync(paths.nodesDir).filter((n) => !n.startsWith('_')).sort();
-  } catch {
-    return out;
-  }
-  for (const n of nodes) {
-    let iters: number[];
-    try {
-      iters = fs
-        .readdirSync(paths.nodeDir(n))
-        .map((d) => /^iter-(\d+)$/.exec(d)?.[1])
-        .filter((d): d is string => d !== undefined)
-        .map(Number)
-        .sort((a, b) => b - a);
-    } catch {
-      continue;
-    }
-    for (const i of iters) {
-      const f = path.join(paths.iterDir(n, i), 'report.md');
-      if (fs.existsSync(f)) {
-        out.push(f);
-        break;
-      }
-    }
-  }
-  return out;
-}
-
-function defaultCheck(repo: string, file: string): WorkflowCheck {
-  const r = validateFile(repo, file);
-  const err = r.diagnostics.find((d) => d.level === 'error');
-  return { ok: r.ok, name: r.workflow?.name, error: err ? `${err.at ? `${err.at}: ` : ''}${err.message}` : undefined };
 }
 
 // ---------------------------------------------------------------------------

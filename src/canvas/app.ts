@@ -16,9 +16,11 @@ import { readNotifyPrefs } from '../engine/notify.ts';
 import { runInputInfos } from '../engine/runInputs.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
 import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
-import { type CardEvent, DecisionCard } from './decisionCard.ts';
-import { DecisionModel, choiceFor } from './decisionModel.ts';
-import { FileView, readHead } from './fileView.ts';
+import type { CardEvent, DecisionCard } from './decisionCard.ts';
+import { DecisionDesk } from './decisionDesk.ts';
+import { choiceFor } from './decisionModel.ts';
+import { openFloatingPane } from './filePane.ts';
+import { FileView } from './fileView.ts';
 import { type GraphViewModel, atWork, graphOfRun } from './graphModel.ts';
 import { type Palette, type Scene, SceneCache, type ViewState, clampView, drawGraph, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
 import { GestureTracker } from './gesture.ts';
@@ -61,7 +63,6 @@ const RESUMABLE_HOLDS = new Set(['dead_agent', 'spawn_failed', 'startup_timeout'
 const VIEW_TOGGLE = '[ Graph | List ]';
 /** A second click this soon after the first is the same click (never two actions). */
 const DOUBLE_CLICK_MS = 400;
-const REVIEW_BYTES = 64 * 1024;
 const CLOSED = Symbol('canvas closed');
 
 export class CanvasApp {
@@ -109,10 +110,7 @@ export class CanvasApp {
   private openPanes: ReadonlySet<string> = new Set();
   /** The user went from here to an agent pane: keep the selection for their return. */
   private away = false;
-  /** Cards whose decision is under way, shown or not: the answer belongs to them alone. */
-  private readonly sending = new Set<DecisionCard>();
-  /** Feedback written on cards that were closed, by `node/iter`. Never saved anywhere. */
-  private readonly drafts = new Map<string, string>();
+  private readonly desk = new DecisionDesk((params) => this.ipc.call('gate_decide', params));
   /** When a card closed (ms): the second click of a double click must not reach the graph under it. */
   private cardClosedAt = 0;
 
@@ -327,12 +325,7 @@ export class CanvasApp {
     // (core.derived checks the pause flag first); while nodes run the state says 'running' either way.
     if (s.state === 'paused') this.pauseRequested = s.detail === 'you paused';
     else if (s.state === 'ended') this.pauseRequested = false;
-    for (const key of this.drafts.keys()) if (!s.nodes.some((n) => n.status === 'waiting on you' && gateKey(n.id, n.iter) === key)) this.drafts.delete(key);
-    const shown = this.card();
-    for (const card of new Set([...this.sending, ...(shown ? [shown] : [])])) {
-      card.model.observe(s);
-      this.readReview(card);
-    }
+    this.desk.observe(s, this.card());
     this.emitRecords();
     if (this.initialFocus) {
       const target = this.initialFocus;
@@ -738,7 +731,7 @@ export class CanvasApp {
     const m = this.mode;
     if (m.kind === 'card') {
       m.card.paste(text);
-      this.keepDraft(m.card);
+      this.desk.keepDraft(m.card);
     } else if (m.kind === 'input') m.buf += cleanPaste(text, false);
     else return this.flash('paste ignored: only a text prompt takes pasted text', true);
     this.touch();
@@ -895,10 +888,7 @@ export class CanvasApp {
     let why = '';
     if (self) {
       try {
-        const session = await this.rex.sessionOf(self);
-        const win = session && (await this.rex.listBlocks(session)).find((b) => b.block_id === self)?.window_id;
-        if (!win) throw new Error('canvas window not found');
-        await this.rex.newFloating(session, win, { label: `log ${n.label}`, argv: [binPath(), 'log', n.id, '--run', this.runId, '--iter', String(n.iter)], cwd: this.snap!.repo, env: runEnv() });
+        await openFloatingPane(this.rex, self, { label: `log ${n.label}`, argv: [binPath(), 'log', n.id, '--run', this.runId, '--iter', String(n.iter)], cwd: this.snap!.repo, env: runEnv() });
         return;
       } catch (e) {
         why = (e as Error).message.split('\n')[0]!;
@@ -946,31 +936,11 @@ export class CanvasApp {
   }
 
   private openCard(n: NodeView, o: { guarded?: boolean; key?: string } = {}): void {
-    // A card closed while its decision was under way still waits for the answer.
-    let card = [...this.sending].find((c) => c.model.node === n.id && c.model.iter === n.iter);
-    if (!card) {
-      card = new DecisionCard(new DecisionModel(this.snap!, { node_id: n.id, iter: n.iter }, this.drafts.get(gateKey(n.id, n.iter))), o);
-      this.readReview(card);
-    } else if (o.key) card.saw({ kind: 'char', ch: o.key, ctrl: false, alt: false });
-    this.mode = { kind: 'card', card };
-  }
-
-  /** The daemon writes gate.md a moment after the gate starts to wait, and again when the integration moves. */
-  private readReview(card: DecisionCard): void {
-    const file = card.model.evidence.find((e) => path.basename(e.file) === 'gate.md')?.file;
-    try {
-      card.model.review = file ? readHead(file, { maxBytes: REVIEW_BYTES }).lines.join('\n') : null;
-    } catch {
-      card.model.review = null;
-    }
-  }
-
-  private keepDraft({ model }: DecisionCard): void {
-    if (model.phase.kind === 'writing') this.drafts.set(gateKey(model.node, model.iter), model.draft);
+    this.mode = { kind: 'card', card: this.desk.card(this.snap!, n, o) };
   }
 
   private async onCard(card: DecisionCard, e: CardEvent): Promise<void> {
-    this.keepDraft(card);
+    this.desk.keepDraft(card);
     if (e?.kind === 'send') return this.decide(card, e.params);
     if (e?.kind === 'close') this.closeCard();
     this.render();
@@ -983,26 +953,16 @@ export class CanvasApp {
   }
 
   private async decide(card: DecisionCard, params: IpcMethods['gate_decide']['params']): Promise<void> {
-    const { model } = card;
-    this.sending.add(card);
+    const sent = this.desk.send(card, params);
     this.render();
-    let failed = '';
-    try {
-      model.answered(await this.ipc.call('gate_decide', params));
-    } catch (e) {
-      failed = (e as Error).message;
-      model.failed(failed);
-    }
-    this.sending.delete(card);
+    const { decided, failed } = await sent;
     if (this.closed) return;
     const shown = this.card() === card;
-    if (model.phase.kind === 'decided') {
-      this.drafts.delete(gateKey(model.node, model.iter));
+    if (decided) {
       if (shown) this.closeCard();
-      return this.flash(`${model.label}: ${model.phase.choice.label}`);
+      return this.flash(decided);
     }
-    this.readReview(card);
-    if (failed && !shown) this.flash(`${model.label}: ${failed}`, true);
+    if (failed && !shown) this.flash(`${card.model.label}: ${failed}`, true);
     else this.render();
   }
 
@@ -1022,10 +982,7 @@ export class CanvasApp {
     let why = '';
     if (self) {
       try {
-        const session = await this.rex.sessionOf(self);
-        const win = session && (await this.rex.listBlocks(session)).find((b) => b.block_id === self)?.window_id;
-        if (!win) throw new Error('canvas window not found');
-        await this.rex.newFloating(session, win, {
+        await openFloatingPane(this.rex, self, {
           label: `view ${label}`,
           // The sample never runs a user-supplied command or writes a pager history file.
           argv: this.simulated ? ['/usr/bin/less', '-R', ...files] : ['/bin/sh', '-c', `${process.env.PAGER || 'less -R'} "$@"`, 'sh', ...files],
@@ -1140,8 +1097,6 @@ export class CanvasApp {
     this.render();
   }
 }
-
-const gateKey = (node: string, iter: number) => `${node}/${iter}`;
 
 /** The pid an attach delivery-safety hold is about (`<node>:<iter>:<reason>:unconfirmed@<block>/<pid>`), else null. */
 export function unconfirmedPid(holdId: string): number | null {

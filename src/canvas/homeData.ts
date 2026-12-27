@@ -1,0 +1,168 @@
+/** What Home lists besides the live runs, read from files only: saved workflows and recent runs. */
+import fs from 'node:fs';
+import path from 'node:path';
+import type { TemplateName } from '../cli/new.ts';
+import { validateFile } from '../cli/workflowFiles.ts';
+import type { RunPaths } from '../engine/paths.ts';
+import { type RunIndexEntry, entryPaths } from '../engine/runsIndex.ts';
+import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
+import { type Palette, statusStyle } from './renderer.ts';
+
+export interface WorkflowCheck {
+  ok: boolean;
+  /** The workflow's `name` (for the run id), when it parsed. */
+  name?: string;
+  /** First error, for a ✗ row. */
+  error?: string;
+}
+
+export interface WorkflowEntry extends WorkflowCheck {
+  file: string;
+  base: string;
+}
+
+export const TEMPLATE_HINTS: Record<TemplateName, string> = {
+  solo: 'one agent in a worktree → checks → land gate',
+  pair: 'coder + reviewer on another model → land gate',
+  discuss: 'two agents trade rounds → synthesis report',
+  panel: 'several agents in parallel → synthesized report',
+  team: 'planner → parallel coders → reviewer → land',
+  race: 'several models race; a judge picks the winner',
+  lead: 'a lead agent dispatches a helper pool each round',
+  gated: 'team with plan, escalation and land gates',
+};
+
+export const firstLine = (s: string | null | undefined) => (s ?? '').split('\n')[0]!.trim();
+
+/** `native: false` starts no agent program to ask which agents it has: a native agent's name is then taken as it is. */
+export function checkWorkflow(repo: string, file: string, o: { native?: boolean } = {}): WorkflowCheck {
+  const r = validateFile(repo, file, o);
+  const err = r.diagnostics.find((d) => d.level === 'error');
+  return { ok: r.ok, name: r.workflow?.name, error: err ? `${err.at ? `${err.at}: ` : ''}${err.message}` : undefined };
+}
+
+const listDir = (dir: string): string[] => {
+  try {
+    return fs.readdirSync(dir).sort();
+  } catch {
+    return [];
+  }
+};
+
+const versionOf = (file: string): string => {
+  try {
+    const st = fs.statSync(file);
+    return st.isFile() ? `${st.mtimeMs}:${st.size}` : '';
+  } catch {
+    return '';
+  }
+};
+
+/** The workflows in `.rex-wf/workflows/` of a repository. Each is checked again only when it changed. */
+export class WorkflowScan {
+  readonly repo: string;
+  private readonly check: (file: string) => WorkflowCheck;
+  private readonly checked = new Map<string, { stamp: string; check: WorkflowCheck }>();
+
+  constructor(repo: string, check: (file: string) => WorkflowCheck = (file) => checkWorkflow(repo, file)) {
+    this.repo = repo;
+    this.check = check;
+  }
+
+  /** Check this one again: it may also depend on things outside the repository, such as native agents. */
+  forget(file: string): void {
+    this.checked.delete(file);
+  }
+
+  read(): WorkflowEntry[] {
+    const dir = path.join(this.repo, '.rex-wf', 'workflows');
+    const agentDir = path.join(this.repo, '.rex-wf', 'agents');
+    // The check resolves agent names there, so a change of an agent checks every workflow again.
+    const agents = listDir(agentDir).map((f) => `${f}:${versionOf(path.join(agentDir, f))}`).join(',');
+    return listDir(dir).filter((f) => f.endsWith('.json')).flatMap((f): WorkflowEntry[] => {
+      const file = path.join(dir, f);
+      const version = versionOf(file);
+      if (!version) return [];
+      const stamp = `${version}|${agents}`;
+      let c = this.checked.get(file);
+      if (c?.stamp !== stamp) {
+        c = { stamp, check: this.checkOne(file) };
+        this.checked.set(file, c);
+      }
+      return [{ file, base: f.slice(0, -5), ...c.check }];
+    });
+  }
+
+  private checkOne(file: string): WorkflowCheck {
+    try {
+      return this.check(file);
+    } catch (e) {
+      // validateFile prefixes parse errors with the path; the row already names the file.
+      return { ok: false, error: firstLine((e as Error).message).replace(`${file}: `, '') };
+    }
+  }
+}
+
+const RECENT_MAX = 10;
+
+/** The runs that ended last, of one repository or of all. */
+export function recentRuns(index: Record<string, RunIndexEntry>, repo: string | null): RunIndexEntry[] {
+  return Object.values(index)
+    .filter((e) => e.status === 'ended' && (!repo || e.repo === repo))
+    .sort((a, b) => b.started_at.localeCompare(a.started_at))
+    .slice(0, RECENT_MAX);
+}
+
+/** What there is to read about a run that ended: its summary and its reports. */
+export function runFiles(e: RunIndexEntry): string[] {
+  const paths = entryPaths(e);
+  return [paths.summaryFile, ...reportFiles(paths)].filter((f) => fs.existsSync(f));
+}
+
+/** `done/total` over the work nodes (start / end markers do not count). */
+export function progress(s: RunSnapshot, p: Palette): string {
+  const work = s.nodes.filter((n: NodeView) => n.type !== 'start' && n.type !== 'end');
+  const done = work.filter((n) => statusStyle(n, p).badge.startsWith('✓')).length;
+  return `${done}/${work.length} done`;
+}
+
+export function age(ms: number): string {
+  if (!Number.isFinite(ms)) return '';
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+
+/** The latest report.md of every report node of a run. */
+function reportFiles(paths: RunPaths): string[] {
+  const out: string[] = [];
+  let nodes: string[];
+  try {
+    nodes = fs.readdirSync(paths.nodesDir).filter((n) => !n.startsWith('_')).sort();
+  } catch {
+    return out;
+  }
+  for (const n of nodes) {
+    let iters: number[];
+    try {
+      iters = fs
+        .readdirSync(paths.nodeDir(n))
+        .map((d) => /^iter-(\d+)$/.exec(d)?.[1])
+        .filter((d): d is string => d !== undefined)
+        .map(Number)
+        .sort((a, b) => b - a);
+    } catch {
+      continue;
+    }
+    for (const i of iters) {
+      const f = path.join(paths.iterDir(n, i), 'report.md');
+      if (fs.existsSync(f)) {
+        out.push(f);
+        break;
+      }
+    }
+  }
+  return out;
+}

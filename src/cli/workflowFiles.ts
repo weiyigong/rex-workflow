@@ -55,7 +55,8 @@ export function resolveWorkflowFile(repo: string, arg: string): string {
   throw new CliError(`workflow "${arg}" not found (tried ${candidates.join(', ')})`);
 }
 
-export function validateFile(repo: string, file: string) {
+/** `native: false`: do not ask the agent programs which native agents they have (that can start them). */
+export function validateFile(repo: string, file: string, o: { native?: boolean } = {}) {
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -66,7 +67,7 @@ export function validateFile(repo: string, file: string) {
   return validateWorkflow(raw, {
     repoAgents: loadRepoAgents(repo),
     forkProviders: FORK_PROVIDERS,
-    nativeAgentExists: (provider, name) => {
+    nativeAgentExists: o.native === false ? () => true : (provider, name) => {
       if (!cache.has(provider)) cache.set(provider, adapterFor(provider).nativeAgents(repo));
       const list = cache.get(provider);
       return list === null || list === undefined ? true : list.includes(name);
