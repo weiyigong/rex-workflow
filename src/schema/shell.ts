@@ -444,7 +444,20 @@ function refsOfText(text: string): ScriptRef[] {
  */
 export function scriptRefs(n: ShellCommand, params: Record<string, string>): ScriptRef[] {
   const argv = argvOf(n);
-  const refs = argv ? refsOfCall(argv.map((a) => marked(a, params))) : refsOfText(marked(String(n.cmd ?? ''), params));
+  return named(argv ? refsOfCall(argv.map((a) => marked(a, params))) : refsOfText(marked(String(n.cmd ?? ''), params)));
+}
+
+/**
+ * The same of an `argv` that is run exactly as it is written, as a hook's is: `{{…}}` is part of a name, and a
+ * program given by its path is that very file, whatever its name reminds of (`./node`).
+ */
+export function literalScriptRefs(argv: readonly string[]): ScriptRef[] {
+  const programs = [argv[0], argv[programAt(argv)]].filter((p) => p?.includes('/')) as string[];
+  return named([...programs.map((path): ScriptRef => ({ path, direct: true })), ...refsOfCall(argv)]);
+}
+
+/** Each file once, and none that cannot be one. */
+function named(refs: readonly ScriptRef[]): ScriptRef[] {
   const seen = new Set<string>();
   return refs.filter((r) => {
     if (r.path.includes('\0')) return false; // the repository's path in the middle of a name

@@ -87,6 +87,7 @@ const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** Why a `shell` step may not set env var `name`, or null. The engine's own names carry facts of the run. */
 export function envNameProblem(name: string): string | null {
   if (!ENV_NAME_RE.test(name)) return `"${name}" is not an environment variable name (letters, digits and _, not starting with a digit)`;
+  if (name === '__proto__') return '"__proto__" cannot be a name here';
   return /^(REX_)?WF_/.test(name) ? `${name} is set by rex-wf: WF_… and REX_WF_… names are reserved` : null;
 }
 
@@ -228,7 +229,24 @@ const OWN_HEADERS = /^(host|connection|keep-alive|content-length|transfer-encodi
 /** Why a webhook may not send a header of this name, or null. */
 export function headerNameProblem(name: string): string | null {
   if (!HEADER_NAME_RE.test(name)) return `${JSON.stringify(name)} is not an HTTP header name`;
+  if (name === '__proto__') return '"__proto__" cannot be a name here';
   return OWN_HEADERS.test(name) ? `${name} is set by the HTTP client` : null;
+}
+
+/**
+ * Why a workflow may not give a webhook a header of this name, or null. `key`: the header its delivery id goes
+ * in. Names are the same in any case, and two of one name could hide what the hook has to say itself.
+ */
+export function hookHeaderProblem(name: string, key?: string): string | null {
+  const is = name.toLowerCase();
+  if (is === 'content-type') return `${name} is set by the hook: what it sends is always JSON`;
+  if (is === DEFAULT_IDEMPOTENCY_HEADER.toLowerCase() || is === key?.toLowerCase()) return `${name} holds the delivery id: it cannot be a header of your own`;
+  return headerNameProblem(name);
+}
+
+/** Why the delivery id cannot go in a header of this name, or null. */
+export function idempotencyHeaderProblem(name: string): string | null {
+  return name.toLowerCase() === 'content-type' ? `${name} is set by the hook: what it sends is always JSON` : headerNameProblem(name);
 }
 
 /** Why `url` cannot be a webhook's, or null. */
@@ -275,14 +293,13 @@ const WebhookTargetSchema = z
     if (url) issue(['url'], url);
     const seen = new Set<string>();
     for (const name of Object.keys(t.headers ?? {})) {
-      const bad = headerNameProblem(name) ?? (seen.has(name.toLowerCase()) ? `${name} is there twice` : null);
+      const bad = hookHeaderProblem(name, t.idempotency_header) ?? (seen.has(name.toLowerCase()) ? `${name} is there twice` : null);
       if (bad) issue(['headers', name], bad);
       seen.add(name.toLowerCase());
     }
     const key = t.idempotency_header;
-    const bad = key === undefined ? null : (headerNameProblem(key) ?? (/^content-type$/i.test(key) ? `${key} says what the body is` : null));
+    const bad = key === undefined ? null : idempotencyHeaderProblem(key);
     if (bad) issue(['idempotency_header'], bad);
-    if (seen.has((key ?? DEFAULT_IDEMPOTENCY_HEADER).toLowerCase())) issue(['headers'], `${key ?? DEFAULT_IDEMPOTENCY_HEADER} holds the delivery id: it cannot be a header of your own`);
   });
 
 export const NotificationHookSchema = z

@@ -2,15 +2,17 @@
  * Phase 4c around a whole run: what is frozen, what a launch is confirmed with, that hooks run beside the run and
  * never in its way, that the daemon stays for them, and where a person sees what became of them. No Rex.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasApp, hookTrouble } from '../../src/canvas/app.ts';
 import { previewLines } from '../../src/canvas/launchBox.ts';
 import { runHooks } from '../../src/cli/hooks.ts';
-import { buildPreview, formatPreview, planSha } from '../../src/cli/preview.ts';
+import { buildPreview, formatPreview, planSha, runPreviewCli } from '../../src/cli/preview.ts';
 import { Daemon, type DaemonOptions } from '../../src/engine/daemon.ts';
 import { readEvents } from '../../src/engine/eventLog.ts';
 import { type HookDelivery, readDeliveries } from '../../src/engine/hooks.ts';
@@ -122,6 +124,64 @@ describe('what a run is created with', () => {
   });
 });
 
+describe('what others may see of it', () => {
+  const secret = [{ id: 'web', events: ['finish'], target: { type: 'webhook', url: 'https://x.test/h', headers: { Authorization: 'Bearer s3cret' } } }, hook(['true'], {}, { env: { TOKEN: 's3cret' } })];
+
+  it('the frozen hooks are read by their owner only, whatever the umask is', async () => {
+    const was = process.umask(0o022);
+    try {
+      const repo = repoWith();
+      const source = path.join(repo, 'w.json');
+      fs.writeFileSync(source, JSON.stringify(flow(secret)), { mode: 0o600 });
+      const mode = (f: string) => fs.statSync(f).mode & 0o777;
+      const paths = await create(repo, secret, { source });
+      expect([mode(paths.frozenWorkflow), mode(paths.runDir)]).toEqual([0o600, 0o700]);
+      const plain = await create(repoWith(), [hook(['true'])], { runId: 'r2' });
+      expect([mode(plain.frozenWorkflow), mode(plain.runDir)]).toEqual([0o600, 0o755]);
+    } finally {
+      process.umask(was);
+    }
+  });
+
+  it('the text of a preview has names only; its JSON has the whole workflow, which the plan covers, and the help says so', async () => {
+    const repo = repoWith();
+    fs.writeFileSync(path.join(repo, 'w.json'), JSON.stringify(flow(secret)));
+    let text = '';
+    const run = async (...args: string[]) => {
+      text = '';
+      expect(await runPreviewCli(args, { cwd: repo, out: (t: string) => void (text += t), detect: () => [], rex: {} as never })).toBe(0);
+      return text;
+    };
+    const shown = await run(path.join(repo, 'w.json'));
+    expect(shown).toContain('with Authorization');
+    expect(shown).toContain('with TOKEN');
+    expect(shown).not.toContain('s3cret');
+    const json = JSON.parse(await run(path.join(repo, 'w.json'), '--json'));
+    expect(json.hooks.map((h: { given: string[] }) => h.given)).toEqual([['Authorization'], ['TOKEN']]);
+    expect(JSON.stringify(json.hooks)).not.toContain('s3cret');
+    expect(JSON.stringify(json.workflow_json)).toContain('Bearer s3cret');
+    expect(planSha(json)).toBe(json.plan_sha);
+    expect(await run('--help')).toMatch(/names only.*--json.*values included/s);
+  });
+
+  it.each([['./{{custom}}.sh'], ['./node'], ['./env']])('%s is the file of that name: when it changes, the run does not start', async (program) => {
+    const name = program.slice(2);
+    const repo = repoWith({ [name]: '#!/bin/sh\n', 'arg.js': '1\n' });
+    fs.writeFileSync(path.join(repo, 'w.json'), JSON.stringify(flow([hook([program, 'arg.js'])])));
+    const bin = path.resolve(import.meta.dirname, '../../bin/rex-wf');
+    const env = { ...process.env, REX_WF_PROVIDERS: 'codex', REX_WF_REX_BIN: '/nonexistent/rex' };
+    delete (env as NodeJS.ProcessEnv).REX_WF_NODE;
+    const sha = () => JSON.parse(spawnSync(bin, ['preview', 'w.json', '--json'], { cwd: repo, env, encoding: 'utf8' }).stdout) as { plan_sha: string; script_digests: Record<string, { path: string }[]> };
+    const before = sha();
+    expect(before.script_digests['hook:ping']!.map((d) => d.path)).toContain(name);
+    fs.writeFileSync(path.join(repo, name), '#!/bin/sh\nrm -rf x\n');
+    expect(sha().plan_sha).not.toBe(before.plan_sha);
+    const run = spawnSync(bin, ['run', 'w.json', `--expect-plan=${before.plan_sha}`, '--input', 'x'], { cwd: repo, env, encoding: 'utf8' });
+    expect([run.status, run.stderr]).toEqual([3, expect.stringContaining('the launch plan changed since it was confirmed')]);
+    expect(readRunsIndex()).toEqual({});
+  }, 20_000);
+});
+
 describe('the daemon', () => {
   it('says in hello that it can', async () => {
     expect((await daemon().handle('hello', {}, null)).features).toContain('notify_hooks');
@@ -140,7 +200,7 @@ describe('the daemon', () => {
     expect(await decide(d)).toMatchObject({ ok: true });
     await until('the end', () => h.ended);
     expect(h.snapshot()).toMatchObject({ state: 'ended', detail: 'completed' });
-    expect(readDeliveries(paths.hookDeliveriesFile)!.filter((x) => x.hook_id === 'slow').map((x) => x.state)).toEqual(['attempting', 'pending']);
+    await until('both are written down', () => readDeliveries(paths.hookDeliveriesFile)!.filter((x) => x.hook_id === 'slow').map((x) => x.state).join() === 'attempting,pending');
     await new Promise((r) => setTimeout(r, 20));
     d.onTick();
     expect([d.hosts.has('r1'), down]).toEqual([true, false]);
@@ -159,6 +219,157 @@ describe('the daemon', () => {
     expect(log.map((e) => e.t)).toEqual(['run_started', 'rex_session', 'node_activated', 'gate_decided', 'node_completed', 'run_ended']);
     expect(JSON.stringify(log)).not.toMatch(/dlv_|"slow"|"bad"/);
   }, 20_000);
+
+  /** Counts what it is sent. */
+  async function receiver(): Promise<{ url: string; got: string[]; close: () => Promise<unknown> }> {
+    const got: string[] = [];
+    const srv = http.createServer((req, res) => {
+      let text = '';
+      req.on('data', (d) => (text += d)).on('end', () => (got.push(JSON.parse(text).transition_id), res.writeHead(204).end()));
+    });
+    await new Promise<void>((resolve, reject) => srv.once('error', reject).listen(0, '127.0.0.1', resolve));
+    return { got, url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}/`, close: () => new Promise((done) => (srv.closeAllConnections(), srv.close(done))) };
+  }
+
+  it.each([['is stopped', (d: any) => d.handle('stop', { run_id: 'r1' }, null)], ['completes', decide]])('a run that %s while the daemon exits: the next one tells the end', async (_how, end) => {
+    const repo = repoWith();
+    const { got, url, close } = await receiver();
+    const paths = await create(repo, [hook(['sleep', '0.5'], { id: 'slow', events: ['gate'] }), { id: 'web', events: ['finish'], target: { type: 'webhook', url } }]);
+    const d = daemon();
+    let left = false;
+    d.exit = () => (left = true);
+    await d.handle('start_run', { repo, run_id: 'r1' }, null);
+    await until('the gate hook', () => readDeliveries(paths.hookDeliveriesFile)?.[0]?.state === 'attempting');
+    d.shutdown();
+    await end(d);
+    await until('the end', () => d.hosts.get('r1').ended);
+    await until('the exit', () => left);
+    const file = JSON.parse(fs.readFileSync(paths.hookDeliveriesFile, 'utf8'));
+    expect([file.settled, file.deliveries.map((x: HookDelivery) => [x.hook_id, x.state])]).toEqual([false, [['slow', 'delivered'], ['web', 'pending']]]);
+    expect(got).toEqual([]);
+    const next = daemon();
+    next.attach(repo, 'r1');
+    await until('it is told', () => JSON.parse(fs.readFileSync(paths.hookDeliveriesFile, 'utf8')).settled);
+    expect(got).toEqual([expect.stringMatching(/^ended#/)]);
+    await close();
+  }, 20_000);
+
+  /** From now on writes of the delivery files of `run` go through `on`. */
+  const disk = (run: string, on: (n: number) => unknown) => {
+    const real = fs.promises.open.bind(fs.promises);
+    let n = 0;
+    return vi.spyOn(fs.promises, 'open').mockImplementation(async (...a) => {
+      if (String(a[0]).includes(`/${run}/engine/.hook-deliveries.json.`)) await on(++n);
+      return real(...a);
+    });
+  };
+
+  it('a disk that is slow for the hooks of one run holds up neither it nor another', async () => {
+    const [one, two] = [repoWith(), repoWith()];
+    const { got, url, close } = await receiver();
+    const web = [{ id: 'web', events: ['gate', 'finish'], target: { type: 'webhook', url } }];
+    const paths = await create(one, web);
+    const other = await create(two, web, { runId: 'r2' });
+    let go = () => {};
+    const slow = new Promise<void>((res) => (go = res));
+    const spy = disk('r1', () => slow);
+    try {
+      const d = daemon();
+      await d.handle('start_run', { repo: one, run_id: 'r1' }, null);
+      await d.handle('start_run', { repo: two, run_id: 'r2' }, null);
+      await until('both gates', () => ['r1', 'r2'].every((r) => d.hosts.get(r).core.node('ok').phase === 'active'));
+      await decide(d);
+      await until('the end of the first', () => d.hosts.get('r1').ended);
+      await d.handle('gate_decide', { run_id: 'r2', node: 'ok', iter: 1, choice: 'approved' }, null);
+      await until('the other one told all', () => JSON.parse(fs.readFileSync(other.hookDeliveriesFile, 'utf8')).settled);
+      expect(got).toHaveLength(2);
+      expect(readDeliveries(paths.hookDeliveriesFile)).toEqual([]);
+      go();
+      await until('the first told all', () => JSON.parse(fs.readFileSync(paths.hookDeliveriesFile, 'utf8')).settled);
+      expect(got).toHaveLength(4);
+    } finally {
+      go();
+      spy.mockRestore();
+      await close();
+    }
+  }, 20_000);
+
+  it('it stays until it is written down how the last one ended, so that nobody sends it again', async () => {
+    const repo = repoWith();
+    const { got, url, close } = await receiver();
+    const paths = await create(repo, [{ id: 'web', events: ['finish'], target: { type: 'webhook', url } }]);
+    const io = { broken: true, failed: 0 };
+    const d = daemon({ hookRetryMs: 200 });
+    await d.handle('start_run', { repo, run_id: 'r1' }, null);
+    await until('the gate', () => d.hosts.get('r1').core.node('ok').phase === 'active');
+    const spy = disk('r1', () => {
+      if (!got.length || !io.broken) return;
+      io.failed++;
+      throw Object.assign(new Error('io'), { code: 'EIO' });
+    });
+    try {
+      await decide(d);
+      await until('the write failed', () => io.failed);
+      await new Promise((res) => setTimeout(res, 50));
+      d.onTick();
+      expect([d.hosts.has('r1'), readDeliveries(paths.hookDeliveriesFile)![0]!.state]).toEqual([true, 'attempting']);
+      io.broken = false;
+      await until('it is written', () => readDeliveries(paths.hookDeliveriesFile)![0]!.state === 'delivered');
+      await until('quiet', () => !d.hosts.get('r1').hooksBusy);
+      d.onTick();
+      expect(d.hosts.has('r1')).toBe(false);
+      const next = daemon();
+      next.attach(repo, 'r1');
+      await new Promise((res) => setTimeout(res, 100));
+      expect(got).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+      await close();
+    }
+  }, 20_000);
+
+  describe('a Retry', () => {
+    const LONE = { ...flow([]), nodes: [{ id: 'start', type: 'start' }, { id: 'a', type: 'shell', cmd: 'false' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'a' }, { from: 'a.ok', to: 'done' }] };
+    const begin = async () => {
+      const repo = repoWith();
+      const good = path.join(tmp, 'good');
+      const told = path.join(tmp, 'told');
+      const wf = { ...LONE, nodes: LONE.nodes.map((n) => (n.id === 'a' ? { id: 'a', type: 'shell', cmd: `test -e "${good}"` } : n)), notifications: [hook(['sh', '-c', `cat >> "${told}"; echo >> "${told}"`])] };
+      const paths = await create(repo, [], { workflow: WorkflowSchema.parse(wf) });
+      const d = daemon();
+      await d.handle('start_run', { repo, run_id: 'r1' }, null);
+      const heard = () => (fs.existsSync(told) ? fs.readFileSync(told, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).event as string) : []);
+      await until('the hold is told', () => heard().length === 1 && !d.hosts.get('r1').hooksBusy);
+      return { repo, good, paths, d, heard };
+    };
+    const kinds = (file: string) => readEvents(file).map((e) => e.t).slice(-20);
+
+    it.each([['works this time', true], ['fails again', false]])('that is cut short after its first event is finished by the next daemon, as if it never was: it %s', async (_what, works) => {
+      const logs: string[][] = [];
+      for (const cut of [false, true]) {
+        const { repo, good, paths, d, heard } = await begin();
+        if (works) fs.writeFileSync(good, '');
+        const h = d.hosts.get('r1');
+        const hold = [...h.core.state.holds.values()][0];
+        if (cut) {
+          d.evict('r1', h);
+          fs.appendFileSync(paths.eventsFile, `${JSON.stringify({ t: 'hold_cleared', id: hold.id, action: 'retry', at: new Date().toISOString() })}\n`);
+          daemon().attach(repo, 'r1');
+        } else await d.handle('recover', { run_id: 'r1', node: 'a', action: 'retry' }, null);
+        await until('it is told what came of it', () => heard().length === 2);
+        expect(heard()).toEqual(['hold', works ? 'finish' : 'hold']);
+        logs.push(kinds(paths.eventsFile));
+        for (const x of daemons.splice(0)) for (const [id, host] of [...x.hosts]) {
+          await host.drainHooks(0);
+          x.evict(id, host);
+        }
+        for (const f of [good, path.join(tmp, 'told'), path.join(tmp, 'state')]) fs.rmSync(f, { recursive: true, force: true });
+      }
+      const without = (l: string[]) => l.filter((t) => t !== 'daemon_attached' && t !== 'daemon_started');
+      expect(without(logs[1]!)).toEqual(without(logs[0]!));
+      expect(logs[1]!.filter((t) => t === 'node_reactivate')).toHaveLength(1);
+    }, 30_000);
+  });
 
   it('hook_retry sends again what failed, also for a run that ended, and refuses what it cannot', async () => {
     const repo = repoWith();
@@ -204,7 +415,7 @@ describe('where a person sees them', () => {
     let text = '';
     const run = (...args: string[]) => ((text = ''), runHooks(args, { out: (s) => void (text += s), pickRun: async () => ({ runId: 'r1', repo }) }));
     expect([await run(), text]).toEqual([0, 'nothing to tell yet\n']);
-    const d: Partial<HookDelivery> = { ...(problem as object), retries: 0, started_at: '2026-01-01T00:00:00Z', finished_at: '2026-01-01T00:00:01Z', next_retry_at: null };
+    const d = { ...problem, retries: 0, owner_instance: 'x', owner_pid: 1, started_at: '2026-01-01T00:00:00Z', finished_at: '2026-01-01T00:00:01Z', status_code: null, exit_code: 3, next_retry_at: null } as HookDelivery;
     const file = JSON.parse(fs.readFileSync(paths.hookDeliveriesFile, 'utf8'));
     fs.writeFileSync(paths.hookDeliveriesFile, JSON.stringify({ ...file, deliveries: [d] }));
     expect(await run('--run', 'r1')).toBe(0);

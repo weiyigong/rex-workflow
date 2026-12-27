@@ -2,18 +2,63 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-/** Write a file atomically: temp file in the same folder, fsync, rename. */
+const tmpName = (file: string): string => path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+const bytes = (data: string | Uint8Array): Uint8Array => (typeof data === 'string' ? Buffer.from(data) : data);
+
+/** One write may take only part of what it is given. */
+function wrote(n: number, file: string): number {
+  if (n <= 0) throw new Error(`${file}: nothing more could be written`);
+  return n;
+}
+
+/**
+ * Write a file atomically: temp file in the same folder, fsync, rename. When that fails `file` is as it was
+ * and the temp file is gone.
+ */
 export function writeFileAtomic(file: string, data: string | Uint8Array, mode = 0o644): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+  const tmp = tmpName(file);
   const fd = fs.openSync(tmp, 'w', mode);
   try {
-    fs.writeSync(fd, typeof data === 'string' ? Buffer.from(data) : data);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    try {
+      const buf = bytes(data);
+      for (let at = 0; at < buf.length; ) at += wrote(fs.writeSync(fd, buf, at, buf.length - at), file);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
   }
-  fs.renameSync(tmp, file);
+}
+
+/**
+ * The same without keeping the process waiting for the disk. The folder has to be there. `still`: asked right
+ * before `file` is replaced; when it says no, `file` is left alone and the answer is false.
+ */
+export async function writeFileAtomicAsync(file: string, data: string | Uint8Array, mode = 0o644, still: () => boolean = () => true): Promise<boolean> {
+  const tmp = tmpName(file);
+  const h = await fs.promises.open(tmp, 'w', mode);
+  try {
+    try {
+      const buf = bytes(data);
+      for (let at = 0; at < buf.length; ) at += wrote((await h.write(buf, at, buf.length - at)).bytesWritten, file);
+      await h.sync();
+    } finally {
+      await h.close();
+    }
+    if (still()) {
+      fs.renameSync(tmp, file);
+      return true;
+    }
+  } catch (e) {
+    await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+    throw e;
+  }
+  await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
+  return false;
 }
 
 export function writeJsonAtomic(file: string, value: unknown, mode?: number): void {

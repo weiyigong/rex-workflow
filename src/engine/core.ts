@@ -143,6 +143,11 @@ export interface RunState {
   eventCount: number;
   /** What a notification hook may tell of, in the order it happened. */
   lifecycle: Lifecycle[];
+  /**
+   * A Retry, Restart or Re-integrate whose first events are there and whose `node_reactivate` is not. An engine
+   * writes them right after each other, so in the log of one that is gone it was cut short.
+   */
+  halfway: { action: 'retry' | 'restart' | 'reintegrate'; node: string } | null;
 }
 
 /** One thing that happened to the run and is worth telling. Derived from the log alone: the same on every replay. */
@@ -242,6 +247,7 @@ export class RunCore {
       startedAt: null,
       eventCount: 0,
       lifecycle: [],
+      halfway: null,
     };
   }
 
@@ -275,6 +281,8 @@ export class RunCore {
   /** Notes what this event brought about that is worth telling, holds that routing raised included. */
   private tell(ev: RunEvent, held: ReadonlySet<string>, wasOver: boolean): void {
     const s = this.state;
+    // Nothing that comes after the end is news of the run.
+    if (wasOver) return;
     const seq = s.eventCount;
     const add = (id: string, event: Lifecycle['event'], o: Partial<Lifecycle> = {}) => void s.lifecycle.push({ id: `${id}#${seq}`, seq, event, at: ev.at, ...o });
     if (ev.t === 'node_activated' && this.node(ev.node).type === 'gate') add(`gate/${ev.node}/${ev.iter}`, 'gate', { node: ev.node, iter: ev.iter });
@@ -282,12 +290,11 @@ export class RunCore {
       if (!held.has(h.id)) add(`hold/${h.id}`, 'hold', { node: h.node, iter: h.iter, reason: h.reason, detail: h.detail, ...(h.edge ? { edge: h.edge } : {}) });
     }
     if (s.ended) {
-      if (!wasOver) add('ended', 'finish', { outcome: s.ended.outcome, end_node: s.ended.node });
+      add('ended', 'finish', { outcome: s.ended.outcome, end_node: s.ended.node });
       return;
     }
-    // Between these and the event that the engine logs right after them, nothing is under way.
-    const halfway = (ev.t === 'hold_cleared' && (ev.action === 'retry' || ev.action === 'restart')) || (ev.t === 'node_cancelled' && ev.reason === 'reintegrate');
-    if (halfway || s.endReached || !s.meta) return;
+    // In the middle of a Retry nothing is under way, but something is about to be: the next engine finishes one that was cut short.
+    if (s.halfway || s.endReached || !s.meta) return;
     const d = this.derived();
     // A pause hides a stall; it neither ends one nor makes one.
     if (d.state === 'paused' && d.reason === 'you paused') {
@@ -328,6 +335,7 @@ export class RunCore {
         return;
       case 'node_activated': {
         const n = this.node(ev.node);
+        if (s.halfway?.node === ev.node) s.halfway = null;
         n.iter = ev.iter;
         n.phase = 'active';
         n.activeGen = ev.generation;
@@ -404,6 +412,7 @@ export class RunCore {
       case 'node_completed': {
         const n = this.node(ev.node);
         if (n.phase !== 'active' || n.iter !== ev.iter || n.activeGen !== ev.generation) return; // stale (superseded)
+        if (s.halfway?.node === ev.node) s.halfway = null;
         const rec = n.history.find((h) => h.iter === ev.iter);
         if (rec) {
           rec.completedAt = ev.at;
@@ -462,6 +471,10 @@ export class RunCore {
         if (ev.reason === 'reintegrate') s.approvedSha = null; // a new integration needs a new approval
         return;
       case 'hold_cleared':
+        if (ev.action === 'retry' || ev.action === 'restart') {
+          const node = s.holds.get(ev.id)?.node;
+          if (node) s.halfway = { action: ev.action, node };
+        }
         s.holds.delete(ev.id);
         s.clearedHolds.add(ev.id);
         return;
@@ -469,6 +482,7 @@ export class RunCore {
         s.traversals.set(ev.edge, 0);
         return;
       case 'node_reactivate': {
+        s.halfway = null;
         // Re-queue the node with the arrivals of its last activation (Retry / Restart fresh).
         const n = this.node(ev.node);
         const replay = this.replayArrivals(ev.node);
@@ -490,6 +504,7 @@ export class RunCore {
       }
       case 'node_cancelled': {
         const n = this.node(ev.node);
+        if (ev.reason === 'reintegrate') s.halfway = { action: 'reintegrate', node: ev.node };
         if (n.phase === 'active' && n.iter === ev.iter) {
           n.phase = 'cancelled';
           n.activeGen = null;

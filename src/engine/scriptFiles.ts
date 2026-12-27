@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { type ScriptRef, scriptRefs } from '../schema/shell.ts';
+import { type ScriptRef, literalScriptRefs, scriptRefs } from '../schema/shell.ts';
 import { type NotificationHook, type ShellNode, type Workflow, parseCwd } from '../schema/workflow.ts';
 
 /** Where the files that a step names are looked for. */
@@ -40,7 +40,7 @@ export interface ScriptDigest {
 }
 
 /** sha256 of a regular file's bytes, whatever they are; never waits on a pipe or a device. */
-function digest(file: string): Pick<ScriptDigest, 'status' | 'sha256'> & { mode: number; head: string } {
+function digest(file: string, read = true): Pick<ScriptDigest, 'status' | 'sha256'> & { mode: number; head: string } {
   const none = { sha256: null, mode: 0, head: '' };
   let fd: number;
   try {
@@ -52,6 +52,7 @@ function digest(file: string): Pick<ScriptDigest, 'status' | 'sha256'> & { mode:
   try {
     const st = fs.fstatSync(fd);
     if (!st.isFile()) return { ...none, status: 'not_a_file' };
+    if (!read) return { ...none, status: 'file', mode: st.mode };
     const h = crypto.createHash('sha256');
     const buf = Buffer.allocUnsafe(256 * 1024);
     let head = '';
@@ -200,12 +201,12 @@ function inspect(n: Step, ref: ScriptRef, at: ScriptPlaces, tree: Tree | null): 
 }
 
 /** What is at `file`, named from `root` when it is in there. `own`: in a checkout, which the run may still fill. */
-function inspectFile(file: string, root: string, ref: ScriptRef, own: boolean): ScriptDigest | null {
+function inspectFile(file: string, root: string, ref: ScriptRef, own: boolean, read = true): ScriptDigest | null {
   const rel = path.relative(real(root), file);
   const inside = rel !== '' && !/^\.\.(\/|$)/.test(rel) && !path.isAbsolute(rel);
   // A program elsewhere on this machine (`/usr/bin/make`) is no script of the workflow.
   if (!inside && ref.direct && (path.isAbsolute(ref.path) || ref.in) && !isScript(file)) return null;
-  const d = digest(file);
+  const d = digest(file, read);
   if (d.status === 'missing' && ref.maybe) return null;
   const status = d.status === 'missing' && own ? 'later' : d.status;
   let target: string | undefined;
@@ -248,7 +249,27 @@ export const hookOfKey = (key: string): string | null => (key.startsWith('hook:'
 
 /** The script files that a hook's command names. It runs in the repository, and nothing is filled into it. */
 export function hookScripts(h: NotificationHook, repo: string): ScriptDigest[] {
-  return h.enabled && h.target.type === 'command' ? stepFiles({ cwd: 'repo', argv: h.target.argv }, {}, { repo }, null) : [];
+  return hookFiles(h, repo, true);
+}
+
+/** `read`: with the sha256 of each, which takes as long as the file is large. */
+function hookFiles(h: NotificationHook, repo: string, read: boolean): ScriptDigest[] {
+  if (!h.enabled || h.target.type !== 'command') return [];
+  return literalScriptRefs(h.target.argv).flatMap((r) => inspectFile(r.in === 'home' ? physical(os.homedir(), r.path) : physical(repo, r.path), repo, r, false, read) ?? []);
+}
+
+/** The same without keeping the process waiting while the files are read. */
+export async function hookScriptsAsync(h: NotificationHook, repo: string): Promise<ScriptDigest[]> {
+  return Promise.all(hookFiles(h, repo, false).map(async (d): Promise<ScriptDigest> => {
+    if (d.status !== 'file') return d;
+    try {
+      const sum = crypto.createHash('sha256');
+      for await (const part of fs.createReadStream(path.resolve(real(repo), d.path))) sum.update(part as Buffer);
+      return { ...d, sha256: sum.digest('hex') };
+    } catch {
+      return { path: d.path, status: 'unreadable', sha256: null };
+    }
+  }));
 }
 
 /**

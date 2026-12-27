@@ -124,7 +124,7 @@ export class Daemon {
     for (const [id, e] of Object.entries(readRunsIndex())) {
       try {
         // One that ended is taken up again only for what its hooks were not told yet.
-        if (e.status !== 'active' && !hooksUnsettled(entryPaths(e).hookDeliveriesFile)) continue;
+        if (e.status !== 'active' && !hooksUnsettled(entryPaths(e).hookDeliveriesFile, id)) continue;
         this.attach(e.repo, id);
       } catch (err) {
         this.log(`cannot replay run ${id}: ${(err as Error).message}`);
@@ -386,7 +386,7 @@ export class Daemon {
       }
       case 'hook_retry': {
         const p = params as IpcMethods['hook_retry']['params'];
-        return { ok: true, queued: this.host(p.run_id).retryHooks({ delivery_id: p.delivery_id, all: p.all === true }) };
+        return { ok: true, queued: await this.host(p.run_id).retryHooks({ delivery_id: p.delivery_id, all: p.all === true }) };
       }
       case 'canvas_focus':
         return this.focusCanvas(params as CanvasFocus);
@@ -472,10 +472,12 @@ export class Daemon {
     if (this.stopping) return;
     this.stopping = true;
     if (this.tick) clearInterval(this.tick);
-    const sending = [...this.hosts.values()].filter((h) => h.hooksBusy);
-    if (!sending.length) return this.exit();
-    // Until then it still answers: a client would find no other daemon while this one holds the lock.
-    void Promise.all(sending.map((h) => h.drainHooks(HOOKS_DRAIN_MS).catch((e: Error) => this.log(`hooks of ${h.runId}: ${e.message}`)))).finally(() => this.exit());
+    const hooked = [...this.hosts.values()].filter((h) => h.hasHooks);
+    if (!hooked.some((h) => h.hooksBusy)) return this.exit();
+    const drain = (ms: number) => Promise.all(hooked.map((h) => h.drainHooks(ms).catch((e: Error) => this.log(`hooks of ${h.runId}: ${e.message}`))));
+    // Until then it still answers: a client would find no other daemon while this one holds the lock. So any of
+    // these runs may go on or end meanwhile; the second round writes down what those that were done first missed.
+    void drain(HOOKS_DRAIN_MS).then(() => drain(0)).finally(() => this.exit());
   }
 
   private exit(): void {

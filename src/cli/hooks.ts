@@ -49,7 +49,7 @@ export async function runHooks(args: readonly string[], io: HooksIO): Promise<nu
     return 0;
   }
   const read = () => {
-    const ds = readDeliveries(file);
+    const ds = readDeliveries(file, runId);
     if (!ds) throw new CliError(`${file} is missing or cannot be read; the daemon marks what was sent before as unknown when it next opens the run`);
     return ds;
   };

@@ -1004,12 +1004,24 @@ export interface PreviewIO {
  * `rex-wf preview <workflow|template> [flags] [--json]`: exit 0 when ready, 1 when not (the JSON is
  * printed either way). `args` must already have `--last` expanded (expandLastArgs).
  */
+const PREVIEW_USAGE = 'usage: rex-wf preview <workflow|template> [--coders a,b] [--role k=p]... [--param k=v]... [--bind slot=block]... [--json] | preview --last';
+const PREVIEW_HELP = `
+Shows what a run would do; writes and starts nothing.
+
+Of a notification hook's env and headers the text shows the names only. --json also has the whole workflow
+(workflow_json, which plan_sha covers), values included: treat it as secret when a hook holds one.
+`;
+
 export async function runPreviewCli(args: readonly string[], io: PreviewIO = {}): Promise<number> {
   // Resolves once written: the CLI exits right after, and a pipe would lose the rest of the JSON.
   const out = io.out ?? ((s: string) => new Promise<void>((resolve) => process.stdout.write(s, () => resolve())));
   const cwd = io.cwd ?? process.cwd();
+  if (args.includes('--help') || args.includes('-h')) {
+    await out(`${PREVIEW_USAGE}\n${PREVIEW_HELP}`);
+    return 0;
+  }
   const a = parseLaunchArgs(args);
-  if (!a.spec) throw new CliError('usage: rex-wf preview <workflow|template> [--coders a,b] [--role k=p]... [--param k=v]... [--bind slot=block]... [--json] | preview --last', 2);
+  if (!a.spec) throw new CliError(PREVIEW_USAGE, 2);
   const repo = await workspaceAt(cwd).then((w) => w.dir, () => cwd);
   const source = resolveSource(repo, a.spec, a.opts);
   const p = await buildPreview({ repo, source, params: a.params, bindings: a.bindings, files: a.files, ...(a.layout ? { layout: a.layout } : {}), ...(io.detect ? { detect: io.detect } : {}), ...(io.rex ? { rex: io.rex } : {}) });

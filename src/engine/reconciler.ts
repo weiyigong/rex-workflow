@@ -16,7 +16,7 @@ import { type InputJson, ResultJsonSchema, formatTicket } from '../schema/io.ts'
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { commandText, runsNothing, testCommand } from '../schema/shell.ts';
 import { SHELL_RESULT_VAR, type ShellRunVar, parseTemplate } from '../schema/template.ts';
-import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, isJsonShell, parseCwd, parseSession, portPriority } from '../schema/workflow.ts';
+import { type AgentNode, type GateNode, type NotificationHook, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, isJsonShell, parseCwd, parseSession, portPriority } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
 import { ROUTING_HOLDS, RunCore, deliveryOf } from './core.ts';
@@ -39,7 +39,7 @@ import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClie
 import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
 import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { type HostCheck, checkHost } from './sameHost.ts';
-import { type ScriptDigest, hookKey, hookOfKey, hookScripts, scriptDigests, scriptDrift, stepScripts } from './scriptFiles.ts';
+import { type ScriptDigest, hookKey, hookOfKey, hookScriptsAsync, scriptDigests, scriptDrift, stepScripts } from './scriptFiles.ts';
 import { readShellResult } from './shellResult.ts';
 import { type ShellCommandSpec, groupAlive, groupGone, killGroup, readShellExit, readShellPid, recordTimeout, shellToken, startShell, voidShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
@@ -228,8 +228,12 @@ export class RunHost {
       onChange: () => this.publish(),
       onCommand: (h) => {
         const was = this.frozenScripts[hookKey(h.id)];
-        const drift = was && scriptDrift(was, hookScripts(h, this.paths.repo));
-        if (drift) this.warn([`hook ${h.id}: ${drift.path} changed since the run was started (was ${drift.was}, now ${drift.now})`]);
+        if (!was) return;
+        // The hook does not wait for this, and neither does any run: a program can be large.
+        void hookScriptsAsync(h, this.paths.repo).then((now) => {
+          const drift = scriptDrift(was, now);
+          if (drift && this.isCurrent()) this.warn([`hook ${h.id}: ${drift.path} changed since the run was started (was ${drift.was}, now ${drift.now})`]);
+        }).catch(() => undefined);
       },
       ...(retryMs === undefined ? {} : { retryMs }),
     });
@@ -241,12 +245,16 @@ export class RunHost {
   }
 
   /** Send notifications again that failed or are unknown. Works on an ended run too. */
-  retryHooks(which: { delivery_id?: string; all?: boolean }): string[] {
+  async retryHooks(which: { delivery_id?: string; all?: boolean }): Promise<string[]> {
     if (!this.hooks) throw new Error(`run ${this.runId} has no notification hooks`);
     return this.hooks.retry(which);
   }
 
-  /** Before the engine exits: wait a moment for what is being sent, begin nothing more. */
+  get hasHooks(): boolean {
+    return !!this.hooks;
+  }
+
+  /** Before the engine exits: wait a moment for what is being sent, begin nothing more, write down the rest. */
   async drainHooks(ms: number): Promise<void> {
     await this.hooks?.drain(ms);
   }
@@ -402,6 +410,7 @@ export class RunHost {
   private async pass(): Promise<void> {
     if (this.core.state.ended) return;
     await this.ensureSession();
+    await this.finishHalfway();
     for (let guard = 0; guard < 200; guard++) {
       const progressed = (await this.step()) || false;
       if (!progressed) break;
@@ -2344,13 +2353,10 @@ export class RunHost {
       case 'restart':
         this.assertRerunnable(nodeId, action);
         if (def.type === 'agent' && this.spawning.has(nodeId)) throw new Error(`${nodeId} is being spawned right now; try again in a moment`);
+        if (action === 'restart' && (await this.closeOld(nodeId))) this.assertRerunnable(nodeId, action); // it may have finished meanwhile
+        // From here on nothing is waited for: a log that ends in between is one of an engine that died (see `finishHalfway`).
         clearHolds(action);
         this.killShell(nodeId); // never two copies of a command in one checkout
-        if (action === 'restart' && def.type === 'agent' && !this.isAttach(def) && n.phase === 'active') {
-          // Restart fresh replaces the agent: close its old pane so two agents never share the checkout.
-          const old = await this.livePane(nodeId);
-          if (old) await this.rex.closeBlock(old).catch(() => undefined);
-        }
         this.emit({ t: 'node_reactivate', node: nodeId, reason: action });
         break;
       case 'resume': {
@@ -2433,31 +2439,7 @@ export class RunHost {
         if (!moved()) throw new Error('the base branch has not moved'); // a concurrent Re-integrate got here first
         this.emit({ t: 'base_rebased', sha, reason: 'reintegrate' });
         for (const h of [...this.core.state.holds.values()]) if (h.reason === 'base_moved') this.emit({ t: 'hold_cleared', id: h.id, action: 'reintegrate' });
-        // Cancel anything running on the old integration (test / land), then re-run the earliest
-        // integration step that already ran (the integration branch now contains the new base).
-        const order = this.core.graph.forwardTopo().order;
-        const integ = order.filter((id) => {
-          const d = this.core.def(id);
-          return d.type === 'shell' && d.cwd === 'integration';
-        });
-        const first = integ.find((id) => this.core.node(id).completed || this.core.node(id).phase === 'active');
-        // Only what runs on the old integration (forward of it, on_exhausted routes included) is redone;
-        // parallel branches go on. With nothing of it in progress (e.g. a loop body's integrate from an
-        // earlier round), the next integration builds on the updated branch anyway: re-running it would
-        // fire its back-edge and supersede the current round.
-        const downstream = first ? new Set([...this.core.graph.forwardReach(first)].filter((id) => id !== first)) : new Set<string>();
-        const inProgress = !!first && (this.core.node(first).phase === 'active' || [...downstream].some((id) => this.core.node(id).phase === 'active'));
-        if (first && inProgress) {
-          for (const id of order) {
-            if (!downstream.has(id) || id === first) continue;
-            const x = this.core.node(id);
-            if (x.phase !== 'active') continue;
-            this.killShell(id);
-            this.emit({ t: 'node_cancelled', node: id, iter: x.iter, reason: 'reintegrate' });
-          }
-          this.killShell(first);
-          this.emit({ t: 'node_reactivate', node: first, reason: 'retry' });
-        }
+        this.redoIntegration();
         break;
       }
       case 'rebind': {
@@ -2506,6 +2488,59 @@ export class RunHost {
     }
     void this.kick();
     return `${action} ${nodeId}`;
+  }
+
+  /**
+   * Cancel anything running on the old integration (test / land), then re-run the earliest integration step
+   * that already ran (the integration branch now contains the new base). `begun`: some of it is cancelled.
+   */
+  private redoIntegration(begun = false): void {
+    const order = this.core.graph.forwardTopo().order;
+    const integ = order.filter((id) => {
+      const d = this.core.def(id);
+      return d.type === 'shell' && d.cwd === 'integration';
+    });
+    const first = integ.find((id) => this.core.node(id).completed || this.core.node(id).phase === 'active');
+    if (!first) return;
+    // Only what runs on the old integration (forward of it, on_exhausted routes included) is redone;
+    // parallel branches go on. With nothing of it in progress (e.g. a loop body's integrate from an
+    // earlier round), the next integration builds on the updated branch anyway: re-running it would
+    // fire its back-edge and supersede the current round.
+    const downstream = new Set([...this.core.graph.forwardReach(first)].filter((id) => id !== first));
+    if (!begun && this.core.node(first).phase !== 'active' && ![...downstream].some((id) => this.core.node(id).phase === 'active')) return;
+    for (const id of order) {
+      if (!downstream.has(id)) continue;
+      const x = this.core.node(id);
+      if (x.phase !== 'active') continue;
+      this.killShell(id);
+      this.emit({ t: 'node_cancelled', node: id, iter: x.iter, reason: 'reintegrate' });
+    }
+    this.killShell(first);
+    this.emit({ t: 'node_reactivate', node: first, reason: 'retry' });
+  }
+
+  /** Restart fresh replaces the agent: close its old pane so two agents never share the checkout. True when it had to wait for that. */
+  private async closeOld(nodeId: string): Promise<boolean> {
+    const def = this.core.def(nodeId);
+    if (def.type !== 'agent' || this.isAttach(def) || this.core.node(nodeId).phase !== 'active') return false;
+    const old = await this.livePane(nodeId);
+    if (old) await this.rex.closeBlock(old).catch(() => undefined);
+    return true;
+  }
+
+  /**
+   * An engine died in the middle of a Retry, Restart or Re-integrate: the hold is gone and nothing runs, so
+   * nobody would see that anything is wrong. Do the rest of what was asked for.
+   */
+  private async finishHalfway(): Promise<void> {
+    const h = this.core.state.halfway;
+    if (!h) return;
+    if (h.action === 'restart') await this.closeOld(h.node);
+    if (this.core.state.halfway !== h) return;
+    this.say(`finishing the ${h.action} of ${h.node} that was cut short`);
+    if (h.action === 'reintegrate') return this.redoIntegration(true);
+    this.killShell(h.node);
+    this.emit({ t: 'node_reactivate', node: h.node, reason: h.action });
   }
 
   /**
@@ -2959,6 +2994,9 @@ function frozenForm({ notifications, ...wf }: Workflow): unknown {
   return { ...wf, nodes: wf.nodes.map((n) => (n.type === 'shell' ? plain(n) : n)), ...(notifications.length ? { notifications } : {}) };
 }
 
+/** Whether a hook has values that may be a password; the address of a webhook often is one. */
+const holdsSecrets = ({ target: t }: NotificationHook): boolean => t.type === 'webhook' || Object.keys(t.env ?? {}).length > 0;
+
 /** What createRun freezes into the run (`engine/workflow.json`). */
 interface FrozenWorkflow {
   workflow: unknown;
@@ -3022,7 +3060,7 @@ export async function createRun(o: {
   // Claims the id atomically across repos and creates paths.runDir; throws if the id is taken.
   // What the run is given besides its task ends up in its event log, prompts and results: the folder is private.
   // (Synchronous, first: nothing else may write into a just-deleted folder of the same id before it is claimed.)
-  reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot, ...place }, { onlyMe: !!o.inputs?.length });
+  reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot, ...place }, { onlyMe: !!o.inputs?.length || o.workflow.notifications.some(holdsSecrets) });
   try {
     // Read (and check) everything the run is pinned to before anything is written; drift throws,
     // and the catch below unregisters the id and removes the folder: nothing is left behind.
@@ -3061,7 +3099,8 @@ export async function createRun(o: {
     fs.mkdirSync(paths.contextDir, { recursive: true });
     const baseBranch = nonGit ? '' : (branch ?? 'HEAD');
     const frozen: FrozenWorkflow = { workflow: frozenForm(o.workflow), agents: o.agents, source: o.source, source_sha256: o.source ? sha256(fs.readFileSync(o.source)) : null, instructions, scripts };
-    writeJsonAtomic(paths.frozenWorkflow, frozen);
+    // Hooks may hold what gives access to a service: nobody else reads that, whatever the umask is.
+    writeJsonAtomic(paths.frozenWorkflow, frozen, o.workflow.notifications.length ? 0o600 : undefined);
     writeJsonAtomic(paths.bindingsFile, o.bindings);
     writeRunInputs(paths, o.inputs ?? []);
     if (o.workflow.notifications.length) createDeliveryFile(paths.hookDeliveriesFile, o.runId);
