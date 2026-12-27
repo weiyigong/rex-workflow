@@ -722,8 +722,8 @@ After `rex config reload` Rex has three more block types:
 
 | Block | What it shows |
 |---|---|
-| **Workflow: Home** (`com.rexwf.home`) | What needs you, active runs, saved workflows, ways to create one, and recent runs, of one repository (`{"repo":"<folder>"}`) or of those used last. |
-| **Workflow: Needs You** (`com.rexwf.needs_you`) | Decisions, blocked or quiet agents and holds in all runs. |
+| **Workflow: Home** (`com.rexwf.home`) | What needs you, active runs, saved workflows, ways to create one, and recent runs. `{"repo":"<folder>"}` limits all but what needs you to one repository. Without it, you see the active and recent runs of all, and the workflows of those used last. |
+| **Workflow: Needs You** (`com.rexwf.needs_you`) | Decisions, blocked or quiet agents, holds and stalled runs, in all repositories. |
 | **Workflow: Monitor** (`com.rexwf.monitor`) | The live steps of one run (`{"run":"<id>"}`), or of all active runs: state, time, provider and what each waits for. A new run gets one below its canvas. |
 
 ```sh
@@ -748,9 +748,14 @@ rex block call -b <block> list '{}'               # the same as data
 - **You decide on the card, and nowhere else.** It is the card of the canvas, with the same steps: a landing
   shows its commit and asks again, untested code has to be accepted for that commit, and a card whose turn is
   over says `STALE`. While it is open, all keys are for the card, also those that you bound to something else.
-- No action or method of the blocks takes a choice. `decide_selected` only opens the card, and when a script
-  calls it, the first choice key has to be pressed twice. (A program with access to your Rex can still type into
-  any pane, as with `rex send`.)
+- No action or method of the blocks takes a choice, and one that is called with an argument it does not have
+  does nothing. `decide_selected` only opens the card.
+- A key that was already down when a card opened, or when it asked for the next step, counts for nothing while
+  it keeps repeating: let go of it first, or wait 2 seconds. When the card was not opened by your own key or click (a script called `decide_selected`, or
+  typed `d` into the block with `write` or `rex send`), press the first choice key twice. A program with
+  access to your Rex can still type into an open card, as into any pane.
+- A card sends nothing while the daemon is away, and keeps your text. A decision is only for the run that the
+  card shows, also when another run later gets the same id.
 - What you write on a card stays in memory. It is gone when the plugin or Rex restarts, and it is never in the
   state that Rex saves.
 - Home opens a launch, the editor and the demo as the usual terminal programs, each in a new tab. They ask
@@ -759,9 +764,11 @@ rex block call -b <block> list '{}'               # the same as data
   `rex.bind("x", "com.rexwf.open_selected")` or `rex.unbind("c", "com.rexwf.focus_selected")`. The
   footer and the help follow.
 - Called from a script, `open_selected`, `focus_selected` and `edit_selected` answer `opening` at once. The outcome is
-  then in `last` of `list`, and in the block's `opened` event.
+  then in `last` of `list`, and in the block's `opened` event. On a decision in Home, `open_selected` opens the
+  card and answers `shown` or `refused` instead.
 - The blocks never start the daemon. Without one they show the last list as offline, and reconnect. Home then still
-  lists workflows and past runs.
+  lists workflows, past runs, and the active ones as they were last known (`○`). Opening one starts its canvas,
+  and that starts the daemon. `rex-wf` in a terminal does not start it by itself either.
 - A block keeps its selection and filter when Rex or the plugin restarts. Nothing else is saved.
 - The plugin keeps only a short list of environment variables, such as `PATH` and `HOME`. Tokens and
   passwords are not on it.

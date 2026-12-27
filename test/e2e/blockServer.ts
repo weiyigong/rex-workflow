@@ -5,7 +5,7 @@
 import { type ChildProcess, execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { PLUGIN_NAME } from '../../src/plugin/contract.ts';
+import { PLUGIN_NAME, PLUGIN_VERSION } from '../../src/plugin/contract.ts';
 import { BIN, waitFor } from './harness.ts';
 
 export const COLS = 100;
@@ -39,11 +39,18 @@ export function blockServer(name: string, ok: boolean, rows = 20) {
 
   let server: ChildProcess | null = null;
   let installed = '';
+  const plugin = async () => (await api('server.status', {})).plugins.find((p: { name: string }) => p.name === PLUGIN_NAME);
+  /** Rex answers before the plugin has said what it makes, and has no block type of it until then. */
+  const pluginReady = () => waitFor(`the plugin at ${PLUGIN_VERSION}`, async () => {
+    const p = await plugin();
+    return p?.version === PLUGIN_VERSION && p.creators?.includes('com.rexwf');
+  }, 20_000, 100);
   const start = async (): Promise<void> => {
     const log = fs.openSync(at('server.log'), 'a');
     server = spawn('rex', ['server', 'run', '--config', at('init.lua'), '--restore=true', '--no-fs', '--listen', address, '--state-dir', at('server')], { env: serverEnv, cwd: base, stdio: ['ignore', log, log] });
     fs.closeSync(log);
     await waitFor('the isolated server', () => rex('ls').then(() => true), 15_000, 100);
+    await pluginReady();
   };
 
   return {
@@ -62,6 +69,7 @@ export function blockServer(name: string, ok: boolean, rows = 20) {
     configure: async (more = ''): Promise<void> => {
       fs.writeFileSync(at('init.lua'), installed + more);
       await rex('config', 'reload');
+      await pluginReady();
     },
     stop: async (signal: NodeJS.Signals = 'SIGTERM'): Promise<void> => {
       const s = server;
@@ -71,7 +79,7 @@ export function blockServer(name: string, ok: boolean, rows = 20) {
       s.kill(signal);
       await gone;
     },
-    plugin: async () => (await api('server.status', {})).plugins.find((p: { name: string }) => p.name === PLUGIN_NAME),
+    plugin, pluginReady,
     focusedBlock: async (session: string): Promise<string> => {
       const v = await api('session.view', { session_id: session });
       return (v.windows.find((w: { window_id: string }) => w.window_id === v.active_window_id) ?? v.windows[0]).focused_block_id;
