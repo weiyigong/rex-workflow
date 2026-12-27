@@ -367,6 +367,40 @@ written under its control until it is put right.
   what then. A gate has the same for its choices, with their notes and keys; a command for success and
   failure.
 
+### Commands and scripts
+
+A command step runs one of these. Its form shows them as **Run**:
+
+- **Inline script** (`cmd`): text that `sh -c` reads.
+- **Script file** (`argv`): a file, what runs it (**Auto** goes by its `#!` line and its name) and its
+  arguments, one per line.
+- **Command + arguments** (`argv`): a program and its arguments, one per line.
+
+```json
+{ "id": "bench", "type": "shell", "argv": ["python3", "scripts/bench.py", "--name", "{{run.input}}"],
+  "cwd": "worktree:coder", "subdir": "tools", "env": { "MODE": "fast" } }
+```
+
+No shell reads `argv` or `env`: spaces, quotes, `$` and `*` arrive as they are, so `{{…}}` works there and
+`$WF_…` does not. In the form, a line in double quotes is a JSON string: `""` is an empty argument.
+
+| Runs in | `cwd` | |
+|---|---|---|
+| Repository | `repo` | the default; landing always runs here |
+| Merged results | `integration` | test steps always run here |
+| Agent worktree | `worktree:<step>` | sees that agent's files, also those not committed |
+| Run folder | `run` | `{{run.repo}}/…` names a file of the repository |
+| Step iteration | `iteration` | a new folder for each pass |
+
+`subdir` is a folder inside that one; a link that leads out of it is refused. In an agent's worktree a
+command never runs at the same time as that agent, a step that reuses its session or another command there:
+the later one shows `queued`. What a command changes there is part of the agent's next result.
+
+Script files that a command names are part of the launch plan. The preview lists them with their SHA-256,
+and `run --expect-plan` refuses (exit 3) when one changed since. A script edited while the run is under way
+is still run, with a warning. This reads the command, not the script: files that a script loads itself,
+and names that only a run can fill in, are not covered.
+
 ### Custom agents
 
 Wherever you choose an agent, in the editor or for a role on Home, the same list opens. Type to
