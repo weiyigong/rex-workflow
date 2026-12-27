@@ -161,6 +161,7 @@ export function rawData(n: RawNode | undefined): Record<string, Record<string, u
 function rawPorts(n: RawNode): string[] {
   const failure = FAILURE_PORT[n.type];
   if (failure) {
+    if (n.type === 'wait') return ['received', failure];
     const main = n.type === 'shell' && (n.result_mode !== 'json' || (n.role ?? 'normal') !== 'normal') ? null : rawVerdicts(n);
     return [...new Set([...Object.keys(main ?? { [n.type === 'shell' ? 'ok' : 'done']: {} }), failure])];
   }
@@ -210,6 +211,8 @@ export function newNodeTemplate(type: NodeType, id: string): RawNode {
       return { id, type, template: `# Report ({{run.id}})\n\n{{arrivals}}\n` };
     case 'join':
       return { id, type };
+    case 'wait':
+      return { id, type, signal: id };
     case 'end':
       return { id, type };
     case 'start':
@@ -917,6 +920,7 @@ export class WorkflowDoc {
   renamePort(id: string, port: string, to: string): void {
     const n = this.need(id);
     if (port === to) return;
+    if (n.type !== 'agent' && n.type !== 'gate' && n.type !== 'shell') throw new Error(`the outputs of a ${n.type} step have fixed names`);
     if (!PORT_ID_RE.test(to)) throw new Error('lower-case letters, digits and _, starting with a letter');
     if (this.ports(id).includes(to)) throw new Error(to === FAILURE_PORT[n.type] ? `"${to}" is taken: it is where a failed step goes` : `"${to}" is there already`);
     this.change(null, () => {

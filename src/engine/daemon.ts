@@ -384,6 +384,10 @@ export class Daemon {
         const detail = await this.host(p.run_id).recover(p.node, p.action, { port: p.port, hold: p.hold, block_id: p.block_id });
         return { ok: true, detail };
       }
+      case 'signal': {
+        const p = params as IpcMethods['signal']['params'];
+        return this.host(p.run_id).signal(p.node, p.iter, p.signal_id, p.data ?? {}, p.summary ?? null);
+      }
       case 'hook_retry': {
         const p = params as IpcMethods['hook_retry']['params'];
         return { ok: true, queued: await this.host(p.run_id).retryHooks({ delivery_id: p.delivery_id, all: p.all === true }) };

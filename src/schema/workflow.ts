@@ -168,6 +168,19 @@ export const ReportNodeSchema = z.strictObject({
   template: z.string().min(1),
 });
 
+/** What a `wait` step waits for, by the name its sender knows it by. */
+export const SIGNAL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
+
+/** Waits until `rex-wf signal` says that something outside has happened. It has no pane and no process. */
+export const WaitNodeSchema = z.strictObject({
+  ...base,
+  type: z.literal('wait'),
+  signal: z.string().min(1).max(64).regex(SIGNAL_NAME_RE, 'signal must be 1 to 64 letters, digits, ".", "_", ":" or "-", starting with a letter or digit'),
+  /** Seconds from its start until it leaves on `timeout`; 0: it waits for as long as it takes. */
+  timeout_sec: z.number().int().min(0).default(0),
+  data_schema: noProto(z.record(z.string().regex(DATA_KEY_RE, 'a data key must match ^[a-z][a-z0-9_]{0,31}$'), DataFieldSchema)).optional(),
+});
+
 export const EndNodeSchema = z.strictObject({
   ...base,
   type: z.literal('end'),
@@ -181,6 +194,7 @@ export const WorkflowNodeSchema = z.discriminatedUnion('type', [
   JoinNodeSchema,
   GateNodeSchema,
   ReportNodeSchema,
+  WaitNodeSchema,
   EndNodeSchema,
 ]);
 
@@ -344,6 +358,7 @@ export type ShellNode = z.infer<typeof ShellNodeSchema>;
 export type JoinNode = z.infer<typeof JoinNodeSchema>;
 export type GateNode = z.infer<typeof GateNodeSchema>;
 export type ReportNode = z.infer<typeof ReportNodeSchema>;
+export type WaitNode = z.infer<typeof WaitNodeSchema>;
 export type EndNode = z.infer<typeof EndNodeSchema>;
 export type NodeType = WorkflowNode['type'];
 
@@ -374,6 +389,9 @@ export const shellVerdicts = (node: ShellNode): Record<string, VerdictSpec> => v
 export function isJsonShell(node: WorkflowNode | undefined): node is ShellNode & { result_mode: 'json'; role: 'normal' } {
   return node?.type === 'shell' && node.result_mode === 'json' && node.role === 'normal';
 }
+
+/** Whether `node` can report data that later steps read. */
+export const reportsData = (node: WorkflowNode | undefined): boolean => node?.type === 'agent' || node?.type === 'wait' || isJsonShell(node);
 
 export function gateChoices(node: GateNode): GateChoice[] {
   return node.choices ?? DEFAULT_GATE_CHOICES;
@@ -428,13 +446,15 @@ export function nodePorts(node: WorkflowNode): { main: string[]; optional: strin
       return { main: gateChoices(node).map((c) => c.id), optional: [] };
     case 'report':
       return { main: ['out'], optional: [] };
+    case 'wait':
+      return { main: ['received'], optional: [FAILURE_PORT.wait!] };
     case 'end':
       return { main: [], optional: [] };
   }
 }
 
-/** The port a node type leaves on when it fails, for the types that have one. */
-export const FAILURE_PORT: Partial<Record<NodeType, string>> = { agent: 'error', shell: 'fail' };
+/** The port a node type leaves on when it does not get what it is there for, for the types that have one. */
+export const FAILURE_PORT: Partial<Record<NodeType, string>> = { agent: 'error', shell: 'fail', wait: 'timeout' };
 
 /** Place of `port` among the ports `node` declares: the first is the expected way on. Undefined when it is not one of them. */
 export function portPriority(node: WorkflowNode | undefined, port: string): number | undefined {

@@ -187,6 +187,10 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): Va
       }
     }
     if (n.type === 'shell') validateShellNode(n, g, err, warn);
+    if (n.type === 'wait') {
+      validateOutcomes(n, {}, g, err);
+      if (!n.timeout_sec && g.outEdges(n.id, 'timeout').length) warn('wait_timeout_unused', `"${n.id}.timeout" is connected, but the step waits for as long as it takes (timeout_sec is 0): it never leaves there. Set timeout_sec, or take the line away`, n.id);
+    }
     if (n.type === 'shell' && n.role === 'land' && n.cwd !== 'repo') err('land_cwd', 'role: "land" shells must run with cwd: "repo"', n.id);
     if (n.type === 'shell' && n.role === 'land' && n.subdir !== undefined) err('land_subdir', 'role: "land" shells run in the root of the repository: subdir is not allowed', n.id);
     // A test result is recorded against the integration HEAD SHA that a land gate then accepts.
@@ -284,8 +288,8 @@ export function declaredKeys(n: { id: string; verdicts?: unknown; data_schema?: 
  * `$WF_REF_X` / `$WF_BRANCH_X` / `$WF_DATA_X_K` with no node `x` (declaring `k`), or
  * `rex-wf ref|refs|branch x` with no node `x`. These are blocking: the variable would be unset, or
  * the command would fail, only once the run reaches it. An agent without a data_schema accepts any
- * data key (`rex-wf done --data`), and so does a command with `result_mode: "json"`, so every
- * `$WF_DATA_<ID>_<KEY>` of such a node is accepted.
+ * data key (`rex-wf done --data`), and so do a command with `result_mode: "json"` and a wait step
+ * (`rex-wf signal --data`), so every `$WF_DATA_<ID>_<KEY>` of such a node is accepted.
  *
  * Also reported: known data fields (`declaredKeys`) whose env names coincide (node `a` key `b_c` and node `a_b` key
  * `c` are both `WF_DATA_A_B_C`), since the engine sets one and silently drops the other. An error when
@@ -301,7 +305,7 @@ export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
       envOwners.set(name, [...(envOwners.get(name) ?? []), `${n.id}.${k}`]);
     }
   }
-  const anyKey = wf.nodes.filter((n) => (n.type === 'agent' || (n.type === 'shell' && n.result_mode === 'json')) && !listsData(n)).map((n) => `${n.id.toUpperCase()}_`);
+  const anyKey = wf.nodes.filter((n) => (n.type === 'agent' || n.type === 'wait' || (n.type === 'shell' && n.result_mode === 'json')) && !listsData(n)).map((n) => `${n.id.toUpperCase()}_`);
   const out: Diagnostic[] = [];
   const used = new Set<string>();
   for (const n of wf.nodes) {
@@ -343,7 +347,7 @@ export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
   return out;
 }
 
-/** The rules of `verdicts` and `data_schema` that agents and commands share. */
+/** The rules of `verdicts` and `data_schema` that agents, commands and wait steps share. */
 function validateOutcomes(n: { id: string; data_schema?: Record<string, DataField> }, verdicts: Record<string, VerdictSpec>, g: Graph, err: Report) {
   const schema = n.data_schema;
   for (const [v, spec] of Object.entries(verdicts)) {
@@ -721,7 +725,7 @@ export function refProblems(ref: TemplateRef, raw: string, n: WorkflowNode, g: G
     }
     if (ref.kind === 'nodes_data') {
       if (src.type === 'shell' && !isJsonShell(src)) warn('template_data_key', `{{${raw}}}: "${ref.node}" reports no data: that takes result_mode: "json"`);
-      else if (src.type !== 'agent' && src.type !== 'shell') warn('template_data_key', `{{${raw}}}: only agents and commands report data`);
+      else if (src.type !== 'agent' && src.type !== 'shell' && src.type !== 'wait') warn('template_data_key', `{{${raw}}}: only agents, commands and wait steps report data`);
       else if (src.data_schema && !Object.hasOwn(src.data_schema, ref.key)) warn('template_data_key', `{{${raw}}}: "${ref.key}" is not in ${ref.node}.data_schema`);
     }
   }

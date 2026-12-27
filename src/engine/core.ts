@@ -132,6 +132,8 @@ export interface RunState {
   baseSha: string | null;
   /** The latest deliveries (at most MAX_TRANSITIONS), oldest first. */
   transitions: EdgeTransition[];
+  /** Every signal a wait step took, by its id: which iteration it was for, and what it brought. */
+  signals: Map<string, { node: string; iter: number; data: Record<string, string>; summary: string | null }>;
   gateDecisions: { node: string; iter: number; choice: string; note: string | null; at: string; approvedSha: string | null }[];
   paused: boolean;
   stopped: boolean;
@@ -238,6 +240,7 @@ export class RunCore {
       clearedHolds: new Set(),
       baseSha: null,
       transitions: [],
+      signals: new Map(),
       gateDecisions: [],
       paused: false,
       stopped: false,
@@ -454,6 +457,9 @@ export class RunCore {
         });
         return;
       }
+      case 'signal_received':
+        s.signals.set(ev.signal_id, { node: ev.node, iter: ev.iter, data: ev.data, summary: ev.summary ?? null });
+        return;
       case 'gate_decided': {
         s.gateDecisions.push({ node: ev.node, iter: ev.iter, choice: ev.choice, note: ev.note, at: ev.at, approvedSha: ev.approved_sha });
         if (ev.approved_sha) s.approvedSha = ev.approved_sha;
@@ -707,10 +713,10 @@ export class RunCore {
       n.history.push({ iter: n.iter, generation: s.generation, activatedAt: this.now, completedAt: this.now, verdicts: [], status: 'ok', arrivals: [a], usage: null });
       if (!s.endReached) {
         s.endReached = { node: to, outcome: def.outcome };
-        // Cancel pending gates: nobody needs to decide them any more.
+        // Cancel pending gates and waits: nobody needs to decide them, or to tell them anything, any more.
         for (const g of this.wf.nodes) {
           const gn = this.node(g.id);
-          if (g.type === 'gate' && gn.phase === 'active') {
+          if ((g.type === 'gate' || g.type === 'wait') && gn.phase === 'active') {
             gn.phase = 'cancelled';
             gn.activeGen = null;
             const rec = gn.history.find((h) => h.iter === gn.iter);
@@ -783,7 +789,7 @@ export class RunCore {
     return c;
   }
 
-  /** Nodes that are actively running (not waiting on a human). */
+  /** Nodes that are actively running (not waiting on a human): a wait step too, for it goes on without one. */
   activeNodes(): NodeRun[] {
     return [...this.state.nodes.values()].filter((n) => n.phase === 'active' && n.type !== 'gate');
   }

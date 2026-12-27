@@ -149,6 +149,21 @@ export function effectiveVerdicts(input: InputJson, requested: string[]): string
   return v;
 }
 
+/**
+ * What is wrong with the data of a signal, by the fields its wait step declares (none: any key goes). Unlike
+ * the data of an agent, nothing has looked at it before: whatever the sender passed on is checked here.
+ */
+export function checkSignalData(schema: Record<string, DataField> | undefined, data: unknown, nodeIds: readonly string[]): string[] {
+  if (!isObject(data)) return [`data must be an object, not ${kindOf(data)}`];
+  const problems: string[] = [];
+  for (const [k, v] of Object.entries(data)) {
+    if (!DATA_KEY_RE.test(k)) problems.push(`data key "${brief(k)}" must match ${DATA_KEY_RE.source}`);
+    else if (typeof v !== 'string') problems.push(`data ${k} must be a text, not ${kindOf(v)}`);
+    else if (v.includes('\0')) problems.push(`data ${k} must not contain NUL`); // it becomes an environment variable of later commands
+  }
+  return problems.length ? problems : checkData(schema ?? {}, data as Record<string, string>, nodeIds);
+}
+
 // ---------------------------------------------------------------------------
 // `$WF_RESULT_FILE` of a shell step with `result_mode: "json"`
 // ---------------------------------------------------------------------------

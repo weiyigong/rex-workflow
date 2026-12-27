@@ -7,7 +7,7 @@ import { gitNeeds } from './gitNeeds.ts';
 import { Graph } from './graph.ts';
 import { DISCUSSION_FIELDS, type DiscussionField, NODE_FIELDS, type NodeField, RUN_FIELDS, type RunField, SHELL_RESULT_VAR, SHELL_RUN_VARS, type ShellRunVar, type TemplateRef, nodeShellVar, parseTemplate } from './template.ts';
 import { TEMPLATED_FIELDS, declaredKeys, refProblems, shellRefDiagnostics } from './validate.ts';
-import { type Workflow, type WorkflowNode, isJsonShell } from './workflow.ts';
+import { type Workflow, type WorkflowNode, isJsonShell, reportsData } from './workflow.ts';
 
 export interface Reference {
   /** `{{…}}`, or `$WF_…` for a shell command. */
@@ -112,7 +112,7 @@ export function referencesFor(wf: Workflow, id: string, field = 'cmd'): Referenc
     const group = `Results of ${src.id}${src.id === id ? ' (this step)' : ''}`;
     for (const f of NODE_FIELDS) add({ kind: 'nodes', node: src.id, field: f }, `nodes.${src.id}.${f}`, group, say(nodeDetail(src, f)));
     // Without a data_schema a step may report any key; the ones its verdicts require are known.
-    if (src.type === 'agent' || isJsonShell(src)) for (const key of declaredKeys(src)) add({ kind: 'nodes_data', node: src.id, key }, `nodes.${src.id}.data.${key}`, group, say('data it reports'));
+    if (reportsData(src)) for (const key of declaredKeys(src)) add({ kind: 'nodes_data', node: src.id, key }, `nodes.${src.id}.data.${key}`, group, say(src.type === 'wait' ? 'data its signal brings' : 'data it reports'));
   }
   return field === 'cmd' ? [...out, ...shell] : out;
 }

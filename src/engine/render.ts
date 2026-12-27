@@ -42,8 +42,9 @@ export function nodeInfo(core: RunCore, paths: RunPaths, id: string): NodeInfo |
 }
 
 /** The file a back-edge source leaves as feedback (SPEC §2.4 `{{feedback}}`). */
-export function feedbackFile(core: RunCore, paths: RunPaths, a: Arrival): string {
+export function feedbackFile(core: RunCore, paths: RunPaths, a: Arrival): string | null {
   const def = core.def(a.from);
+  if (def.type === 'wait') return null; // it leaves no file: what a signal said is in the arrivals
   const dir = paths.iterDir(a.from, a.iter);
   if (def.type === 'gate') return path.join(dir, ITER_FILES.feedback);
   if (def.type === 'shell') return path.join(dir, ITER_FILES.shellLog);
@@ -84,6 +85,12 @@ function shellSummary(core: RunCore, a: Arrival): string | null {
   return rec.summary ?? null;
 }
 
+/** What came with the signal that ended the wait of the iteration that arrived; null: none did (it timed out, or was completed by hand). */
+function signalSummary(core: RunCore, a: Arrival): string | null {
+  const rec = core.node(a.from).history.find((h) => h.iter === a.iter);
+  return rec && !rec.manual && rec.verdicts?.includes('received') ? (rec.summary ?? null) : null;
+}
+
 /** Flatten join pass-through arrivals into their underlying inputs. */
 export function flattenArrivals(arrivals: Arrival[]): Arrival[] {
   return arrivals.flatMap((a) => (a.via?.length ? flattenArrivals(a.via) : [a]));
@@ -107,6 +114,10 @@ export function formatArrivals(core: RunCore, paths: RunPaths, arrivals: Arrival
         lines.push(`  - log: ${path.join(dir, ITER_FILES.shellLog)}`);
         const summary = shellSummary(core, a);
         if (summary) lines.push(indent(`summary:\n${bounded(summary, maxBytesEach, path.join(dir, ITER_FILES.shellResult))}`, '    '));
+      } else if (def.type === 'wait') {
+        lines.push(`  - signal: ${def.signal}`);
+        const summary = signalSummary(core, a);
+        if (summary) lines.push(indent(`summary:\n${bounded(summary, maxBytesEach, paths.eventsFile)}`, '    '));
       } else if (def.type === 'gate') {
         const fb = path.join(dir, ITER_FILES.feedback);
         if (fs.existsSync(fb)) lines.push(`  - human note: ${fb}`);

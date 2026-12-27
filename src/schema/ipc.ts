@@ -18,9 +18,10 @@ export const PROTOCOL_VERSION = 4;
  * types into an attached pane of another host. `shell_argv`: it knows a shell step's `argv`, `env`, `subdir`
  * and every `cwd`; an older one cannot read a workflow that has them. `shell_result_json`: likewise a shell
  * step's `result_mode: "json"`, and data fields that are numbers or booleans. `notify_hooks`: likewise a
- * workflow's `notifications`; it also has `hook_retry`.
+ * workflow's `notifications`; it also has `hook_retry`. `wait_signal`: likewise a `wait` step; it also has
+ * `signal`.
  */
-export const DAEMON_FEATURES = ['notify', 'reply_sources', 'same_host', 'shell_argv', 'shell_result_json', 'notify_hooks'] as const;
+export const DAEMON_FEATURES = ['notify', 'reply_sources', 'same_host', 'shell_argv', 'shell_result_json', 'notify_hooks', 'wait_signal'] as const;
 export type DaemonFeature = (typeof DAEMON_FEATURES)[number];
 
 export interface RunRef {
@@ -65,6 +66,11 @@ export type IpcMethods = {
   };
   /** Send notifications again that failed or whose outcome is unknown: `delivery_id`, or all of them. Answers once that is on disk. */
   hook_retry: { params: RunRef & { delivery_id?: string; all?: boolean }; result: { ok: true; queued: string[] } };
+  /** Something outside has happened that iteration `iter` of a wait step waits for. `duplicate`: it was told that before, by this very `signal_id`. */
+  signal: {
+    params: RunRef & { node: string; iter: number; signal_id: string; data?: Record<string, string>; summary?: string | null };
+    result: { status: 'delivered' | 'duplicate'; node: string; iter: number; signal: string };
+  };
   subscribe: { params: { run_id?: string; canvas_id?: string }; result: { ok: true } };
   canvas_focus: { params: CanvasFocus; result: CanvasFocusResult };
   canvas_focus_ack: { params: { request_id: number; selected: boolean }; result: { ok: true } };
@@ -142,6 +148,8 @@ export type NodeView = {
   choices?: { id: string; label: string; key?: string; note: string; landing: boolean }[];
   usage?: { input: number; cache_read: number; cache_write: number; output: number } | null;
   ui?: { x?: number; y?: number; order?: number } | null;
+  /** A wait step that is waiting now: for which signal, until when (null: for as long as it takes), and what to call to send it. */
+  wait?: { signal: string; deadline: string | null; command: string };
   /** End nodes: how the run ends there (absent from older daemons). */
   outcome?: 'completed' | 'stopped' | 'failed';
   /** Main artifact path of the latest iteration (output.md / shell.log / report.md / feedback.md). */

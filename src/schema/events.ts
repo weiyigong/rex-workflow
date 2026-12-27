@@ -118,6 +118,8 @@ export type RunEvent = At &
         usage?: Usage | null;
         manual?: boolean;
       }
+    /** A signal that a wait step took: written before its `node_completed`, so that its id counts as used whatever happens then. */
+    | { t: 'signal_received'; node: string; iter: number; signal_id: string; data: Record<string, string>; summary?: string | null }
     | { t: 'gate_decided'; node: string; iter: number; choice: string; note: string | null; approved_sha: string | null; confirmed: boolean }
     | { t: 'hold'; id: string; node: string; iter: number; reason: HoldReason; detail: string; edge?: string }
     | { t: 'hold_cleared'; id: string; action: string }

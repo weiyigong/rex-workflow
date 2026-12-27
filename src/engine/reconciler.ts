@@ -12,11 +12,12 @@ import path from 'node:path';
 import { type AgentDefinition, resolveAgent } from '../schema/agents.ts';
 import type { Arrival, HoldReason, NewEvent, RunEvent, TestStatus, Usage, WorkspaceKind } from '../schema/events.ts';
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
-import { type InputJson, ResultJsonSchema, formatTicket } from '../schema/io.ts';
-import type { ConfirmInfo, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import { type InputJson, ResultJsonSchema, checkSignalData, formatTicket } from '../schema/io.ts';
+import type { ConfirmInfo, IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { commandText, runsNothing, testCommand } from '../schema/shell.ts';
+import { isoTime, signalCommand, signalIdProblem, waitDeadline } from '../schema/signal.ts';
 import { SHELL_RESULT_VAR, type ShellRunVar, parseTemplate } from '../schema/template.ts';
-import { type AgentNode, type GateNode, type NotificationHook, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, isJsonShell, parseCwd, parseSession, portPriority } from '../schema/workflow.ts';
+import { type AgentNode, type GateNode, type NotificationHook, type ShellNode, type WaitNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, isJsonShell, parseCwd, parseSession, portPriority } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
 import { ROUTING_HOLDS, RunCore, deliveryOf } from './core.ts';
@@ -106,6 +107,8 @@ interface Live {
 }
 
 const GATE_SHA_FILE = '.gate-sha';
+/** The longest that a timer is set for: past 2^31 ms Node would let it go off at once. */
+const MAX_TIMER_MS = 2_000_000_000;
 /**
  * Marks a delivery-safety hold id: `<node>:<iter>:<reason>:unconfirmed@<block>/<pid>`. Re-checked every
  * pass; "Clear" on it is the consent to deliver into exactly that process.
@@ -403,6 +406,7 @@ export class RunHost {
   /** Release the event-log fd (daemon eviction/shutdown); deferred while a pass runs. */
   dispose(): void {
     this.disposed = true;
+    if (this.waitTimer) clearTimeout(this.waitTimer);
     this.hooks?.close();
     if (!this.running) this.log.close();
   }
@@ -421,6 +425,7 @@ export class RunHost {
     }
     await this.ensureCanvas();
     if (this.core.readyToEnd()) await this.finish();
+    this.wakeForWaits();
   }
 
   /** One round of side effects; returns true if any event was emitted. */
@@ -433,11 +438,12 @@ export class RunHost {
       if (def.type === 'agent') await this.driveAgent(def, n.iter);
       else if (def.type === 'shell') await this.driveShell(def, n.iter);
       else if (def.type === 'report') this.driveReport(n.id, n.iter);
+      else if (def.type === 'wait') this.driveWait(def);
       else if (def.type === 'gate' && !exists(path.join(this.paths.iterDir(n.id, n.iter), GATE_SHA_FILE))) {
         // Crash between activation and gate.md: write it now (never show a previous round's review).
         await this.prepareGate(def, n.iter, n.arrivals).catch((e: Error) => this.say(`gate ${n.id}: ${e.message}`));
       }
-      // gates wait for a decision (IPC); joins/start/end complete synchronously in the core.
+      // gates wait for a decision (IPC), waits for a signal (IPC); joins/start/end complete synchronously in the core.
     }
     // 2. Activations.
     const { activate } = this.core.schedule();
@@ -2298,6 +2304,98 @@ export class RunHost {
   }
 
   // ---------------------------------------------------------------------------
+  // Waiting for a signal
+  // ---------------------------------------------------------------------------
+
+  /** Set for the next deadline of a wait step. Only a wake-up: whether one has passed is always told from the log and the clock. */
+  private waitTimer: NodeJS.Timeout | null = null;
+
+  /** When the current iteration of wait step `def` gives up (ms); null: never. */
+  private deadlineOf(def: WaitNode): number | null {
+    const at = this.core.node(def.id).history.at(-1)?.activatedAt;
+    return at ? waitDeadline(def, at) : null;
+  }
+
+  /** Whether wait step `def` can still be told anything. One whose time is up is ended here and now. */
+  private driveWait(def: WaitNode): void {
+    const n = this.core.node(def.id);
+    if (n.phase !== 'active' || this.core.state.ended) return;
+    // An engine died between taking the signal and going on with it: the signal counts, however late it is now.
+    const got = [...this.core.state.signals.values()].find((x) => x.node === def.id && x.iter === n.iter);
+    if (got) return this.completeWait(def, 'received', got.data, got.summary);
+    const deadline = this.deadlineOf(def);
+    if (deadline !== null && Date.now() >= deadline) this.completeWait(def, 'timeout', {}, `timed out after ${def.timeout_sec}s`);
+  }
+
+  private completeWait(def: WaitNode, port: 'received' | 'timeout', data: Record<string, string>, summary: string | null): void {
+    const n = this.core.node(def.id);
+    this.emit({ t: 'node_completed', node: def.id, iter: n.iter, generation: n.activeGen ?? this.core.state.generation, status: 'ok', verdicts: [port], data, summary });
+  }
+
+  private wakeForWaits(): void {
+    if (this.waitTimer) clearTimeout(this.waitTimer);
+    this.waitTimer = null;
+    if (this.disposed || this.core.state.ended) return;
+    const next = this.wf.nodes.flatMap((d) => (d.type === 'wait' && this.core.node(d.id).phase === 'active' ? (this.deadlineOf(d) ?? []) : []));
+    if (!next.length) return;
+    // A timer cannot be set for more than 2^31 ms: one for a later time wakes up early, and is set again.
+    this.waitTimer = setTimeout(() => void this.kick(), Math.min(Math.max(0, Math.min(...next) - Date.now()), MAX_TIMER_MS));
+    this.waitTimer.unref();
+  }
+
+  /**
+   * Something outside has happened that iteration `iter` of wait step `nodeId` waits for. Told again by the
+   * same id it changes nothing. Refused for any other iteration than the one that waits now: a late signal
+   * must never pass for the next one, and an early one is not kept. Nothing in here is waited for, so what is
+   * checked is still so when it is logged.
+   */
+  signal(nodeId: string, iter: number, signalId: string, data: unknown = {}, summary: string | null = null): IpcMethods['signal']['result'] {
+    const badId = signalIdProblem(signalId);
+    if (badId) throw new Error(badId);
+    if (!Number.isSafeInteger(iter) || iter < 1) throw new Error('the iteration of a signal must be a positive integer');
+    if (summary !== null && (typeof summary !== 'string' || summary.includes('\0'))) throw new Error('the summary of a signal must be a text without NUL');
+    const def = this.core.graph.nodes.get(nodeId);
+    if (!def) throw new Error(`run ${this.runId} has no step "${nodeId}"`);
+    if (def.type !== 'wait') throw new Error(`${nodeId} is a ${def.type} step: only a wait step takes a signal`);
+    const answer = { node: nodeId, iter, signal: def.signal };
+    const used = this.core.state.signals.get(signalId);
+    if (used?.node === nodeId && used.iter === iter) return { status: 'duplicate', ...answer };
+    if (used) throw new Error(`signal id "${signalId}" was already used for ${used.node} iteration ${used.iter}: it cannot count for ${nodeId} iteration ${iter} too. Give each signal an id of its own`);
+    // Before anything else is asked of it: its time may be up, and no pass has seen that yet.
+    this.driveWait(def);
+    const over = this.notWaiting(nodeId, iter);
+    if (over) {
+      void this.kick();
+      throw new Error(`${over}: signal "${signalId}" was refused`);
+    }
+    const problems = checkSignalData(def.data_schema, data, this.wf.nodes.map((n) => n.id));
+    if (problems.length) throw new Error(`signal "${signalId}" was refused, and ${nodeId} still waits: ${problems.join('; ')}`);
+    const given = { ...(data as Record<string, string>) };
+    const said = summary?.trim() || null;
+    this.emit({ t: 'signal_received', node: nodeId, iter, signal_id: signalId, data: given, summary: said });
+    this.completeWait(def, 'received', given, said);
+    void this.kick();
+    return { status: 'delivered', ...answer };
+  }
+
+  /** Why iteration `iter` of wait step `id` does not wait for a signal now; null: it does. */
+  private notWaiting(id: string, iter: number): string | null {
+    const { ended } = this.core.state;
+    if (ended) return `run ${this.runId} has ended (${ended.outcome})`;
+    const n = this.core.node(id);
+    const rec = n.history.find((h) => h.iter === iter);
+    const now = n.phase === 'active' ? `; it waits in iteration ${n.iter} now` : '';
+    if (!rec) return n.iter ? `${id} has not reached iteration ${iter} (its latest is ${n.iter})` : `${id} has not been reached yet`;
+    if (n.phase === 'active' && n.iter === iter) return null;
+    const was = `iteration ${iter} of ${id}`;
+    if (rec.status === 'superseded') return `${was} was given up when a loop went back before it${now}`;
+    if (rec.status === 'cancelled') return `${was} was cancelled${now}`;
+    if (rec.manual) return `${was} was completed by hand${now}`;
+    if (rec.verdicts?.includes('timeout')) return `${was} timed out at ${rec.completedAt}${now}`;
+    return `${was} already received its signal${now}`;
+  }
+
+  // ---------------------------------------------------------------------------
   // Control & recovery
   // ---------------------------------------------------------------------------
 
@@ -2553,7 +2651,9 @@ export class RunHost {
     const def = this.core.def(nodeId);
     const n = this.core.node(nodeId);
     if (def.type === 'gate') throw new Error(`gates are decided, not ${action === 'retry' ? 'retried' : 'restarted'}: decide ${nodeId} instead`);
-    if (def.type !== 'agent' && def.type !== 'shell') throw new Error(`${action} does not apply to ${def.type} nodes (${nodeId})`);
+    // Waiting has nothing to be done again, unless it is over and led nowhere: then it can begin once more.
+    if (def.type === 'wait' && action === 'retry' && n.phase === 'active') throw new Error(`${nodeId} is waiting for signal "${def.signal}": there is nothing to retry. Send the signal (rex-wf signal), or complete it by hand`);
+    if (def.type !== 'agent' && def.type !== 'shell' && !(def.type === 'wait' && action === 'retry')) throw new Error(`${action} does not apply to ${def.type} nodes (${nodeId})`);
     if (action === 'restart' && def.type !== 'agent') throw new Error(`restart applies to agent nodes; use retry to run the command of ${nodeId} again`);
     if (!n.iter || !n.history.length || !n.arrivals.length) throw new Error(`${nodeId} has never run: nothing to ${action} (it starts when its inputs arrive)`);
     if (n.phase === 'active') return;
@@ -2817,6 +2917,9 @@ export class RunHost {
           // Its worktree is in use: the wait ends by itself, unless the agent there waits for you.
           status = l.status === 'blocked' ? 'needs you' : 'queued';
           detail = l.detail;
+        } else if (def.type === 'wait') {
+          status = 'waiting';
+          detail = `for signal ${def.signal}`;
         } else status = 'working';
       } else if (queued.includes(def.id)) status = 'queued';
       else if (n.phase === 'done') status = n.completed?.status === 'error' ? 'error' : (n.completed?.verdicts.join(', ') ?? 'done');
@@ -2839,13 +2942,14 @@ export class RunHost {
         detail: detail ?? (n.phase === 'done' ? n.completed?.summary : null) ?? null,
         holds,
         manual_ports: n.phase === 'active' && !s.ended ? this.core.manualPorts(def.id) : [],
-        rerunnable: !s.ended && n.phase === 'done' && (def.type === 'agent' || def.type === 'shell') && n.completed?.delivered === false && !n.completed.invalidated,
+        rerunnable: !s.ended && n.phase === 'done' && (def.type === 'agent' || def.type === 'shell' || def.type === 'wait') && n.completed?.delivered === false && !n.completed.invalidated,
         slot: def.type === 'agent' && this.isAttach(def) ? this.slotOf(def) : null,
         ...(def.type === 'gate'
           ? { choices: gateChoices(def).map((c) => ({ id: c.id, label: c.label, key: c.key, note: c.note, landing: this.core.graph.landingChoices(def).includes(c.id) })) }
           : {}),
         usage: lastUsage,
         ui: (def.ui as { x?: number; y?: number } | undefined) ?? null,
+        ...(def.type === 'wait' && n.phase === 'active' && !s.ended ? { wait: { signal: def.signal, deadline: isoTime(this.deadlineOf(def)), command: signalCommand(this.runId, def, n.iter) } } : {}),
         ...(def.type === 'end' ? { outcome: def.outcome } : {}),
         ...this.artifactsOf(def.id),
       };
