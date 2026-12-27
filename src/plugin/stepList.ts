@@ -9,7 +9,7 @@ import { type Palette, palette } from '../canvas/renderer.ts';
 import { type Key, type Mouse, Term } from '../canvas/term.ts';
 import { ThemeProbe } from '../canvas/theme.ts';
 import type { Submit } from '../canvas/decisionDesk.ts';
-import { type BoxScroll, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, listHit, listKey, listWheel, newBoxScroll, newList } from '../canvas/widgets.ts';
+import { type BoxScroll, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, hasScrollMark, listHit, listKey, listWheel, newBoxScroll, newList } from '../canvas/widgets.ts';
 import { attentionReason } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { CardPanel } from './cardPanel.ts';
@@ -256,6 +256,7 @@ export abstract class StepListBlock implements PluginBlock {
     const { cols, rows } = boundedSize(w, h);
     if (cols === this.scr.cols && rows === this.scr.rows) return;
     this.scr.resize(cols, rows);
+    this.hover = null; // what is under the pointer now is not known before it moves
     this.panel.blur();
     this.arrange(); // what is written over several lines fits another number of them now
     this.draw();
@@ -638,11 +639,13 @@ export abstract class StepListBlock implements PluginBlock {
       this.keepInView(r.h);
       const selected = this.current()?.key;
       const hover = this.hover && 'key' in this.hover ? this.hover : null;
-      drawList(scr, p, r, this.list, this.lines, (line, y) => {
+      drawList(scr, p, r, this.list, this.lines, (line, y, _sel, i) => {
         const look = { selected: !!line.entry && line.entry.key === selected, hover: !!line.entry && line.entry.key === hover?.key };
         if (look.selected) scr.fill(r.x, y, r.w, 1, ' ', { bg: p.selBg });
         const button = line.selectable && line.entry && (look.selected || look.hover) ? buttonIn(line.entry, r.w) : '';
-        line.draw({ ...r, w: r.w - (button ? button.length + 1 : 0) }, y, look);
+        // A scroll mark goes over the space that ends a button; without one it needs a column.
+        const taken = button ? button.length + 1 : hasScrollMark(this.list, this.lines, r.h, i) ? 1 : 0;
+        line.draw({ ...r, w: r.w - taken }, y, look);
         if (button) scr.text(r.x + r.w - button.length, y, button, hover?.kind === 'button' && look.hover ? { fg: p.onTone, bg: p.accent.replace(/^38;/, '48;') } : { fg: p.accent, bg: p.pillBg });
       }, { focused: selected !== undefined, bg: (line) => (line.entry && line.entry.key === selected ? p.selBg : undefined) });
       if (!this.lines.length) wrap(this.blank(), Math.max(10, r.w - 4)).slice(0, r.h).forEach((l, i) => scr.text(2, r.y + i, l, { fg: p.dim }));

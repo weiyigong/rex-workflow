@@ -121,6 +121,10 @@ export function listClick(st: ListState, rows: readonly ListRow[], r: Rect, m: M
   return 'select';
 }
 
+/** Does `drawList` put a ↑ or ↓ over the last column of row `idx`? */
+export const hasScrollMark = (st: ListState, rows: readonly ListRow[], h: number, idx: number): boolean =>
+  (idx === st.scroll && idx > 0) || (idx === st.scroll + h - 1 && idx < rows.length - 1);
+
 /**
  * Draw rows `scroll…` into `r`. The cursor row gets `selBg` across the full width before `draw`
  * paints it; ↑ / ↓ in the right column mark rows hidden above / below.

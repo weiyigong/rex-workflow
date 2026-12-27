@@ -25,7 +25,8 @@ export interface Option {
 /** One control. `key` names it for `type`, `set`, `press` and `choices`. */
 export type Item =
   /** One line of text, edited in place. */
-  | { kind: 'text'; key: string; value: string; placeholder?: string; width?: number }
+  /** `minWidth`: it may be this narrow where that keeps its row on one line. */
+  | { kind: 'text'; key: string; value: string; placeholder?: string; width?: number; minWidth?: number }
   /** Several lines of text, edited in place. */
   | { kind: 'area'; key: string; value: string; placeholder?: string }
   /** One of a few, all in view. */
@@ -64,7 +65,7 @@ export function parseMaxTraversals(t: string): number {
 /** `v` to be read: a file may hold anything where a word is expected, also what cannot be made one. It stays as it is until it is edited. */
 export const say = (v: unknown): string => (typeof v === 'string' ? v : v === undefined ? '' : typeof v === 'object' ? '(not a text)' : String(v));
 
-export const text = (key: string, value: unknown, o: { placeholder?: string; width?: number } = {}): Item => ({ kind: 'text', key, value: say(value), ...o });
+export const text = (key: string, value: unknown, o: { placeholder?: string; width?: number; minWidth?: number } = {}): Item => ({ kind: 'text', key, value: say(value), ...o });
 export const pills = (key: string, value: string | null, options: readonly Option[]): Item => ({ kind: 'pills', key, value, options });
 export const button = (key: string, label: string): Item => ({ kind: 'button', key, label });
 export const info = (t: string, tone: 'dim' | 'accent' = 'dim'): Item => ({ kind: 'info', text: t, tone });
@@ -710,7 +711,7 @@ export class NodeFormModel extends FormModel {
     if (n.data_schema !== undefined && !isRecord(n.data_schema)) return this.also([row('Data', info('the file has something else than data fields here'), button('clear:data', '✕ Drop it'))], 'data_schema');
     const fields = Object.entries(rawData(n));
     const rows = fields.map(([k, f], i) =>
-      row(i ? '' : 'Data', text(`data:${k}`, k, { width: 20 }), pills(`dtype:${k}`, say(f.type), DATA_TYPES), ...(Array.isArray(f.of) ? [info(`one of ${f.of.map(say).join(', ')}`)] : []), button(`undata:${k}`, '✕')),
+      row(i ? '' : 'Data', text(`data:${k}`, k, { width: 20, minWidth: 16 }), pills(`dtype:${k}`, say(f.type), DATA_TYPES), ...(Array.isArray(f.of) ? [info(`one of ${f.of.map(say).join(', ')}`)] : []), button(`undata:${k}`, '✕')),
     );
     rows.push(row(fields.length ? '' : 'Data', button('add:data', '+ Add data field'), ...(fields.length ? [] : [info(`later steps read it as {{nodes.${n.id}.data.…}}`)])));
     return this.also(rows, 'data_schema');

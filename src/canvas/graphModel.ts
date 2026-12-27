@@ -213,6 +213,18 @@ export const atWork = (n: Pick<NodeView, 'status' | 'finished_at'>): boolean => 
 /** Is it waiting for a signal now? Nothing of the run is at work there, and nobody has to do anything in it. */
 export const awaitsSignal = (n: Pick<NodeView, 'type' | 'status' | 'finished_at'>): boolean => n.type === 'wait' && n.status === 'waiting' && !n.finished_at;
 
+function timeLeft({ deadline }: NonNullable<NodeView['wait']>, now: number): string {
+  if (!deadline) return 'no time limit';
+  return Date.parse(deadline) > now ? `${duration({ started_at: new Date(now).toISOString(), finished_at: deadline }, now)} left` : 'its time is up';
+}
+
+/** Does `waitText` have room for the whole name of the signal in `w` columns? */
+export function signalFits(n: Pick<NodeView, 'wait'>, now: number, w: number): boolean {
+  const { wait } = n;
+  // Where there is no limit, those words may be cut, but to more than a `…` right after the name.
+  return !wait || textWidth(wait.signal) + (wait.deadline ? textWidth(` · ${timeLeft(wait, now)}`) : 2) <= w;
+}
+
 /**
  * What a waiting step waits for, and for how much longer; null for any other step. In fewer columns (`w`) than
  * that takes, the words before the signal go first, then the end of its name: never the time that is left.
@@ -220,11 +232,10 @@ export const awaitsSignal = (n: Pick<NodeView, 'type' | 'status' | 'finished_at'
 export function waitText(n: Pick<NodeView, 'wait'>, now: number, w = Infinity): string | null {
   const { wait } = n;
   if (!wait) return null;
-  const ms = wait.deadline ? Date.parse(wait.deadline) - now : null;
-  const left = ms === null ? 'no time limit' : ms > 0 ? `${duration({ started_at: new Date(now).toISOString(), finished_at: wait.deadline }, now)} left` : 'its time is up';
+  const left = timeLeft(wait, now);
   const full = `for signal ${wait.signal} · ${left}`;
   if (textWidth(full) <= w) return full;
-  if (ms === null) return fit(`${wait.signal} · ${left}`, w);
+  if (!wait.deadline) return fit(`${wait.signal} · ${left}`, w);
   const room = w - textWidth(` · ${left}`);
   return room > 0 ? `${fit(wait.signal, room)} · ${left}` : fit(left, w);
 }

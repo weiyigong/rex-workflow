@@ -6,11 +6,12 @@ import { DecisionCard } from '../../src/canvas/decisionCard.ts';
 import { DecisionModel } from '../../src/canvas/decisionModel.ts';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
 import { FormView } from '../../src/canvas/formView.ts';
-import { graphOfRun, waitText } from '../../src/canvas/graphModel.ts';
+import { commandLines, graphOfRun, signalFits, waitText } from '../../src/canvas/graphModel.ts';
+import { drawRunList } from '../../src/canvas/listView.ts';
 import { NodeFormModel } from '../../src/canvas/nodeFormModel.ts';
 import { buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
 import { figureSpan, outlineGlyphs } from '../../src/canvas/shapes.ts';
-import { drawEdit, newEdit } from '../../src/canvas/textEdit.ts';
+import { drawEdit, editClick, editKey, newEdit } from '../../src/canvas/textEdit.ts';
 import { commitsOver, landingText } from '../../src/engine/render.ts';
 import type { NodeView } from '../../src/schema/ipc.ts';
 import { decision, needs } from './helpers/decision.ts';
@@ -39,7 +40,42 @@ describe('a line of text that is wider than its field', () => {
   });
 });
 
+describe('a character of two columns', () => {
+  it.each(['漢', '👩‍💻'])('%s: the cursor on it stays inside the field', (wide) => {
+    const w = 34;
+    const size = { multiline: false, width: w };
+    for (const text of ['a'.repeat(33) + wide + 'bc', 'a'.repeat(32) + wide, wide.repeat(30)]) {
+      const e = newEdit(text);
+      const scr = new Screen(w + 2, 1);
+      const draw = (focused: boolean) => {
+        scr.fill(0, 0, w + 2, 1, '#');
+        drawEdit(scr, P, { x: 1, y: 0, w, h: 1 }, e, { multiline: false, focused, bg: P.selBg, fg: null });
+        expect([scr.get(0, 0), scr.get(w + 1, 0)], `${text} at ${e.pos}`).toEqual(['#', '#']);
+      };
+      draw(false);
+      editClick(e, w - 1, 0, size, false); // on the …, or on the last character
+      draw(true);
+      if (text.endsWith('bc')) {
+        expect(e.pos).toBe(33);
+        expect(scr.get(w - 1, 0)).toBe(wide);
+        // A click counts from what is drawn: on the character itself it changes nothing.
+        editClick(e, w - 1, 0, size);
+        expect(e.pos).toBe(33);
+      }
+      for (const name of ['home', 'end'] as const) {
+        editKey(e, { kind: 'key', name, shift: false }, size);
+        for (let i = 0; i < 40; i++) {
+          draw(true);
+          editKey(e, { kind: 'key', name: name === 'home' ? 'right' : 'left', shift: false }, size);
+        }
+      }
+    }
+  });
+});
+
 const FIELDS = ['coverage_percent', 'duration_seconds', 'deployment_region'];
+const ONE_LINE = /Text .*Number .*True\/false .*Step +\[ ✕ \]/;
+const LONE_X = /^[ │]*\[ ✕ \][ │]*$/;
 function dataForm(w: number, fields = FIELDS) {
   const doc = WorkflowDoc.load(savedFile({
     version: 1, name: 'mine',
@@ -57,14 +93,55 @@ describe('the data fields of a step', () => {
     for (const cols of [200, 214, 240, 400]) {
       const { draw } = dataForm(editorLayout(cols, 60, { toolbox: 'open', drawer: true, head: '' }).drawer!.w);
       const lines = draw();
-      for (const k of FIELDS) expect(lines.find((l) => l.includes(k)), `${cols} ${k}\n${lines.join('\n')}`).toMatch(/Text .*Number .*True\/false .*Step +\[ ✕ \]/);
+      for (const k of FIELDS) expect(lines.find((l) => l.includes(k)), `${cols} ${k}\n${lines.join('\n')}`).toMatch(ONE_LINE);
     }
   });
 
   it('never leave the ✕ on a line of its own, however wide the drawer is', () => {
     for (let cols = 145; cols <= 260; cols++) {
       const { draw } = dataForm(editorLayout(cols, 60, { toolbox: 'open', drawer: true, head: '' }).drawer!.w);
-      expect(draw().filter((l) => /^│? *\[ ✕ \] *$/.test(l)), `${cols}`).toEqual([]);
+      expect(draw().filter((l) => LONE_X.test(l)), `${cols}`).toEqual([]);
+    }
+  });
+
+  it('nor in a popup, where the name gives up to four columns for all of it to stay on one line', () => {
+    for (let cols = 40; cols <= 144; cols++) {
+      const { v } = dataForm(90);
+      const scr = new Screen(cols, 60);
+      v.draw(scr, P);
+      const lines = scr.dump().split('\n');
+      expect(lines.filter((l) => LONE_X.test(l)), `${cols}`).toEqual([]);
+      // From 88 on all of it fits; a name of 16 is whole at each of these widths, one of 17 from 89 on.
+      for (const k of FIELDS) {
+        const line = lines.find((l) => l.includes(k.slice(0, 15)))!;
+        expect(ONE_LINE.test(line), `${cols} ${line}`).toBe(cols >= 88);
+        if (cols >= 88) expect(line.includes(k), `${cols} ${line}`).toBe(k.length <= 16 || cols >= 89);
+      }
+    }
+  });
+
+  it('the one in use stays in view when the drawer gets narrower or wider, but one that was scrolled away from stays away', () => {
+    const fields = Array.from({ length: 12 }, (_, i) => `field_${String(i).padStart(2, '0')}`);
+    const H = 14;
+    for (const [from, to] of [[200, 199], [199, 200]] as const) for (const k of fields) {
+      const { v } = dataForm(90, fields);
+      const lines = (cols: number, h = H) => {
+        const { w } = editorLayout(cols, 60, { toolbox: 'open', drawer: true, head: '' }).drawer!;
+        const scr = new Screen(w, H);
+        v.draw(scr, P, { drawer: { x: 0, y: 0, w, h } });
+        return scr.dump();
+      };
+      const wheel = (d: -1 | 1) => v.mouse({ x: 5, y: 5, button: 0, release: false, drag: false, wheel: d });
+      lines(from);
+      while (v.focus !== `data:${k}`) v.key({ kind: 'key', name: 'tab', shift: false });
+      expect(lines(from)).toContain(k);
+      for (const cols of [to, from, to]) expect(lines(cols), `${from} to ${cols}`).toContain(k);
+      lines(to, 5); // too low for a form
+      expect(lines(from)).toContain(k);
+      for (let i = 0; i < 20; i++) (wheel(k < 'field_06' ? 1 : -1), lines(from));
+      expect(lines(from)).not.toContain(k); // the same width: the wheel had its way
+      // At the top there is the same whatever the width is.
+      if (k >= 'field_06') expect(lines(to)).not.toContain(k);
     }
   });
 
@@ -85,6 +162,19 @@ describe('the data fields of a step', () => {
     expect(pos()).toBe(name.length - 19);
   });
 });
+
+/** WCAG contrast of two colours of the 256-colour palette. */
+function contrast(a: string, b: string): number {
+  const light = (s: string) => {
+    const n = Number(s.split(';')[2]);
+    const cube = (i: number) => (i ? 55 + 40 * i : 0);
+    const c = n >= 232 ? Array(3).fill(8 + 10 * (n - 232)) : [Math.floor((n - 16) / 36), Math.floor((n - 16) / 6) % 6, (n - 16) % 6].map(cube);
+    const [r, g, bl] = c.map((v) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4)) as [number, number, number];
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl + 0.05;
+  };
+  const [x, y] = [light(a), light(b)];
+  return Math.max(x, y) / Math.min(x, y);
+}
 
 const COMMAND = 'rex-wf signal --run r1 --started-at 2026-01-01T00:00:00.000Z --node ci --iter 1 --signal-id w-1 --data build=<string>';
 const T0 = Date.parse('2026-01-01T00:00:00.000Z');
@@ -136,6 +226,75 @@ describe('the Monitor', () => {
         expect(row.endsWith(` ${said[i]}`), row).toBe(true);
         expect(row.includes('go to')).toBe(said[i]!.includes('go to'));
       }
+    }
+  });
+
+  it('leaves out how long it has waited only in its own narrow rows: the List of a canvas always says it', async () => {
+    const n = waiting({ started_at: '2026-01-01T00:00:00.000Z', wait: { signal: 'deployment.production.eu-west-1.finished', deadline: '2026-01-01T00:25:00.000Z', command: COMMAND } });
+    const now = T0 + 733_000;
+    for (const cols of [80, 60, 46]) {
+      const scr = new Screen(cols, 2);
+      drawRunList(scr, P, { x: 0, y: 0, w: cols, h: 2 }, { cursor: 0, scroll: 0 }, [{ ...n, selectable: true }], now);
+      expect(scr.dump(), `${cols}`).toMatch(/12m13s CI checks deploy.*… · 12m47s left/);
+    }
+    const t = await setupBlocks([run('r1', [n])], { now: () => now });
+    const b = await t.open('m', 'monitor', { run: 'r1' }, 46, 13);
+    const row = b.lines()[b.line('CI checks') - 1]!;
+    expect(row).toMatch(/◷ CI checks d.*… · 12m47s left/);
+    expect(row).not.toContain('12m13s');
+  });
+
+  it.each(['left', 'no', 'time', 'limit', 'm'])('a signal named %s is not taken for the words after it', async (signal) => {
+    const at = (deadline: string | null) => waiting({ wait: { signal, deadline, command: COMMAND } });
+    const n = at('2026-01-01T00:25:00.000Z');
+    const now = T0 + 733_000;
+    const t = await setupBlocks([run('r1', [n])], { now: () => now });
+    const b = await t.open('m', 'monitor', { run: 'r1' }, 46, 13);
+    expect(b.lines()[b.line('CI checks') - 1]).toContain(` ${signal} · 12m47s left`);
+    for (const x of [n, at(null)]) for (let w = 1; w < 40; w++) {
+      const text = waitText(x, now, w)!;
+      expect(signalFits(x, now, w), `${w} ${text}`).toBe(new RegExp(`^(for signal )?${signal} `).test(text));
+    }
+  });
+
+  it('a scroll mark is never put over the time that is left', async () => {
+    const working = (id: string): Partial<NodeView> => ({ id, label: id, status: 'working', started_at: '2026-01-01T00:00:00.000Z' });
+    const t = await setupBlocks([run('r1', [working('first'), waiting({}, 'deployment.production.eu-west-1.finished'), working('last')])], { now: () => NOW });
+    // Its own command is below it: only a block with room for that and one step more has it at the top.
+    for (const [rows, select, mark] of [[4, 'first', '↓'], [commandLines(COMMAND, 40).length + 4, 'last', '↑']] as const) {
+      const b = await t.open(`b${rows}`, 'monitor', { run: 'r1' }, 46, rows);
+      await b.call('select', { key: `r1/${select}` });
+      expect(b.lines()[b.line('CI checks') - 1]).toMatch(new RegExp(`… · 2m47s left${mark}$`));
+    }
+  });
+
+  it('a button is not lit any more when the block got another size under the pointer', async () => {
+    const t = await setupBlocks([run('r1', [waiting()])], { now: () => NOW });
+    const b = await t.open('m', 'monitor', { run: 'r1' }, 60, 20);
+    const y = b.line('CI checks');
+    const lit = (cols: number) => bgAt(b.block.scr, cols - 3, y - 1) === b.block.p.accent.replace(/^38;/, '48;');
+    await b.type(`\x1b[<35;48;${y}M`);
+    expect(lit(60)).toBe(true);
+    b.block.resize({ cols: 59, rows: 20 });
+    expect(b.lines()[y - 1]).toMatch(/ canvas$/);
+    expect(lit(59)).toBe(false);
+    await b.type(`\x1b[<35;57;${y}M`);
+    expect(lit(59)).toBe(true);
+  });
+
+  it('the command under a selected step is written to be read, under another one it is dim', async () => {
+    const t = await setupBlocks([run('r1', [waiting(), waiting({ id: 'other', label: 'Other' })])], { now: () => NOW });
+    const b = await t.open('m', 'monitor', { run: 'r1' }, 46, 24);
+    for (const dark of [true, false]) {
+      const p = (b.block.p = palette(dark));
+      b.block.update();
+      const lines = b.lines();
+      const other = b.line('Other') - 1;
+      const command = lines.flatMap((l, y) => (y > b.line('CI checks') - 1 && y !== other && y < lines.length - 1 && l.trim() ? [y] : []));
+      expect(command.length).toBeGreaterThan(4);
+      for (const y of command) for (let x = 0; x < lines[y]!.length; x++) if (lines[y]![x] !== ' ')
+        expect(sgrAt(b.block.scr, x, y), `${x},${y}`).toEqual(y < other ? [p.pillFg, p.selBg] : [p.dim]);
+      expect(contrast(p.pillFg, p.selBg)).toBeGreaterThan(6);
     }
   });
 

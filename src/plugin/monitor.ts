@@ -79,8 +79,8 @@ export class MonitorBlock extends StepListBlock {
         // Under a step that waits for a signal, the command that sends it: nothing else tells what to do there.
         const how = step.node.wait ? commandLines(step.node.wait.command, this.scr.cols - 6) : [];
         return [
-          { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, this.p, r, step.node, y, selected, this.now()) },
-          ...how.map((text, i): Line => ({ selectable: false, entry, draw: (r, y, { selected }) => void this.scr.text(/[^ ]\\$/.test(how[i - 1] ?? '') ? r.x : r.x + 4, y, text, { fg: this.p.dim, bg: selected ? this.p.selBg : null }) })), // a word that goes on starts at the edge: a space before it would break the command
+          { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, this.p, r, step.node, y, selected, this.now(), { signalFirst: true }) },
+          ...how.map((text, i): Line => ({ selectable: false, entry, draw: (r, y, { selected }) => void this.scr.text(/[^ ]\\$/.test(how[i - 1] ?? '') ? r.x : r.x + 4, y, text, selected ? { fg: this.p.pillFg, bg: this.p.selBg } : { fg: this.p.dim }) })), // a word that goes on starts at the edge: a space before it would break the command
         ];
       });
       if (this.runId) return steps;

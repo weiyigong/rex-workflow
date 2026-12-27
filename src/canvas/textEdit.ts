@@ -130,8 +130,10 @@ export function editKey(e: TextEdit, k: Key, o: EditSize): 'changed' | 'moved' |
 
 /** How far a one-line text is scrolled for its cursor to show in `w` columns. */
 function shift(row: TextRow, pos: number, w: number): number {
-  const x = xOf(row, pos);
-  return x < w ? 0 : (row.cells.find((c) => c.x > x - w)?.x ?? 0);
+  const on = row.cells.find((c) => c.at === pos);
+  // All of the character that the cursor is on; at the end it takes one column.
+  const end = on ? on.x + on.w : endX(row) + 1;
+  return end <= w ? 0 : (row.cells.find((c) => c.x >= end - w)?.x ?? 0);
 }
 
 /** A click at column `x`, row `y` of the field as last drawn: one line that was not `focused` then showed its start. */

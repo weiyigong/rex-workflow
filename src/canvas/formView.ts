@@ -85,6 +85,7 @@ export class FormView {
         x += w + 1;
         return here;
       };
+      const tight = squeeze(r, W - left);
       for (const [i, item] of r.items.entries()) {
         if (item.kind === 'info') {
           const lines = wrap(item.text, W - left);
@@ -102,12 +103,14 @@ export class FormView {
         } else if (item.kind === 'section') placed.push({ item, x: 0, y, w: W, h: 1 });
         else if (item.kind === 'pills')
           for (const o of item.options) {
-            const w = Math.min(W - left, textWidth(o.label) + 4);
-            const px = at(w); // which may go on to the next line
+            const w = pillW(o, W - left);
+            // A button that ends the row does not go on to the next line alone.
+            const end = o === item.options.at(-1) && i === r.items.length - 2 ? r.items[i + 1]! : null;
+            const px = at(w, end?.kind === 'button' ? 1 + textWidth(face(end)) : 0);
             placed.push({ item, option: o.value, x: px, y, w, h: 1 });
           }
         else {
-          const w = Math.min(W - left, item.kind === 'text' ? fieldW(item) : textWidth(face(item)));
+          const w = Math.min(W - left, item.kind === 'text' ? fieldW(item) - (item.minWidth === undefined ? 0 : tight) : textWidth(face(item)));
           const px = at(w);
           placed.push({ item, x: px, y, w, h: 1 });
         }
@@ -366,7 +369,11 @@ export class FormView {
   draw(scr: Screen, p: Palette, o: { drawer?: Rect | null; near?: { x: number; y: number } | null } = {}): void {
     const d = o.drawer ?? null;
     const w = d ? d.w : Math.min(scr.cols - 2, o.near ? Math.min(POPUP_W, 72) : POPUP_W);
+    const showed = this.shows();
+    const was = this.width;
     this.width = Math.max(1, w - 4);
+    // Another width wraps the rows anew: a control in use that showed goes on showing, one that was scrolled away from stays away.
+    if (showed && this.width !== was) this.follow = true;
     this.land();
     const rows = this.model.rows();
     const L = this.layout(rows);
@@ -374,6 +381,7 @@ export class FormView {
     const h = d ? d.h : Math.min(scr.rows - 2, L.height + 7);
     if (w < 24 || h < 9) {
       this.rect = this.body = null;
+      this.follow ||= showed;
       return;
     }
     const x = d ? d.x : o.near ? Math.max(1, Math.min(scr.cols - w - 1, o.near.x - 4)) : Math.floor((scr.cols - w) / 2);
@@ -426,6 +434,12 @@ export class FormView {
     this.picker?.draw(scr, p);
   }
 
+  /** Is the control in use in view, as last drawn? */
+  private shows(): boolean {
+    const c = this.body && this.layout().placed.find((q) => q.item.key === this.focus);
+    return !!c && c.y < this.scroll + this.body!.h && c.y + c.h > this.scroll;
+  }
+
   /** Scroll so the control in use shows, its cursor above all. */
   private show(placed: readonly Placed[], h: number): void {
     const c = placed.find((q) => q.item.key === this.focus);
@@ -472,6 +486,21 @@ export class FormView {
 }
 
 const fieldW = (item: Extract<Item, { kind: 'text' | 'pick' }>) => (item.kind === 'text' ? (item.width ?? 24) : textWidth(face(item)));
+
+const pillW = (o: { label: string }, room: number) => Math.min(room, textWidth(o.label) + 4);
+
+/** How many columns the text of `r` that may be narrower has to give for all of the row to fit in `room`; 0 when that is not enough. */
+function squeeze(r: FormRow, room: number): number {
+  const field = r.items.find((i) => i.kind === 'text' && i.minWidth !== undefined);
+  if (field?.kind !== 'text') return 0;
+  const widths = r.items.flatMap((i) => {
+    if (i.kind === 'pills') return i.options.map((o) => pillW(o, room));
+    if (i.kind === 'info') return [textWidth(i.text)];
+    return i.kind === 'area' || i.kind === 'section' ? [room] : [i.kind === 'text' ? fieldW(i) : textWidth(face(i))];
+  });
+  const over = widths.reduce((a, b) => a + b + 1, -1) - room;
+  return over > 0 && over <= fieldW(field) - field.minWidth! ? over : 0;
+}
 
 /** A control's text, for those that are all text. */
 function face(item: Exclude<Item, { kind: 'info' | 'text' | 'area' | 'pills' | 'section' }>): string {
