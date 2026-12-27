@@ -6,6 +6,7 @@ import { validateFile } from '../cli/workflowFiles.ts';
 import type { RunPaths } from '../engine/paths.ts';
 import { type RunIndexEntry, entryPaths } from '../engine/runsIndex.ts';
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
+import { isWorkflowShape } from './editor.ts';
 import { type Palette, statusStyle } from './renderer.ts';
 
 export interface WorkflowCheck {
@@ -16,10 +17,26 @@ export interface WorkflowCheck {
   error?: string;
 }
 
+/** Why the editor cannot even open a workflow file, or null. */
+function unreadable(file: string): string | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    return firstLine((e as Error).message);
+  }
+  return isWorkflowShape(raw) ? null : 'it has no nodes and edges of a workflow';
+}
+
 export interface WorkflowEntry extends WorkflowCheck {
   file: string;
   base: string;
+  /** The editor can open it, also when it is not valid. */
+  editable: boolean;
 }
+
+/** For a file that only a text editor can mend. */
+export const repairHint = (w: WorkflowEntry): string => `The canvas cannot open ${w.file}: ${w.error ?? 'not a workflow'}. Repair it in a text editor`;
 
 export const TEMPLATE_HINTS: Record<TemplateName, string> = {
   solo: 'one agent in a worktree → checks → land gate',
@@ -59,10 +76,12 @@ const versionOf = (file: string): string => {
 };
 
 /** The workflows in `.rex-wf/workflows/` of a repository. Each is checked again only when it changed. */
+type Checked = Omit<WorkflowEntry, 'file' | 'base'>;
+
 export class WorkflowScan {
   readonly repo: string;
   private readonly check: (file: string) => WorkflowCheck;
-  private readonly checked = new Map<string, { stamp: string; check: WorkflowCheck }>();
+  private readonly checked = new Map<string, { stamp: string; check: Checked }>();
 
   constructor(repo: string, check: (file: string) => WorkflowCheck = (file) => checkWorkflow(repo, file)) {
     this.repo = repo;
@@ -93,12 +112,14 @@ export class WorkflowScan {
     });
   }
 
-  private checkOne(file: string): WorkflowCheck {
+  private checkOne(file: string): Checked {
+    const why = unreadable(file);
+    if (why) return { ok: false, editable: false, error: why };
     try {
-      return this.check(file);
+      return { ...this.check(file), editable: true };
     } catch (e) {
       // validateFile prefixes parse errors with the path; the row already names the file.
-      return { ok: false, error: firstLine((e as Error).message).replace(`${file}: `, '') };
+      return { ok: false, editable: true, error: firstLine((e as Error).message).replace(`${file}: `, '') };
     }
   }
 }

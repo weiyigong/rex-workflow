@@ -4,6 +4,13 @@ export function needsAttention(n: NodeView): boolean {
   return n.status === 'waiting on you' || n.status === 'needs you' || n.status === 'quiet' || !!n.holds?.length;
 }
 
+/** Nothing in the run can go on, and no step of it says what it waits for: the user has to recover it. */
+export const isStalled = (s: Pick<RunSnapshot, 'state' | 'detail'>): boolean => s.state === 'paused' && s.detail === 'stalled';
+
+/** How an inbox names a run. The usual id begins with the workflow's name; one that the user chose needs it beside it. */
+export const runName = (r: Pick<RunSnapshot, 'run_id' | 'workflow'>): string =>
+  (!r.workflow || r.run_id.startsWith(`${r.workflow}-`) ? r.run_id : `${r.workflow} · ${r.run_id}`);
+
 /** The node of a focus target, if it is still valid. Shared by the canvas, the daemon and the plugin, so that they agree. */
 export function attentionNode(s: RunSnapshot | null, target: FocusTarget): NodeView | undefined {
   if (!s || s.state === 'ended') return;

@@ -4,12 +4,13 @@
  *
  * Home never acts in place: `run()` resolves to a HomeExit and the CLI (runHome) performs that step
  * in the same terminal (canvas, editor, pager, `rex-wf run`), then shows Home again. So it works the
- * same inside or outside Rex. The daemon is contacted only while an active run exists.
+ * same inside or outside Rex. The daemon is contacted only while an active run exists, and never started by
+ * looking at Home: opening or starting a run does that.
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { attentionReason, needsAttention } from '../schema/attention.ts';
+import { attentionReason, isStalled, needsAttention, runName } from '../schema/attention.ts';
 import type { FocusTarget, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { recheckPane } from '../engine/panes.ts';
@@ -24,7 +25,7 @@ import { type LaunchTemplate, MAX_CODERS, TEMPLATE_NAMES, TEMPLATE_ROLES, type T
 import { type LaunchFiles, type LaunchPreview, type PreviewSource, buildPreview, previewArgs } from '../cli/preview.ts';
 import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId } from '../cli/workflowFiles.ts';
 import { Screen, fit, fitTail, textWidth } from './buffer.ts';
-import { TEMPLATE_HINTS, type WorkflowCheck, type WorkflowEntry, WorkflowScan, age, firstLine, progress, recentRuns, runFiles } from './homeData.ts';
+import { TEMPLATE_HINTS, type WorkflowCheck, type WorkflowEntry, WorkflowScan, age, firstLine, progress, recentRuns, repairHint, runFiles } from './homeData.ts';
 import { blockingErrors, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
 import { type AgentEntry, agentEntries, installedAgents, projectAgents, saveProjectAgent } from './agentLibrary.ts';
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
@@ -57,6 +58,7 @@ export interface HomeOptions {
   workdir?: string;
   branch?: string | null;
   bin: string;
+  /** Default: to a daemon that runs. Looking at Home starts none; a run, or the canvas of one, does. */
   connect?: () => Promise<HomeIpc>;
   rex?: { blockExists(block: string): Promise<boolean> };
   readIndex?: () => Record<string, RunIndexEntry>;
@@ -194,7 +196,7 @@ export class HomeApp {
   constructor(o: HomeOptions) {
     this.o = o;
     this.term = o.term ?? new Term();
-    this.connect = o.connect ?? (() => connectDaemon());
+    this.connect = o.connect ?? (() => connectDaemon({ autostart: false }));
     this.rex = o.rex ?? new RexClient();
     this.readIndex = o.readIndex ?? readRunsIndex;
     this.now = o.now ?? Date.now;
@@ -346,7 +348,7 @@ export class HomeApp {
     this.workflows = this.scan?.read() ?? [];
   }
 
-  /** Connect to the daemon in the background, only while an active run exists (never autostart it otherwise). */
+  /** Connect to the daemon in the background, only while an active run exists. */
   private maybeConnect(): void {
     if (this.closed || this.ipc || this.connecting || !this.active(null).length) return;
     this.connecting = true;
@@ -368,7 +370,8 @@ export class HomeApp {
           return;
         }
         c?.close();
-        this.daemonError = firstLine((e as Error).message);
+        const { code, message } = e as NodeJS.ErrnoException;
+        this.daemonError = code === 'ENOENT' || code === 'ECONNREFUSED' ? 'it is not running; opening a run starts it' : firstLine(message);
       } finally {
         this.connecting = false;
       }
@@ -428,10 +431,9 @@ export class HomeApp {
     for (const e of inbox) {
       const s = this.snaps.get(e.run_id);
       if (!s || s.state === 'ended') continue;
-      const workflow = s.run_id.startsWith(`${s.workflow}-`) ? '' : `${s.workflow} · `;
-      const where = `${repoName(s.repo)} · ${workflow}${s.run_id}`;
+      const where = `${repoName(s.repo)} · ${runName(s)}`;
       const open = () => ({ kind: 'canvas', runId: s.run_id }) as HomeExit;
-      if (s.state === 'paused' && s.detail === 'stalled') {
+      if (isStalled(s)) {
         needs.push({ key: `needs:${s.run_id}:stalled`, section: 'needs', text: 'run stalled', badge: { text: '⚠ stalled', color: p.needs }, sub: where, note: 'open canvas to recover', noteColor: p.needs, enter: open });
       }
       for (const n of s.nodes) {
@@ -482,7 +484,7 @@ export class HomeApp {
           noteColor: p.error,
           enter: () => this.runFlow(w),
           run: () => this.runFlow(w),
-          edit: () => ({ kind: 'edit', file: w.file }),
+          edit: () => (w.editable ? { kind: 'edit', file: w.file } : this.flash(repairHint(w), true)),
         });
       }
       if (!this.workflows.length) info('workflows', 'No workflows yet. Create one below, or press Enter on From template…');
@@ -552,7 +554,9 @@ export class HomeApp {
       if (!this.o.repo) return this.flash('this needs a Git repository', true);
       if (start.kind === 'new') return this.newWorkflow();
       if (start.kind === 'template') return this.templateMenu();
-      const w = this.workflows.find((x) => sameDir(x.file, start.file));
+      // The file itself first: another one may be a link to it.
+      const file = path.resolve(start.file);
+      const w = this.workflows.find((x) => path.resolve(x.file) === file) ?? this.workflows.find((x) => sameDir(x.file, file));
       if (!w) return this.flash(`${start.file} is not one of this repository's workflows`, true);
       this.selKey = `wf:${w.file}`;
       return this.runFlow(w);
@@ -567,6 +571,7 @@ export class HomeApp {
       this.workflows = this.scan?.read() ?? [];
       w = this.workflows.find((x) => x.file === w.file) ?? w;
     }
+    if (!w.editable) return this.flash(repairHint(w), true);
     if (!w.ok) return this.flash(`${w.base} is invalid${w.error ? `: ${w.error}` : ''} (e edits it)`, true);
     // Same refusal as `rex-wf run` (which still enforces it: exec keeps REX_WF_NODE), said before the preview.
     if (this.nested()) return;

@@ -643,9 +643,22 @@ describe('Home navigation and actions', () => {
     }
   });
 
+  it.each(['{', '{"nodes": 5}'])('neither runs nor edits a file that is no workflow: %s', async (content) => {
+    const file = writeWorkflow('broken', content);
+    const { a } = home({ opts: { detect: only('claude') } });
+    expect(selectedText(a)).toBe('broken');
+    for (const key of [named('enter'), ch('e'), ch('r')]) {
+      a.message = { text: '', error: false };
+      await a.onKey(key);
+      expect(a.message).toMatchObject({ error: true, text: expect.stringContaining(file) });
+      expect(a.message.text).toContain('Repair it in a text editor');
+    }
+    expect(a.closed).toBe(false);
+  });
+
   it('r runs and e edits a workflow; an invalid one is not run; a preview error refuses Start', async () => {
     const solo = writeWorkflow('solo', generateWorkflow('solo'));
-    writeWorkflow('broken', '{ not json');
+    writeWorkflow('broken', { nodes: [], edges: [] });
     const { a } = home({ opts: { detect: only('claude') } });
     expect(selectedText(a)).toBe('broken');
     await a.onKey(named('enter'));
@@ -1641,6 +1654,40 @@ describe('Home that begins with something (rex-wf home --run, --new, --template)
   it('asks for a name, or lists the templates', async () => {
     expect((await begin({ kind: 'new' })).a.mode).toMatchObject({ kind: 'input', title: 'New workflow name' });
     expect((await begin({ kind: 'template' })).a.mode).toMatchObject({ kind: 'menu', title: 'New workflow from a template' });
+  });
+
+  it('takes the file itself, not a link to it that sorts first', async () => {
+    gitRepo();
+    const file = writeWorkflow('wf', generateWorkflow('solo'));
+    const link = path.join(path.dirname(file), 'aa.json');
+    fs.symlinkSync(file, link);
+    for (const [asked, name] of [[file, 'wf'], [link, 'aa']] as const) {
+      const { a } = await begin({ kind: 'run', file: asked });
+      await vi.waitFor(() => expect(a.mode.kind).toBe('launch'));
+      await a.onKey(named('esc'));
+      expect(selectedText(a)).toBe(name);
+    }
+  });
+
+  it('starts no daemon for an active run in the registry that has none', async () => {
+    gitRepo();
+    const state = path.join(tmp, 'state');
+    vi.stubEnv('REX_WF_STATE_DIR', state);
+    try {
+      const file = writeWorkflow('plan', generateWorkflow('solo'));
+      const c = home({ index: [entry('gone-1', repo)], opts: { start: { kind: 'run', file }, detect: only('claude'), connect: undefined } });
+      c.a.closed = true;
+      const over = c.a.run();
+      await vi.waitFor(() => expect(c.a.mode.kind).toBe('launch'));
+      await c.a.onKey(named('esc'));
+      await vi.waitFor(() => expect(dump(c.a).join('\n')).toContain('it is not running; opening a run starts it'));
+      expect(fs.existsSync(path.join(state, 'daemon.log'))).toBe(false);
+      expect(fs.existsSync(state) ? fs.readdirSync(state) : []).toEqual([]);
+      c.a.quit();
+      await over;
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('says why it cannot', async () => {
