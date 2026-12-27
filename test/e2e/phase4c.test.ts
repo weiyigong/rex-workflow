@@ -45,8 +45,8 @@ async function receiver(answer: (n: number) => number | null = () => 204): Promi
       if (code !== null) res.writeHead(code).end();
     });
   });
-  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
-  cleanups.push(() => (srv.closeAllConnections(), srv.close()));
+  await new Promise<void>((resolve, reject) => srv.once('error', reject).listen(0, '127.0.0.1', resolve));
+  cleanups.push(() => new Promise((done) => (srv.closeAllConnections(), srv.close(done))));
   return { url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}/hook`, posts };
 }
 
@@ -69,6 +69,13 @@ const act = async (e: Env, ...args: string[]) => {
   expect(r.code, `${args.join(' ')}\n${r.stderr}`).toBe(0);
   return r.stdout;
 };
+/** Kills the daemon and starts the next one, which is told of no run: what it takes up it found by itself. */
+async function another(e: Env): Promise<void> {
+  const pid = daemonPid(e)!;
+  process.kill(pid, 'SIGKILL');
+  await waitFor('the daemon is gone', () => daemonPid(e) !== pid);
+  ipc(e, 'hello', {});
+}
 /** The file as it is, not as the CLI reads it. */
 const onDisk = (e: Env, run: string) => (JSON.parse(fs.readFileSync(path.join(e.repo, '.rex-wf', 'runs', run, 'engine', 'hook-deliveries.json'), 'utf8')) as { deliveries: HookDelivery[] }).deliveries;
 const hooksJson = async (e: Env, run: string) => JSON.parse(await act(e, 'hooks', '--run', run, '--json')) as HookDelivery[];
@@ -115,8 +122,7 @@ describe.skipIf(!ok)('Phase 4c acceptance (isolated Rex)', () => {
     expect(fs.existsSync(path.join(e.dir, 'pwned'))).toBe(false);
     expect(JSON.stringify(events(e, 'tell'))).not.toContain('dlv_');
     // Another daemon that replays the log has nothing to add.
-    process.kill(daemonPid(e)!, 'SIGKILL');
-    await status(e, 'tell');
+    await another(e);
     await new Promise((r) => setTimeout(r, 1500));
     expect([told(out).length, posts.length, onDisk(e, 'tell').length]).toEqual([4, 4, 8]);
   }, 120_000);
@@ -161,10 +167,7 @@ describe.skipIf(!ok)('Phase 4c acceptance (isolated Rex)', () => {
     await ended(e, 'crash');
     await waitFor('both are being sent', () => lines(sent).length === 1 && posts.length === 1);
     expect(onDisk(e, 'crash').map((d) => d.state)).toEqual(['attempting', 'attempting']);
-    const pid = daemonPid(e)!;
-    process.kill(pid, 'SIGKILL');
-    await waitFor('the daemon is gone', () => daemonPid(e) !== pid);
-    await status(e, 'crash'); // starts the next one, which takes up a run that ended for its hooks
+    await another(e); // it takes up a run that ended for its hooks
     await waitFor('the webhook is sent again', () => posts.length === 2);
     const ds = await settled(e, 'crash', 2);
     const of = (id: string) => ds.find((d) => d.hook_id === id)!;
@@ -173,8 +176,7 @@ describe.skipIf(!ok)('Phase 4c acceptance (isolated Rex)', () => {
     expect(posts[1]!.body).toEqual(posts[0]!.body);
     expect(of('once')).toMatchObject({ state: 'unknown', attempts: 1 });
     // However many daemons come after it.
-    process.kill(daemonPid(e)!, 'SIGKILL');
-    await status(e, 'crash');
+    await another(e);
     await new Promise((r) => setTimeout(r, 3000));
     expect([lines(sent), posts.length]).toEqual([[of('once').delivery_id], 2]);
     expect(await act(e, 'hooks', '--run', 'crash')).toMatch(/unknown +once /);
