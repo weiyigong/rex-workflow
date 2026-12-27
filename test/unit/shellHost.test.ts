@@ -13,6 +13,7 @@ import { groupAlive, killGroup, readShellPid } from '../../src/engine/shellRunne
 import { type ExpectedPlan, type HostOptions, PlanDriftError, RunHost, createRun } from '../../src/engine/reconciler.ts';
 import type { LayoutNode, ProgramRecord, RexClient } from '../../src/engine/rexClient.ts';
 import { type AgentDefinition, AgentDefinitionSchema } from '../../src/schema/agents.ts';
+import { needsAttention } from '../../src/schema/attention.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
 
 let tmp = '';
@@ -801,4 +802,127 @@ process.exit(0);`);
     expect(completions(host)).toMatchObject([{ verdicts: ['pass'], data: { ms: '12.4', passed: 'true' } }]);
     expect(log(host, 'bench')).toBe('');
   }, 20_000);
+
+  it('completed by hand it is what was chosen, though its corrected file says something else', async () => {
+    const { host } = await run(bench('true'));
+    await held(host);
+    fs.writeFileSync(resultOf(host), JSON.stringify(PASS));
+    const byHand = host.recover('bench', 'complete', { port: 'regress' });
+    await Promise.all([byHand, host.kick(), passes(host, 3)]);
+    await over(host, 'bad');
+    expect(completions(host)).toMatchObject([{ verdicts: ['regress'], data: {}, manual: true }]);
+    expect(host.core.node('good').iter).toBe(0);
+  });
+
+  it('a step that goes on by itself while it is completed by hand is not completed twice', async () => {
+    const { host } = await setup([agent('a', { verdicts: ['done', 'again'] }), sh('next', { cmd: 'while [ ! -e go ]; do sleep 0.05; done' })], [['start.out', 'a'], ['a.done', 'next'], ['a.again', 'next'], ['next.ok', 'done']]);
+    await spawned(host, 'a');
+    const h = host as unknown as { snapshotNode(...a: unknown[]): Promise<unknown> };
+    const real = h.snapshotNode;
+    h.snapshotNode = async () => {
+      h.snapshotNode = real;
+      finish(host, 'a');
+      await over(host, 'a');
+      return null;
+    };
+    await expect(host.recover('a', 'complete', { port: 'again' })).rejects.toThrow(/a went on by itself meanwhile: iteration 1 is no longer running/);
+    expect(completions(host, 'a')).toMatchObject([{ verdicts: ['done'] }]);
+    expect(readEvents(host.paths.eventsFile).filter((x) => x.t === 'override')).toEqual([]);
+    fs.writeFileSync(path.join(host.paths.repo, 'go'), '');
+    await over(host, 'next');
+  });
+
+  it('how it ended is kept once it was logged: a lost or damaged shell.exit does not make it another end', async () => {
+    for (const exit of [null, 'junk\n', '']) {
+      for (const restart of [false, true]) {
+        const at = `${JSON.stringify(exit)}, restart ${restart}`;
+        const c = await run(bench('true'));
+        await held(c.host);
+        const file = path.join(c.host.paths.iterDir('bench', 1), 'shell.exit');
+        if (exit === null) fs.renameSync(file, `${file}.aside`);
+        else fs.writeFileSync(file, exit);
+        fs.writeFileSync(resultOf(c.host), JSON.stringify(PASS));
+        if (restart) c.host.dispose();
+        const host = restart ? c.open() : c.host;
+        expect(host.core.node('bench').shellExit, at).toEqual({ exitCode: 0, timedOut: false });
+        await host.recover('bench', 'clear', {});
+        await over(host, 'good');
+        expect(completions(host), at).toMatchObject([{ verdicts: ['pass'], data: { ms: '12.4' } }]);
+        expect(ended(host), at).toHaveLength(1);
+      }
+    }
+  }, 30_000);
+
+  it('without a status, or with one that says nothing, it was killed', async () => {
+    const a = await run(bench(`${say(PASS)}; kill -9 $PPID; sleep 30`)); // the one who would have recorded it
+    const b = await run(bench(`${say(PASS)}; echo junk > "$WF_NODE_ITER_DIR/shell.exit"`));
+    for (const { host } of [a, b]) {
+      await over(host, 'broken');
+      expect(ended(host)).toMatchObject([{ timed_out: false }]);
+      expect(completions(host)).toMatchObject([{ verdicts: ['fail'], data: {}, summary: 'exit killed' }]);
+    }
+    expect(groupAlive(shellPid(a.host, 'bench'))).toBe(false);
+  }, 20_000);
+
+  it('what the engine itself was started with is no data of the run', async () => {
+    const stale = { WF_DATA_BENCH_MS: 'stale', WF_DATA_OTHER_X: 'stale', WF_RESULT_FILE: '/stale' };
+    const show = 'echo "${WF_DATA_BENCH_MS-unset} ${WF_DATA_OTHER_X-unset} ${WF_RESULT_FILE-unset}"';
+    Object.assign(process.env, stale);
+    try {
+      for (const [cmd, o, next, first] of [
+        ['exit 3', {}, 'broken', 'unset'],
+        ['sleep 30', { timeout_sec: 1 }, 'broken', 'unset'],
+        [say({ verdict: 'pass' }), {}, 'good', 'unset'], // `ms` may be left out
+        [say(PASS), {}, 'good', '12.4'],
+      ] as const) {
+        const { host } = await setup([bench(`${show}; ${cmd}`, o), sh('good', { cmd: show }), sh('bad', { cmd: 'true' }), sh('broken', { cmd: show })], ROUTES);
+        await over(host, next);
+        expect(log(host, next), cmd).toBe(`${first} unset unset\n`);
+        expect(log(host, 'bench').split('\n')[0], cmd).toBe(`unset unset ${resultOf(host)}`);
+      }
+    } finally {
+      for (const k of Object.keys(stale)) delete process.env[k];
+    }
+  }, 20_000);
+
+  it('a loop that starts it anew takes the hold of its last round away at once', async () => {
+    const c = await setup(
+      [
+        sh('prep', { cmd: 'while [ -e go ] && [ ! -e on ]; do sleep 0.05; done' }),
+        bench(`test ! -e on || ${say(PASS)}`, { verdicts: ['pass'] }),
+        sh('check', { cmd: 'while [ ! -e go ]; do sleep 0.05; done; test -e on' }),
+      ],
+      [['start.out', 'prep'], ['prep.ok', 'bench'], ['prep.ok', 'check'], ['bench.pass', 'done'], ['check.ok', 'done'], ['check.fail', 'prep', { loop: true, max_traversals: 3 }]],
+    );
+    await held(c.host);
+    expect(c.host.core.derived()).toMatchObject({ waitingOnYou: 1 });
+    fs.writeFileSync(path.join(c.repo, 'go'), '');
+    await until(c.host, 'the next round', () => c.host.core.node('prep').iter === 2 && c.host.core.node('prep').shell === 'started');
+    for (const h of [c.host, c.open()]) {
+      expect(holds(h, 'bench')).toEqual([]);
+      expect(h.core.derived()).toEqual({ state: 'running', waitingOnYou: 0 });
+      expect(needsAttention(view(h, 'bench'))).toBe(false);
+    }
+    fs.writeFileSync(path.join(c.repo, 'on'), '');
+    await over(c.host, 'bench', 2);
+    expect(completions(c.host)).toMatchObject([{ iter: 2, verdicts: ['pass'] }]);
+  }, 20_000);
+
+  it('a finished command whose verdict is `quiet` waits for nobody', async () => {
+    const { host } = await setup([bench(say({ verdict: 'quiet' }), { verdicts: ['quiet'] }), sh('next', { cmd: 'while [ ! -e go ]; do sleep 0.05; done' })], [['start.out', 'bench'], ['bench.quiet', 'next'], ['next.ok', 'done']]);
+    await over(host, 'bench');
+    const n = view(host, 'bench');
+    expect(n).toMatchObject({ status: 'quiet', finished_at: expect.any(String) });
+    expect(needsAttention(n)).toBe(false);
+    expect(needsAttention({ ...n, holds: [{ id: 'x', seq: 1, reason: 'unconnected_port', detail: '' }] })).toBe(true);
+    expect(needsAttention({ ...n, type: 'agent', finished_at: null })).toBe(true); // an agent that has gone quiet
+    fs.writeFileSync(path.join(host.paths.repo, 'go'), '');
+    await over(host, 'next');
+  });
+
+  it('data that was not reported is `(none)`, also under a name that every object has', async () => {
+    const { host } = await setup([bench(say(PASS)), sh('good', { cmd: 'echo "{{nodes.bench.data.constructor}} {{nodes.bench.data.ms}}"' }), sh('bad', { cmd: 'true' }), sh('broken', { cmd: 'true' })], ROUTES);
+    await over(host, 'good');
+    expect(log(host, 'good')).toBe('(none) 12.4\n');
+  });
 });

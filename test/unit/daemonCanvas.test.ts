@@ -73,6 +73,22 @@ async function check(): Promise<void> {
   await host().kick();
   await settle();
 }
+it('looks again when an agent reported, not when a command wrote its own result: that one has to exit first', async () => {
+  const dir = host().paths.iterDir('bench', 1);
+  fs.mkdirSync(dir, { recursive: true });
+  await new Promise((r) => setTimeout(r, 300)); // what the folder itself causes
+  const kick = vi.spyOn(host(), 'kick');
+  const write = (name: string) => {
+    fs.writeFileSync(path.join(dir, `${name}.tmp`), '{}');
+    fs.renameSync(path.join(dir, `${name}.tmp`), path.join(dir, name));
+  };
+  write('shell-result.json');
+  await new Promise((r) => setTimeout(r, 700));
+  expect(kick).not.toHaveBeenCalled();
+  write('result.json');
+  await vi.waitFor(() => expect(kick).toHaveBeenCalled(), { timeout: 5000 });
+});
+
 /** Connects a client; a canvas also says that it selected what it is asked to. */
 async function connect(canvas_id?: string) {
   const got: IpcEvent[] = [];

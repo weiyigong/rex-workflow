@@ -252,6 +252,8 @@ export class RunHost {
       this.shells.set(`${ev.node}:${ev.iter}`, ev.pid);
       this.shellStartedAt.set(`${ev.node}:${ev.iter}`, Date.parse(ev.at));
     }
+    // Logged once nothing of it is left to wait for: what it left in the background is its own.
+    if (ev.t === 'shell_done') this.over.add(`${ev.node}:${ev.iter}`);
     if (ev.t === 'spawn_done') {
       if (!this.spawnedBlocks.has(ev.node)) this.spawnedBlocks.set(ev.node, new Set());
       this.spawnedBlocks.get(ev.node)!.add(ev.block_id);
@@ -1757,6 +1759,9 @@ export class RunHost {
     const iterDir = this.paths.iterDir(node.id, iter);
     const key = `${node.id}:${iter}`;
     if (this.core.isHeld(node.id)) return;
+    // Its end was logged, and only its result is still to be used (after a hold, or by a new daemon): that
+    // `shell.exit` may be gone by now does not make it another end.
+    if (n.shell === 'done' && n.shellExit) return this.finishShell(node, iter, n.shellExit);
     if (n.shell === 'none') {
       const group = this.core.workspaceGroup(node.id);
       /** Whether somebody else is at work in the worktree it is to run in: every pass looks again. */
@@ -2331,26 +2336,30 @@ export class RunHost {
       case 'complete': {
         if (def.type === 'gate') throw new Error('gates cannot be completed manually; decide them');
         if (n.phase !== 'active') throw new Error(`${nodeId} is not running`);
+        const [origIter, origGen] = [n.iter, n.activeGen];
         const ports = this.core.manualPorts(nodeId);
         if (!ports.length) throw new Error(`${nodeId} (${def.type}) has no port to complete manually`);
         const port = opts.port ?? (ports.length === 1 ? ports[0] : undefined);
         if (!port || !ports.includes(port)) throw new Error(`choose a port: ${ports.join(', ')}`);
         const isTest = def.type === 'shell' && def.role === 'test';
-        let snap: { sha: string; ref: string } | null = null;
-        if (def.type === 'shell' && def.role === 'land' && port === 'ok') {
+        const landing = def.type === 'shell' && def.role === 'land' && port === 'ok';
+        // All that takes time comes first: with the holds gone, any pass could complete the step by itself.
+        const base = landing ? await revParse(this.paths.repo, `refs/heads/${this.meta().base_branch}`).catch(() => null) : null;
+        const snap = def.type === 'agent' && port !== 'error' ? await this.snapshotNode(def, origIter) : null; // its work must reach the integration
+        const sha = isTest ? await revParse(this.paths.repo, this.paths.integrationBranch) : null;
+        // No await below: what was checked is still so when it is logged.
+        if (this.core.state.ended) throw new Error('the run has ended meanwhile: nothing to complete');
+        if (n.phase !== 'active' || n.iter !== origIter || n.activeGen !== origGen) throw new Error(`${nodeId} went on by itself meanwhile: iteration ${origIter} is no longer running`);
+        if (landing) {
           // Verified on role: land (ARCH §5.4): the base branch must already be at the approved SHA.
           const approved = this.core.state.approvedSha;
-          const base = await revParse(this.paths.repo, `refs/heads/${this.meta().base_branch}`).catch(() => null);
           if (!approved || base !== approved) throw new Error(`${this.meta().base_branch} is at ${base?.slice(0, 10) ?? '?'}, not the approved ${approved?.slice(0, 10) ?? '(none)'}: land it first (git merge --ff-only ${approved ?? '<sha>'}), then Complete`);
-          this.killShell(nodeId);
           const refs = readJson<Record<string, unknown>>(this.paths.refsFile) ?? {};
           writeJsonAtomic(this.paths.refsFile, { ...refs, landed_sha: approved, landed_at: nowIso(), base_branch: this.meta().base_branch, manual: true });
           this.emit({ t: 'base_rebased', sha: base, reason: 'landed' });
         }
-        if (def.type === 'agent' && port !== 'error') snap = await this.snapshotNode(def, n.iter); // its work must reach the integration
         clearHolds('complete');
-        const sha = await revParse(this.paths.repo, this.paths.integrationBranch);
-        this.emit({ t: 'override', kind: 'manual_complete', node: nodeId, sha: isTest ? sha : null, note: `completed manually via port ${port}` });
+        this.emit({ t: 'override', kind: 'manual_complete', node: nodeId, sha, note: `completed manually via port ${port}` });
         this.killShell(nodeId);
         this.emit({
           t: 'node_completed',

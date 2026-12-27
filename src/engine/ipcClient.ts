@@ -181,11 +181,14 @@ export async function connectDaemon(opts: { autostart?: boolean } = {}): Promise
   throw new Error(`could not start rex-wf daemon (see ${daemonLogFile()}): ${(lastErr as Error)?.message}`);
 }
 
-/** Daemon env: drop per-agent/per-pane variables so they never leak into shell nodes (M0-S8 env hygiene). */
+/**
+ * Daemon env: drop per-agent/per-pane variables so they never leak into shell nodes (M0-S8 env hygiene). Also
+ * the results of steps (`WF_DATA_…`), which a daemon started from a step's command would hand on to other runs.
+ */
 export function daemonEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(env)) {
-    if (/^(CLAUDECODE|CLAUDE_CODE_|ANTIGRAVITY_|CODEX_(THREAD|SESSION|SANDBOX|TOOL|CI)|REX_BLOCK$|REX_WF_(NODE|TICKET|RUN)$|WF_RESULT_FILE$)/.test(k)) continue;
+    if (/^(CLAUDECODE|CLAUDE_CODE_|ANTIGRAVITY_|CODEX_(THREAD|SESSION|SANDBOX|TOOL|CI)|REX_BLOCK$|REX_WF_(NODE|TICKET|RUN)$|WF_RESULT_FILE$|WF_DATA_)/.test(k)) continue;
     out[k] = v;
   }
   return out;

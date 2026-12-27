@@ -195,7 +195,7 @@ export function resolver(ctx: RenderContext): (ref: TemplateRef) => string | nul
       }
       case 'nodes_data': {
         const info = nodeInfo(core, paths, ref.node);
-        return info?.data[ref.key] ?? null;
+        return info && Object.hasOwn(info.data, ref.key) ? info.data[ref.key]! : null;
       }
     }
   };

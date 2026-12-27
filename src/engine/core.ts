@@ -72,6 +72,8 @@ export interface NodeRun {
   send: 'none' | 'intent' | 'done' | 'failed';
   shell: 'none' | 'intent' | 'started' | 'done';
   shellPid: number | null;
+  /** How the command of this activation ended, once that was logged: `shell.exit` is not asked again. */
+  shellExit: { exitCode: number | null; timedOut: boolean } | null;
   nudged: boolean;
   /** Gate decision for the current iteration, if any. */
   gateNote: string | null;
@@ -170,6 +172,7 @@ function newNodeRun(n: WorkflowNode): NodeRun {
     send: 'none',
     shell: 'none',
     shellPid: null,
+    shellExit: null,
     nudged: false,
     gateNote: null,
   };
@@ -273,6 +276,7 @@ export class RunCore {
         n.send = 'none';
         n.shell = 'none';
         n.shellPid = null;
+        n.shellExit = null;
         n.nudged = false;
         n.gateNote = null;
         n.history.push({ iter: ev.iter, generation: ev.generation, activatedAt: ev.at, completedAt: null, verdicts: null, status: 'active', arrivals: ev.arrivals, usage: null });
@@ -330,9 +334,13 @@ export class RunCore {
         n.shellPid = ev.pid;
         return;
       }
-      case 'shell_done':
-        if (this.node(ev.node).iter === ev.iter) this.node(ev.node).shell = 'done';
+      case 'shell_done': {
+        const n = this.node(ev.node);
+        if (n.iter !== ev.iter) return;
+        n.shell = 'done';
+        n.shellExit = { exitCode: ev.exit_code, timedOut: ev.timed_out };
         return;
+      }
       case 'node_completed': {
         const n = this.node(ev.node);
         if (n.phase !== 'active' || n.iter !== ev.iter || n.activeGen !== ev.generation) return; // stale (superseded)
@@ -603,6 +611,7 @@ export class RunCore {
     this.state.lastSuperseded.push({ node: n.id, iter: n.iter });
     n.phase = n.completed ? 'done' : 'idle';
     n.activeGen = null;
+    this.dropHolds(n.id); // nothing of that iteration is waited for any more
   }
 
   private deliver(to: string, a: Arrival): void {

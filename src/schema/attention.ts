@@ -1,7 +1,10 @@
 import type { FocusTarget, NodeView, RunSnapshot } from './ipc.ts';
 
+/** An agent that has gone quiet. The status of a finished step is its verdict, which may have that name too. */
+export const isQuiet = (n: Pick<NodeView, 'status' | 'finished_at'>): boolean => n.status === 'quiet' && !n.finished_at;
+
 export function needsAttention(n: NodeView): boolean {
-  return n.status === 'waiting on you' || n.status === 'needs you' || n.status === 'quiet' || !!n.holds?.length;
+  return n.status === 'waiting on you' || n.status === 'needs you' || isQuiet(n) || !!n.holds?.length;
 }
 
 /** Nothing in the run can go on, and no step of it says what it waits for: the user has to recover it. */

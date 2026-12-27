@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { type FocusTarget, type IpcMethods, type NodeView, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
-import { attentionNode } from '../schema/attention.ts';
+import { attentionNode, isQuiet } from '../schema/attention.ts';
 import { DaemonVersionError, type IpcClient, binPath, connectDaemon } from '../engine/ipcClient.ts';
 import { runEnv } from '../cli/launch.ts';
 import { forgetReturns, rememberReturn } from '../engine/canvasReturn.ts';
@@ -412,7 +412,7 @@ export class CanvasApp {
     for (const n of s.nodes) {
       if (gate && n.type === 'gate' && n.status === 'waiting on you') want.set(`gate/${n.id}`, `state=blocked:kind=permission:msg=${b64(`Gate ${n.label}: your decision`)}`);
       for (const h of hold ? (n.holds ?? []) : []) want.set(`hold/${n.id}`, `state=blocked:kind=question:msg=${b64(`${n.label}: ${h.reason.replace(/_/g, ' ')}`)}`);
-      if (hold && n.type === 'agent' && n.status === 'quiet' && !(n.holds ?? []).length) want.set(`hold/${n.id}`, `state=blocked:kind=question:msg=${b64(`${n.label}: quiet`)}`);
+      if (hold && n.type === 'agent' && isQuiet(n) && !(n.holds ?? []).length) want.set(`hold/${n.id}`, `state=blocked:kind=question:msg=${b64(`${n.label}: quiet`)}`);
       if (finish && n.type === 'report' && n.status.startsWith('out')) want.set(`report/${n.id}`, `state=done:msg=${b64(`Report ${n.label} ready`)}`);
     }
     if (finish && s.state === 'ended') want.set(`run/${s.run_id}`, `state=done:msg=${b64(`Run ${s.detail}`)}`);
@@ -605,7 +605,7 @@ export class CanvasApp {
       const hints = ['L Graph/List', this.listView ? '↑↓ select' : '←↑↓→ select', n?.status === 'waiting on you' ? 'Enter decide' : 'Enter open', 'v view'];
       const pending = this.pendingUrgent ? this.node(this.pendingUrgent) : undefined;
       if (pending) hints.splice(1, 0, `new: ${pending.label} ${pending.status}`);
-      if (n && (n.holds?.length || n.status === 'needs you' || n.status === 'quiet' || n.status === 'working' || n.status === 'idle')) hints.push('r recover');
+      if (n && (n.holds?.length || n.status === 'needs you' || isQuiet(n) || n.status === 'working' || n.status === 'idle')) hints.push('r recover');
       hints.push(this.isPaused() ? 'p resume' : 'p pause', 'S stop', '? help', 'q quit');
       text = hints.join('  ·  ');
       style = { ...bar, fg: p.dim };
@@ -1033,7 +1033,7 @@ export class CanvasApp {
       const r = await this.ipc.call('recover', { run_id: this.runId, node: n.id, action, port, ...(hold ? { hold } : {}) });
       this.flash(r.detail ?? action);
     };
-    const running = ['working', 'needs you', 'quiet', 'idle'].includes(n.status) || !!n.holds?.length;
+    const running = ['working', 'needs you', 'idle'].includes(n.status) || isQuiet(n) || !!n.holds?.length;
     // Finished, but routing stopped (nothing went downstream): it may run again, even after its hold was cleared.
     const stopped = !!n.rerunnable;
     if (n.type === 'agent' && n.slot) {
