@@ -228,9 +228,15 @@ async function main(argv: string[]): Promise<number> {
         c.close();
         throw new CliError(`could not start run ${runId}: ${refusal.message}, then start this again`);
       }
-      // The base and instructions files were previewed (and confirmed) before the daemon was reached:
+      const argv: DaemonFeature = 'shell_argv';
+      const newer = wf.nodes.find((n) => n.type === 'shell' && (n.argv || n.env || n.subdir !== undefined || !['repo', 'integration'].includes(n.cwd)));
+      if (newer && !c.daemon.features.includes(argv)) {
+        c.close();
+        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know how ${newer.id} is to be run (argv, env, subdir or its cwd). Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
+      }
+      // The base, instructions files and scripts were previewed (and confirmed) before the daemon was reached:
       // createRun refuses, registering nothing, when they changed in between.
-      const confirmed = { ...(preview.base.sha ? { base: { branch: preview.base.branch, sha: preview.base.sha } } : {}), instructions: preview.instructions_digests };
+      const confirmed = { ...(preview.base.sha ? { base: { branch: preview.base.branch, sha: preview.base.sha } } : {}), instructions: preview.instructions_digests, scripts: preview.script_digests };
       try {
         if (workspaceKind === 'git') await ensureRunsExcluded(repo);
         await createRun({ repo, workspaceKind, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, inputs, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo), expect: confirmed });

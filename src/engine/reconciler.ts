@@ -14,8 +14,9 @@ import type { Arrival, HoldReason, NewEvent, RunEvent, TestStatus, Usage, Worksp
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, formatTicket } from '../schema/io.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../schema/ipc.ts';
-import { type ShellRunVar, isNoopTestCmd, parseTemplate, renderParamsOnly } from '../schema/template.ts';
-import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, parseSession, portPriority } from '../schema/workflow.ts';
+import { testCommand } from '../schema/shell.ts';
+import { type ShellRunVar, parseTemplate } from '../schema/template.ts';
+import { type AgentNode, type GateNode, type ShellNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, parseCwd, parseSession, portPriority } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
 import { ROUTING_HOLDS, RunCore, deliveryOf } from './core.ts';
@@ -37,7 +38,8 @@ import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClie
 import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
 import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { type HostCheck, checkHost } from './sameHost.ts';
-import { killGroup, readShellExit, startShell } from './shellRunner.ts';
+import { type ScriptDigest, scriptDigests, scriptDrift, stepScripts } from './scriptFiles.ts';
+import { type ShellCommandSpec, groupAlive, killGroup, readShellExit, startShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
 
 export interface HostOptions {
@@ -202,6 +204,7 @@ export class RunHost {
     const host = new RunHost(paths, wf, frozen.agents, log, events, opts, changed);
     host.logIdentity = fileIdentity(paths.eventsFile);
     host.frozenInstructions = frozen.instructions ?? null;
+    host.frozenScripts = frozen.scripts ?? {};
     return host;
   }
 
@@ -210,6 +213,9 @@ export class RunHost {
 
   /** node → instructions file content frozen at createRun (null: missing then); null for older runs (live file). */
   private frozenInstructions: Record<string, string | null> | null = null;
+
+  /** Shell node → its script files as they were at createRun; {} for older runs. */
+  private frozenScripts: Record<string, ScriptDigest[]> = {};
 
   /** roleHeader() of an agent node, from the instructions frozen into the run when it has them. */
   private roleOf(node: AgentNode, def: AgentDefinition): string | null {
@@ -675,6 +681,7 @@ export class RunHost {
     // that conversation explored (SPEC §2.5.3), never at the run's base behind the parent's edits.
     const session = parseSession(node.session);
     let cwd = this.checkoutOf(node);
+    if (ws === 'worktree') await this.clearWorktree(root.id);
     if (root.id === node.id) {
       if (ws === 'worktree') {
         const newFork = session.kind === 'fork' && !(await revParse(this.paths.repo, `refs/heads/${this.paths.branch(node.id)}`).catch(() => null));
@@ -1568,12 +1575,14 @@ export class RunHost {
   // Shell nodes
   // ---------------------------------------------------------------------------
 
-  private shellEnv(node: ShellNode, iter: number): Record<string, string> {
+  /** `own`: the step's `env`, filled in. It may change what the run brings (PATH), never what the engine tells the command. */
+  private shellEnv(node: ShellNode, iter: number, own: Record<string, string>): Record<string, string> {
     const meta = this.meta();
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(daemonEnv(process.env))) if (v !== undefined) env[k] = v;
     const runPath = this.runPath();
     if (runPath) env.PATH = runPath; // the test command finds the tools the launch did
+    Object.assign(env, own);
     const wfVars: Partial<Record<ShellRunVar, string>> = {
       WF_RUN_ID: this.runId,
       // Outside Git there is no base and no integration checkout: unset beats a value that names nothing.
@@ -1601,20 +1610,120 @@ export class RunHost {
     return env;
   }
 
+  /**
+   * Make sure that no command of an earlier iteration still runs in the worktree of `rootId`: one that a
+   * loop or a Retry replaced is only no longer waited for, and one that timed out may take a moment to
+   * die. Throws when it cannot be ended. (What a command that finished left in the background is its own.)
+   */
+  private async clearWorktree(rootId: string): Promise<void> {
+    const group = `session:${rootId}`;
+    for (const d of this.wf.nodes) {
+      if (d.type !== 'shell' || this.core.workspaceGroup(d.id) !== group) continue;
+      const n = this.core.node(d.id);
+      for (const h of n.history) {
+        const key = `${d.id}:${h.iter}`;
+        const pid = this.shells.get(key);
+        if (!pid || pid < 0 || this.strays.has(key)) continue;
+        if (n.phase === 'active' && n.iter === h.iter) continue; // the scheduler keeps the others away from it
+        const exit = readShellExit(this.paths.iterDir(d.id, h.iter));
+        if ((exit && !exit.timedOut) || !(await this.ownGroup(key, pid))) {
+          this.strays.add(key);
+          continue;
+        }
+        this.say(`${key}: ending its command (pid ${pid}) before the worktree of ${rootId} is used again`);
+        killGroup(pid);
+        for (let i = 0; i < 100 && groupAlive(pid); i++) await new Promise((r) => setTimeout(r, 50));
+        if (groupAlive(pid)) throw new Error(`an earlier command of ${d.id} (process group ${pid}) still runs in the worktree of ${rootId} and could not be ended: end it, then Retry`);
+        this.strays.add(key);
+      }
+    }
+  }
+
+  /** `node:iter` of the commands in a worktree that are known to be over. */
+  private readonly strays = new Set<string>();
+
+  /** Whether process group `pid` is still the one of command `key`, and not one that got its number since. */
+  private async ownGroup(key: string, pid: number): Promise<boolean> {
+    if (!groupAlive(pid)) return false;
+    if (this.ownShells.has(key)) return true;
+    // Started by an earlier daemon: its wrapper is told by what it records.
+    return !!(await this.procSnapshot())?.get(pid)?.args.includes('REX_WF_SHELL_EXIT');
+  }
+
+  /**
+   * Why a shell step cannot start in the worktree of `rootId` yet although its agent's step is over: the
+   * agent may still be in the turn in which it said so, or in that of a round that a loop replaced.
+   */
+  private async turnUnderway(rootId: string): Promise<{ status: 'working' | 'blocked'; detail: string } | null> {
+    const block = this.core.node(rootId).blockId;
+    if (!block) return null;
+    try {
+      if (!(await this.rex.blockExists(block))) return null;
+      const fg = (await this.rex.process(block)).foreground ?? null;
+      if (!fg || isShellName(fg.name)) return null;
+      const state = ownRecord(await this.rex.programStatus(block), (r) => r.owner?.pid === fg.pid)?.state;
+      if (state === 'working') return { status: 'working', detail: `waiting for the agent of ${rootId} to finish its turn: both use one worktree` };
+      if (state === 'blocked') return { status: 'blocked', detail: `the agent of ${rootId} waits for an answer in its pane; this step uses its worktree and starts once that is given` };
+      return null;
+    } catch (e) {
+      return { status: 'working', detail: `cannot tell whether the agent of ${rootId} is still at work: ${(e as Error).message.split('\n')[0]}` };
+    }
+  }
+
+  /** The folder a shell step's `cwd` names, ready to use. Throws with the reason when there is none. */
+  private async shellBase(node: ShellNode, iter: number): Promise<string> {
+    const cwd = parseCwd(node.cwd);
+    switch (cwd.kind) {
+      case 'repo':
+        return this.paths.repo;
+      case 'run':
+        return this.paths.runDir;
+      case 'iteration':
+        return this.paths.iterDir(node.id, iter);
+      case 'integration':
+        this.warn((await prepareIntegration(this.wf, this.paths, this.baseSha())).warnings);
+        return this.paths.integrationDir;
+      case 'worktree': {
+        const root = this.core.sessionRootId(cwd.node);
+        // Its branch is made with it, when the agent first starts: nothing is made here in its place.
+        if (!(await revParse(this.paths.repo, `refs/heads/${this.paths.branch(root)}`).catch(() => null))) {
+          throw new Error(`${root} has no worktree yet (it has not started in this run): Retry once it has, or change cwd`);
+        }
+        await this.clearWorktree(root);
+        const r = await prepareWorktree(this.wf, this.paths, root, this.baseSha());
+        this.warn(r.warnings);
+        return r.dir;
+      }
+    }
+  }
+
   private async driveShell(node: ShellNode, iter: number): Promise<void> {
     const n = this.core.node(node.id);
     const iterDir = this.paths.iterDir(node.id, iter);
     const key = `${node.id}:${iter}`;
     if (this.core.isHeld(node.id)) return;
     if (n.shell === 'none') {
-      const cwd = node.cwd === 'integration' ? this.paths.integrationDir : this.paths.repo;
-      if (node.cwd === 'integration') {
-        try {
-          this.warn((await prepareIntegration(this.wf, this.paths, this.baseSha())).warnings);
-        } catch (e) {
-          this.hold(node.id, iter, 'workspace_failed', (e as Error).message);
-          return;
+      const group = this.core.workspaceGroup(node.id);
+      if (group) {
+        const user = this.core.worktreeUser(node.id);
+        const busy = user ? { status: 'working' as const, detail: `waiting for ${user}: both use one worktree` } : await this.turnUnderway(group.slice('session:'.length));
+        if (busy) {
+          this.live.set(node.id, { ...this.freshLive(), ...busy });
+          return; // every pass looks again
         }
+        this.live.delete(node.id);
+      }
+      fs.mkdirSync(iterDir, { recursive: true });
+      let base: string;
+      let cwd: string;
+      try {
+        base = await this.shellBase(node, iter);
+        // The step's own folder is new and empty: a subfolder can only be made.
+        if (node.cwd === 'iteration' && node.subdir) fs.mkdirSync(path.join(base, node.subdir), { recursive: true });
+        cwd = node.subdir ? subfolder(base, node.subdir) : base;
+      } catch (e) {
+        this.hold(node.id, iter, 'workspace_failed', (e as Error).message);
+        return;
       }
       if (node.role === 'land') {
         const branch = await currentBranch(this.paths.repo);
@@ -1633,7 +1742,6 @@ export class RunHost {
         }
         if (!(await this.checkBase(node.id, iter))) return;
       }
-      fs.mkdirSync(iterDir, { recursive: true });
       if (node.role === 'test' && node.cwd !== 'integration') {
         // Only a run in the integration checkout tests the integration commit; a run in the user's
         // checkout tests other code, so it never qualifies any SHA for landing (validation rejects it).
@@ -1642,23 +1750,32 @@ export class RunHost {
         // Test outcomes are keyed by integration HEAD (SPEC §2.3): uncommitted edits in the checkout
         // (e.g. a manual fix before "Re-run tests") are committed first, so the tested tree is a SHA.
         try {
-          const tested = await this.commitDirty(cwd, node.id, iter);
+          const tested = await this.commitDirty(base, node.id, iter);
           writeFileAtomic(path.join(iterDir, TEST_SHA_FILE), tested + '\n');
         } catch (e) {
           this.hold(node.id, iter, 'workspace_failed', `could not record the tested commit: ${(e as Error).message}`);
           return;
         }
       }
-      let cmd = render(node.cmd, { core: this.core, paths: this.paths, node, iter, arrivals: n.arrivals });
+      // A Retry, a Stop or a loop may have come while the folder was made ready.
+      const now = this.core.node(node.id);
+      if (this.core.state.ended || now.phase !== 'active' || now.iter !== iter || now.shell !== 'none' || (group && this.core.worktreeUser(node.id))) return;
+      const fill = (t: string) => render(t, { core: this.core, paths: this.paths, node, iter, arrivals: n.arrivals });
+      let command: ShellCommandSpec = node.argv ? { argv: node.argv.map(fill) } : { cmd: fill(node.cmd ?? '') };
+      const env = this.shellEnv(node, iter, Object.fromEntries(Object.entries(node.env ?? {}).map(([k, v]) => [k, fill(v)])));
       // A no-op test command (`true`, unset/empty param) proves nothing: record SKIPPED, never "passed".
       // Only for params-only commands, so an unresolved {{nodes…}} ref is not misread as unset.
-      if (node.role === 'test' && node.cwd === 'integration' && renderParamsOnly(node.cmd, this.meta().params) !== null && isNoopTestCmd(cmd)) {
-        const shown = cmd.trim();
+      const test = node.role === 'test' && node.cwd === 'integration' ? testCommand(node, this.meta().params) : null;
+      if (test?.noop) {
+        const shown = test.text.trim();
         writeFileAtomic(path.join(iterDir, TEST_SKIPPED_FILE), shown + '\n');
-        cmd = `printf 'rex-wf: no test command configured (test_cmd=%s): tests SKIPPED\\n' ${shellQuote(shown)}`;
+        command = { cmd: `printf 'rex-wf: no test command configured (test_cmd=%s): tests SKIPPED\\n' ${shellQuote(shown)}` };
       }
+      // Only of the repository's own files: a checkout of the run changes as its agents work.
+      const drift = node.cwd === 'repo' && Object.hasOwn(this.frozenScripts, node.id) ? scriptDrift(this.frozenScripts[node.id]!, stepScripts(node, this.meta().params, this.paths.repo)) : null;
+      if (drift) this.warn([`${node.id}: ${drift.path} changed since the run was started (was ${drift.was}, now ${drift.now})`]);
       this.emit({ t: 'shell_intent', node: node.id, iter });
-      const h = startShell({ cmd, cwd, env: this.shellEnv(node, iter), iterDir, timeoutSec: node.timeout_sec });
+      const h = startShell({ ...command, cwd, env, iterDir, timeoutSec: node.timeout_sec });
       this.ownShells.add(key);
       this.emit({ t: 'shell_started', node: node.id, iter, pid: h.pid });
       h.done.then(() => void this.kick());
@@ -1674,14 +1791,14 @@ export class RunHost {
     const exit = readShellExit(iterDir);
     if (!exit) {
       const pid = this.shells.get(key) ?? n.shellPid;
-      if (pid && !pidAliveSafe(pid)) {
+      if (pid && (pid < 0 ? !this.ownShells.has(key) : !pidAliveSafe(pid))) {
         // Wrapper died without writing shell.exit (killed): treat as failure.
         this.finishShell(node, iter, { exitCode: null, timedOut: false });
         return;
       }
       // Started by an earlier daemon: its timeout timer died with it, so enforce timeout_sec here.
       const since = this.shellStartedAt.get(key);
-      if (pid && !this.ownShells.has(key) && node.timeout_sec > 0 && since && Date.now() - since > node.timeout_sec * 1000) {
+      if (pid && pid > 0 && !this.ownShells.has(key) && node.timeout_sec > 0 && since && Date.now() - since > node.timeout_sec * 1000) {
         killGroup(pid);
         fs.appendFileSync(path.join(iterDir, ITER_FILES.shellLog), `\n[rex-wf] timed out after ${node.timeout_sec}s; process group killed\n`);
         writeFileAtomic(path.join(iterDir, ITER_FILES.shellExit), 'timeout\n');
@@ -1725,10 +1842,7 @@ export class RunHost {
         else note = ' (checkout changed during the test run: outcome not recorded for any SHA)';
         // No marker: a run started by a pre-M5a daemon. Derive it from the frozen command as RunCore does
         // for legacy logs (driveShell writes the marker for exactly these commands).
-        const legacyNoop = () => {
-          const rendered = renderParamsOnly(node.cmd, this.meta().params);
-          return rendered !== null && isNoopTestCmd(rendered);
-        };
+        const legacyNoop = () => !!testCommand(node, this.meta().params)?.noop;
         testStatus = !ok ? 'failed' : exists(path.join(this.paths.iterDir(node.id, iter), TEST_SKIPPED_FILE)) || legacyNoop() ? 'skipped' : 'passed';
       }
       // Verified on role: land (ARCH §5.4): a zero exit is not enough, the base branch must now be
@@ -2491,6 +2605,10 @@ export class RunHost {
         else if (def.type === 'agent') {
           status = l?.status === 'blocked' ? 'needs you' : l?.status === 'quiet' ? 'quiet' : l?.status === 'done' || l?.status === 'idle' ? 'idle' : 'working';
           detail = l?.detail ?? null;
+        } else if (def.type === 'shell' && n.shell === 'none' && l) {
+          // Its worktree is in use: the wait ends by itself, unless the agent there waits for you.
+          status = l.status === 'blocked' ? 'needs you' : 'queued';
+          detail = l.detail;
         } else status = 'working';
       } else if (queued.includes(def.id)) status = 'queued';
       else if (n.phase === 'done') status = n.completed?.status === 'error' ? 'error' : (n.completed?.verdicts.join(', ') ?? 'done');
@@ -2616,6 +2734,21 @@ function baseName(name: string): string {
   return name.slice(name.lastIndexOf('/') + 1);
 }
 
+/** `sub` of `base`: an existing folder that is really inside it, wherever symbolic links lead. The path has none left, so one that is changed later leads nowhere else. */
+function subfolder(base: string, sub: string): string {
+  const dir = path.join(base, sub);
+  let real: string;
+  try {
+    real = fs.realpathSync(dir);
+  } catch {
+    throw new Error(`subdir "${sub}" does not exist in ${base}`);
+  }
+  const root = fs.realpathSync(base);
+  if (real !== root && !real.startsWith(root + path.sep)) throw new Error(`subdir "${sub}" leads out of ${base} (to ${real}, through a symbolic link): nothing was run`);
+  if (!fs.statSync(real).isDirectory()) throw new Error(`subdir "${sub}" of ${base} is not a folder`);
+  return real;
+}
+
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
@@ -2637,9 +2770,11 @@ interface FrozenWorkflow {
   source_sha256?: string | null;
   /** Agent node → its instructions file's content at createRun (null: missing). Absent in older runs. */
   instructions?: Record<string, string | null>;
+  /** Shell node → the script files it names, as they were at createRun. Absent in older runs. */
+  scripts?: Record<string, ScriptDigest[]>;
 }
 
-/** createRun refused: the base or an instructions file is not what the launch confirmation showed. */
+/** createRun refused: the base, an instructions file or a script is not what the launch confirmation showed. */
 export class PlanDriftError extends Error {
   constructor(what: string, was: string, now: string) {
     super(`the launch plan changed since it was confirmed: ${what} (was ${was}, now ${now}); nothing was started`);
@@ -2653,6 +2788,8 @@ export interface ExpectedPlan {
   base?: { branch: string | null; sha: string | null };
   /** Agent node → sha256 (hex) of its instructions file's bytes; a node left out had none (or an unreadable one). */
   instructions?: Record<string, string>;
+  /** Shell node → the script files it names. */
+  scripts?: Record<string, ScriptDigest[]>;
 }
 
 /** Helpers for `rex-wf run`: freeze the workflow and log `run_started` (no daemon needed). */
@@ -2674,7 +2811,7 @@ export async function createRun(o: {
   /** The PATH the run's panes get (default: this process's, i.e. `rex-wf run`'s). */
   path?: string | null;
   /**
-   * What the confirmed launch preview showed: a base or instructions file that changed since then
+   * What the confirmed launch preview showed: a base, instructions file or script that changed since then
    * throws PlanDriftError before anything is written, and the claimed id is released (the run never
    * adopts an unconfirmed base or role text, and nothing is left registered or on disk).
    */
@@ -2715,10 +2852,17 @@ export async function createRun(o: {
       const got = bytes ? sha256(bytes) : null;
       if (want !== undefined && want !== got) throw new PlanDriftError(`instructions file of node "${n.id}" (${f})`, want ? `sha256 ${want.slice(0, 12)}` : 'missing', got ? `sha256 ${got.slice(0, 12)}` : 'missing');
     }
+    const scripts = scriptDigests(o.workflow, { ...o.workflow.params, ...o.params }, o.repo);
+    if (o.expect?.scripts) {
+      for (const id of new Set([...Object.keys(o.expect.scripts), ...Object.keys(scripts)])) {
+        const d = scriptDrift(o.expect.scripts[id] ?? [], scripts[id] ?? []);
+        if (d) throw new PlanDriftError(`script ${d.path} of node "${id}"`, d.was, d.now);
+      }
+    }
     fs.mkdirSync(paths.engineDir, { recursive: true });
     fs.mkdirSync(paths.contextDir, { recursive: true });
     const baseBranch = nonGit ? '' : (branch ?? 'HEAD');
-    const frozen: FrozenWorkflow = { workflow: o.workflow, agents: o.agents, source: o.source, source_sha256: o.source ? sha256(fs.readFileSync(o.source)) : null, instructions };
+    const frozen: FrozenWorkflow = { workflow: o.workflow, agents: o.agents, source: o.source, source_sha256: o.source ? sha256(fs.readFileSync(o.source)) : null, instructions, scripts };
     writeJsonAtomic(paths.frozenWorkflow, frozen);
     writeJsonAtomic(paths.bindingsFile, o.bindings);
     writeRunInputs(paths, o.inputs ?? []);

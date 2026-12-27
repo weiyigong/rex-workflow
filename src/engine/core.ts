@@ -7,9 +7,9 @@
  */
 import type { Arrival, EventOf, HoldReason, RunEvent, RunMeta, TestStatus, Usage } from '../schema/events.ts';
 import { type EdgeDelivery, type EdgeTransition, MAX_TRANSITIONS } from '../schema/ipc.ts';
-import { isNoopTestCmd, renderParamsOnly } from '../schema/template.ts';
+import { testCommand } from '../schema/shell.ts';
 import { Graph, type GraphEdge } from '../schema/graph.ts';
-import { type Workflow, type WorkflowNode, gateChoices, nodePorts, parseSession } from '../schema/workflow.ts';
+import { type Workflow, type WorkflowNode, gateChoices, nodePorts, parseCwd, parseSession } from '../schema/workflow.ts';
 
 /** Holds that progress of the node itself does not resolve. */
 const KEEP_HOLDS = new Set<HoldReason>(['base_moved', 'loop_exhausted', 'unconnected_port']);
@@ -354,8 +354,7 @@ export class RunCore {
           // Logs from before test_status existed: derive it from the frozen params (deterministic), and
           // by outcome as the live path does (a no-op that was killed or timed out failed).
           const ok = ev.verdicts.includes('ok');
-          const rendered = renderParamsOnly(def.cmd, s.meta?.params ?? {});
-          const derived: TestStatus = !ok ? 'failed' : rendered !== null && isNoopTestCmd(rendered) ? 'skipped' : 'passed';
+          const derived: TestStatus = !ok ? 'failed' : testCommand(def, s.meta?.params ?? {})?.noop ? 'skipped' : 'passed';
           // A SHA's status merges every test node's latest run there: a no-op test finishing last must not
           // turn another node's pass into SKIPPED, nor hide its failure. A node's re-run replaces its own result.
           const byNode = s.testsByNode.get(ev.test_sha) ?? new Map<string, TestStatus>();
@@ -721,10 +720,23 @@ export class RunCore {
     const activate: string[] = [];
     const queued: string[] = [];
     // One pane per session group: a node waits while another member of its reuse chain / attach slot runs.
+    // A shell step in an agent's worktree is a member too: nobody else may write there meanwhile.
     const busy = new Set<string>();
-    for (const n of this.state.nodes.values()) if (n.type === 'agent' && n.phase === 'active') busy.add(this.paneGroup(n.id));
+    for (const n of this.state.nodes.values()) {
+      const group = this.workspaceGroup(n.id);
+      if (group && this.occupies(n)) busy.add(group);
+    }
     for (const id of ready) {
-      if (this.def(id).type === 'agent') {
+      const shell = this.def(id).type === 'shell' ? this.workspaceGroup(id) : null;
+      if (shell) {
+        // The worktree is made when its agent first starts: that goes first where both are ready.
+        const owner = this.node(shell.slice('session:'.length));
+        if (busy.has(shell) || (!owner.iter && owner.pending.length)) {
+          queued.push(id);
+          continue;
+        }
+        busy.add(shell);
+      } else if (this.def(id).type === 'agent') {
         const group = this.paneGroup(id);
         if (slots <= 0 || busy.has(group)) {
           queued.push(id);
@@ -743,6 +755,35 @@ export class RunCore {
     const d = this.def(nodeId);
     if (d.type === 'agent' && d.target === 'attach') return `slot:${d.slot ?? d.id}`;
     return `session:${this.sessionRootId(nodeId)}`;
+  }
+
+  /**
+   * The checkout and pane a node must have to itself while it runs: that of an agent's session, or, for a
+   * shell step with `cwd: "worktree:<node>"`, of the agent it works for. Null for every other node.
+   */
+  workspaceGroup(nodeId: string): string | null {
+    const d = this.def(nodeId);
+    if (d.type === 'agent') return this.paneGroup(nodeId);
+    const cwd = d.type === 'shell' ? parseCwd(d.cwd) : null;
+    return cwd?.kind === 'worktree' ? `session:${this.sessionRootId(cwd.node)}` : null;
+  }
+
+  /**
+   * Whether `n` has its workspace group now. A shell step that was held before its command started has
+   * not: what it waits for may be the agent's own next pass.
+   */
+  private occupies(n: NodeRun): boolean {
+    return n.phase === 'active' && (n.type !== 'shell' || n.shell !== 'none' || !this.isHeld(n.id));
+  }
+
+  /** The node that is at work in the worktree which shell step `nodeId` is about to start in, or null. */
+  worktreeUser(nodeId: string): string | null {
+    const group = this.workspaceGroup(nodeId);
+    for (const n of this.state.nodes.values()) {
+      if (n.id === nodeId || n.phase !== 'active' || this.workspaceGroup(n.id) !== group) continue;
+      if (n.type === 'agent' || n.shell !== 'none') return n.id;
+    }
+    return null;
   }
 
   /** Event to activate `id` now (consumes its pending arrivals). */

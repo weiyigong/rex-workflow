@@ -3,7 +3,7 @@
  * plus the small rules both share: which errors stop a launch before any pane is picked and which
  * attach slots still need a pane. The run flags come from previewArgs (src/cli/preview.ts).
  */
-import { type LaunchPreview, testCmdParam } from '../cli/preview.ts';
+import { type LaunchPreview, scriptLines, testCmdParam } from '../cli/preview.ts';
 import { inputLine } from '../engine/runInputs.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 
@@ -58,9 +58,9 @@ export function testParamOf(p: LaunchPreview): { node: string; param: string } |
   if (e) return { node: e.node, param: e.param };
   if (p.tests.editable) return null;
   // A preview without `editable` (an older rex-wf): the representative step, as before.
-  const nodes = (p.workflow_json?.nodes ?? []) as { id?: unknown; type?: unknown; role?: unknown; cmd?: unknown }[];
+  const nodes = (p.workflow_json?.nodes ?? []) as { id?: unknown; type?: unknown; role?: unknown; cmd?: unknown; argv?: unknown }[];
   const n = Array.isArray(nodes) ? nodes.find((x) => x?.id === p.tests.node && x.type === 'shell' && x.role === 'test') : undefined;
-  const param = typeof n?.cmd === 'string' ? testCmdParam(n.cmd) : null;
+  const param = n ? testCmdParam(n) : null;
   return param && p.tests.node ? { node: p.tests.node, param } : null;
 }
 
@@ -92,6 +92,8 @@ export function previewLines(p: LaunchPreview, labels: Readonly<Record<string, s
       lines.push(`  ${r.node.padEnd(w)}  ${where}`);
     }
   }
+  const scripts = scriptLines(p);
+  if (scripts.length) lines.push('Scripts:', ...scripts.map((x) => `  ${x}`));
   if (p.inputs?.length) lines.push('Given to the run:', ...p.inputs.map((x) => `  ${inputLine(x)}`));
   if (p.tests.status === 'none') lines.push('Tests: none (no test step)');
   else if (p.tests.status === 'skipped') lines.push(`Tests: SKIPPED, ${p.tests.reason}; landing asks you to acknowledge untested code`);

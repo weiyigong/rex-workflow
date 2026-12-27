@@ -8,6 +8,7 @@ export const NONE = '(none)';
 
 export const RUN_FIELDS = [
   'id',
+  'repo',
   'input',
   'base_branch',
   'base_sha',

@@ -1409,6 +1409,22 @@ do -- the confirmation shows each role's agent and, for open agents, the pane pi
   check("save inferred: explicit role wins", argv_str(saved) == "--role=agent_a=claude --role=agent_b=agy --attach", argv_str(saved))
 end
 
+do -- the script files that steps run are listed before Start is picked, in a fixed order
+  local with = function(p)
+    p.script_digests = {
+      zed = { { path = "scripts/z.sh", status = "missing" } },
+      bench = { { path = "scripts/a.py", status = "file", sha256 = string.rep("ab", 32) }, { path = "gen.sh", status = "later" } },
+    }
+  end
+  local _, fake = run_with({ workflows = "mine.json\n", picks = { "wf1" }, inputs = { "t" }, mutate = with })
+  local c = fake.picks[2]
+  local rows = {}
+  for _, it in ipairs(c and c.items or {}) do
+    if it.id:match("^script:") then rows[#rows + 1] = it.title .. " | " .. tostring(it.subtitle) end
+  end
+  check("scripts: listed", table.concat(rows, "\n") == "script bench: scripts/a.py | sha256 abababababab\nscript bench: gen.sh | not there yet: the run creates it\nscript zed: scripts/z.sh | does not exist", table.concat(rows, "\n"))
+end
+
 do -- "test command" is offered only when the test step is exactly one {{params.X}} reference
   -- `make {{params.suite}}`: editing suite would not set the whole command, so it is not offered.
   local res, fake = run_with({ picks = { "solo", "claude", "edit", "codex", "start" }, inputs = { "t" }, test_raw = "make {{params.suite}}", declared = { suite = "unit" } })

@@ -60,14 +60,46 @@ export const AgentNodeSchema = z.strictObject({
   quiet_after_sec: z.number().int().min(0).default(600),
 });
 
-export const ShellNodeSchema = z.strictObject({
-  ...base,
-  type: z.literal('shell'),
-  cmd: z.string().min(1),
-  cwd: z.enum(['repo', 'integration']).default('repo'),
-  role: z.enum(['normal', 'test', 'land']).default('normal'),
-  timeout_sec: z.number().int().positive().default(600),
-});
+const noNul = (s: string) => !s.includes('\0');
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Why a `shell` step may not set env var `name`, or null. The engine's own names carry facts of the run. */
+export function envNameProblem(name: string): string | null {
+  if (!ENV_NAME_RE.test(name)) return `"${name}" is not an environment variable name (letters, digits and _, not starting with a digit)`;
+  return /^(REX_)?WF_/.test(name) ? `${name} is set by rex-wf: WF_… and REX_WF_… names are reserved` : null;
+}
+
+/** Runs either `cmd` (a shell reads it) or `argv` (no shell: each element reaches the program as it is). */
+export const ShellNodeSchema = z
+  .strictObject({
+    ...base,
+    type: z.literal('shell'),
+    cmd: z.string().min(1).refine(noNul, 'must not contain NUL').optional(),
+    argv: z.array(z.string().refine(noNul, 'must not contain NUL')).min(1, 'argv needs at least the program to run').optional(),
+    cwd: z
+      .string()
+      .regex(/^(repo|integration|run|iteration|worktree:[a-z][a-z0-9_]{0,31})$/, 'cwd must be "repo", "integration", "run", "iteration" or "worktree:<node>"')
+      .default('repo'),
+    subdir: z
+      .string()
+      .min(1)
+      .refine((p) => noNul(p) && !p.startsWith('/') && !p.split('/').includes('..'), 'must be a relative path without ".." (a folder under cwd)')
+      .optional(),
+    env: z.record(z.string(), z.string().refine(noNul, 'must not contain NUL')).optional(),
+    role: z.enum(['normal', 'test', 'land']).default('normal'),
+    timeout_sec: z.number().int().positive().default(600),
+  })
+  .superRefine((n, ctx) => {
+    const issue = (path: (string | number)[], message: string) => ctx.addIssue({ code: 'custom', path, message });
+    if (n.cmd !== undefined && n.argv !== undefined) issue(['argv'], 'a shell step has either cmd or argv, not both');
+    if (n.cmd === undefined && n.argv === undefined) issue(['cmd'], 'a shell step needs cmd (a command line) or argv (a program and its arguments)');
+    if (n.argv?.[0] !== undefined && !n.argv[0].trim()) issue(['argv', 0], 'argv[0] is the program to run: it cannot be empty');
+    else if (n.argv?.[0]?.startsWith('-')) issue(['argv', 0], 'argv[0] is the program to run: it cannot start with "-"');
+    for (const name of Object.keys(n.env ?? {})) {
+      const bad = envNameProblem(name);
+      if (bad) issue(['env', name], bad);
+    }
+  });
 
 export const JoinNodeSchema = z.strictObject({
   ...base,
@@ -209,6 +241,14 @@ export function parseSession(s: string | undefined): SessionMode {
   if (!s || s === 'new') return { kind: 'new' };
   const [kind, target] = s.split(':') as ['reuse' | 'fork', string];
   return { kind, target };
+}
+
+export type ShellCwd = { kind: 'repo' | 'integration' | 'run' | 'iteration' } | { kind: 'worktree'; node: string };
+
+/** Where a `shell` step runs: `worktree:<node>` names the agent step whose checkout it is. */
+export function parseCwd(cwd: string | undefined): ShellCwd {
+  if (cwd?.startsWith('worktree:')) return { kind: 'worktree', node: cwd.slice('worktree:'.length) };
+  return { kind: (cwd ?? 'repo') as 'repo' };
 }
 
 /** Ports a node emits on its own (main + failure ports). */

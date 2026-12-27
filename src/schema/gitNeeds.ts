@@ -1,4 +1,4 @@
-import { type Workflow, agentWorkspace } from './workflow.ts';
+import { type Workflow, agentWorkspace, parseCwd } from './workflow.ts';
 
 const WORKSPACE: Record<string, string> = {
   worktree: 'starts an agent in a new worktree',
@@ -19,6 +19,7 @@ export function gitNeeds(wf: Pick<Workflow, 'nodes'>): { node: string; why: stri
     if (n.type === 'agent' && n.target !== 'attach') why = n.session?.startsWith('reuse:') ? `continues the agent ${n.session.slice('reuse:'.length)} starts` : WORKSPACE[agentWorkspace(n) ?? 'worktree']!;
     else if (n.type === 'shell' && n.role === 'land') why = 'lands code on a branch';
     else if (n.type === 'shell' && n.cwd === 'integration') why = 'runs in the integration checkout';
+    else if (n.type === 'shell' && n.cwd.startsWith('worktree:')) why = `runs in ${(parseCwd(n.cwd) as { node: string }).node}'s worktree`;
     else if (n.type === 'gate' && n.show.includes('integration_diff')) why = 'shows the integration diff';
     if (why) out.push({ node: n.id, why });
   }

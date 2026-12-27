@@ -11,9 +11,11 @@ import {
   resolveAgent,
 } from './agents.ts';
 import { Graph } from './graph.ts';
+import { argvOf, shellTexts, testCmdParam } from './shell.ts';
 import { type NodeField, type TemplateRef, parseTemplate } from './template.ts';
 import {
   type AgentNode,
+  type ShellNode,
   type Workflow,
   type WorkflowNode,
   RESERVED_NODE_IDS,
@@ -22,6 +24,7 @@ import {
   agentWorkspace,
   gateChoices,
   nodePorts,
+  parseCwd,
   parseSession,
 } from './workflow.ts';
 
@@ -165,7 +168,9 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): Va
         if (s !== 'integration_diff' && !g.nodes.has(s.node)) err('show_unknown_node', `gate shows unknown node "${s.node}"`, n.id);
       }
     }
+    if (n.type === 'shell') validateShellNode(n, g, err, warn);
     if (n.type === 'shell' && n.role === 'land' && n.cwd !== 'repo') err('land_cwd', 'role: "land" shells must run with cwd: "repo"', n.id);
+    if (n.type === 'shell' && n.role === 'land' && n.subdir !== undefined) err('land_subdir', 'role: "land" shells run in the root of the repository: subdir is not allowed', n.id);
     // A test result is recorded against the integration HEAD SHA that a land gate then accepts.
     if (n.type === 'shell' && n.role === 'test' && n.cwd !== 'integration') err('test_cwd', 'role: "test" shells must run with cwd: "integration" (their result qualifies the integration SHA)', n.id);
   }
@@ -240,7 +245,7 @@ export function cliNodeArgIsLocal(runBefore: string | undefined, after: string):
 }
 
 /** The part of a workflow the shell-reference checks read (a parsed Workflow or the editor's raw JSON). */
-type ShellRefInput = { nodes: readonly { id: string; type: string; cmd?: unknown; data_schema?: unknown }[] };
+type ShellRefInput = { nodes: readonly { id: string; type: string; cmd?: unknown; argv?: unknown; data_schema?: unknown }[] };
 
 /** Data keys a node declares (`data_schema`), i.e. the `<KEY>`s of its `WF_DATA_<ID>_<KEY>` vars. */
 const declaredKeys = (n: ShellRefInput['nodes'][number]): string[] =>
@@ -271,23 +276,26 @@ export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
   const out: Diagnostic[] = [];
   const used = new Set<string>();
   for (const n of wf.nodes) {
-    if (n.type !== 'shell' || typeof n.cmd !== 'string') continue;
+    if (n.type !== 'shell') continue;
     const bad = new Set<string>();
-    for (const m of n.cmd.matchAll(SHELL_ENV_RE)) {
-      const [name, kind, rest] = m as unknown as [string, string, string];
-      if (kind === 'DATA') used.add(rest);
-      const known = kind === 'DATA' ? envOwners.has(rest) || anyKey.some((p) => rest.length > p.length && rest.startsWith(p)) : ups.has(rest);
-      if (!known) bad.add(`$${name}`);
-    }
-    for (const m of n.cmd.matchAll(CLI_NODE_ARG_RE)) {
-      const { head, run, id } = m.groups as { head: string; run?: string; id: string };
-      if (!ids.has(id) && cliNodeArgIsLocal(run, n.cmd.slice(m.index + m[0].length))) bad.add(`${head.trim()} ${id}`);
+    // Of `argv`, only what it hands to a shell: another argument that looks like such a name is just text.
+    for (const text of shellTexts(n)) {
+      for (const m of text.matchAll(SHELL_ENV_RE)) {
+        const [name, kind, rest] = m as unknown as [string, string, string];
+        if (kind === 'DATA') used.add(rest);
+        const known = kind === 'DATA' ? envOwners.has(rest) || anyKey.some((p) => rest.length > p.length && rest.startsWith(p)) : ups.has(rest);
+        if (!known) bad.add(`$${name}`);
+      }
+      for (const m of text.matchAll(CLI_NODE_ARG_RE)) {
+        const { head, run, id } = m.groups as { head: string; run?: string; id: string };
+        if (!ids.has(id) && cliNodeArgIsLocal(run, text.slice(m.index + m[0].length))) bad.add(`${head.trim()} ${id}`);
+      }
     }
     for (const ref of bad)
       out.push({
         level: 'error',
         code: 'shell_ref_unknown',
-        message: `cmd uses ${ref}, but no node ${ref.startsWith('$WF_DATA_') ? 'declares that data field' : 'has that id'} (renamed or deleted?)`,
+        message: `${argvOf(n) ? 'argv' : 'cmd'} uses ${ref}, but no node ${ref.startsWith('$WF_DATA_') ? 'declares that data field' : 'has that id'} (renamed or deleted?)`,
         at: n.id,
       });
   }
@@ -301,6 +309,38 @@ export function shellRefDiagnostics(wf: ShellRefInput): Diagnostic[] {
     });
   }
   return out;
+}
+
+/** A `$WF_…` that a person meant a shell to fill in. */
+const SHELL_VAR_RE = /\$\{?(WF_[A-Z][A-Z0-9_]*)/;
+
+function validateShellNode(n: ShellNode, g: Graph, err: Report, warn: Report) {
+  const cwd = parseCwd(n.cwd);
+  if (cwd.kind === 'worktree') {
+    const t = g.nodes.get(cwd.node);
+    // A step that reuses a session works in the worktree of the step that owns it.
+    const root = t && g.nodes.get(g.sessionRoot(t.id));
+    const own = (x: WorkflowNode | undefined) => x?.type === 'agent' && x.target !== 'attach' && agentWorkspace(x) === 'worktree';
+    if (!t) err('cwd_unknown_node', `cwd: "${n.cwd}" names an unknown node`, n.id);
+    else if (t.type !== 'agent') err('cwd_not_agent', `cwd: "${n.cwd}": "${t.id}" is a ${t.type} node; only agents work in a worktree`, n.id);
+    else if (!own(t) || !own(root)) {
+      const where = t.target === 'attach' ? 'in a pane that is already open' : `with workspace: "${agentWorkspace(own(t) && root?.type === 'agent' ? root : t)}"`;
+      err('cwd_no_worktree', `cwd: "${n.cwd}": "${t.id}" runs ${where}, so it has no worktree of its own`, n.id);
+    } else if (!g.fullReach(root!.id).has(n.id)) warn('cwd_not_after', `"${n.id}" runs in the worktree of "${root!.id}", but does not come after it: there may be no worktree yet`, n.id);
+  }
+  for (const [name, v] of Object.entries(n.env ?? {})) {
+    const ref = /\$(\{[A-Za-z_]\w*\}|[A-Za-z_]\w*)/.exec(v)?.[0];
+    if (ref) warn('env_no_shell', `${ref} stays as written: no shell reads the values of env. Use a {{…}} variable, or set it in cmd`, `${n.id}.env.${name}`);
+  }
+  const argv = n.argv;
+  if (!argv) return;
+  const read = new Set(shellTexts(n));
+  argv.forEach((a, i) => {
+    const v = SHELL_VAR_RE.exec(a);
+    if (v && !read.has(a)) warn('argv_no_shell', `${v[0]}${v[0].includes('{') ? '}' : ''} stays as written: no shell reads argv. Use a {{…}} variable, or cmd`, `${n.id}.argv.${i}`);
+  });
+  if (/\s/.test(argv[0]!.replace(/\{\{[^{}]*\}\}/g, '')) && !argv[0]!.includes('/')) warn('argv_program_spaces', `"${argv[0]}" is run as the name of one program: put each argument in an element of its own`, `${n.id}.argv.0`);
+  if (argv.length === 1 && testCmdParam(n)) warn('argv_one_param', `${argv[0]!.trim()} is run as the name of one program: a value with arguments (npm test) is not found. Use cmd for a command line`, `${n.id}.argv.0`);
 }
 
 function validateAgentNode(
@@ -557,14 +597,16 @@ function validateSessionChains(wf: Workflow, g: Graph, dom: Map<string, Set<stri
 /** The fields of each node type in which `{{…}}` is a variable. */
 export const TEMPLATED_FIELDS: Readonly<Partial<Record<WorkflowNode['type'], readonly string[]>>> = {
   agent: ['prompt', 'reentry_prompt'],
-  shell: ['cmd'],
+  shell: ['cmd', 'argv', 'env'],
   report: ['template'],
   gate: ['confirm_label'],
 };
 
+/** Each text of a templated field: a list or a map (`argv`, `env`) has one per element (`argv.2`, `env.NAME`). */
 function templateFields(n: WorkflowNode): [string, string][] {
   return (TEMPLATED_FIELDS[n.type] ?? []).flatMap((f): [string, string][] => {
     const v = (n as Record<string, unknown>)[f];
+    if (typeof v === 'object' && v !== null) return Object.entries(v).flatMap(([k, x]): [string, string][] => (typeof x === 'string' && x ? [[`${f}.${k}`, x]] : []));
     return typeof v === 'string' && v ? [[f, v]] : [];
   });
 }

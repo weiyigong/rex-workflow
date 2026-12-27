@@ -13,7 +13,8 @@ import { type AgentDefinition, type Provider, agentRefName, resolveAgent } from 
 import type { WorkspaceKind } from '../schema/events.ts';
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { Graph } from '../schema/graph.ts';
-import { isNoopTestCmd, parseTemplate, renderParamsOnly } from '../schema/template.ts';
+import { commandText, testCmdParam, testCommand } from '../schema/shell.ts';
+import { parseTemplate } from '../schema/template.ts';
 import { type Diagnostic, formatDiagnostic, validateWorkflow } from '../schema/validate.ts';
 import { type Workflow, agentWorkspace } from '../schema/workflow.ts';
 import { currentBranch, revParse, workspaceAt } from '../engine/git.ts';
@@ -26,6 +27,7 @@ import { instructionsFilePath } from '../engine/prompt.ts';
 import { isShellName } from '../engine/procs.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { type RunInput, type RunInputInfo, inputInfos, inputLine, readIncludes, sourceRefusal } from '../engine/runInputs.ts';
+import { type ScriptDigest, scriptDigests, scriptLine } from '../engine/scriptFiles.ts';
 import { type LaunchTemplate, MAX_CODERS, NewError, type NewOptions, PANEL_SLOT, TEMPLATE_NAMES, generateWorkflow, isLaunchTemplate, isTemplateRole, parseMaxRounds, setParamDefaults } from './new.ts';
 import { CliError, kv, loadRepoAgents, resolveWorkflowFile } from './workflowFiles.ts';
 
@@ -142,6 +144,11 @@ export interface LaunchPreview {
    * `instructions_file` (absent when the file cannot be read): the definition holds only its path.
    */
   instructions_digests: Record<string, string>;
+  /**
+   * The local script files each shell node names, with the sha256 of what they hold (absent for a node
+   * that names none): the workflow holds only their paths.
+   */
+  script_digests: Record<string, ScriptDigest[]>;
   /** What the run is given besides its task (the texts themselves are not here); empty for most runs. */
   inputs: RunInputInfo[];
   summary: string;
@@ -662,6 +669,9 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     diagnostics.push({ level: 'warning', code: 'tests_skipped', message: skippedTestsNote(tests, workflow), ...(tests.node ? { at: tests.node } : {}) });
   }
 
+  const scripts = workflow ? scriptDigests(workflow, effective, repo) : {};
+  for (const [node, ds] of Object.entries(scripts)) for (const d of ds) diagnostics.push(...scriptProblem(workflow!, node, d));
+
   const target = branch ?? 'HEAD';
   let landing: LaunchPreview['landing'] = null;
   let landsCode = false;
@@ -696,6 +706,7 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     params: { declared, effective },
     agents: nodeAgents,
     instructions_digests: instructionsDigests,
+    script_digests: scripts,
     inputs: inputInfos(inputs),
     summary: summarize({ template: i.source.kind === 'template' ? i.source.name : name, replies: inputs.filter((x) => x.kind === 'reply').length, maxRounds: i.source.kind === 'template' ? i.source.opts.maxRounds : undefined, roles, attach, tests, landing, landsCode, target }),
     diagnostics,
@@ -726,13 +737,13 @@ function canonicalJson(v: unknown): string {
 
 /**
  * sha256 of what a confirmation agreed to: the working directory and its kind, the workflow, effective params, pane bindings, base
- * commit, each agent node's resolved definition and instructions file contents, the roles, and what the
- * run is given besides its task. A
+ * commit, each agent node's resolved definition and instructions file contents, the script files that shell
+ * nodes name, the roles, and what the run is given besides its task. A
  * launcher passes it to `run --expect-plan`, which refuses if a saved workflow, repo agent,
- * instructions file, base commit or detected provider changed in between. Works on a preview read
+ * instructions file, script, base commit or detected provider changed in between. Works on a preview read
  * back from JSON.
  */
-export function planSha(p: Pick<LaunchPreview, 'repo' | 'workspace_kind' | 'workflow_json' | 'params' | 'attach' | 'base' | 'agents' | 'roles' | 'instructions_digests'> & Partial<Pick<LaunchPreview, 'inputs'>>): string {
+export function planSha(p: Pick<LaunchPreview, 'repo' | 'workspace_kind' | 'workflow_json' | 'params' | 'attach' | 'base' | 'agents' | 'roles' | 'instructions_digests'> & Partial<Pick<LaunchPreview, 'inputs' | 'script_digests'>>): string {
   const bindings = Object.fromEntries(p.attach.flatMap((a) => (a.block_id ? [[a.slot, a.block_id]] : [])));
   const plan = {
     workdir: p.repo,
@@ -744,6 +755,7 @@ export function planSha(p: Pick<LaunchPreview, 'repo' | 'workspace_kind' | 'work
     agents: p.agents,
     instructions: p.instructions_digests,
     roles: p.roles,
+    ...(p.script_digests && Object.keys(p.script_digests).length ? { scripts: p.script_digests } : {}),
     ...(p.inputs?.length ? { inputs: p.inputs } : {}),
   };
   return crypto.createHash('sha256').update(canonicalJson(plan)).digest('hex');
@@ -760,19 +772,29 @@ function stripProviders(o: NewOptions): NewOptions {
   return rest;
 }
 
+/** What keeps a script from running as it is now: only warnings, since an earlier step may put it right. */
+function scriptProblem(wf: Workflow, at: string, d: ScriptDigest): Diagnostic[] {
+  const n = wf.nodes.find((x) => x.id === at);
+  const warn = (code: string, message: string): Diagnostic[] => [{ level: 'warning', code, message, at }];
+  if (d.status === 'missing') return warn('script_missing', `${d.path} does not exist: this step fails unless an earlier one creates it`);
+  if (d.status === 'not_a_file') return warn('script_not_a_file', `${d.path} is not a file`);
+  if (d.status === 'unreadable') return warn('script_unreadable', `${d.path} cannot be read, so a change of it would not be noticed`);
+  if (d.not_executable) return warn('script_not_executable', `${d.path} is run as a program but is not executable: chmod +x it, or name what runs it (bash ${d.path})`);
+  // Nothing but the command itself can put a file into a folder that is made for it.
+  if (d.status === 'later' && n?.type === 'shell' && n.cwd === 'iteration' && n.argv) return warn('script_missing', `${d.path} cannot be there: the step's own folder is empty when it starts. Run it in the repository, or give its full path`);
+  return [];
+}
+
 function testPlan(wf: Workflow | undefined, params: Record<string, string>, declared: Record<string, string>): PreviewTests {
   const nodes: PreviewTestStep[] = [];
   const editable: PreviewTests['editable'] = [];
   for (const n of wf?.nodes ?? []) {
     if (n.type !== 'shell' || n.role !== 'test') continue;
-    const param = testCmdParam(n.cmd);
+    const param = testCmdParam(n);
     if (param !== null) editable.push({ node: n.id, param, declared: declared[param] ?? '' });
-    const rendered = renderParamsOnly(n.cmd, params);
-    if (rendered === null || !isNoopTestCmd(rendered)) nodes.push({ node: n.id, cmd: rendered ?? n.cmd, status: 'planned', reason: 'runs at the integrated commit before landing' });
-    else {
-      const p = testCmdParam(n.cmd);
-      nodes.push({ node: n.id, cmd: rendered, status: 'skipped', reason: `no test command (${p ? `${p}=` : ''}${JSON.stringify(rendered)})` });
-    }
+    const rendered = testCommand(n, params);
+    if (!rendered?.noop) nodes.push({ node: n.id, cmd: rendered?.text ?? commandText(n), status: 'planned', reason: 'runs at the integrated commit before landing' });
+    else nodes.push({ node: n.id, cmd: rendered.text, status: 'skipped', reason: `no test command (${param ? `${param}=` : ''}${JSON.stringify(rendered.text)})` });
   }
   if (!nodes.length) return { node: null, cmd: null, status: 'none', reason: 'no test step', nodes, editable };
   const planned = nodes.filter((t) => t.status === 'planned');
@@ -785,21 +807,12 @@ function testPlan(wf: Workflow | undefined, params: Record<string, string>, decl
   return { node: lead.node, cmd: lead.cmd, status: 'skipped', reason, nodes, editable };
 }
 
-/**
- * The param a test command consists of (`{{params.test_cmd}}`, whitespace aside), else null. Only
- * such a command can be edited as "the test command": in `make {{params.suite}}` the param is a part.
- */
-export function testCmdParam(cmd: string): string | null {
-  const t = cmd.trim();
-  const refs = parseTemplate(t);
-  const r = refs[0];
-  return refs.length === 1 && r && r.ok && r.ref.kind === 'param' && r.start === 0 && r.end === t.length ? r.ref.key : null;
-}
+export { testCmdParam };
 
 /** What to say about skipped tests (the preview warning and `run`'s stderr line). */
 export function skippedTestsNote(t: PreviewTests, wf?: Pick<Workflow, 'nodes'>): string {
   const n = wf?.nodes.find((x) => x.id === t.node);
-  const p = n?.type === 'shell' ? testCmdParam(n.cmd) : null;
+  const p = n?.type === 'shell' ? testCmdParam(n) : null;
   return `tests: SKIPPED, ${t.reason}; landing will ask you to acknowledge untested code${p ? ` (pass --param ${p}="<command>" to run tests)` : ''}`;
 }
 
@@ -902,6 +915,11 @@ export function refusalCode(p: LaunchPreview): number {
   return p.diagnostics.some((d) => d.level === 'error' && USAGE_CODES.has(d.code)) ? 2 : 1;
 }
 
+/** The script files the run executes, one line each (a preview of an older rex-wf has none). */
+export function scriptLines(p: Pick<LaunchPreview, 'workflow_json'> & Partial<Pick<LaunchPreview, 'script_digests'>>): string[] {
+  return Object.entries(p.script_digests ?? {}).flatMap(([node, ds]) => ds.map((d) => scriptLine(node, d)));
+}
+
 /** Human-readable preview (summary, roles, tests, attach slots, diagnostics). */
 export function formatPreview(p: LaunchPreview): string {
   const lines = [`${p.workflow.name} (${p.source.kind === 'template' ? 'template' : p.source.file}) in ${p.location}`, `  ${p.summary}`];
@@ -916,6 +934,8 @@ export function formatPreview(p: LaunchPreview): string {
     }
   }
   for (const a of p.attach) lines.push(`attach ${a.slot} (${a.nodes.join(', ')}): ${a.status}${a.block_id ? ` ${a.block_id}` : ''}${a.foreground ? ` (${a.foreground})` : ''}`);
+  const scripts = scriptLines(p);
+  if (scripts.length) lines.push('scripts:', ...scripts.map((x) => `  ${x}`));
   if (p.inputs.length) lines.push('given to the run:', ...p.inputs.map((x) => `  ${inputLine(x)}`));
   if (p.tests.status === 'none') lines.push('tests: none (no test step)');
   else if (p.tests.status === 'skipped') lines.push(`tests: SKIPPED, ${p.tests.reason}`);

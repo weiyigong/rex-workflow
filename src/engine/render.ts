@@ -155,6 +155,8 @@ export function resolver(ctx: RenderContext): (ref: TemplateRef) => string | nul
         switch (ref.field) {
           case 'id':
             return paths.runId;
+          case 'repo':
+            return paths.repo;
           case 'input':
             return meta?.input ?? null;
           case 'base_branch':

@@ -1332,6 +1332,8 @@ local function role_items(L, p)
   return items
 end
 
+local SCRIPT_STATUS = { missing = "does not exist", later = "not there yet: the run creates it", not_a_file = "not a file", unreadable = "cannot be read" }
+
 -- The confirmation pick, titled with the preview's summary: Start (only when ready, with the
 -- tests line), errors and warnings, one row per role, one per test step (when there are several),
 -- Edit settings, Save as workflow (templates), Cancel. Role, test and diagnostic rows do nothing
@@ -1357,6 +1359,21 @@ local function confirm_items(L, p)
     if type(s) == "table" and str(s.node) ~= nil then
       local what = s.status == "planned" and tostring(s.cmd) or ("skipped (no-op \"" .. (tostring(s.cmd):gsub("\n", "\\n")) .. "\")")
       items[#items + 1] = { id = "test:" .. s.node, title = "test " .. s.node .. ": " .. what }
+    end
+  end
+  -- The script files that steps run, as they are now: the run is refused if one changes before it starts.
+  local digests = type(p.script_digests) == "table" and p.script_digests or {}
+  local nodes = {}
+  for node, ds in pairs(digests) do
+    if type(node) == "string" and type(ds) == "table" then nodes[#nodes + 1] = node end
+  end
+  table.sort(nodes)
+  for _, node in ipairs(nodes) do
+    for i, d in ipairs(digests[node]) do
+      if type(d) == "table" and str(d.path) ~= nil then
+        local what = str(d.sha256) and ("sha256 " .. d.sha256:sub(1, 12)) or (SCRIPT_STATUS[d.status] or tostring(d.status))
+        items[#items + 1] = { id = "script:" .. node .. ":" .. i, title = "script " .. node .. ": " .. d.path, subtitle = what }
+      end
     end
   end
   local edits = {}

@@ -380,6 +380,29 @@ describe('canvas_focus over the daemon socket', () => {
 // branch and HEAD again: a branch switch or commit in that window started a run on an unconfirmed
 // base. The stand-in changes the repo while answering `hello` (exactly that window).
 describe('rex-wf run starts from the base it previewed', () => {
+  it('a command that an older daemon cannot run is not handed to it; any other still is', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const { repo } = gitRepo();
+    const run = async (sh: object, id: string) => {
+      const wf = { version: 1, name: 'w', nodes: [{ id: 'start', type: 'start' }, { id: 'bench', type: 'shell', ...sh }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'bench' }, { from: 'bench.ok', to: 'done' }] };
+      fs.mkdirSync(path.join(repo, '.rex-wf', 'workflows'), { recursive: true });
+      fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'w.json'), JSON.stringify(wf));
+      return runCli(repo, ['run', 'w', '--input', 'x', `--run-id=${id}`]);
+    };
+    try {
+      await fakeDaemon(PROTOCOL_VERSION, 4242, () => ({ ok: true, runs: [] }), ['notify', 'reply_sources', 'same_host']);
+      for (const [i, sh] of [{ argv: ['true'] }, { cmd: 'true', env: { A: '1' } }, { cmd: 'true', subdir: 'x' }, { cmd: 'true', cwd: 'run' }].entries()) {
+        const r = await run(sh, `new${i}`);
+        expect(r.code, JSON.stringify(sh)).not.toBe(0);
+        expect(r.stderr).toMatch(/older version that does not know how bench is to be run.*kill 4242/);
+        expect(fs.existsSync(path.join(repo, '.rex-wf', 'runs', `new${i}`))).toBe(false);
+      }
+      expect((await run({ cmd: 'true', cwd: 'integration' }, 'old')).stdout).toContain('started old');
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   const cases: [string, (repo: string, git: (...a: string[]) => void) => void, RegExp][] = [
     ['a branch switch', (_r, git) => git('switch', '-q', '-c', 'elsewhere'), /\(was main, now elsewhere\)/],
     [

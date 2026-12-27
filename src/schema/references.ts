@@ -18,6 +18,7 @@ export interface Reference {
 
 const RUN_DETAIL: Record<RunField, string> = {
   id: 'the run id',
+  repo: 'folder: the repository it runs for',
   input: 'the task text the run was started with',
   base_branch: 'the branch the run started from',
   base_sha: 'the commit the run started from',
@@ -66,8 +67,11 @@ export function isTemplated(type: string, field: string): boolean {
   return (TEMPLATED_FIELDS as Record<string, readonly string[] | undefined>)[type]?.includes(field) ?? false;
 }
 
-/** Everything that can be inserted into a templated field of node `id`. */
-export function referencesFor(wf: Workflow, id: string): Reference[] {
+/**
+ * Everything that can be inserted into a templated field of node `id`. `$WF_…` names only for its `cmd`:
+ * no shell reads `argv` or `env`, so there a variable would stay as written.
+ */
+export function referencesFor(wf: Workflow, id: string, field = 'cmd'): Reference[] {
   const g = new Graph(wf);
   const n = g.node(id);
   const git = gitNeeds(wf).length > 0;
@@ -85,7 +89,7 @@ export function referencesFor(wf: Workflow, id: string): Reference[] {
   };
   const addShell = (name: string, detail: string) => {
     // The command under test alone: what other commands of the workflow get wrong is not about this name.
-    const nodes = wf.nodes.map((x) => (x.type !== 'shell' ? x : { ...x, cmd: x.id === id ? `$${name}` : 'true' }));
+    const nodes = wf.nodes.map((x) => (x.type !== 'shell' ? x : { id: x.id, type: x.type, cmd: x.id === id ? `$${name}` : 'true' }));
     if (!shellRefDiagnostics({ nodes }).some((d) => d.level === 'error')) shell.push({ text: `$${name}`, group: 'Shell variables', detail });
   };
 
@@ -111,5 +115,5 @@ export function referencesFor(wf: Workflow, id: string): Reference[] {
     const keys = src.data_schema ? Object.keys(src.data_schema) : [...new Set(Object.values(agentVerdicts(src)).flatMap((v) => v.requires_data))];
     for (const key of keys) add({ kind: 'nodes_data', node: src.id, key }, `nodes.${src.id}.data.${key}`, group, say('data it reports'));
   }
-  return [...out, ...shell];
+  return field === 'cmd' ? [...out, ...shell] : out;
 }
