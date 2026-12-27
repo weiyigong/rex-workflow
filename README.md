@@ -365,7 +365,7 @@ written under its control until it is put right.
   **Preview** says what each variable stands for, and **Open in $EDITOR** opens a pane for longer work.
 - **Outputs & routing**: each outcome an agent can report, where it goes, and for a loop how often and
   what then. A gate has the same for its choices, with their notes and keys; a command for success and
-  failure.
+  failure, or for [its own verdicts](#verdicts-and-data-of-a-command).
 
 ### Commands and scripts
 
@@ -407,6 +407,41 @@ and `run --expect-plan` refuses (exit 3) when one changed since. For a step in t
 agent's worktree that is the committed file, because the checkout is made from the commit; the preview warns
 of edits that are not committed. A script edited while the run is under way is still run, with a warning. This reads the command, not the script: files that a script loads itself,
 and names that only a run can fill in, are not covered.
+
+#### Verdicts and data of a command
+
+By default a command's exit code decides: 0 goes to `ok`, anything else and a timeout to `fail`. With
+**Result: Structured JSON** (`"result_mode": "json"`) the command says itself how it went, and hands values to
+later steps:
+
+```json
+{ "id": "bench", "type": "shell", "argv": ["python3", "scripts/bench.py"], "result_mode": "json",
+  "verdicts": ["pass", "regress", "invalid"],
+  "data_schema": { "latency_ms": { "type": "number" }, "passed": { "type": "boolean" } } }
+```
+
+Before it exits with 0, it writes one JSON object to the file named by `$WF_RESULT_FILE`. Write another file
+first and rename it, so that a crash leaves no half of one:
+
+```python
+out = os.environ["WF_RESULT_FILE"]
+with open(out + ".tmp", "w") as f:
+    json.dump({"verdict": "pass", "data": {"latency_ms": 12.4, "passed": True}, "summary": "12.4 ms"}, f)
+os.replace(out + ".tmp", out)
+```
+
+- `verdict` is one of `verdicts` (without any: `ok`), and each has its own line to a next step. `data` and
+  `summary` may be left out.
+- `data_schema` names the fields and their types: `string`, `number`, `boolean`, or `node_ref` (the id of a
+  step). Agents may use them too. Later steps read a value as text: `{{nodes.bench.data.latency_ms}}`, or
+  `$WF_DATA_BENCH_LATENCY_MS` in shell text.
+- As with agents, a verdict may need `requires_data` and `requires_files` (files in `$WF_NODE_ITER_DIR`).
+- Nothing is read before the command has ended. A nonzero exit or a timeout is always `fail`, whatever the
+  file says.
+- After exit 0, a file that is missing, larger than 256 KiB, not such an object, or not what the step declares
+  holds the step, and the hold says why. Fix the command and **Retry**; or correct the file and **Clear the
+  hold**, which reads it again; or complete the step by hand with one of its verdicts.
+- Test and landing steps always go by their exit code.
 
 ### Custom agents
 
@@ -656,7 +691,7 @@ Select a stuck node and press `r`:
 | **Retry the command** | Shell nodes. |
 | **Complete manually → fire "port"** | You did the work yourself. It is logged as an override and never offered on gates. |
 | **Re-integrate on the new base** / **Stop the run** | The base branch moved; see below. |
-| **Clear the hold (I fixed it)** | After you fixed the cause of a hold. |
+| **Clear the hold (I fixed it)** | After you fixed the cause of a hold, such as a result file that could not be used. |
 | **Rebind slot "x" to another pane…** | Attach nodes. |
 
 From a shell, run `rex-wf recover --run <id> <node> <resume|restart|retry|complete|clear|reintegrate|rebind> [--port P] [--block B]`.
