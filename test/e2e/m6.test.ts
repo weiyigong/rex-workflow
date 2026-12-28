@@ -1,9 +1,12 @@
 /**
  * M6 acceptance (DESIGN-M6 §8, test 77) on the isolated Rex server: author
- * start → agent → shell → gate → report → done in `rex-wf canvas --edit` with the mouse only
- * (block.event press / motion / release in cells), out of the toolbox that `t` keeps open; insert on an
- * edge, pan and fit, click a step for its form, undo, redo, layout, validate and run. Every cell comes from
- * `rex capture`; the only typed text is that `t` and the run's task.
+ * start → agent → shell → gate → report → done in `rex-wf canvas --edit`, insert a step on a line, pan and
+ * fit, open a step's form, undo, redo, lay out, validate and run.
+ *
+ * Every step and line is made with the mouse alone (block.event press / motion / release in cells), out of the
+ * toolbox. UX.6 has no toolbar: undo and run are clicked on the last row, and what has no place there is a key
+ * (`t` toolbox, `0` fit, `U` redo, `L` layout, `V` validate). The only text typed is the task of the run.
+ * Every cell comes from `rex capture`.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';

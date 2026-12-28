@@ -61,6 +61,15 @@ describe.skipIf(!ok)('M3b acceptance (isolated Rex server)', () => {
     await waitFor('editor up', () => capture(ed).includes('pix · editing'), 20_000);
     const borders = () => (capture(ed).match(/[╭╮╰╯]/g) ?? []).length;
     expect(borders()).toBeGreaterThan(0);
+    /** Both ends are there, each in its own place: markers have no name to tell them by. */
+    const bothEnds = () => {
+      const graph = capture(ed).trimEnd().split('\n').slice(2, -2);
+      const ends = graph.flatMap((l, y) => [...l].flatMap((c, x) => (c === '◎' ? [{ x, y }] : [])));
+      expect(ends).toHaveLength(2);
+      expect(ends[0]!.x).toBe(ends[1]!.x); // `left` and `right` are 140 px apart, one above the other
+      expect(ends[1]!.y).toBeGreaterThan(ends[0]!.y + 2);
+    };
+    bothEnds();
 
     const t0 = Date.now();
     typeKeys(ed, 'g');
@@ -74,6 +83,7 @@ describe.skipIf(!ok)('M3b acceptance (isolated Rex server)', () => {
     for (const text of ['○', '◉ hub', '◎']) expect(screen).toContain(text);
     const graph = screen.trimEnd().split('\n').slice(2, -2).join('\n'); // between the header and the info line
     expect(graph).toContain('◉ hub');
+    bothEnds();
     expect(graph).not.toMatch(/[─│┌┐└┘▶▲]{2,}|[─│]/);
 
     // Drag `hub` (3 connected edges) six columns right.
