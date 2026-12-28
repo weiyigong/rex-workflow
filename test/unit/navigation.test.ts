@@ -43,7 +43,7 @@ function app(jump: () => Promise<JumpResult> = async () => FOCUSED, nodes = NODE
   const jumps: [string | null, string][] = [];
   const viewed: string[] = [];
   const a = new CanvasApp('r1') as any;
-  a.inspectorOn = false; // as after `i`: with the Inspector a click on a finished step only selects it
+  a.inspectorOn = false; // as after `i`
   a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write() {}, off() {} } as unknown as NodeJS.WriteStream);
   a.term.probeTheme = async () => ({});
   a.ipc = { call: async (method: string, params: Record<string, unknown>) => (calls.push({ method, params }), { ok: true }), close() {} };
@@ -51,7 +51,7 @@ function app(jump: () => Promise<JumpResult> = async () => FOCUSED, nodes = NODE
     jump: async (from: string | null, to: string) => (jumps.push([from, to]), jump()),
     openBlocks: async () => new Set(['block:live', 'block:done']),
   };
-  a.view_ = async (n: NodeView) => void viewed.push(n.id);
+  a.read = async (n: NodeView) => void viewed.push(n.id);
   a.scr.resize(140, 40);
   a.update(snap(nodes));
   const mouse = (x: number, y: number, o: Partial<Mouse> = {}) => a.onMouse({ x, y, button: 0, release: false, drag: false, wheel: 0, ...o } satisfies Mouse);
@@ -87,11 +87,21 @@ describe.each([false, true])('a click on the canvas (List view: %s)', (list) => 
     expect(readReturns().map((r) => r.target)).toEqual(['block:done', 'block:live']);
   });
 
-  it('opens a shell log and a report', async () => {
+  it.each([[140, true], [140, false], [84, true]])('only selects a finished step in %i columns (Inspector: %s); Enter and `v` open its files', async (cols, inspector) => {
     const t = open();
-    await t.click('shell');
-    await t.click('report');
-    expect(t.viewed).toEqual(['shell', 'report']);
+    t.a.inspectorOn = inspector;
+    t.a.scr.resize(cols, 40);
+    t.a.render();
+    for (const id of ['shell', 'report']) {
+      await t.click(id);
+      expect([t.a.view.selected, t.viewed, t.a.mode.kind]).toEqual([id, [], 'normal']);
+      vi.setSystemTime(Date.now() + 1000);
+    }
+    await t.a.onKey({ kind: 'char', ch: 'v', ctrl: false, alt: false });
+    expect(t.viewed).toEqual(['report']);
+    if (cols === 140 && inspector) return; // there Enter goes into the Inspector
+    await t.a.onKey({ kind: 'key', name: 'enter', shift: false });
+    expect(t.viewed).toEqual(['report', 'report']);
   });
 
   it('opens the card of a gate and never decides, however often it is clicked', async () => {

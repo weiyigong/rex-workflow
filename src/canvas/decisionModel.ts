@@ -46,13 +46,14 @@ export interface LandingAudit {
 
 type Choosing = { kind: 'choosing' };
 type Writing = { kind: 'writing'; choice: ChoiceRow };
-type Confirming = { kind: 'confirming'; choice: ChoiceRow; audit: LandingAudit; acked: boolean };
+/** `terms`: what the choice meant when it was sent (`termsOf`). */
+type Confirming = { kind: 'confirming'; choice: ChoiceRow; audit: LandingAudit; acked: boolean; terms: string | null };
 /** Every step is a new object, so a view can tell that the step changed. */
 export type Phase =
   | Choosing
   | Writing
   | Confirming
-  | { kind: 'sending'; choice: ChoiceRow; from: Choosing | Writing | Confirming; goneWhy: string | null }
+  | { kind: 'sending'; choice: ChoiceRow; from: Choosing | Writing | Confirming; goneWhy: string | null; terms: string | null }
   | { kind: 'stale'; why: string }
   | { kind: 'decided'; choice: ChoiceRow };
 
@@ -235,6 +236,24 @@ export class DecisionModel {
     // Once it is another run, what that one says later is not about this decision.
     if (p.kind === 'sending') p.goneWhy = p.goneWhy === OTHER_RUN ? OTHER_RUN : why; // the answer settles it
     else if (why) this.phase = { kind: 'stale', why };
+    else if (p.kind === 'confirming' && this.termsOf(p.choice.id) !== p.terms) this.changed(p.choice);
+  }
+
+  /** All that a choice of the waiting gate stands for now, as one text. Null: it is not offered. */
+  private termsOf(id: string): string | null {
+    const g = this.gate;
+    const c = g?.choices?.find((x) => x.id === id);
+    if (!g || !c) return null;
+    const ways = this.waysOf(id).map((w) => [w.id, w.to?.type ?? null, w.to?.outcome ?? null, w.loop, w.over, w.stops]);
+    return JSON.stringify([c.label, c.landing, c.note, ways, g.detail ?? null, g.arrivals ?? null, this.lastWaiting.overrides]);
+  }
+
+  /** What was to be confirmed is not what the choice does now: it is to be picked, and accepted, anew. */
+  private changed({ id }: ChoiceRow): void {
+    const now = this.choices.find((c) => c.id === id);
+    if (!now) return void (this.phase = { kind: 'stale', why: 'the choice that you made is not offered any more' });
+    this.phase = firstStep(now);
+    this.notice = { text: 'What you would confirm changed: review it again', error: true };
   }
 
   private whyGone(snap: RunSnapshot | null): string {
@@ -281,7 +300,7 @@ export class DecisionModel {
 
   private send(choice: ChoiceRow, from: Choosing | Writing | Confirming): GateDecide['params'] {
     this.notice = null;
-    this.phase = { kind: 'sending', choice, from, goneWhy: null };
+    this.phase = { kind: 'sending', choice, from, goneWhy: null, terms: this.termsOf(choice.id) };
     // The first step never claims a commit: only the daemon says what needs a confirm, and for which one.
     const audit = from.kind === 'confirming' ? from.audit : null;
     return {
@@ -317,8 +336,9 @@ export class DecisionModel {
     if (p.kind !== 'sending') return;
     if (r.ok) this.phase = { kind: 'decided', choice: p.choice };
     else if (p.goneWhy) this.phase = { kind: 'stale', why: p.goneWhy };
+    else if (p.terms !== this.termsOf(p.choice.id)) this.changed(p.choice);
     else {
-      this.phase = { kind: 'confirming', choice: p.choice, audit: auditOf(r.needs_confirm), acked: false };
+      this.phase = { kind: 'confirming', choice: p.choice, audit: auditOf(r.needs_confirm), acked: false, terms: p.terms };
       if (p.from.kind === 'confirming') this.notice = { text: 'What you confirm has changed: read it again', error: true };
     }
   }
@@ -337,7 +357,7 @@ const firstStep = (choice: ChoiceRow): Choosing | Writing => (choice.feedback ==
 
 function auditOf(info: ConfirmInfo): LandingAudit {
   // The daemon's text: "<question>: <sha> (<n> commits over <branch>); tests: …", or "<question>? overrides: …".
-  const m = /^([\s\S]*?): (?:[0-9a-f]+ \(([^)]*)\)|no integration branch); tests: /.exec(info.text) ?? /^([\s\S]*?\?)(?: overrides: |$)/.exec(info.text);
+  const m = /^([\s\S]*?): (?:[0-9a-f]+ \((.*?)\)|no integration branch); tests: /.exec(info.text) ?? /^([\s\S]*?\?)(?: overrides: |$)/.exec(info.text);
   return {
     question: m?.[1] ?? info.text,
     sha: info.approved_sha,

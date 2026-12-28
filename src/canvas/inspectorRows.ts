@@ -1,5 +1,5 @@
 /** The rows of the Step Inspector: a left and a right part, and the item they belong to. The decision that is made in it has the same ones. */
-import { type Screen, type Style, fit, textWidth, wrap } from './buffer.ts';
+import { type Screen, type Style, fit, plainText, textWidth, wrap } from './buffer.ts';
 import type { Palette } from './renderer.ts';
 import type { Rect } from './widgets.ts';
 
@@ -8,11 +8,14 @@ export interface Piece { text: string; ink: Ink; bold?: boolean }
 /** `id`: the item it is part of, which the keyboard can be on. Its first row starts with two free columns, for the `❯`. */
 export interface Row<Id extends string = string> { l: Piece[]; r?: Piece[]; id?: Id }
 
-export const piece = (text: string, ink: Ink = 'fg', bold = false): Piece => ({ text, ink, bold });
+export const piece = (text: string, ink: Ink = 'fg', bold = false): Piece => ({ text: plainText(text), ink, bold });
+/** `text` in lines of `w` columns, and in one line. Both measure what will be drawn: colours that a program left in it go first. */
+export const linesOf = (text: string, w: number): string[] => wrap(plainText(text), w);
+export const clip = (text: string, w: number): string => fit(plainText(text), w);
 export const GAP: Row<never> = { l: [] };
 export const heading = (text: string, r?: Piece[]): Row<never> => ({ l: [piece(text, 'dim')], ...(r ? { r } : {}) });
 /** `text` in rows of `w` columns. */
-export const prose = (text: string, w: number, ink: Ink = 'muted', bold = false): Row<never>[] => wrap(text, w).map((t) => ({ l: [piece(t, ink, bold)] }));
+export const prose = (text: string, w: number, ink: Ink = 'muted', bold = false): Row<never>[] => linesOf(text, w).map((t) => ({ l: [piece(t, ink, bold)] }));
 
 const widthOf = (ps: readonly Piece[]) => ps.reduce((n, p) => n + textWidth(p.text), 0);
 
@@ -25,6 +28,12 @@ export function pair<Id extends string = never>(l: Piece[], r: Piece[], w: numbe
   return [{ l, ...of }, ...under.map((x) => ({ l: [], r: x, ...of }))];
 }
 
+/** The whole name of a step, on as many rows as it takes, with its state after it. */
+export function title(name: string, state: Piece[], w: number): Row<never>[] {
+  const all = linesOf(name.replace(/\s+/g, ' '), w).map((t) => piece(t, 'fg', true));
+  return [...all.slice(0, -1).map((p): Row<never> => ({ l: [p] })), ...pair([all.at(-1) ?? piece('')], state, w)];
+}
+
 /** `path`: null for a file that is not there, which nothing can open. */
 export interface StepFile {
   name: string;
@@ -33,7 +42,7 @@ export interface StepFile {
 }
 
 export const fileRow = <Id extends string>(f: StepFile, w: number, id: Id): Row<Id>[] =>
-  pair([piece(`  ${fit(f.name, w - 2)}`, f.path === null ? 'dim' : 'fg')], f.note ? [piece(fit(f.note, w - 2), 'dim')] : [], w, f.path === null ? undefined : id);
+  pair([piece(`  ${clip(f.name, w - 2)}`, f.path === null ? 'dim' : 'fg')], f.note ? [piece(clip(f.note, w - 2), 'dim')] : [], w, f.path === null ? undefined : id);
 
 /** Blank rows only where there is room for all of them. */
 export function squeeze<R extends Row>(rows: readonly R[], h: number): R[] {

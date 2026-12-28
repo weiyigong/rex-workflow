@@ -518,6 +518,8 @@ describe('CanvasApp', () => {
     await a.onKey(ch('2'));
     await a.onKey(named('enter', { burst: true }));
     await a.onKey(named('esc'));
+    expect(a.mode.card.model.phase.kind).toBe('choosing');
+    await a.onKey(named('esc'));
     expect(a.mode.kind).toBe('normal');
     a.update(snap([gate()]));
     later();

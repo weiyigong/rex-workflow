@@ -584,10 +584,11 @@ describe('a caller of the methods', () => {
 });
 
 describe('files', () => {
+  const gateFile = () => path.join(tmp, '.rex-wf', 'runs', 'r1', 'gate.md');
   const withFiles = () => {
-    const gate = path.join(tmp, 'gate.md');
-    fs.writeFileSync(gate, '# Gate\n\nIntegration: `abc` (1 commit over main)\n');
-    return waiting({ artifact: gate, artifacts: [gate] });
+    fs.mkdirSync(path.dirname(gateFile()), { recursive: true });
+    fs.writeFileSync(gateFile(), '# Gate\n\nIntegration: `abc` (1 commit over main)\n');
+    return { ...waiting({ artifact: gateFile(), artifacts: [gateFile()] }), repo: tmp };
   };
 
   it('open in a pager, and nothing waits for that', async () => {
@@ -595,7 +596,7 @@ describe('files', () => {
     await b.press('d', D);
     expect(b.screen()).toContain('Integration: abc (1 commit over main)');
     await b.press('v');
-    expect(t.viewed).toEqual([['Review file', [path.join(tmp, 'gate.md')]]]);
+    expect(t.viewed).toEqual([['Review file', [gateFile()]]]);
     expect((await b.list()).deciding).toBe(KEY); // block.call still answers
     await t.rex.request({ type: 'block.snapshot', block_id: 'b', dir: t.rex.dir });
     expect(b.screen()).toContain('Your decision');
@@ -674,9 +675,11 @@ describe('what is written on a card', () => {
     await b.press('d', D);
     await write(b);
     await b.press('\x1b[27u');
+    await b.press('\x1b[27u');
     await b.press('d', D);
     await b.press('n');
     expect(b.screen()).toContain(SECRET);
+    await b.press('\x1b[27u');
     await b.press('\x1b[27u');
     t.daemon.push(waiting({ status: 'approved' }));
     await settle();

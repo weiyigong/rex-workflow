@@ -8,7 +8,7 @@ import { needsAttention } from '../schema/attention.ts';
 import type { DeliveryKind, EdgeDelivery, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 import { FAILURE_PORT, type NodeType } from '../schema/workflow.ts';
-import { fit, textWidth } from './buffer.ts';
+import { fit, graphemes, textWidth } from './buffer.ts';
 
 export type BadgeTone = 'working' | 'quiet' | 'needs' | 'gate' | 'queued' | 'dim' | 'muted' | 'ok' | 'error';
 
@@ -272,16 +272,35 @@ export function waitText(n: Pick<NodeView, 'wait'>, now: number, w = Infinity): 
  */
 export function commandLines(cmd: string, w: number): string[] {
   const out: string[] = [];
-  const room = Math.max(1, w - 1);
+  /** As much of `s` as goes into `room` columns, but no less than one character. */
+  const start = (s: string, room: number) => {
+    let [n, cells] = [0, 0];
+    for (const g of graphemes(s)) {
+      const c = textWidth(g);
+      if (n && cells + c > room) break;
+      n += g.length;
+      cells += c;
+    }
+    return n;
+  };
   let line = '';
-  for (const word of cmd.split(' ')) {
-    if (line && textWidth(line) + 1 + textWidth(word) + 2 > w) {
+  const words = cmd.split(' ');
+  words.forEach((word, i) => {
+    // What ends a line that another word follows: ` \`.
+    const more = i < words.length - 1 ? 2 : 0;
+    if (line && textWidth(line) + 1 + textWidth(word) + more > w) {
       out.push(`${line} \\`);
       line = word;
     } else line = line ? `${line} ${word}` : word;
-    // Only ever a word alone on its line is too long. Room is left for what ends the line.
-    for (; textWidth(line) + 2 > w && line.length > room; line = line.slice(room)) out.push(`${line.slice(0, room)}\\`);
-  }
+    // Only ever a word alone on its line is too long. Inside a word the line ends with a `\` alone.
+    while (textWidth(line) + more > w) {
+      let n = start(line, w - 1);
+      if (n >= line.length) n = start(line, w - 2);
+      if (n >= line.length) break;
+      out.push(`${line.slice(0, n)}\\`);
+      line = line.slice(n);
+    }
+  });
   return [...out, line];
 }
 

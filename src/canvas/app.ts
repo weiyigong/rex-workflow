@@ -11,19 +11,19 @@ import { attentionNode, isQuiet } from '../schema/attention.ts';
 import { DaemonVersionError, type IpcClient, binPath, connectDaemon } from '../engine/ipcClient.ts';
 import { runEnv } from '../cli/launch.ts';
 import { forgetReturns, rememberReturn } from '../engine/canvasReturn.ts';
-import { RexClient } from '../engine/rexClient.ts';
+import { RexClient, reasonOf } from '../engine/rexClient.ts';
 import { readNotifyPrefs } from '../engine/notify.ts';
 import { runInputInfos } from '../engine/runInputs.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
-import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
+import { Screen, fit, fitTail, graphemes, plainText, textWidth, wrap } from './buffer.ts';
 import type { CardEvent, DecisionCard } from './decisionCard.ts';
 import { DecisionDesk } from './decisionDesk.ts';
 import { DecisionModel, choiceFor } from './decisionModel.ts';
 import { openFloatingPane } from './filePane.ts';
 import { FileView } from './fileView.ts';
-import { FileViewerCoordinator, refusalText } from './fileViewer.ts';
+import { FileViewerCoordinator, refusalLine, refusalText } from './fileViewer.ts';
 import { FactReader } from './inspectorFacts.ts';
-import { type ItemId, StepInspectorModel, isWritten, stageRows } from './inspectorModel.ts';
+import { type ItemId, StepInspectorModel, fileOf, isWritten, stageRows } from './inspectorModel.ts';
 import { type StepFile, prose } from './inspectorRows.ts';
 import { INLINE_MIN, INSPECTOR_MIN_COLS, StepInspectorView, drawDock, inspectorRect, inspectorWidth } from './inspectorView.ts';
 import type { Frame } from './calm.ts';
@@ -39,6 +39,7 @@ import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
 import { type Theme, ThemeProbe } from './theme.ts';
+import { checkFile, runRoot } from './runFiles.ts';
 import { inRect, screenView } from './viewport.ts';
 
 /**
@@ -88,6 +89,10 @@ const RESUMABLE_HOLDS = new Set(['dead_agent', 'spawn_failed', 'startup_timeout'
 const DOUBLE_CLICK_MS = 400;
 /** How often the file viewer is asked whether what it shows has grown. It reads it again once a second at most. */
 const VIEWER_TICK_MS = 250;
+/** How often the files of the step in use are looked at while nothing of the run is at work. */
+const IDLE_LOOK_MS = 5000;
+/** How long a canvas that is closing waits for Rex to take an empty pane away. */
+const LAST_WORD_MS = 3000;
 const CLOSED = Symbol('canvas closed');
 
 /** What is wrong with the run's notifications, in one line; null when nothing is. `brief`: only that something is. */
@@ -143,6 +148,14 @@ export class CanvasApp {
   private inspectorOn = true;
   private readonly inspector = new StepInspectorView();
   private readonly facts = new FactReader();
+  private lookedAt = 0;
+  /** The minute that the Inspector shows of a gate that waits. */
+  private minute: number | null = null;
+  /** The Inspector had the keyboard, there, when something came over it (`under`) or it had to go for want of room (`resting`). */
+  private under: { of: string | null; item: ItemId | null } | null = null;
+  private resting: { of: string | null; item: ItemId | null } | null = null;
+  /** Counts the files that were asked for: only the last one may still open anything. */
+  private picks = 0;
   /** The open decision was last drawn in the Inspector, not on the card. */
   private inline = false;
   private viewer: FileViewerCoordinator | null = null;
@@ -168,7 +181,7 @@ export class CanvasApp {
   private openPanes: ReadonlySet<string> = new Set();
   /** The user went from here to an agent pane: keep the selection for their return. */
   private away = false;
-  private readonly desk = new DecisionDesk((params) => this.ipc.call('gate_decide', params));
+  private readonly desk = new DecisionDesk((params) => this.ipc.call('gate_decide', params), Date.now, () => this.simulated);
   /** When a card closed (ms): the second click of a double click must not reach the graph under it. */
   private cardClosedAt = 0;
 
@@ -222,6 +235,7 @@ export class CanvasApp {
       this.term.on('resize', ({ cols, rows }) =>
         this.guard(() => {
           this.gesture.cancel();
+          this.card()?.blur();
           this.scr.resize(cols, rows);
           this.pixels.invalidate();
           this.dirty = true;
@@ -278,7 +292,8 @@ export class CanvasApp {
               changed = true;
             }
             if (this.mode.kind === 'log' && this.mode.view.poll()) changed = true;
-            if (changed || this.ticking()) this.render();
+            if (this.lookAgain()) changed = true;
+            if (changed || this.ticking() || this.minuteOf(Date.now()) !== this.minute) this.render();
           }),
         1000),
         setInterval(() => void this.viewer?.tick(), VIEWER_TICK_MS),
@@ -290,12 +305,21 @@ export class CanvasApp {
       for (const t of timers) clearInterval(t);
       this.quit();
       this.ipc.close();
+      await this.lastWord();
       process.off('exit', onExit);
       process.off('uncaughtException', onFatal);
       process.off('unhandledRejection', onFatal);
       for (const sig of signals) process.off(sig, onSignal);
     }
     if (this.fatal) throw this.fatal;
+  }
+
+  /** Let Rex take back a pane for files that nothing came into. */
+  private async lastWord(): Promise<void> {
+    if (!this.viewer) return;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([this.viewer.dispose().catch(() => undefined), new Promise((r) => (timer = setTimeout(r, LAST_WORD_MS)))]);
+    clearTimeout(timer);
   }
 
   /** Await `p`, or throw CLOSED as soon as the canvas quits (so run() never hangs on a dead setup step). */
@@ -323,6 +347,7 @@ export class CanvasApp {
   private quit(): void {
     if (this.closed) return;
     this.closed = true; // first: no update / emitRecords may write after this
+    void this.viewer?.dispose().catch(() => undefined);
     this.animate(0);
     try {
       if (!this.simulated) forgetReturns(this.canvasId);
@@ -381,6 +406,7 @@ export class CanvasApp {
     const prev = new Map((this.snap?.nodes ?? []).map((n) => [n.id, n.status]));
     this.snap = s;
     this.motion.observe(s, Date.now());
+    this.facts.refresh();
     if (this.live && s.nodes.some((n) => n.block_id && !this.openPanes.has(n.block_id) && prev.get(n.id) !== n.status)) void this.refreshPanes();
     this.setRows();
     // A node that newly needs a human is queued; maybeFollow decides when the view goes there.
@@ -396,11 +422,11 @@ export class CanvasApp {
       const { kind, node, iter } = this.mode;
       const now = this.node(node);
       if (now?.iter !== iter || (kind === 'signal' && !now.wait)) {
-        this.mode = { kind: 'normal' };
+        this.uncover();
         this.flash(`${now?.label ?? node} ${now && now.iter !== iter ? `is in iteration ${now.iter} now` : 'waits no longer'}`, true);
       }
     }
-    if (this.mode.kind === 'gates' && !this.gates().length) this.mode = { kind: 'normal' };
+    if (this.mode.kind === 'gates' && !this.gates().length) this.uncover();
     if (!focus && !this.initialFocus) this.maybeFollow();
     // Without a paused flag: 'paused' with any reason but 'you paused' means scheduling is not paused
     // (core.derived checks the pause flag first); while nodes run the state says 'running' either way.
@@ -455,9 +481,14 @@ export class CanvasApp {
     this.guard(() => this.render());
   }
 
+  /** With a file viewer beside the canvas, a pane this narrow is for the graph alone: the viewer is what is read there. */
+  private crowded(): boolean {
+    return !!this.viewer?.block && this.scr.cols < INLINE_MIN.cols;
+  }
+
   /** The text area of the Inspector; null while it is not shown. */
   private dock(): Rect | null {
-    const r = this.inspectorOn ? inspectorRect(this.scr.cols, this.scr.rows) : null;
+    const r = this.inspectorOn && !this.crowded() ? inspectorRect(this.scr.cols, this.scr.rows) : null;
     return r && r.h >= 4 ? r : null;
   }
 
@@ -475,9 +506,35 @@ export class CanvasApp {
     return { x: 1, y: 3, w: Math.max(1, this.mainCols() - 2), h: Math.max(1, this.scr.rows - 5) };
   }
 
-  /** The keyboard is in the Inspector: nothing else is raised. */
+  /** The keyboard is not on the graph or the list: nothing there is raised. */
   private aside(): boolean {
+    return this.mode.kind !== 'normal';
+  }
+
+  /** The keyboard is in the Inspector, and the graph beside it can be clicked. */
+  private docked(): boolean {
     return this.mode.kind === 'inspect' || (this.mode.kind === 'card' && this.inline);
+  }
+
+  /** Something over the canvas takes the keys now. `uncover` gives them back to where they were. */
+  private cover(mode: Mode): void {
+    if (this.mode.kind === 'inspect') this.under = { of: this.current(), item: this.inspector.item };
+    else if (this.mode.kind === 'normal') this.under = null;
+    this.mode = mode;
+  }
+
+  private uncover(): void {
+    const { under } = this;
+    this.under = null;
+    this.mode = { kind: 'normal' };
+    if (under) this.backInside(under);
+  }
+
+  /** The keyboard was in the Inspector: it is again, if that is still there, about the same step. */
+  private backInside({ of, item }: NonNullable<CanvasApp['under']>): void {
+    if (!this.dock() || of !== this.current()) return;
+    this.inspector.keep(item);
+    this.mode = { kind: 'inspect' };
   }
 
   /** The user picked a step; null goes back to following the run. */
@@ -620,12 +677,20 @@ export class CanvasApp {
     const p = this.p;
     const now = Date.now();
     scr.clear();
+    this.facts.begin();
+    this.minute = this.minuteOf(now);
     const s = this.snap;
     if (!s) {
       scr.text(2, 1, `rex-wf canvas — connecting to run ${this.runId}…`, { fg: p.dim });
     } else {
       const dock = this.dock();
-      if (this.mode.kind === 'inspect' && !dock) this.mode = { kind: 'normal' };
+      if (this.mode.kind === 'inspect' && !dock) {
+        this.resting = { of: this.current(), item: this.inspector.item };
+        this.mode = { kind: 'normal' };
+      } else if (dock && this.resting && this.mode.kind === 'normal') {
+        this.backInside(this.resting);
+        this.resting = null;
+      }
       this.inline = false;
       const area = this.graphRect();
       const look = () => {
@@ -724,7 +789,7 @@ export class CanvasApp {
       const states = statesOf(this.snap!, now);
       this.inspector.draw(scr, p, r, stageRows(stage.members.flatMap((id) => this.node(id) ?? []).map((node) => ({ node, state: states.get(node.id) })), r.w), { of: stage.summary!, focused });
     } else this.inspector.draw(scr, p, r, prose('No step is in use. The arrow keys pick one, and Esc follows the run.', r.w), { of: '', focused });
-    if (focused && this.inspector.item === null) this.mode = { kind: 'normal' };
+    if (focused && !this.inspector.usable) this.mode = { kind: 'normal' };
   }
 
   private drawHead(s: RunSnapshot): void {
@@ -782,10 +847,24 @@ export class CanvasApp {
     }), FRAME_MS).unref();
   }
 
-  /** Does the view show a time that goes on? The list also times what waits. */
+  /** Look at the files that the view tells about: with every beat while the run is at work, else less often. True: they are different. */
+  private lookAgain(): boolean {
+    const now = Date.now();
+    if (!this.dock() || (!this.ticking() && now - this.lookedAt < IDLE_LOOK_MS)) return false;
+    this.lookedAt = now;
+    return this.facts.refresh();
+  }
+
+  /** How many minutes the gate has waited that the Inspector is about; null for anything else. Nothing else about it goes on. */
+  private minuteOf(now: number): number | null {
+    const n = this.dock() ? this.selected() : null;
+    return n?.status === 'waiting on you' && n.started_at ? Math.floor((now - Date.parse(n.started_at)) / 60_000) : null;
+  }
+
+  /** Does the view show a time that goes on by the second? The list also times what waits. */
   private ticking(): boolean {
     const shown = this.dock() && this.current();
-    return !!this.snap && this.snap.state !== 'ended' && this.snap.nodes.some((n) => atWork(n) || awaitsSignal(n) || ((this.listView || n.id === shown) && n.started_at && !n.finished_at));
+    return !!this.snap && this.snap.state !== 'ended' && this.snap.nodes.some((n) => atWork(n) || awaitsSignal(n) || ((this.listView || (n.id === shown && n.status !== 'waiting on you')) && n.started_at && !n.finished_at));
   }
 
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */
@@ -801,14 +880,14 @@ export class CanvasApp {
     const y = scr.rows - 2;
     scr.fill(0, y, scr.cols, 1, ' ', {});
     const refused = this.viewer?.refused;
-    if (refused) return void scr.text(1, y, fit(refusalText(refused).line, scr.cols - 2), { fg: p.needs, bold: true });
     // They change nothing about the run, so no step and not the run's own state can show them: beside a step, in short.
     const stage = stageOf(this.scene, this.current());
-    const told = this.snap && hookTrouble(this.snap, !!n || !!stage);
+    const told = this.snap && hookTrouble(this.snap, !!n || !!stage || !!refused);
     const warning = told ? fit(`! ${told}`, scr.cols - 2) : '';
     const end = scr.cols - 1 - (warning ? textWidth(warning) + 2 : 0);
-    if (warning) scr.text(n || stage ? end + 2 : 1, y, warning, { fg: p.needs });
+    if (warning) scr.text(n || stage || refused ? end + 2 : 1, y, warning, { fg: p.needs });
     const say = (x: number, text: string, fg: string, bold = false) => (x < end ? scr.text(x, y, fit(text, end - x), { fg, bold }) : x);
+    if (refused) return void say(1, refusalLine(refused, end - 1), p.needs, true);
     if (stage) return void say(say(1, stage.label, p.fg, true) + 2, stage.members.map((id) => this.node(id)?.label ?? id).join(' · '), p.dim);
     if (!n) return;
     const detail = n.holds?.[0] ? `${n.holds[0].reason.replace(/_/g, ' ')}: ${n.holds[0].detail}` : (this.waitLine(n) ?? n.detail ?? '');
@@ -823,7 +902,7 @@ export class CanvasApp {
       if (n.block_id && this.openPanes.has(n.block_id)) x = say(x, ' ↗', p.muted);
       if (n.usage) x = say(x, `  in ${k(n.usage.input)} · cache ${k(n.usage.cache_read)} · out ${k(n.usage.output)}`, p.dim);
     }
-    if (detail) say(x + 2, detail.split('\n')[0]!, n.holds?.length ? p.error : p.dim);
+    if (detail) say(x + 2, plainText(detail).split('\n')[0]!, n.holds?.length ? p.error : p.dim);
   }
 
   /** What a waiting step waits for, since when and for how much longer; null for any other step. */
@@ -849,7 +928,7 @@ export class CanvasApp {
     if (m.kind === 'panes') return ask(`Rebind slot "${m.slot}" to the pane you pick`, p.fg);
     if (m.kind === 'stop') return ask('Stop this run? Running agents keep running; the run is marked ended (stopped).', p.needs, [hint('y', 'stop', 'stop'), hint('n', 'cancel', 'cancel')]);
     const spots = drawKeys(scr, p, y, this.keys());
-    if (m.kind === 'normal' || this.aside()) this.spots = spots;
+    if (m.kind === 'normal' || this.docked()) this.spots = spots;
   }
 
   private keys(): KeyHint[] {
@@ -858,7 +937,8 @@ export class CanvasApp {
       case 'inspect': {
         const n = this.selected();
         const at = n ? { node: n.id, iter: n.iter } : {};
-        return [hint('enter', 'open', 'use-item', at), note('↑↓', 'pick'), ...(this.gates().length ? [hint('d', 'decide', 'which-decision')] : []), back, hint('i', 'hide', 'inspector'), hint('?', 'help', 'help')];
+        const { item } = this.inspector;
+        return [...(item === null ? [note('↑↓', 'scroll')] : [hint('enter', item === 'signal' ? 'how to signal' : 'open', 'use-item', at), note('↑↓', 'pick')]), ...(this.gates().length ? [hint('d', 'decide', 'which-decision')] : []), back, hint('i', 'hide', 'inspector'), hint('?', 'help', 'help')];
       }
       case 'card':
         return this.inline ? this.decisionKeys(this.mode.card) : [back, note('', 'only the card decides')];
@@ -883,15 +963,17 @@ export class CanvasApp {
     const out: KeyHint[] = [];
     if (this.isPaused()) out.push(hint('p', 'resume', 'resume'));
     if (this.stage) out.push(hint('esc', 'graph', 'leave-stage', { node: this.stage.id }));
+    else if (this.viewer?.refused) out.push(hint('esc', 'dismiss', 'dismiss'));
     else if (pending && !gates.includes(pending)) out.push(hint('esc', `${pending.label} ${pending.status}`, 'follow', of(pending)));
     if (gates.length === 1) out.push(hint('d', `decide ${gates[0]!.label}`, 'decide', of(gates[0]!)));
     else if (gates.length) out.push(hint('d', `decide (${gates.length})`, 'which-decision'));
     if (stage && !this.listView) out.push(hint('enter', 'members', 'open-stage', { node: stage.summary! }));
-    if (n && n.status !== 'waiting on you' && (!this.hasDetails(n) || this.inspector.usable)) out.push(hint('enter', n.wait ? 'how to signal' : this.hasDetails(n) ? 'details' : 'open', n.wait ? 'signal' : 'open', of(n)));
+    const reads = !!n && this.inspect(n).files.some((f) => f.path !== null);
+    if (n && n.status !== 'waiting on you' && (this.elsewhere(n) || (this.hasDetails(n) ? this.inspector.usable : reads))) out.push(hint('enter', n.wait ? 'how to signal' : this.hasDetails(n) ? 'details' : 'open', n.wait ? 'signal' : 'open', of(n)));
     if (n && recoverable(n)) out.push(hint('r', 'recover', 'recover', of(n)));
-    if (n) out.push(hint('v', 'view', 'view', of(n)));
+    if (n && reads) out.push(hint('v', 'view', 'view', of(n)));
     if (!this.listView) out.push(this.allRoutes ? hint('a', 'fewer routes', 'fewer-routes') : hint('a', 'routes', 'all-routes'));
-    if (this.scr.cols >= INSPECTOR_MIN_COLS) out.push(hint('i', this.inspectorOn ? 'hide inspector' : 'inspector', 'inspector'));
+    if (this.scr.cols >= INSPECTOR_MIN_COLS && !this.crowded()) out.push(hint('i', this.inspectorOn ? 'hide inspector' : 'inspector', 'inspector'));
     out.push(this.listView ? hint('L', 'graph', 'graph') : hint('L', 'list', 'list'));
     return [...out.slice(0, 7), hint('?', 'help', 'help')];
   }
@@ -924,23 +1006,24 @@ export class CanvasApp {
       'rex-wf canvas',
       '',
       '←↑↓→ / hjkl          select a step · Esc follows the run again',
-      'i                    show or hide the Inspector, which tells all about the step in use',
-      'Tab / click          into the Inspector: ↑↓ pick, Enter opens, Esc goes back to the graph',
+      `i                    show or hide the Inspector (from ${INSPECTOR_MIN_COLS} columns on; ${INLINE_MIN.cols} beside a file viewer)`,
+      'Tab                  into the Inspector: ↑↓ pick or scroll, Enter opens, Esc goes back',
       '                     (without the Inspector, Tab / Shift-Tab go from step to step)',
       'a                    show every route, or only those that matter now',
       'd                    open the decision that waits (opening it never decides)',
       'L                    switch between graph and list',
       'g                    pixels or characters for the lines of the graph',
-      'Enter / click        agent: go to its pane (↗ = open) · report: open',
+      'Enter / click        agent: go to its pane (↗ = open)',
       '                     ‹ 1 or 2 › : the next step on that side',
-      '                     shell: its log, live while it runs',
+      '                     shell that runs: its log, live',
       '                     gate: open its card (opening it never decides)',
       '                     wait: the command that sends its signal',
       '                     the counts of a stage: its members, in a list',
+      '                     any other step: a click selects it, Enter opens what it left',
       'on the card          1-9 or a letter picks a choice; landing asks to confirm the commit',
-      '                     y confirms · n / Esc go back · Ctrl-S sends feedback · v reads',
+      '                     y confirms · n / Esc go back a step · Ctrl-S sends feedback · v reads',
       'A                    on the card: accept untested code (tests SKIPPED at that commit)',
-      'v                    view output / log / report / diff (beside the canvas in Rex)',
+      'v                    read the files of the step in use (beside the canvas in Rex)',
       'r                    recovery: resume · restart fresh · retry · complete manually · clear',
       'p / S                pause-resume scheduling / stop the run',
       this.simulated ? 'q                    leave the demo and discard its sample files' : 'q                    quit the canvas (the run keeps going)',
@@ -975,6 +1058,7 @@ export class CanvasApp {
 
   /** Any deliberate input: resets the idle clock. */
   private touch(): void {
+    this.resting = null;
     this.away = false;
     this.lastInputAt = Date.now();
   }
@@ -1002,18 +1086,21 @@ export class CanvasApp {
       this.touch();
       const dock = this.dock();
       const { inline } = this;
+      const { card } = this.mode;
+      // Its keys on the last row give consent as its own rows do, so the card takes these clicks too.
+      if (inline && !m.wheel && m.y === this.scr.rows - 1) {
+        this.gesture.abort();
+        return void this.onCard(card, card.hintMouse(m, this.spotAt(m.x, m.y)));
+      }
       const inside = !inline || (!!dock && m.x >= dock.x - 2 && m.y >= dock.y && m.y < dock.y + dock.h);
       if (inside || (m.wheel && this.listView)) {
         this.gesture.abort();
-        return void this.onCard(this.mode.card, this.mode.card.mouse(m));
+        return void this.onCard(card, card.mouse(m));
       }
-      this.mode.card.blur();
-      // The graph beside it is in sight: a click on a step there goes back to it. What was written is kept.
-      const at = this.targetAt(m.x, m.y);
-      if (at?.kind === 'step' && at.id === this.mode.card.model.node) return void this.gesture.abort(); // it is open already
-      if (!m.wheel && !m.release && !m.drag && ['step', 'stage', 'off'].includes(at?.kind ?? '')) this.mode = { kind: 'normal' };
+      // The graph beside it is in sight: a whole click on a step there goes to it (below). What was written is kept.
+      card.blur();
     }
-    if (!this.scene || (this.mode.kind !== 'normal' && !this.aside()) || Date.now() - this.cardClosedAt < DOUBLE_CLICK_MS) return void this.gesture.abort();
+    if (!this.scene || (this.mode.kind !== 'normal' && !this.docked()) || Date.now() - this.cardClosedAt < DOUBLE_CLICK_MS) return void this.gesture.abort();
     if (m.wheel) {
       this.gesture.cancel();
       this.touch();
@@ -1041,7 +1128,9 @@ export class CanvasApp {
         this.useRow(now.item);
         continue;
       }
-      if (this.mode.kind === 'inspect') this.mode = { kind: 'normal' };
+      const open = this.card();
+      if (open && now.kind === 'step' && now.id === open.model.node) continue; // it is open already
+      this.mode = { kind: 'normal' };
       this.select(now.id);
       if (now.kind === 'step' && e.t.kind === 'step' && (now.iter !== e.t.iter || now.block !== e.t.block)) {
         this.flash(`${this.node(now.id)?.label ?? now.id} changed while you clicked; click again`, true);
@@ -1057,9 +1146,14 @@ export class CanvasApp {
     wheelView(this.view, this.scene!, w, h, d, this.graph!);
   }
 
+  /** What a key on the last row does. */
+  private spotAt(x: number, y: number): HintAction | null {
+    return y === this.scr.rows - 1 ? (this.spots.find((s) => x >= s.x && x < s.x + s.w)?.does ?? null) : null;
+  }
+
   /** What is drawn at a cell: a key, the words for what is off screen, a stage, or a step that no header or footer hides. */
   private targetAt(x: number, y: number): Pressed {
-    const does = y === this.scr.rows - 1 ? this.spots.find((s) => x >= s.x && x < s.x + s.w)?.does : null;
+    const does = this.spotAt(x, y);
     if (does) return { kind: 'key', id: actionId(does), does };
     const row = this.inspector.hit(x, y);
     if (row !== null) return { kind: 'row', id: JSON.stringify([this.current(), this.selected()?.iter, row]), item: row || null };
@@ -1091,28 +1185,29 @@ export class CanvasApp {
 
   private async onKey(k: Key): Promise<void> {
     this.lastInputAt = Date.now();
+    this.resting = null;
     this.gesture.cancel();
     const m = this.mode;
     if (m.kind !== 'card') this.desk.saw(k); // it may still be down when a card opens
     if (k.kind === 'char' && k.ctrl && k.ch === 'c') return this.quit();
     if (m.kind === 'help') {
       this.touch();
-      this.mode = { kind: 'normal' };
+      this.uncover();
       return this.render();
     }
     if (m.kind === 'signal') {
       this.touch();
-      if (!boxScrollKey(m.scroll, k)) this.mode = { kind: 'normal' };
+      if (!boxScrollKey(m.scroll, k)) this.uncover();
       return this.render();
     }
     if (m.kind === 'menu') {
       if (k.kind === 'key' && k.name === 'esc') {
         this.touch();
-        this.mode = { kind: 'normal' };
+        this.uncover();
       } else if (k.kind === 'char' && /^[1-9]$/.test(k.ch)) {
         this.touch();
         const it = m.items[Number(k.ch) - 1];
-        this.mode = { kind: 'normal' };
+        this.uncover();
         if (it) await it.run();
       }
       return this.render();
@@ -1121,7 +1216,7 @@ export class CanvasApp {
       this.touch();
       const by = k.kind === 'key' ? ({ up: -1, backtab: -1, down: 1, tab: 1 } as Record<string, number>)[k.name] : ({ k: -1, j: 1 } as Record<string, number>)[k.ch];
       const at = k.kind === 'char' && !k.ctrl && !k.alt && /^[1-9]$/.test(k.ch) ? Number(k.ch) - 1 : k.kind === 'key' && k.name === 'enter' ? m.cursor : null;
-      if (k.kind === 'key' && k.name === 'esc') this.mode = { kind: 'normal' };
+      if (k.kind === 'key' && k.name === 'esc') this.uncover();
       else if (by) this.mode = { ...m, cursor: (m.cursor + by + m.gates.length) % m.gates.length };
       else if (at !== null && m.gates[at]) return this.openGate(m.gates[at]);
       return this.render();
@@ -1133,17 +1228,17 @@ export class CanvasApp {
     }
     if (m.kind === 'file') {
       this.touch();
-      if (m.view.key(k) === 'close') this.mode = m.back;
+      if (m.view.key(k) === 'close') m.back.kind === 'inspect' ? this.uncover() : (this.mode = m.back);
       return this.render();
     }
     if (m.kind === 'log') {
       this.touch();
-      if (m.view.key(k) === 'close') this.mode = { kind: 'normal' };
+      if (m.view.key(k) === 'close') this.uncover();
       return this.render();
     }
     if (m.kind === 'stop') {
       this.touch();
-      this.mode = { kind: 'normal' };
+      this.uncover();
       if (k.kind === 'char' && k.ch === 'y') {
         await this.ipc.call('stop', { run_id: this.runId });
         this.flash('run stopped');
@@ -1174,6 +1269,10 @@ export class CanvasApp {
     // normal
     if (k.kind === 'key') {
       if (k.name === 'esc') {
+        if (this.viewer?.dismiss()) {
+          this.touch();
+          return this.render();
+        }
         const { stage } = this;
         if (stage) {
           this.touch();
@@ -1195,14 +1294,14 @@ export class CanvasApp {
     if (ch === 'q') return this.quit();
     if (ch === '?') {
       this.touch();
-      this.mode = { kind: 'help' };
+      this.cover({ kind: 'help' });
       return this.render();
     }
     if (ch === 'h') return this.move('left');
     if (ch === 'l') return this.move('right');
     if (ch === 'k') return this.move('up');
     if (ch === 'j') return this.move('down');
-    if (ch === 'v') return this.view_(this.selected());
+    if (ch === 'v') return this.read(this.selected(), null);
     if (ch === 'a' && !this.listView) {
       this.allRoutes = !this.allRoutes;
       return this.render();
@@ -1220,7 +1319,7 @@ export class CanvasApp {
     }
     if (ch === 'S') {
       this.touch();
-      this.mode = { kind: 'stop' };
+      this.cover({ kind: 'stop' });
       return this.render();
     }
     const n = this.selected();
@@ -1253,7 +1352,7 @@ export class CanvasApp {
     if (gates.length === 1) return this.openGate(gates[0]!);
     this.touch();
     this.message = null;
-    this.mode = { kind: 'gates', gates, cursor: Math.max(0, gates.findIndex((g) => g.id === this.current())) };
+    this.cover({ kind: 'gates', gates, cursor: Math.max(0, gates.findIndex((g) => g.id === this.current())) });
     this.render();
   }
 
@@ -1261,7 +1360,7 @@ export class CanvasApp {
   private openGate(g: { id: string; iter: number; label: string }): void {
     const now = this.gates().find((n) => n.id === g.id && n.iter === g.iter);
     this.touch();
-    this.mode = { kind: 'normal' };
+    if (!now) this.uncover();
     if (!now) return this.flash(`${g.label} · iter ${g.iter} waits for you no longer`, true);
     this.message = null;
     this.leaveStage();
@@ -1284,6 +1383,7 @@ export class CanvasApp {
   private toggleInspector(): void {
     this.touch();
     if (this.scr.cols < INSPECTOR_MIN_COLS) return this.flash(`the Inspector needs a pane of ${INSPECTOR_MIN_COLS} columns; this one has ${this.scr.cols}`, true);
+    if (this.crowded()) return this.flash(`the Inspector is back when the file viewer is closed, or in a pane of ${INLINE_MIN.cols} columns; this one has ${this.scr.cols}`, true);
     this.inspectorOn = !this.inspectorOn;
     if (!this.inspectorOn && this.mode.kind === 'inspect') this.mode = { kind: 'normal' };
     this.render();
@@ -1316,13 +1416,17 @@ export class CanvasApp {
     if (!n) return;
     if (item === 'signal') return this.showSignal(n);
     if (item.startsWith('pick:')) return this.enterInspector(item);
-    const { files, index } = this.inspect(n).pickOf(item);
-    await this.pickFile(n.label, files, index);
+    await this.read(n, item);
+  }
+
+  /** Is it at work somewhere else, where Enter and a click go: in its pane, at its log, or waiting for a signal? */
+  private elsewhere(n: NodeView): boolean {
+    return (n.type === 'agent' && !!n.block_id) || !!n.wait || (n.type === 'shell' && n.status === 'working' && !this.simulated);
   }
 
   /** Does Enter on it go into the Inspector? Everywhere else it goes where the step is at work. */
   private hasDetails(n: NodeView): boolean {
-    return !!this.dock() && !(n.type === 'agent' && n.block_id) && !n.wait && !(n.type === 'shell' && n.status === 'working' && !this.simulated);
+    return !!this.dock() && !this.elsewhere(n);
   }
 
   private async open(byClick = false): Promise<void> {
@@ -1336,16 +1440,18 @@ export class CanvasApp {
       this.openCard(n);
       return this.render();
     }
-    if (n.type === 'agent' && n.block_id) return this.enterPane(n, n.block_id);
+    // The pane of an agent that is done may be gone: then a click is about the step, as on any other.
+    if (n.type === 'agent' && n.block_id && !(byClick && n.finished_at && !this.openPanes.has(n.block_id))) return this.enterPane(n, n.block_id);
     if (n.wait) return this.showSignal(n);
     if (n.type === 'shell' && n.status === 'working' && !this.simulated) return this.openLog(n);
     // A click selects it, and what the viewer shows stays: only picking a file changes that.
-    if (this.hasDetails(n)) return byClick ? undefined : this.enterInspector();
-    return this.view_(n);
+    if (byClick) return;
+    if (this.hasDetails(n)) return this.enterInspector();
+    return this.read(n, null);
   }
 
   private showSignal(n: NodeView): void {
-    this.mode = { kind: 'signal', node: n.id, iter: n.iter, scroll: newBoxScroll() };
+    this.cover({ kind: 'signal', node: n.id, iter: n.iter, scroll: newBoxScroll() });
     this.render();
   }
 
@@ -1383,11 +1489,11 @@ export class CanvasApp {
         await openFloatingPane(this.rex, self, { label: `log ${n.label}`, argv: [binPath(), 'log', n.id, '--run', this.runId, '--iter', String(n.iter)], cwd: this.snap!.repo, env: runEnv() });
         return;
       } catch (e) {
-        why = (e as Error).message.split('\n')[0]!;
+        why = reasonOf(e);
       }
     }
-    if (this.closed || this.mode.kind !== 'normal') return;
-    this.mode = { kind: 'log', view: new LogView(runPathsOf(this.snap!.repo, this.runId), n.id, n.iter, n.label) };
+    if (this.closed || (this.mode.kind !== 'normal' && this.mode.kind !== 'inspect')) return;
+    this.cover({ kind: 'log', view: new LogView(runPathsOf(this.snap!.repo, this.runId), n.id, n.iter, n.label) });
     if (why) this.flash(`no pane for the log: ${why}`, true);
     else this.render();
   }
@@ -1406,7 +1512,7 @@ export class CanvasApp {
     if (r.status === 'manual') {
       if (this.mode.kind !== 'normal') return;
       const inner = Math.max(10, this.scr.cols - 8);
-      this.mode = { kind: 'help', lines: [`${n.label} is in another Rex session. Go to:`, '', `session  ${r.place.session}`, `tab      ${r.place.tab}`, `pane     ${r.place.pane}`, '', ...wrap(r.reason, inner), 'Esc to close'] };
+      this.cover({ kind: 'help', lines: [`${n.label} is in another Rex session. Go to:`, '', `session  ${r.place.session}`, `tab      ${r.place.tab}`, `pane     ${r.place.pane}`, '', ...wrap(r.reason, inner), 'Esc to close'] });
       return this.render();
     }
     this.away = true;
@@ -1428,6 +1534,7 @@ export class CanvasApp {
   }
 
   private openCard(n: NodeView, o: { guarded?: boolean; key?: string; on?: string } = {}): void {
+    this.under = null;
     this.mode = { kind: 'card', card: this.desk.card(this.snap!, n, o) };
   }
 
@@ -1437,10 +1544,9 @@ export class CanvasApp {
     if (e?.kind === 'close') this.closeCard();
     this.render();
     if (e?.kind !== 'view') return;
-    const all = card.model.evidence;
-    // By the names that the Inspector has for them; where two have the same, the card's words tell them apart.
-    const names = all.map((x) => path.basename(x.file));
-    await this.pickFile(card.model.label, all.map((x, i) => ({ name: names.indexOf(names[i]!) === names.lastIndexOf(names[i]!) ? names[i]! : `${names[i]} (${x.label})`, note: '', path: x.file })), all.findIndex((x) => x.file === e.evidence.file), { label: e.evidence.label, files: [e.evidence.file] });
+    const { node, iter, label } = card.model;
+    // Where there is no viewer, a pager shows that file alone: the card has the others at hand.
+    await this.read(this.node(node) ?? { id: node, type: 'gate', status: 'cancelled', iter, label }, `see:${e.evidence.file}`, card.model, e.evidence.label);
   }
 
   private closeCard(): void {
@@ -1466,8 +1572,15 @@ export class CanvasApp {
   // Reading files
   // ---------------------------------------------------------------------------
 
-  private async view_(n: NodeView | null): Promise<void> {
-    if (n && this.snap) await this.pickFile(n.label, [n.artifact, ...(n.artifacts ?? [])].flatMap((f) => (f && fs.existsSync(f) ? [{ name: path.basename(f), note: '', path: f }] : [])), 0);
+  /**
+   * The user wants to read `item` of a step, or without one the first file there is. It shows among all that the Inspector
+   * lists of the step, whether that is on screen or not. `alone`: a pager shows no other file, under this name.
+   */
+  private async read(n: NodeView | null, item: ItemId | null, decision?: DecisionModel, alone?: string): Promise<void> {
+    if (!n || !this.snap) return;
+    this.facts.refresh(); // what is there now, not at the last frame
+    const { files, index } = this.inspect(n, Date.now(), decision).pickOf(item);
+    await this.pickFile(n.label, files, files[index]?.path ?? (item && fileOf(item)) ?? null, alone);
   }
 
   /** Rex's own file viewer, beside this canvas. The sample has none: what it shows is gone with it. */
@@ -1477,27 +1590,37 @@ export class CanvasApp {
     return (this.viewer ??= new FileViewerCoordinator({ rex: this.rex, beside: self, live: (f) => isWritten(this.snap, f), onChange: () => this.guard(() => this.render()) }));
   }
 
-  /** The user picked `files[index]`, to read it among the others. `pager`: what to show of them where there is no viewer. */
-  private async pickFile(step: string, files: readonly StepFile[], index: number, pager?: { label: string; files: string[] }): Promise<void> {
-    const wanted = files[index]?.path;
-    const items = [...new Map(files.flatMap((f) => (f.path !== null && fs.existsSync(f.path) ? [[f.path, { name: f.name, path: f.path }]] : []))).values()];
+  /** The user picked the file at `wanted`, to read it among `files`. If that is gone, or not to be read, no other one takes its place. */
+  private async pickFile(step: string, files: readonly StepFile[], wanted: string | null, alone?: string): Promise<void> {
+    const turn = ++this.picks;
     const from = this.mode;
+    if (wanted === null) return this.flash('nothing to view yet', true);
+    const no = this.unreadable(wanted);
+    if (no) return this.flash(`${path.basename(wanted)} ${no}`, true);
+    const items = files.flatMap((f) => (f.path !== null && !this.unreadable(f.path) ? [{ name: f.name, path: f.path }] : []));
     const at = items.findIndex((f) => f.path === wanted);
-    if (items.length && at < 0 && wanted) return this.flash(`${files[index]!.name} is not there any more`, true);
-    const viewer = items.length ? this.fileViewer() : null;
+    if (at < 0) return this.flash(`${path.basename(wanted)} is not there any more`, true);
+    const viewer = this.fileViewer();
     let why = '';
     if (viewer) {
       const r = await viewer.pick({ step, items, index: at });
       if (this.closed) return;
       if (r.status !== 'unavailable') return this.render();
+      if (turn !== this.picks) return; // another file was asked for meanwhile
       why = r.why;
     }
-    await this.openFiles(pager?.label ?? step, pager?.files ?? [...items.slice(Math.max(0, at)), ...items.slice(0, Math.max(0, at))].map((f) => f.path), from);
-    if (why && !this.closed && !this.message) this.flash(`no file viewer: ${why}`, true);
+    await this.openFiles(alone ?? step, alone === undefined ? [...items.slice(at), ...items.slice(0, at)].map((f) => f.path) : [wanted], from, turn);
+    if (why && !this.closed && !this.message && turn === this.picks) this.flash(`no file viewer: ${why}`, true);
   }
 
-  private async openFiles(label: string, wanted: string[], from: Mode = this.mode): Promise<void> {
-    const files = wanted.filter((f) => fs.existsSync(f));
+  /** Why a file is not to be opened; null if it can be. */
+  private unreadable(file: string): string | null {
+    const at = checkFile(file, runRoot(this.snap!, this.simulated));
+    return at.status === 'ok' ? null : at.status === 'gone' ? 'is not there any more' : `is ${at.why}`;
+  }
+
+  private async openFiles(label: string, wanted: string[], from: Mode, turn: number): Promise<void> {
+    const files = wanted.filter((f) => !this.unreadable(f));
     if (!files.length) return this.flash('nothing to view yet', true);
     const self = process.env.REX_BLOCK;
     let why = '';
@@ -1512,11 +1635,11 @@ export class CanvasApp {
         });
         return;
       } catch (e) {
-        why = (e as Error).message.split('\n')[0]!;
+        why = reasonOf(e);
       }
     }
-    if (this.closed || this.mode !== from) return;
-    this.mode = { kind: 'file', view: new FileView(label, files), back: from };
+    if (this.closed || this.mode !== from || turn !== this.picks) return;
+    this.cover({ kind: 'file', view: new FileView(label, files.filter((f) => !this.unreadable(f))), back: from });
     if (why) this.flash(`no pane for the files: ${why}`, true);
     else this.render();
   }
@@ -1528,7 +1651,7 @@ export class CanvasApp {
   private async onPicked(m: Extract<Mode, { kind: 'panes' }>, r: PickResult): Promise<void> {
     if (this.mode !== m || !r) return this.render();
     if (r.kind !== 'pick') {
-      this.mode = { kind: 'normal' };
+      this.uncover();
       return this.render();
     }
     let res;
@@ -1536,13 +1659,13 @@ export class CanvasApp {
       res = await this.ipc.call('recover', { run_id: this.runId, node: m.node, action: 'rebind', block_id: r.pane.block_id });
     } catch (e) {
       if (e instanceof DaemonVersionError) {
-        if (this.mode === m) this.mode = { kind: 'normal' };
+        if (this.mode === m) this.uncover();
         return this.flash(e.message, true); // no other pane would do
       }
       if (this.mode === m) await m.picker.fail(`${(e as Error).message.split('\n')[0]} — pick another`);
       return;
     }
-    if (this.mode === m) this.mode = { kind: 'normal' };
+    if (this.mode === m) this.uncover();
     this.flash(res.detail ?? `slot "${m.slot}" rebound to ${r.pane.label}`);
   }
 
@@ -1572,7 +1695,7 @@ export class CanvasApp {
           // Nor the tabs whose replies this run combines: nothing is ever typed into those.
           const sources = runInputInfos(runPathsOf(this.snap!.repo, this.runId)).flatMap((x) => (x.kind === 'reply' ? [x.source] : []));
           const picker = new PanePicker({ rex: this.rex, title: `Rebind slot "${slot}" (${n.label}) to a pane`, exclude: [...taken, ...sources], onChange: () => this.render() });
-          this.mode = { kind: 'panes', node: n.id, slot, picker };
+          this.cover({ kind: 'panes', node: n.id, slot, picker });
           void picker.refresh();
         },
       });
@@ -1599,7 +1722,7 @@ export class CanvasApp {
     if (n.type !== 'gate') for (const port of n.manual_ports ?? []) items.push({ label: `Complete manually → fire "${port}" (logged as an override)`, run: call('complete', port) });
     if (n.holds?.some((h) => h.reason === 'base_moved')) {
       items.push({ label: 'Re-integrate on the new base', run: call('reintegrate') });
-      items.push({ label: 'Stop the run', run: async () => void (this.mode = { kind: 'stop' }) });
+      items.push({ label: 'Stop the run', run: async () => this.cover({ kind: 'stop' }) });
     }
     // Clearing an attach delivery-safety hold is consent to type the task into exactly that process.
     const holds = n.holds ?? [];
@@ -1615,7 +1738,7 @@ export class CanvasApp {
     else for (const h of other) items.push({ label: `Clear the ${h.reason} hold (I fixed it)`, run: call('clear', undefined, h.id) });
     if (!items.length) return this.flash(n.type === 'gate' ? 'gates are decided, not recovered (Enter)' : 'nothing to recover here', true);
     this.touch();
-    this.mode = { kind: 'menu', node: n.id, iter: n.iter, title: `Recover ${n.label}`, items };
+    this.cover({ kind: 'menu', node: n.id, iter: n.iter, title: `Recover ${n.label}`, items });
     this.render();
   }
 }

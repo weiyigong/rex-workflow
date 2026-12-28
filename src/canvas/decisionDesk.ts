@@ -9,6 +9,7 @@ import { DecisionCard } from './decisionCard.ts';
 import { DecisionModel, sameRun } from './decisionModel.ts';
 import { readHead } from './fileView.ts';
 import { HeldKeys } from './heldKeys.ts';
+import { checkFile, runRoot } from './runFiles.ts';
 import type { Key } from './term.ts';
 
 type GateDecide = IpcMethods['gate_decide'];
@@ -36,11 +37,14 @@ export class DecisionDesk {
   /** Feedback written on cards that were closed. */
   private readonly drafts = new Map<string, Draft>();
   private readonly now: () => number;
+  private readonly sample: () => boolean;
   /** Shared by all cards, and told of every key that the host takes itself. */
   private readonly keys: HeldKeys;
 
-  constructor(submit: Submit, now: () => number = Date.now) {
+  /** `sample`: is the run one without a daemon, whose files are in its own folder? */
+  constructor(submit: Submit, now: () => number = Date.now, sample: () => boolean = () => false) {
     this.submit = submit;
+    this.sample = sample;
     this.now = now;
     this.keys = new HeldKeys(now);
   }
@@ -86,7 +90,8 @@ export class DecisionDesk {
   private readReview({ model }: DecisionCard): void {
     const file = model.evidence.find((e) => path.basename(e.file) === 'gate.md')?.file;
     try {
-      model.review = file ? readHead(file, { maxBytes: REVIEW_BYTES }).lines.join('\n') : null;
+      const at = file && checkFile(file, runRoot({ repo: model.repo, run_id: model.runId }, this.sample()));
+      model.review = file && at && at.status === 'ok' ? readHead(file, { maxBytes: REVIEW_BYTES }).lines.join('\n') : null;
     } catch {
       model.review = null;
     }

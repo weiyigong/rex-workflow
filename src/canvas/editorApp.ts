@@ -467,7 +467,8 @@ export class EditorApp {
 
   /** The graph with the current selection. */
   private graphNow(): GraphViewModel | null {
-    return this.graph && { ...this.graph, selection: this.view.selected, follow: this.mode.kind === 'target' ? this.mode.cursor : null };
+    // The step is raised only while the keyboard is on the graph: not beside its form, nor under anything else.
+    return this.graph && { ...this.graph, aside: this.mode.kind !== 'normal' || !!this.form, selection: this.view.selected, follow: this.mode.kind === 'target' ? this.mode.cursor : null };
   }
 
   private subtitle(n: RawNode): string {

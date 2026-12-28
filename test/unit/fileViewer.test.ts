@@ -1,7 +1,7 @@
 /** UX.7: the one Rex file viewer beside a canvas, against a Rex that answers when the test says so. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type FilePick, FileViewerCoordinator, type FileViewerOptions, RELOAD_MS, refusalText } from '../../src/canvas/fileViewer.ts';
-import { RexClient, RexError, type ViewerAnswer } from '../../src/engine/rexClient.ts';
+import { type FilePick, FileViewerCoordinator, type FileViewerOptions, RELOAD_MS, refusalLine, refusalText } from '../../src/canvas/fileViewer.ts';
+import { RexClient, RexError, type ViewerAnswer, isBlockClosedError, reasonOf } from '../../src/engine/rexClient.ts';
 import { NOW, Run, gatedRun, key, openRun } from './helpers/calm.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -143,8 +143,8 @@ describe('what does not work out', () => {
     expect(await v.pick(pick('reviewer', 'gone.md'))).toEqual({ status: 'refused' });
     const said = refusalText(v.refused!);
     expect(said.asked).toBe('Rex cannot show gone.md of reviewer: cannot open gone.md');
-    expect(said.stays).toBe('Still shown: output.md of coder');
-    expect(said.line).toContain('gone.md of reviewer · still shown: output.md of coder');
+    expect(said.stays).toBe('Last opened from here: output.md of coder');
+    expect(refusalLine(v.refused!, 200)).toBe('Cannot show gone.md of reviewer · last opened: output.md of coder · cannot open gone.md');
     expect([v.file, v.block]).toEqual(['/run/coder/output.md', 'block:v1']);
     await v.pick(pick('reviewer', 'output.md'));
     expect(v.refused).toBeNull();
@@ -189,6 +189,193 @@ describe('what does not work out', () => {
   });
 });
 
+/** A promise that the test ends. */
+function later<T>() {
+  let [yes, no] = [(_: T) => {}, (_: Error) => {}];
+  const p = new Promise<T>((a, b) => ([yes, no] = [a, b]));
+  return { p, yes, no };
+}
+const REFUSE = { status: 'refused', why: 'too large' } as const;
+
+describe('when things cross', () => {
+  it('a pane that is ready only after a later pick is used by that one, and closed if that is refused', async () => {
+    for (const refused of [false, true]) {
+      const { r, v } = viewer(rex({ answer: () => (refused ? REFUSE : { status: 'ok' }) }));
+      r.hold();
+      const a = v.pick(pick('a', 'a.md'));
+      await flush();
+      const b = v.pick(pick('b', 'b.md'));
+      await r.go();
+      expect([await a, await b]).toEqual([{ status: 'merged' }, { status: refused ? 'refused' : 'shown' }]);
+      expect(r.calls).toEqual(['new block:me', 'open block:v1 b.md #0', ...(refused ? ['close block:v1'] : [])]);
+      expect([v.block, r.open.size, v.refused?.stays ?? null]).toEqual(refused ? [null, 0, null] : ['block:v1', 1, null]);
+    }
+  });
+
+  it('an empty pane that Rex does not close is not forgotten: tried again, or used by the next pick', async () => {
+    let refuse = true;
+    const r = rex({ answer: () => (refuse ? REFUSE : { status: 'ok' }) });
+    const close = r.closeBlock;
+    r.closeBlock = async (id) => { r.calls.push(`close ${id}?`); throw new RexError([], 'timed out'); };
+    const { v, clock } = viewer(r);
+    expect(await v.pick(pick('a', 'a.md'))).toEqual({ status: 'refused' });
+    expect(v.block).toBe('block:v1');
+    clock.now += RELOAD_MS;
+    await v.tick();
+    await v.tick(); // not at once again
+    expect(r.calls.filter((c) => c === 'close block:v1?')).toHaveLength(2);
+    refuse = false;
+    expect(await v.pick(pick('b', 'b.md'))).toEqual({ status: 'shown' });
+    clock.now += 10 * RELOAD_MS;
+    await v.tick();
+    expect(r.calls.filter((c) => /^(new|close)/.test(c))).toEqual(['new block:me', 'close block:v1?', 'close block:v1?']);
+
+    refuse = true;
+    const other = viewer(r);
+    await other.v.pick(pick('c', 'c.md'));
+    r.closeBlock = close;
+    other.clock.now += RELOAD_MS;
+    await other.v.tick();
+    expect([other.v.block, r.open.has('block:v2')]).toEqual([null, false]);
+  });
+
+  it('one that is gone by itself is as good as closed', async () => {
+    const r = rex({ answer: () => REFUSE });
+    r.closeBlock = async (id) => { r.calls.push(`close ${id}`); throw new RexError([], `Error: no open block has ID "${id}"`); };
+    const { v, clock } = viewer(r);
+    await v.pick(pick('a', 'a.md'));
+    clock.now += 5 * RELOAD_MS;
+    await v.tick();
+    expect([v.block, r.calls.filter((c) => c.startsWith('close'))]).toEqual([null, ['close block:v1']]);
+  });
+
+  it('quitting ends all of it: a pane that comes too late is closed, one with a file in it stays', async () => {
+    const { r, v, blocks } = viewer();
+    r.hold();
+    const a = v.pick(pick('a', 'a.md'));
+    await flush();
+    const b = v.pick(pick('b', 'b.md'));
+    const end = v.dispose();
+    expect(await b).toEqual({ status: 'merged' });
+    await r.go();
+    await end;
+    expect(await a).toEqual({ status: 'merged' });
+    expect([r.calls, r.open.size, blocks]).toEqual([['new block:me', 'close block:v1'], 0, []]);
+    expect(await v.pick(pick('c', 'c.md'))).toEqual({ status: 'merged' });
+    expect(r.calls).toHaveLength(2);
+
+    const kept = viewer();
+    await kept.v.pick(pick('a', 'a.md'));
+    await kept.v.dispose();
+    kept.clock.now += 5 * RELOAD_MS;
+    kept.grow('/run/a/a.md');
+    await kept.v.tick();
+    expect(kept.r.calls).toEqual(['new block:me', 'open block:v1 a.md #0']);
+  });
+
+  it('quitting while a file is opened in a new pane leaves it if Rex shows it, and closes it if not', async () => {
+    for (const answer of [{ status: 'ok' }, REFUSE] as const) {
+      const r = rex({ answer: () => answer });
+      const wait = later<void>();
+      const open = r.viewerOpen;
+      r.viewerOpen = async (...a) => { await wait.p; return open(...a); };
+      const { v } = viewer(r);
+      const a = v.pick(pick('a', 'a.md'));
+      await flush();
+      const end = v.dispose();
+      wait.yes();
+      await end;
+      expect([await a, r.open.size]).toEqual([{ status: 'merged' }, answer.status === 'ok' ? 1 : 0]);
+    }
+  });
+
+  it('an answer from before the viewer was closed brings nothing back', async () => {
+    const { r, v } = viewer();
+    await v.pick(pick('a', 'a.md'));
+    r.hold();
+    const b = v.pick(pick('b', 'b.md'));
+    const c = v.pick(pick('c', 'c.md'));
+    await flush();
+    r.open.clear();
+    v.closed();
+    expect([v.block, v.file]).toEqual([null, null]);
+    await r.go();
+    expect([await b, await c]).toEqual([{ status: 'merged' }, { status: 'merged' }]);
+    expect([v.block, v.file, v.refused, r.calls.filter((x) => x.startsWith('new'))]).toEqual([null, null, null, ['new block:me']]);
+    expect(await v.pick(pick('d', 'd.md'))).toEqual({ status: 'shown' });
+    expect(v.block).toBe('block:v2');
+  });
+
+  it('an error for a pick that is not wanted any more is nobody\'s business', async () => {
+    const r = rex();
+    const first = later<ViewerAnswer>();
+    const open = r.viewerOpen;
+    r.viewerOpen = (id, items, i) => (items[0]!.name === 'a.md' ? first.p : open(id, items, i));
+    const { v } = viewer(r);
+    const a = v.pick(pick('a', 'a.md'));
+    await flush();
+    const b = v.pick(pick('b', 'b.md'));
+    first.no(new Error('timed out'));
+    expect([await a, await b]).toEqual([{ status: 'merged' }, { status: 'shown' }]);
+    expect([v.file, v.refused]).toEqual(['/run/b/b.md', null]);
+  });
+
+  it('a file is never opened while another is read again, nor the other way round', async () => {
+    const r = rex();
+    let [at, most] = [0, 0];
+    const slow = <A extends unknown[], T>(f: (...a: A) => Promise<T>) => async (...a: A) => { most = Math.max(most, ++at); await flush(); at--; return f(...a); };
+    r.viewerOpen = slow(r.viewerOpen);
+    r.viewerReload = slow(r.viewerReload);
+    const { v, clock, grow } = viewer(r, { live: () => true });
+    await v.pick(pick('a', 'a.md'));
+    for (let i = 0; i < 6; i++) {
+      grow('/run/a/a.md');
+      grow('/run/b/b.md');
+      clock.now += RELOAD_MS;
+      const read = v.tick();
+      const b = v.pick(pick(i % 2 ? 'a' : 'b', i % 2 ? 'a.md' : 'b.md'));
+      void v.tick();
+      await Promise.all([read, b]);
+    }
+    expect([most, v.file, r.calls.filter((c) => c.startsWith('reload')).length]).toEqual([1, '/run/a/a.md', 6]);
+  });
+
+  it('a file that Rex does not read again is said to be behind, once, and also when its step has ended', async () => {
+    const changed = vi.fn();
+    let writing = true;
+    const { r, v, clock, grow } = viewer(rex({ answer: (m) => (m === 'reload' ? REFUSE : { status: 'ok' }) }), { live: () => writing, onChange: changed });
+    await v.pick(pick('a', 'a.md'));
+    changed.mockClear();
+    grow('/run/a/a.md');
+    for (let i = 0; i < 4; i++) { clock.now += RELOAD_MS; await v.tick(); }
+    expect([v.behind, r.calls.filter((c) => c.startsWith('reload')).length, changed.mock.calls.length]).toEqual([true, 1, 1]);
+    writing = false;
+    clock.now += RELOAD_MS;
+    await v.tick();
+    expect(v.behind).toBe(true);
+    await v.pick(pick('a', 'a.md'));
+    expect(v.behind).toBe(false);
+    // One whose step is over is only looked at.
+    changed.mockClear();
+    grow('/run/a/a.md');
+    clock.now += RELOAD_MS;
+    await v.tick();
+    expect([v.behind, changed.mock.calls.length, r.calls.filter((c) => c.startsWith('reload')).length]).toEqual([true, 1, 1]);
+  });
+
+  it('a refusal goes with the next file that shows, when the viewer closes, and when the user has read it', async () => {
+    const { r, v } = viewer(rex({ answer: (_, f) => (f === 'big' ? REFUSE : { status: 'ok' }) }));
+    for (const end of [() => v.pick(pick('b', 'b.md')), () => v.closed(), () => expect([v.dismiss(), v.dismiss()]).toEqual([true, false])]) {
+      await v.pick(pick('a', 'a.md'));
+      await v.pick(pick('a', 'big'));
+      expect(v.refused).toMatchObject({ stays: { file: 'a.md' } });
+      await end();
+      expect(v.refused).toBeNull();
+    }
+    expect(r.open.size).toBe(2);
+  });
+});
+
 describe('how Rex is called', () => {
   const client = (run: (args: string[]) => string) => {
     const calls: string[][] = [];
@@ -218,6 +405,36 @@ describe('how Rex is called', () => {
     await expect(client(refuse('Error: conflict (status=409 code=conflict)')).c.viewerReload('block:v')).rejects.toThrow();
     expect(await client(() => '{"declined":true}').c.viewerOpen('block:v', [], 0)).toMatchObject({ status: 'refused' });
   });
+
+  it('a block is closed only where Rex says that of the block', async () => {
+    for (const s of ['block target "block:v" not found', 'session scope: no open block has ID "block:v"', 'Error: no such block']) expect(isBlockClosedError(s), s).toBe(true);
+    for (const s of ['', 'timed out', 'open /x: no such file or directory', 'dial unix /x/rex.sock: connect: no such file or directory', 'file not found (status=403 code=refused)', 'Error: conflict (status=409 code=conflict)']) expect(isBlockClosedError(s), s).toBe(false);
+    expect(await (client(refuse('Error: no open block has ID "block:v"')).c.blockExists('block:v'))).toBe(false);
+    await expect(client(refuse('dial unix /x/rex.sock: connect: no such file or directory')).c.blockExists('block:v')).rejects.toThrow();
+  });
+
+  it('the reason of an error has no command, no paths of files, no control characters, and is short', () => {
+    const args = ['-S', 'unix:///Users/someone/private/rex.sock', 'block', 'call', JSON.stringify({ items: Array.from({ length: 200 }, (_, i) => ({ path: `/Users/someone/private/${i}.md` })) })];
+    for (const e of [new RexError(args, ''), new RexError(args, 'Error: timed out\nmore'), new RexError(args, 'Error: cannot open a.md: stat /Users/someone/private/a.md: permission denied (status=403 code=refused)'),
+      new Error(`Command failed: rex ${args.join(' ')}`), new RexError(args, `Command failed: rex ${args.join(' ')}`), new Error('\x1b[31mred\x07'), new Error('x'.repeat(5000)), 'text', undefined]) {
+      const r = reasonOf(e);
+      expect(r).not.toMatch(/someone|[\x00-\x1f\x7f-\x9f]/);
+      expect(r.length).toBeGreaterThan(0);
+      expect(r.length).toBeLessThanOrEqual(160);
+    }
+    expect(reasonOf(new RexError(args, 'Error: timed out\nmore'))).toBe('timed out');
+    expect(reasonOf(new Error(`Command failed: rex ${args.join(' ')}`))).toBe('Rex did not answer');
+  });
+
+  it('whether Rex has such viewers is asked with the short time limit of the viewer', async () => {
+    const c = new RexClient() as any;
+    const limits: unknown[] = [];
+    c.run = async (_: string[], __: unknown, ms: unknown) => (limits.push(ms), '{"block_ids":["b"]}');
+    await c.offers('x');
+    await c.newFileViewer('b');
+    await c.viewerReload('b');
+    expect(new Set(limits)).toEqual(new Set([6000]));
+  });
 });
 
 describe('in the canvas', () => {
@@ -235,8 +452,9 @@ describe('in the canvas', () => {
 
   function canvas(r = rex(), size: [number, number] = [140, 40]) {
     const run: Run = gatedRun();
+    Object.assign(run.snap, { repo: dir });
     const file = (id: string, name: string) => {
-      const f = path.join(dir, 'nodes', id, 'iter-4', name);
+      const f = path.join(dir, '.rex-wf/runs/r1/nodes', id, 'iter-4', name);
       fs.mkdirSync(path.dirname(f), { recursive: true });
       fs.writeFileSync(f, name === 'diff.patch' ? 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n-a\n+b\n+c\n' : 'text\n');
       return f;
@@ -279,10 +497,10 @@ describe('in the canvas', () => {
     await flush();
     t.a.render();
     const screen = t.screen();
-    expect(screen.at(-2)).toMatch(/Cannot show diff\.patch of coder_1 · still shown: output\.md of coder_1 · too large/);
+    expect(screen.at(-2)).toMatch(/Cannot show diff\.patch of coder_1 · last opened: output\.md of coder_1 · too large/);
     const inspector = screen.slice(2, -2).map((l) => l.slice(102).trim()).join(' ');
     expect(inspector).toContain('Rex cannot show diff.patch of coder_1: too large');
-    expect(inspector).toContain('Still shown: output.md of coder_1');
+    expect(inspector).toContain('Last opened from here: output.md of coder_1');
   });
 
   it('a split that makes the pane narrow puts the viewer in the Inspector\'s place; `d` brings the decision', async () => {
@@ -318,5 +536,84 @@ describe('in the canvas', () => {
     expect(t.r.offers).toHaveBeenCalledTimes(1);
     await t.press(key('esc'));
     expect(t.a.mode.kind).toBe('inspect');
+  });
+
+  it('goes to the graph and back with clicks while the viewer is open, and nothing opens by itself after the user closed it', async () => {
+    const t = canvas();
+    const click = async (id: string) => {
+      const [b, area] = [t.a.seen.boxes.get(id), t.a.graphRect()];
+      vi.setSystemTime(Date.now() + 1000);
+      t.click(b.x - t.a.view.ox + area.x + 3, b.y - t.a.view.oy + area.y + 1);
+      await flush();
+      t.a.render();
+    };
+    t.a.select('coder_1');
+    t.a.render();
+    await t.press('v');
+    await flush();
+    const before = [...t.r.calls];
+    for (const id of ['coder_2', 'reviewer', 'coder_1', 'coder_1']) {
+      await click(id);
+      expect([t.a.view.selected, t.a.mode.kind, t.a.message]).toEqual([id, 'normal', null]);
+    }
+    t.r.open.clear();
+    t.a.viewer.closed();
+    for (const id of ['coder_2', 'coder_1']) await click(id);
+    expect([t.r.calls, t.floated]).toEqual([before, []]);
+    // A click on the file itself opens it again, once.
+    const y = t.screen().findIndex((l) => l.includes('diff.patch'));
+    vi.setSystemTime(Date.now() + 1000);
+    t.click(110, y);
+    await flush();
+    expect(t.r.calls.slice(before.length)).toEqual(['new block:me', 'open block:v2 output.md,diff.patch #1']);
+  });
+
+  it('a pick that a later one took the place of opens no pager, whatever became of it', async () => {
+    const r = rex();
+    const types = later<boolean>();
+    r.offers = vi.fn(() => types.p);
+    const t = canvas(r);
+    t.a.select('coder_1');
+    t.a.render();
+    // Neither is waited for.
+    void t.press('v');
+    await flush();
+    await t.press(key('tab'), key('down'));
+    void t.press(key('enter'));
+    await flush();
+    types.no(new Error('timed out'));
+    await flush();
+    await flush();
+    expect(t.floated.map((x: any) => x[2].argv.slice(4).map((f: string) => path.basename(f)))).toEqual([['diff.patch', 'output.md']]);
+  });
+
+  it('a pick when the canvas is quit opens nothing, and leaves no empty pane', async () => {
+    const t = canvas();
+    t.r.hold();
+    t.a.select('coder_1');
+    t.a.render();
+    void t.press('v');
+    await flush();
+    t.a.closed = true;
+    const end = t.a.lastWord();
+    await t.r.go();
+    await end;
+    await flush();
+    expect([t.r.calls, t.r.open.size, t.floated, t.a.mode.kind]).toEqual([['new block:me', 'close block:v1'], 0, [], 'normal']);
+  });
+
+  it('the Inspector says that a file is behind also while its step still writes it', async () => {
+    const t = canvas(rex({ answer: (m) => (m === 'reload' ? REFUSE : { status: 'ok' }) }));
+    t.a.select('coder_1');
+    t.a.render();
+    await t.press('v');
+    await flush();
+    const f = t.a.node('coder_1').artifact;
+    Object.assign(t.a.node('coder_1'), { status: 'working', finished_at: null });
+    fs.appendFileSync(f, 'more\n');
+    vi.setSystemTime(Date.now() + RELOAD_MS);
+    await t.a.viewer.tick();
+    t.a.render();
+    expect(t.screen().join('\n')).toMatch(/output\.md +changed · open again/);
   });
 });

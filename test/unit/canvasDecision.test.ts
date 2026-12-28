@@ -19,7 +19,7 @@ const put = (name: string, text: string) => {
 };
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rex-wf-card-'));
-  gateDir = path.join(tmp, 'nodes', 'land_gate', 'iter-1');
+  gateDir = path.join(tmp, '.rex-wf', 'runs', 'r1', 'nodes', 'land_gate', 'iter-1');
   fs.mkdirSync(gateDir, { recursive: true });
   vi.stubEnv('REX_WF_STATE_DIR', tmp);
   vi.stubEnv('REX_BLOCK', '');
@@ -42,7 +42,7 @@ function app(gate: Partial<NodeView> = {}, rex: Record<string, unknown> = {}) {
   a.ipc = { call: async (_: string, params: Record<string, unknown>) => (calls.push(params), { ok: true }), close() {} };
   a.rex = { sessionOf: async () => 's1', listBlocks: async () => [{ block_id: 'b1', window_id: 'w1' }], newFloating: async (...x: unknown[]) => void opened.push(x), openBlocks: async () => new Set(), ...rex };
   a.scr.resize(100, 30);
-  const update = (over: Partial<NodeView> = {}) => a.update(decision({ gate: { ...gate, ...over } }));
+  const update = (over: Partial<NodeView> = {}) => a.update({ ...decision({ gate: { ...gate, ...over } }), repo: tmp });
   update();
   a.view.selected = 'land_gate';
   const press = async (...keys: string[]) => {
@@ -91,7 +91,7 @@ describe('files read from the card', () => {
     const c = app({ artifact: put('gate.md', 'x'), artifacts: [put('notes.txt', 'one\x1b[2J\x07\n\ttwo\u{202e}\n')] });
     await c.press('enter', 'n', 'o', 'k', 'backtab');
     const { mode } = c.a;
-    await c.press('backtab', 'backtab', 'backtab', 'backtab', 'enter'); // from the choices up to the last file but one
+    await c.press('backtab', 'enter'); // from the note up to the last file but one: no other choice is between them
     expect(c.a.mode.kind).toBe('file');
     expect(c.opened).toEqual([]);
     expect(c.text()).toMatch(/▸ notes\.txt[\s\S]+one[\s\S]+ {8}two/);
@@ -237,7 +237,9 @@ describe('the canvas under the card', () => {
     const { placed } = layer.stats;
     expect(placed).toContain('node:land_gate');
     await c.press('enter');
-    expect(layer.stats.hidden).toEqual(placed);
+    // The gate is not raised under the card, so its raised picture is of no use there.
+    expect(layer.stats.hidden).toEqual(placed.filter((x) => x !== 'node:land_gate'));
+    expect(layer.stats.placed).toEqual([]);
     await c.press('v');
     expect(layer.stats.placed).toEqual([]);
     await c.press('esc', 'esc');

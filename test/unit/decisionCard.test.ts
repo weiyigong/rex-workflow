@@ -253,6 +253,8 @@ describe('feedback', () => {
     expect(c.text()).toContain('Feedback for Run the tests again (required)');
     expect(c.text()).toContain('from before!');
     c.press('esc');
+    expect([c.closed(), c.model.phase.kind]).toEqual([0, 'choosing']);
+    c.press('esc');
     expect(c.closed()).toBe(1);
     expect(c.model.draft).toBe('from before!');
   });

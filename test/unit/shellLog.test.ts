@@ -277,7 +277,7 @@ describe('the canvas', () => {
     a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write() {}, off() {} } as unknown as NodeJS.WriteStream);
     a.rex = { sessionOf: async () => 's1', listBlocks: async () => [{ block_id: 'b1', window_id: 'w1' }], newFloating: async (...x: unknown[]) => void opened.push(x), ...rex };
     a.ipc = { call: async () => ({ ok: true }), close() {} };
-    a.view_ = async (n: NodeView) => void viewed.push(n.id);
+    a.read = async (n: NodeView) => void viewed.push(n.id);
     a.scr.resize(100, 24);
     a.update(snap(over));
     return { a, opened, viewed };

@@ -151,6 +151,9 @@ export function editWheel(e: TextEdit, d: number, h: number, o: EditSize): boole
   return moved;
 }
 
+/** The row of the text that the cursor is on. */
+export const cursorRow = (e: TextEdit, o: EditSize): number => rowOf(rowsFor(e, o), e.pos);
+
 /** Scroll so the cursor's row is one of the `h` shown. */
 export function showCursor(e: TextEdit, h: number, o: EditSize): void {
   const rows = rowsFor(e, o);

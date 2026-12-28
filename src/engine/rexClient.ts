@@ -102,6 +102,19 @@ const VIEWER_TIMEOUT_MS = 6000;
 const refusalOf = (stderr: string): string =>
   stderr.trim().split('\n')[0]!.replace(/^Error: (stream response "[^"]*" failed: )?/, '').replace(/ \(status=\d+ code=\w+\)$/, '').replace(/: (?:open|stat|lstat|read) \/.*: (?=[^:]+$)/, ': ');
 
+/** Does Rex say that there is no such block (any more)? A file that is not there is something else, and so is a server that is not. */
+export const isBlockClosedError = (stderr: string): boolean => !/\bcode=refused\b/.test(stderr) && /not found|no such(?! file)|unknown block|no open block has ID/i.test(stderr);
+
+const MAX_REASON = 160;
+
+/** Why a call went wrong, for a person: in a few words, without the command, its files or the paths, all of which can be long. */
+export function reasonOf(e: unknown): string {
+  const said = e instanceof RexError ? refusalOf(e.stderr) : e instanceof Error ? e.message : String(e);
+  // What Node says of a program that said nothing itself is all of its arguments.
+  const line = /^Command failed/.test(said) ? 'Rex did not answer' : said.trim().split('\n')[0]!.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').trim();
+  return line.length > MAX_REASON ? `${line.slice(0, MAX_REASON - 1)}…` : line || 'Rex gave no reason';
+}
+
 /** API revision of Rex 1.0.2, which creates every block on its own host. Later ones may not (`split --host`). */
 const LAST_LOCAL_ONLY_REVISION = 41;
 
@@ -173,8 +186,8 @@ export class RexClient {
     });
   }
 
-  async json<T>(args: string[], input?: string): Promise<T> {
-    const out = await this.run(args, input);
+  async json<T>(args: string[], input?: string, timeoutMs?: number): Promise<T> {
+    const out = await this.run(args, input, timeoutMs);
     const t = out.trim();
     return (t ? JSON.parse(t) : null) as T;
   }
@@ -286,7 +299,7 @@ export class RexClient {
       await this.blockCall(blockId, 'size');
       return true;
     } catch (e) {
-      if (e instanceof RexError && /not found|no such|unknown block/i.test(e.stderr)) return false;
+      if (e instanceof RexError && isBlockClosedError(e.stderr)) return false;
       throw e;
     }
   }
@@ -382,7 +395,7 @@ export class RexClient {
 
   /** Does this server make blocks of the type `flavor`? */
   async offers(flavor: string): Promise<boolean> {
-    const r = await this.json<{ creators?: { flavors?: { flavor?: string }[] | null }[] | null } | null>(['block', 'types', '--json']);
+    const r = await this.json<{ creators?: { flavors?: { flavor?: string }[] | null }[] | null } | null>(['block', 'types', '--json'], undefined, VIEWER_TIMEOUT_MS);
     return !!r?.creators?.some((c) => c.flavors?.some((f) => f.flavor === flavor));
   }
 
@@ -411,7 +424,7 @@ export class RexClient {
     } catch (e) {
       if (!(e instanceof RexError)) throw e;
       if (/\bcode=refused\b/.test(e.stderr)) return { status: 'refused', why: refusalOf(e.stderr) };
-      if (/no open block has ID/i.test(e.stderr)) return { status: 'closed' };
+      if (isBlockClosedError(e.stderr)) return { status: 'closed' };
       throw e;
     }
   }

@@ -4,16 +4,15 @@
  * screen, no files and no Rex in here, so every host shows the same.
  */
 import { attentionReason, isQuiet } from '../schema/attention.ts';
-import type { EdgeDelivery, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import type { DeliveryKind, EdgeDelivery, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { renderParamsOnly } from '../schema/template.ts';
 import { commandText } from '../schema/shell.ts';
 import { FAILURE_PORT, type NodeType } from '../schema/workflow.ts';
-import { fit, wrap } from './buffer.ts';
 import { stageTitle } from './calm.ts';
 import { type ControlId, commonName, decisionPage } from './inspectorDecision.ts';
 import type { DecisionModel } from './decisionModel.ts';
 import { type CardState, atWork, awaitsSignal, commandLines, duration, humanize, waitText } from './graphModel.ts';
-import { GAP, type Piece, type Row, type StepFile, fileRow, heading, pair, piece, prose } from './inspectorRows.ts';
+import { GAP, type Piece, type Row, type StepFile, clip, fileRow, heading, linesOf, pair, piece, prose, title } from './inspectorRows.ts';
 import { ICON } from './renderer.ts';
 
 /** A step as the workflow that the run froze has it. All of it may be missing. */
@@ -25,12 +24,15 @@ export interface StepDef {
   role?: string;
   workspace?: string;
   prompt?: string;
+  /** Of a join: `dispatched` waits only for the steps that its dispatcher started this time. */
+  mode?: string;
   show?: ('integration_diff' | { node: string; artifact?: 'output' | 'diff' | 'log' })[];
 }
 
-/** `lines`: of a diff, what it adds and removes. */
+/** `lines`: of a diff, what it adds and removes. `denied`: it is there, but is not to be read, and why. */
 export interface FileFact {
   size: number;
+  denied?: string;
   lines: { added: number; removed: number } | null;
 }
 
@@ -56,6 +58,10 @@ export interface ViewerNote {
   file: string | null;
   behind: boolean;
 }
+
+type Edge = RunSnapshot['edges'][number];
+/** An edge into a join, and the step that it comes from. */
+interface Feed { e: Edge; from: NodeView }
 
 const TYPE_WORDS: Record<string, string> = { gate: 'decision', shell: 'script', wait: 'wait' };
 const base = (file: string) => file.slice(file.lastIndexOf('/') + 1);
@@ -98,11 +104,26 @@ export class StepInspectorModel {
     this.files = this.filesOf();
   }
 
-  /** All that there is to read of the step, and which of it `item` is. */
+  /**
+   * All that there is to read of the step, under names that tell them apart, and which of it `item` is (without one, the
+   * first). -1: it is not there any more, and nothing else is to take its place.
+   */
   pickOf(item: string | null): { files: StepFile[]; index: number } {
+    const files = this.named();
+    const at = item && fileOf(item);
+    return { files, index: at ? files.findIndex((f) => f.path === at) : Math.min(0, files.length - 1) };
+  }
+
+  /** The files that can be opened. Where two have one name, it says whose they are. */
+  private named(): StepFile[] {
     const files = this.files.filter((f) => f.path !== null);
-    const at = item?.startsWith('see:') ? this.o.decision?.evidence[Number(item.slice(4))]?.file : item?.startsWith('file:') ? item.slice(5) : undefined;
-    return { files, index: Math.max(0, files.findIndex((f) => f.path === at)) };
+    const alone = (all: StepFile[], f: StepFile) => all.filter((x) => x.name === f.name).length === 1;
+    const whose = files.map((f) => {
+      const [, id, iter] = IN_STEP.exec(f.path!) ?? [];
+      const of = this.o.snap.nodes.find((n) => (id ? n.id === id : n.artifact === f.path))?.label ?? id;
+      return alone(files, f) || !of ? f : { ...f, name: `${f.name} (${of}${iter && iter !== '1' ? ` · iter ${iter}` : ''})` };
+    });
+    return whose.map((f) => (alone(whose, f) ? f : { ...f, name: `${f.name} (${f.path!.split('/').slice(-3, -1).join('/')})` }));
   }
 
   rows(w: number, o: { textRows?: number; active?: boolean } = {}): Row<ItemId>[] {
@@ -110,7 +131,7 @@ export class StepInspectorModel {
     if (decision) return decisionPage(decision, w, { active: !!o.active, textRows: o.textRows ?? 0, files: this.files, notice: this.viewerRows(w), routes: this.routes(w), meta: this.meta(w), reason: this.gateReason(decision, w) });
     const n = this.node;
     return [
-      ...pair([piece(fit(n.label, w), 'fg', true)], stateWords(n, this.o.state), w),
+      ...title(n.label, stateWords(n, this.o.state), w),
       ...this.meta(w),
       ...this.viewerRows(w),
       ...section(this.reason(w)),
@@ -173,9 +194,9 @@ export class StepInspectorModel {
     const def = this.facts.step(n.id);
     if (n.type === 'shell' && def && (def.cmd !== undefined || def.argv)) {
       const told = def.argv ? commandText({ argv: def.argv.map((a) => this.filled(a)) }) : this.filled(def.cmd!);
-      const rows = wrap(told.trim(), w - 4);
-      out.push(heading('Command'), ...rows.slice(0, 5).map((t, i): Row<never> => ({ l: [piece(i ? '    ' : '  $ ', 'dim'), piece(i === 4 && rows.length > 5 ? fit(`${t} …`, w - 4) : t)] })));
-      out.push(...wrap([def.cwd ?? 'repo', ...(def.subdir ? [def.subdir] : [])].join('/'), w - 7).map((t, i): Row<never> => ({ l: [piece(i ? '       ' : '  cwd  ', 'dim'), piece(t, 'muted')] })));
+      const rows = linesOf(told.trim(), w - 4);
+      out.push(heading('Command'), ...rows.slice(0, 5).map((t, i): Row<never> => ({ l: [piece(i ? '    ' : '  $ ', 'dim'), piece(i === 4 && rows.length > 5 ? clip(`${t} …`, w - 4) : t)] })));
+      out.push(...linesOf([def.cwd ?? 'repo', ...(def.subdir ? [def.subdir] : [])].join('/'), w - 7).map((t, i): Row<never> => ({ l: [piece(i ? '       ' : '  cwd  ', 'dim'), piece(t, 'muted')] })));
     }
     const next = this.next();
     if (next) out.push(...(out.length ? [GAP] : []), heading('Next'), ...prose(next, w));
@@ -215,14 +236,16 @@ export class StepInspectorModel {
   private told(file: string, whose: boolean): StepFile {
     const { snap, viewer } = this.o;
     const name = base(file);
-    const id = /\/nodes\/([^/]+)\/iter-\d+\/[^/]+$/.exec(file)?.[1];
+    const id = IN_STEP.exec(file)?.[1];
     const owner = snap.nodes.find((n) => (id ? n.id === id : n.artifact === file && n.id !== this.node.id));
     const fact = this.facts.file(file);
     if (!fact && this.facts !== NO_FACTS) return { name, note: 'not there any more', path: null };
+    if (fact?.denied) return { name, note: fact.denied, path: null };
     const of = whose && owner && owner.id !== this.node.id ? owner.label : '';
     const lines = fact?.lines ? `+${fact.lines.added} −${fact.lines.removed}` : '';
-    const what = isWritten(snap, file) ? 'writing'
-      : viewer?.file === file && viewer.behind ? 'changed · open again'
+    // First of all, as also a file that is still written may be behind in the viewer: Rex refused to read it again.
+    const what = viewer?.file === file && viewer.behind ? 'changed · open again'
+      : isWritten(snap, file) ? 'writing'
       : name === 'gate.md' ? 'summary'
       : name === 'prompt.md' ? 'its task'
       : lines || (of ? '' : fact ? sizeOf(fact.size) : '');
@@ -237,10 +260,10 @@ export class StepInspectorModel {
     for (const s of def?.show ?? []) {
       const n = typeof s === 'string' ? null : this.o.snap.nodes.find((x) => x.id === s.node);
       const what = typeof s === 'string' ? 'diff' : (s.artifact ?? 'output');
-      const file = typeof s === 'string' ? 'integration.diff' : what === 'diff' ? 'diff.patch' : what === 'log' ? 'shell.log' : MAIN[n?.type ?? ''] ?? 'output.md';
+      const file = typeof s === 'string' ? 'integration.diff' : what === 'diff' ? 'diff.patch' : what === 'log' ? 'shell.log' : (SHOWN[n?.type ?? ''] ?? 'output.md');
       if ([...there].some((f) => base(f) === file && (!n || f.includes(`/nodes/${n.id}/`)))) continue;
       const note = n?.iter ? 'none' : 'not run yet';
-      out.push(what === 'log' && n ? { name: `${n.id}.log`, note, path: null } : { name: file, note: [n?.label, note].filter(Boolean).join('  '), path: null });
+      out.push({ name: file, note: [n?.label, note].filter(Boolean).join('  '), path: null });
     }
     return out;
   }
@@ -251,19 +274,61 @@ export class StepInspectorModel {
 
   // --- what comes next, and the routes -------------------------------------------
 
-  /** The steps that a join waits for, instead of it. */
-  private before(id: string): NodeView[] {
-    const { nodes, edges } = this.o.snap;
-    const n = nodes.find((x) => x.id === id);
-    return n?.type === 'join' ? [...new Set(edges.filter((e) => e.to === id).flatMap((e) => this.before(e.from)))] : n ? [n] : [];
+  private readonly fed = new Map<string, Feed[]>();
+
+  /** What leads into a join, or into one before it. A way back leads there too, but no further: a loop may go through the join itself. */
+  private into(id: string): Feed[] {
+    const known = this.fed.get(id);
+    if (known) return known;
+    this.fed.set(id, []); // while it is being told, it leads into nothing
+    const all = this.o.snap.edges.filter((e) => e.to === id).flatMap((e): Feed[] => {
+      const from = this.o.snap.nodes.find((n) => n.id === e.from);
+      return !from ? [] : from.type === 'join' && !e.loop ? this.into(from.id) : [{ e, from }];
+    });
+    const out = [...new Set(all)];
+    this.fed.set(id, out);
+    return out;
   }
 
-  private after(id: string, seen = new Set<string>()): NodeView | undefined {
+  /** The steps that a join waits for, instead of it. */
+  private before(id: string): NodeView[] {
+    const n = this.o.snap.nodes.find((x) => x.id === id);
+    return n?.type === 'join' ? [...new Set(this.into(id).filter((x) => !x.e.loop).map((x) => x.from))] : n ? [n] : [];
+  }
+
+  /**
+   * The steps that a join waits for in this round. Where a step before them picks which of them start (a lead with its
+   * helpers), those that did, or `null` as long as nobody can tell.
+   */
+  private round(id: string): NodeView[] | null {
+    const all = this.before(id);
+    const mode = this.facts.step(id)?.mode;
+    const { edges } = this.o.snap;
+    const ports = (x: NodeView) => edges.filter((e) => e.to === x.id && !e.loop).map((e) => ({ from: e.from, port: e.port }));
+    const picked = mode ? mode === 'dispatched' : all.some((x) => all.some((y) => x !== y && ports(x).some((p) => ports(y).some((q) => p.from === q.from && p.port !== q.port))));
+    if (!picked) return all;
+    const here = all.filter((x) => this.inRound(x));
+    return here.length ? here : null;
+  }
+
+  /** Was it started by what is still the latest iteration of the step before it? */
+  private inRound(n: NodeView): boolean {
+    const { edges, nodes } = this.o.snap;
+    if (!n.iter || n.status === 'not reached' || n.status === 'superseded') return false;
+    return (n.arrivals ?? []).every((d) => {
+      const from = edges.find((e) => e.id === d.edgeId)?.from;
+      return (nodes.find((x) => x.id === from)?.iter ?? d.fromIteration) === d.fromIteration;
+    });
+  }
+
+  /** The steps that a join starts, instead of it. */
+  private after(id: string, seen = new Set<string>()): NodeView[] {
     const { nodes, edges } = this.o.snap;
     const n = nodes.find((x) => x.id === id);
-    if (n?.type !== 'join' || seen.has(id)) return n;
-    const on = edges.find((e) => e.from === id && !e.loop);
-    return on ? this.after(on.to, seen.add(id)) : n;
+    if (n?.type !== 'join' || seen.has(id)) return n ? [n] : [];
+    seen.add(id);
+    const on = edges.filter((e) => e.from === id && !e.loop).flatMap((e) => this.after(e.to, seen));
+    return on.length ? [...new Set(on)] : [n];
   }
 
   /** In one or two sentences, what has to happen for the run to come here or to go on from here. */
@@ -274,26 +339,49 @@ export class StepInspectorModel {
     if (n.holds?.length || n.rerunnable || isQuiet(n) || n.status === 'needs you') return 'Press r for what can be done about it.';
     const { edges } = snap;
     if (!n.iter || n.status === 'idle' || n.status === 'queued' || n.status === 'not reached') {
+      if (n.status === 'queued') return 'It starts as soon as it can.';
       const into = edges.filter((e) => e.to === n.id && !e.loop);
+      const one = into.length === 1 ? snap.nodes.find((x) => x.id === into[0]!.from) : undefined;
+      if (one?.type === 'join') return `Starts ${this.afterJoin(one.id)}.`;
       const from = [...new Set(into.flatMap((e) => this.before(e.from)))].filter((x) => x.type !== 'start');
-      if (n.status === 'queued' || !from.length) return n.status === 'queued' ? 'It starts as soon as it can.' : null;
-      const joined = into.length === 1 && snap.nodes.find((x) => x.id === into[0]!.from)?.type === 'join';
+      if (!from.length) return null;
       if (from.length === 1 && from[0]!.type === 'gate') return `Starts after your decision at ${from[0]!.label}.`;
-      return `Starts after ${joined ? namesOf(from) : from.map((x) => x.label).join(' or ')} ${from.length > 1 && joined ? 'finish' : 'finishes'}.`;
+      return `Starts after ${from.map((x) => x.label).join(' or ')} finishes.`;
     }
     if (n.finished_at || n.type === 'gate') return null;
     const ways = edges.filter((e) => e.from === n.id);
-    const on = ways.filter((e) => !e.loop && e.port !== FAILURE_PORT[n.type as NodeType]).sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0))[0];
-    const to = on && this.after(on.to);
-    if (!on || !to) return null;
-    const does = to.type === 'gate' ? `You decide at ${to.label}` : to.type === 'end' ? 'The run ends' : `${to.label} starts`;
-    const all = this.before(on.to === to.id ? n.id : on.to);
-    if (all.length > 1) {
-      const through = all.filter((x) => x.id !== n.id && x.finished_at);
-      return `${does} after ${namesOf(all)} finish.${through.length ? ` ${join(through.map((x) => x.label))} ${through.length > 1 ? 'are' : 'is'} done.` : ''}`;
+    const ahead = ways.filter((e) => !e.loop && e.port !== FAILURE_PORT[n.type as NodeType]).sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
+    // Together what happens together: a planner may start all of the coders with one verdict.
+    const told = new Map<string, { joins: string | null; starts: NodeView[]; more: string[] }>();
+    for (const e of ahead) {
+      const joins = this.isJoin(e.to) && this.before(e.to).length > 1 ? e.to : null;
+      const when = joins ? this.afterJoin(joins, n) : n.type === 'wait' || ways.some((x) => x.port !== e.port) ? condition(e.port) : 'once it is done';
+      const it = told.get(when) ?? { joins, starts: [], more: [] };
+      told.set(when, it);
+      for (const to of this.after(e.to)) {
+        if (to.type === 'gate') it.more.push(`you decide at ${to.label}`);
+        else if (to.type === 'end') it.more.push('the run ends');
+        else if (!it.starts.includes(to)) it.starts.push(to);
+      }
     }
-    const when = n.type === 'wait' ? 'when the signal comes' : ways.some((e) => e.port !== on.port) ? condition(on.port) : 'once it is done';
-    return `${does} ${when}.`;
+    return [...told].map(([when, { joins, starts, more }]) => {
+      const does = join([...(starts.length ? [`${namesOf(starts)} ${starts.length > 1 ? 'start' : 'starts'}`] : []), ...new Set(more)]);
+      const done = joins ? (this.round(joins) ?? []).filter((x) => x.id !== n.id && x.finished_at) : [];
+      // The names of steps stay as they are; only words of ours begin a sentence.
+      return `${starts.length ? does : does.replace(/^./, (c) => c.toUpperCase())} ${when}.${done.length ? ` ${join(done.map((x) => x.label))} ${done.length > 1 ? 'are' : 'is'} done.` : ''}`;
+    }).join(' ') || null;
+  }
+
+  private isJoin(id: string): boolean {
+    return this.o.snap.nodes.some((n) => n.id === id && n.type === 'join');
+  }
+
+  /** `after both coders finish`: what a join waits for, as far as that is known. `n`: a step that is at work in it, so it counts. */
+  private afterJoin(id: string, n?: NodeView): string {
+    const all = this.round(id);
+    if (!all) return `after those of ${join(this.before(id).map((x) => x.label))} that are started finish`;
+    const of = n && !all.includes(n) ? [...all, n] : all;
+    return `after ${namesOf(of)} ${of.length > 1 ? 'finish' : 'finishes'}`;
   }
 
   /** Every way to and from the step, drawn on the graph or not. What has not happened is said as a condition. */
@@ -303,41 +391,55 @@ export class StepInspectorModel {
     const kinds = new Map(nodes.map((x) => [x.id, x]));
     const came = (n.arrivals ?? []).flatMap(flat);
     const known = !!n.arrivals;
-    const took = (id: string, kind?: string) => came.some((d) => d.edgeId === id && (!kind || d.kind === kind)) || (!known && !!transitions?.some((t) => t.edgeId === id && (!kind || t.kind === kind)));
+    // Only what a delivery says has happened: a loop that ran out went elsewhere, and not every step before a join is part of each round.
+    const took = (id: string, kind: DeliveryKind) => (known ? came : (transitions ?? [])).some((d) => d.edgeId === id && d.kind === kind);
     const rows: Row<never>[] = [];
     const said = new Set<string>();
     const say = (arrow: string, other: string, why: string) => {
       if (said.has(`${arrow}${other}${why}`)) return;
       said.add(`${arrow}${other}${why}`);
-      rows.push(...pair([piece(`  ${arrow} `, 'dim'), piece(fit(other, w - 4), 'muted')], [piece(why, 'dim')], w));
+      rows.push(...pair([piece(`  ${arrow} `, 'dim'), piece(clip(other, w - 4), 'muted')], [piece(why, 'dim')], w));
     };
     // The choices of an open decision stand over the routes, by their numbers.
-    const chosen = (e: RunSnapshot['edges'][number]) => {
+    const chosen = (e: Edge) => {
       const from = kinds.get(e.from);
       const i = from?.type === 'gate' ? (from.choices ?? []).findIndex((c) => c.id === e.port) : -1;
       return from?.type !== 'gate' ? null : this.o.decision && from === n && i >= 0 ? `choice ${i + 1}` : `if you choose ${from.choices?.[i]?.label ?? humanize(e.port)}`;
     };
-    const loop = (e: RunSnapshot['edges'][number]) => (chosen(e) ? `${chosen(e)} · ↺ ${e.traversals}/${e.max ?? '∞'}` : e.traversals ? `returned ↺ ${e.traversals}/${e.max ?? '∞'}` : `if sent back · ↺ 0/${e.max ?? '∞'}`);
-    const only = (e: RunSnapshot['edges'][number]) => edges.every((x) => x.from !== e.from || x.port === e.port);
-    const ahead = (e: RunSnapshot['edges'][number]) => {
-      if (e.loop) return loop(e);
+    const used = (e: Edge) => `↺ ${e.traversals}/${e.max ?? '∞'}`;
+    const back = (e: Edge, went: boolean) => (went ? `returned ${used(e)}` : chosen(e) ? `${chosen(e)} · ${used(e)}` : `if sent back · ${used(e)}`);
+    /** It did come here: this iteration by it, as far as the daemon says what started it. */
+    const cameBack = (e: Edge) => (known ? took(e.id, 'loop') : e.traversals > 0);
+    const only = (e: Edge) => edges.every((x) => x.from !== e.from || x.port === e.port);
+    const ahead = (e: Edge) => {
+      if (e.loop) return back(e, e.traversals > 0 && !chosen(e));
       return chosen(e) ?? (only(e) ? 'when done' : condition(e.port));
     };
     for (const e of edges) {
       if (e.to === n.id) {
-        const all = this.before(e.from);
-        const why = e.loop ? loop(e) : took(e.id) ? 'started it' : all.length > 1 ? afterAll(all.length) : ahead(e);
-        for (const x of all) say('←', x.label, why);
+        const from = kinds.get(e.from);
+        const started = took(e.id, 'forward');
+        if (from?.type !== 'join' || e.loop) say('←', from?.label ?? e.from, e.loop ? back(e, cameBack(e)) : started ? 'started it' : ahead(e));
+        else {
+          const round = this.round(e.from);
+          for (const { e: x, from: by } of this.into(e.from)) {
+            say('←', by.label, x.loop ? back(x, started && cameBack(x))
+              : started ? (took(x.id, 'forward') ? 'started it' : this.inRound(by) && by.finished_at ? 'done before' : 'not this time')
+              : !round?.includes(by) ? 'if it is started' : round.length > 1 ? afterAll(round.length) : ahead(x));
+          }
+        }
       }
       if (e.on_exhausted === n.id) say('←', kinds.get(e.from)?.label ?? e.from, edges.some((x) => x.from === e.from && x.on_exhausted === n.id && took(x.id, 'exhausted')) ? `after ${retries(e.max)}` : 'if unresolved');
     }
     for (const e of edges) {
       if (e.from !== n.id) continue;
-      const to = this.after(e.to);
-      const all = this.before(e.to);
-      const stop = to?.type === 'end' && to.outcome !== 'completed' && !!to.outcome;
+      const joins = this.isJoin(e.to) && this.before(e.to).length > 1;
+      const all = this.round(e.to);
+      const why = !joins || e.loop ? ahead(e) : !all ? 'after those started' : all.length > 1 ? afterAll(all.length) : ahead(e);
       const stage = edges.filter((x) => x.from === e.from && x.port === e.port && x.loop === e.loop).map((x) => x.to);
-      say(stop ? '⊘' : '→', (e.loop ? null : commonName(stage)) ?? to?.label ?? e.to, e.to !== to?.id && all.length > 1 ? afterAll(all.length) : ahead(e));
+      const name = e.loop ? null : commonName(stage);
+      if (name) say('→', name, why);
+      else for (const to of this.after(e.to)) say(to.type === 'end' && to.outcome !== 'completed' && !!to.outcome ? '⊘' : '→', to.label, why);
       if (e.on_exhausted && e.on_exhausted !== 'blocked') say('→', kinds.get(e.on_exhausted)?.label ?? e.on_exhausted, `after ↺ ${e.max ?? 1}/${e.max ?? 1}`);
       else if (e.loop) say('⊘', 'the run stops', `after ↺ ${e.max ?? 1}/${e.max ?? 1}`);
     }
@@ -345,6 +447,12 @@ export class StepInspectorModel {
   }
 }
 
+/** What `show` means by the output of a step, as the daemon has it (engine/render.ts, `nodeInfo`): of a script not its log. */
+const SHOWN: Record<string, string> = { report: 'report.md', gate: 'feedback.md' };
+/** `<step>` and `<iteration>` of a file that a step left. */
+const IN_STEP = /\/nodes\/([^/]+)\/iter-(\d+)\/[^/]+$/;
+/** The path of the file that an item stands for. */
+export const fileOf = (item: string): string | undefined => /^(?:see|file):([\s\S]+)$/.exec(item)?.[1];
 const MAIN: Record<string, string> = { agent: 'output.md', shell: 'shell.log', report: 'report.md' };
 /** How long a gate waits: in minutes, as nothing on the screen may move while the run rests. */
 const minutes = (n: NodeView, now: number): string => (now - Date.parse(n.started_at!) < 60_000 ? '<1m' : duration(n, now).replace(/(m)\d+s$/, '$1'));
@@ -376,7 +484,6 @@ export function stageRows(members: readonly { node: NodeView; state: CardState |
     { l: [piece(stageTitle(members.map((m) => m.node.id)), 'fg', true)] },
     ...prose('Enter lists them.', w),
     GAP,
-    ...members.flatMap(({ node, state }) => pair([piece(`  ${fit(node.label, w - 2)}`, 'muted')], stateWords(node, state), w)),
+    ...members.flatMap(({ node, state }) => pair([piece(`  ${clip(node.label, w - 2)}`, 'muted')], stateWords(node, state), w)),
   ];
 }
-

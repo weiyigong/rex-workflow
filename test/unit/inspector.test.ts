@@ -220,7 +220,7 @@ describe('a decision in a pane of 100 × 30', () => {
     await t.press('2');
     expect(t.a.inline).toBe(true);
     const all = words(t);
-    for (const s of ['step 2 of 2', 'Branch main', 'Commit 1a2b3c4d5e', '3 commits over main', 'Tests passed', 'complete reviewer:', 'reviewed by hand']) expect(all).toContain(s);
+    for (const s of ['step 2 of 2', 'Branch main', 'Commit 1a2b3c4d5e', '3 commits over main', 'Tests ✓ passed', 'complete reviewer:', 'reviewed by hand']) expect(all).toContain(s);
     expect(side(t).map((l) => l.trim()).join('')).toContain(SHA);
     expect(marks(t)).toBe(1);
     expect(t.sent.every((s) => !s.params.confirm_sha)).toBe(true);
@@ -292,7 +292,7 @@ describe('a decision in a pane of 100 × 30', () => {
       expect(t.a.mode.card.model.phase.acked).toBe(false);
       const { approved_sha, test_status } = next.needs_confirm;
       expect(words(t)).toContain(approved_sha!.slice(0, 10));
-      expect(words(t)).toContain(test_status === 'failed' ? 'Tests FAILED' : 'Tests passed');
+      expect(words(t)).toContain(test_status === 'failed' ? 'Tests FAILED' : 'Tests ✓ passed');
       const n = t.sent.length;
       await t.press('y'); // still held
       expect(t.sent).toHaveLength(n);

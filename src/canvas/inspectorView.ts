@@ -42,9 +42,9 @@ export class StepInspectorView {
     return this.at;
   }
 
-  /** Is there anything to use in it? */
+  /** Is there anything to do in it for the keyboard: an item to use, or more to read than there is room for? */
   get usable(): boolean {
-    return this.shown.some((r) => r.id !== undefined);
+    return this.max > 0 || this.shown.some((r) => r.id !== undefined);
   }
 
   /** What can be used in it, in order. */
@@ -52,12 +52,24 @@ export class StepInspectorView {
     return [...new Set(this.shown.flatMap((r) => (r.id === undefined ? [] : [r.id])))];
   }
 
-  /** Give it the keyboard, on `item` or the first there is. False: it has nothing to use. */
+  /** Give it the keyboard, on `item` or the first there is. False: it has nothing to use, nor to scroll. */
   enter(item: ItemId | null = null): boolean {
     const all = this.items();
     this.at = item !== null && all.includes(item) ? item : (all[0] ?? null);
     this.reveal = true;
-    return this.at !== null;
+    return this.usable;
+  }
+
+  /** Have the keyboard on `item` again with the next frame, if it is still there. */
+  keep(item: ItemId | null): void {
+    this.at = item;
+    this.reveal = true;
+  }
+
+  /** Is the first row of the item that has the keyboard on the screen? */
+  private get inSight(): boolean {
+    const y = this.shown.findIndex((r) => r.id === this.at) - this.scroll;
+    return y >= 0 && y < (this.rect?.h ?? 0) - (this.cut ? 1 : 0);
   }
 
   key(k: Key): InspectorEvent | undefined {
@@ -67,7 +79,11 @@ export class StepInspectorView {
     }
     switch (k.name) {
       case 'esc': return { kind: 'leave' };
-      case 'enter': return this.at === null || k.alt || k.burst ? null : { kind: 'use', item: this.at };
+      case 'enter':
+        if (this.at === null || k.alt || k.burst) return null;
+        // Nobody uses what they cannot see: the first Enter brings it into view.
+        if (!this.inSight) return (this.reveal = true), null;
+        return { kind: 'use', item: this.at };
       case 'down': case 'tab': return this.move(1);
       case 'up': case 'backtab': return this.move(-1);
       case 'pgup': case 'pgdn': return this.wheel((k.name === 'pgdn' ? 1 : -1) * Math.max(1, (this.rect?.h ?? 2) - 2)), null;
@@ -78,6 +94,7 @@ export class StepInspectorView {
 
   private move(d: 1 | -1): null {
     const all = this.items();
+    if (!all.length) return this.wheel(d), null;
     const i = this.at === null ? -1 : all.indexOf(this.at);
     this.at = all[(i + d + all.length) % all.length] ?? null;
     this.reveal = true;
@@ -100,6 +117,7 @@ export class StepInspectorView {
     this.rect = null;
     this.at = null;
     this.shown = [];
+    this.max = 0;
   }
 
   /** `of`: names the step; another one starts at its top. Null: `rows` are not of one step. */

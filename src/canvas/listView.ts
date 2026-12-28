@@ -41,14 +41,17 @@ export function drawRunRow(scr: Screen, p: Palette, r: Rect, n: RunRow, y: numbe
     if (o.signalFirst && !signalFits(n, now, room - textWidth(time))) time = ' ';
     text = waitText(n, now, room - textWidth(time))!;
   }
-  scr.text(r.x, y, selected ? '› ' : '  ', { fg: p.accent, bg });
-  let x = scr.text(state.x, y, state.text, state.style);
-  if (badge.tone === 'ok') scr.text(state.x, y, badge.icon, state.mark);
-  x = scr.text(x, y, time, { fg: p.dim, bg });
-  if (n.provider) x = scr.text(x, y, fit(n.provider, r.w < 44 ? 6 : 14) + ' ', { fg: p.dim, bg });
-  if (n.block_id && o.openPanes?.has(n.block_id)) x = scr.text(x, y, '↗ ', { fg: p.accent, bg });
-  x = scr.text(x, y, fit(label, labelWidth), { bold: selected, bg });
-  if (text) scr.text(x + 1, y, fit(text, r.x + r.w - x - 1), { fg: needsAttention(n) ? toneColor(badge.tone, p) : p.dim, bg });
+  const end = r.x + r.w;
+  /** Nothing is written past the end of the row: beside it is the Inspector. */
+  const put = (x: number, t: string, style: Style) => (x < end ? scr.text(x, y, fit(t, end - x), style, end - x) : x);
+  put(r.x, selected ? '› ' : '  ', { fg: p.accent, bg });
+  let x = put(state.x, state.text, state.style);
+  if (badge.tone === 'ok') put(state.x, badge.icon, state.mark);
+  x = put(x, time, { fg: p.dim, bg });
+  if (n.provider) x = put(x, `${fit(n.provider, r.w < 44 ? 6 : 14)} `, { fg: p.dim, bg });
+  if (n.block_id && o.openPanes?.has(n.block_id)) x = put(x, '↗ ', { fg: p.accent, bg });
+  x = put(x, fit(label, Math.min(labelWidth, end - x)), { bold: selected, bg });
+  if (text) put(x + 1, text, { fg: needsAttention(n) ? toneColor(badge.tone, p) : p.dim, bg });
 }
 
 export function drawRunList(scr: Screen, p: Palette, r: Rect, st: ListState, nodes: readonly (RunRow & ListRow)[], now: number, openPanes?: ReadonlySet<string>, aside = false): void {

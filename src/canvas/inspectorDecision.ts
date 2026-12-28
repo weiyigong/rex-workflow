@@ -3,13 +3,12 @@
  * the page on which landing is confirmed. The DecisionModel says all of it, and the DecisionCard takes the keys: this
  * only words it for a narrow column.
  */
-import { fit, wrap } from './buffer.ts';
 import { stageName } from './calm.ts';
 import { type ChoiceRow, type DecisionModel, type LandingAudit, shortSha } from './decisionModel.ts';
-import { GAP, type Ink, type Piece, type Row, type StepFile, fileRow, heading, pair, piece, prose } from './inspectorRows.ts';
+import { GAP, type Ink, type Piece, type Row, type StepFile, clip, fileRow, heading, linesOf, pair, piece, prose, title } from './inspectorRows.ts';
 
-/** What can be used in a decision, on the card as in the Inspector. */
-export type ControlId = `see:${number}` | `pick:${string}` | 'text' | 'ack' | 'send' | 'cancel' | 'confirm' | 'back' | 'close';
+/** What can be used in a decision, on the card as in the Inspector. A file goes by its path: another one that comes meanwhile moves none of them. */
+export type ControlId = `see:${string}` | `pick:${string}` | 'text' | 'ack' | 'send' | 'cancel' | 'confirm' | 'back' | 'close';
 
 export interface DecisionPageOptions {
   /** The keyboard is in it. */
@@ -24,9 +23,9 @@ export interface DecisionPageOptions {
   routes: Row<never>[];
 }
 
-/** How the tests went at the commit: the word, its colour, and what else there is to know. */
+/** How the tests went at the commit (`passed` has a green `✓` before it): the word, its colour, and what else there is to know. */
 export const TESTS: Record<string, [word: string, ink: Ink, more?: string]> = {
-  passed: ['passed', 'ok'],
+  passed: ['passed', 'fg'],
   failed: ['FAILED', 'error'],
   skipped: ['SKIPPED', 'needs', 'no test command ran at this commit'],
   'not run': ['not run', 'quiet', 'at this commit'],
@@ -38,7 +37,7 @@ const LABEL_W = 10;
 export const NOTE_X = 5;
 
 const fact = (label: string, text: string, w: number, ink: Ink = 'fg', bold = false): Row<never>[] =>
-  wrap(text, w - LABEL_W).map((t, i) => ({ l: [piece((i ? '' : label).padEnd(LABEL_W), 'dim'), piece(t, ink, bold)] }));
+  linesOf(text, w - LABEL_W).map((t, i) => ({ l: [piece((i ? '' : label).padEnd(LABEL_W), 'dim'), piece(t, ink, bold)] }));
 
 /** What several steps are called together, `both coders`, if their names say what they are. */
 export function commonName(ids: string[]): string | null {
@@ -61,11 +60,11 @@ function choiceRows(m: DecisionModel, c: ChoiceRow, i: number, w: number, on: bo
   const id: ControlId = `pick:${c.id}`;
   const own = c.keys.find((k) => !/^[1-9]$/.test(k));
   const digit = c.keys.find((k) => /^[1-9]$/.test(k)) ?? ' ';
-  const face = wrap(c.label, w - NOTE_X - (own ? 2 : 0));
+  const face = linesOf(c.label, w - NOTE_X - (own ? 2 : 0));
   const leads = leadsTo(m, c);
   return [
     ...face.map((t, j): Row<ControlId> => ({ l: [piece(j ? '     ' : `  ${digit}  `, on ? 'fg' : 'muted', on), piece(t, 'fg', on)], ...(own && !j ? { r: [piece(own, 'muted')] } : {}), id })),
-    ...(leads ? wrap(leads, w - 7).map((t, j): Row<ControlId> => ({ l: [piece(j ? '       ' : '     → ', 'dim'), piece(t, 'dim')], id })) : []),
+    ...(leads ? linesOf(leads, w - 7).map((t, j): Row<ControlId> => ({ l: [piece(j ? '       ' : '     → ', 'dim'), piece(t, 'dim')], id })) : []),
   ];
 }
 
@@ -86,27 +85,27 @@ function confirmRows(m: DecisionModel, choice: ChoiceRow, a: LandingAudit, acked
     ...fact('Commit', a.sha ? shortSha(a.sha) : 'none', w, 'fg', true),
     ...Array.from({ length: Math.ceil(sha.length / shaW) }, (_, i): Row<never> => ({ l: [piece(' '.repeat(LABEL_W)), piece(sha.slice(i * shaW, (i + 1) * shaW), 'dim')] })),
     ...(a.commits ? fact('Changes', a.commits, w) : []),
-    ...fact('Tests', tests, w, ink, ink !== 'dim'),
+    ...fact('Tests', tests, w, ink, ink !== 'dim').map((r, i) => (i || a.tests !== 'passed' ? r : { l: [r.l[0]!, piece('✓ ', 'ok', true), ...r.l.slice(1)] })),
     ...(more ? fact('', more, w, 'muted') : []),
     ...a.overrides.flatMap((o) => fact('Override', o, w)),
     ...(note ? fact('Note', note, w) : []),
     GAP,
-    ...(a.ackRequired ? wrap(`${acked ? '[x]' : '[ ]'} Land untested code at ${shortSha(a.token)}`, w - 4).map((t, i): Row<ControlId> => ({ l: [piece(i ? '      ' : '  ', 'fg'), piece(t, 'fg', true)], ...(i ? {} : { r: key('A') }), id: 'ack' })) : []),
-    ...pair<ControlId>([piece(`  ${fit(choice.label, w - 2)}`, needs ? 'dim' : 'fg')], needs ? [piece('y, once accepted', 'dim')] : key('y'), w, 'confirm'),
+    ...(a.ackRequired ? linesOf(`${acked ? '[x]' : '[ ]'} Land untested code at ${shortSha(a.token)}`, w - 4).map((t, i): Row<ControlId> => ({ l: [piece(i ? '      ' : '  ', 'fg'), piece(t, 'fg', true)], ...(i ? {} : { r: key('A') }), id: 'ack' })) : []),
+    ...pair<ControlId>([piece(`  ${clip(choice.label, w - 2)}`, needs ? 'dim' : 'fg')], needs ? [piece('y, once accepted', 'dim')] : key('y'), w, 'confirm'),
     { l: [piece('  Back')], r: key('n'), id: 'back' },
   ];
 }
 
 export function decisionPage(m: DecisionModel, w: number, o: DecisionPageOptions): Row<ControlId>[] {
   const p = m.phase.kind === 'sending' ? m.phase.from : m.phase;
-  const head = (state: Piece[]) => pair([piece(m.label, 'fg', true)], state, w);
+  const head = (state: Piece[]) => title(m.label, state, w);
   const says: Row<never>[] = m.phase.kind === 'sending' ? [GAP, ...prose('Sending your decision…', w, 'fg', true)] : m.notice ? [GAP, ...prose(m.notice.text, w, m.notice.error ? 'error' : 'fg', true)] : [];
   if (p.kind === 'stale') {
     const wrote = m.draft.trim() ? [GAP, heading('What you wrote'), ...prose(m.draft.trimEnd(), w, 'fg')] : [];
     return [...head([]), ...prose(`◇ decision · iter ${m.iter}`, w), GAP, ...prose(`STALE · ${p.why}`, w, 'needs', true), ...prose('Nothing can be decided here any more.', w), ...wrote];
   }
   const you = head([piece('needs you', 'needs', true)]);
-  if (p.kind === 'confirming') return [...you, ...prose(`◇ ${p.choice.label} · step 2 of 2`, w), ...says, GAP, ...confirmRows(m, p.choice, p.audit, p.acked, w)];
+  if (p.kind === 'confirming') return [...you, ...prose(`◇ ${p.choice.label} · step 2 of 2`, w), ...o.notice, ...says, GAP, ...confirmRows(m, p.choice, p.audit, p.acked, w)];
   if (p.kind === 'decided') return [...you, ...prose(`Decided: ${p.choice.label}`, w)];
   const writing = p.kind === 'writing' ? p.choice : null;
   const choices = m.choices.flatMap((c, i) => {
@@ -116,7 +115,7 @@ export function decisionPage(m: DecisionModel, w: number, o: DecisionPageOptions
     const note: Row<ControlId> = { l: [piece('     Note', 'dim')], r: [piece(c.feedback, 'dim')], id: `pick:${c.id}` };
     return [...rows, note, ...Array.from({ length: o.textRows }, (): Row<ControlId> => ({ l: [], id: 'text' }))];
   });
-  const evidence = o.files.flatMap((f, i) => fileRow<ControlId>(f, w, `see:${i}`));
+  const evidence = o.files.flatMap((f) => fileRow<ControlId>(f, w, `see:${f.path}`));
   return [
     ...you,
     ...(o.active ? prose(`◇ your decision · iter ${m.iter}`, w) : o.meta),

@@ -83,10 +83,10 @@ const LOOKS = {
 };
 
 /** A monitor on a terminal that remembers what was written. */
-function monitor(first: RunSnapshot | null, o: { pixels?: boolean; reduced?: boolean; cols?: number; rows?: number; light?: boolean; list?: boolean } = {}) {
+function monitor(first: RunSnapshot | null, o: { pixels?: boolean; reduced?: boolean; cols?: number; rows?: number; light?: boolean; list?: boolean; inspector?: boolean } = {}) {
   vi.stubEnv('REX_WF_REDUCE_MOTION', o.reduced ? '1' : '');
   const a = new CanvasApp('r1') as any;
-  a.inspectorOn = false; // the motion of the graph and the list, at their full width, and under a card
+  a.inspectorOn = !!o.inspector; // without it, the motion of the graph and the list, at their full width, and under a card
   let bytes = '';
   a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write: (s: string) => void (bytes += s), off() {} } as unknown as NodeJS.WriteStream);
   a.ipc = { call: vi.fn(async () => ({ ok: true })), close() {} };
@@ -217,6 +217,22 @@ describe('the frame timer', () => {
       await key({ kind: 'key', name: 'esc' });
       expect(m.shown()).toMatch(SPIN);
       expect(vi.getTimerCount()).toBe(1);
+    }
+  });
+
+  it('goes on beside the Inspector, also while a decision is made in it, and never writes there', async () => {
+    const run = snap({ code: { status: 'working' }, ask: { status: 'waiting on you' } });
+    const m = monitor(run, { inspector: true });
+    const still = monitor(run, { inspector: true, reduced: true });
+    const side = m.a.graphRect().x + m.a.graphRect().w;
+    const key = (k: object) => Promise.all([m, still].map((x) => x.a.onKey({ ctrl: false, alt: false, shift: false, ...k })));
+    for (const open of [null, { kind: 'char', ch: 'd' }]) {
+      if (open) await key(open);
+      expect([m.a.mode.kind, m.a.dock() !== null, vi.getTimerCount()]).toEqual([open ? 'card' : 'normal', true, 1]);
+      const cells = m.frames(3000, () => moved(m, still)).flat();
+      expect(cells.length).toBeGreaterThan(0);
+      expect(cells.filter((c) => c.x >= side)).toEqual([]);
+      still.a.render();
     }
   });
 
