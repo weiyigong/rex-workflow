@@ -143,12 +143,12 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     console.log(`UX.4b evidence in ${base}`);
   }, 30_000);
 
-  it('registers three block types, and no method that takes a choice', async () => {
+  it('registers its block types, and no method that takes a choice', async () => {
     expect(await plugin()).toMatchObject({ version: PLUGIN_VERSION, creators: ['com.rexwf'] });
     const actions = await rex('actions');
     for (const m of ['decide_selected', 'edit_selected', 'open_selected', 'focus_selected']) expect(actions).toContain(`com.rexwf.${m}`);
     const s = await sessionOf('signing');
-    for (const f of ['home', 'needs_you', 'monitor']) {
+    for (const f of ['home', 'needs_you', 'monitor', 'canvas']) {
       const b = await newBlock(s, f);
       for (const m of ['decide', 'gate_decide', 'approve']) await expect(call(b, m, { node: 'sign', iter: 1, choice: 'approved' })).rejects.toThrow();
       await closeBlock(s, b);
@@ -422,7 +422,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     const session = JSON.parse(await rex('api', 'call', 'session.create', JSON.stringify({ label: 'quiet', initial_windows: [{ window_label: 'w', layout: { block: { flavor: 'com.superlogical.terminal.shell', options: { command: ['/bin/sh'] } } } }] }))).session_id as string;
     const b = await newBlock(session, 'home', { repo: e.repo });
     await listed(b, 'the live list', (l) => l.items.length);
-    // An open canvas starts the daemon again, as it should: close them all while the daemon cannot reopen them.
+    // A canvas in a terminal starts the daemon again, as it should: close them all while the daemon cannot reopen them.
     const pid = daemonPid(e)!;
     process.kill(pid, 'SIGSTOP');
     for (const { session_id } of (await api('session.list', {})).sessions)

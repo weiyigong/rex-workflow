@@ -77,18 +77,21 @@ describe.skipIf(!ok)('UX.4a: the blocks in Rex 1.1', { timeout: 90_000 }, () => 
     await waitFor('the pushed update on the screen', async () => (await text(needs)).includes('Drop the old table?'), 30_000, 100);
   });
 
-  it('puts a Monitor of the run below its canvas', async () => {
+  it('shows a run in a canvas block, and one run in a Monitor where that is asked for', async () => {
     const session = await sessionOf('setup');
-    const monitor = (await api('session.list_blocks', { session_id: session })).blocks.find((b: { flavor: string }) => b.flavor === 'com.rexwf.monitor');
-    expect(monitor).toBeTruthy();
+    const { canvas_block } = await status(e, 'setup');
+    const { blocks } = await api('session.list_blocks', { session_id: session });
+    expect(blocks.find((b: { block_id: string }) => b.block_id === canvas_block).flavor).toBe('com.rexwf.canvas');
+    expect(blocks.filter((b: { flavor: string }) => b.flavor === 'com.rexwf.monitor')).toEqual([]);
+    const monitor = await newBlock(session, 'monitor', { run: 'setup' });
     const l = await waitFor('the live step', async () => {
-      const v = await list(monitor.block_id);
+      const v = await list(monitor);
       return v.items.length ? v : null;
     });
     expect(l.items.map((i) => i.key)).toEqual(['setup/installer']);
-    expect((await status(e, 'setup')).canvas_block).not.toBe(monitor.block_id);
-    await call(monitor.block_id, 'toggle_filter');
-    expect((await list(monitor.block_id)).items.map((i) => i.node_id)).toContain('report');
+    await call(monitor, 'toggle_filter');
+    expect((await list(monitor)).items.map((i) => i.node_id)).toContain('report');
+    await api('block.close', { session_id: session, block_id: monitor });
   });
 
   it('selects with a click, highlights under the pointer, and scrolls with the wheel', async () => {
@@ -189,7 +192,9 @@ rex.sleep(tonumber(a.t) * 1000)
     expect(r.status).toBe('focused');
     expect(r.block_id).not.toBe(canvas_block);
     expect(await focusedBlock(plan)).toBe(r.block_id);
-    await waitFor('the decision', async () => /approve/i.test(await rex('capture', '-s', plan, '-b', r.block_id)));
+    expect((await list(r.block_id)).deciding).toBe(keyOf(await list(inPlan), 'plan'));
+    await call(r.block_id, 'resize', { columns: COLS, rows: ROWS });
+    await waitFor('the decision', async () => /approve/i.test(await text(r.block_id)));
     // The engine looks for the canvas that it recorded every 3 s. This one is enough for it.
     for (const end = Date.now() + 9000; Date.now() < end; await sleep(500)) expect(await canvases(plan)).toEqual([r.block_id]);
     await api('block.close', { session_id: plan, block_id: inPlan });
@@ -226,7 +231,7 @@ rex.sleep(tonumber(a.t) * 1000)
   });
 
   it('says that the daemon is gone, never starts it, and reconnects by itself', async () => {
-    // An open canvas starts the daemon again, as it should. Close them all while the daemon cannot
+    // A canvas in a terminal starts the daemon again, as it should. Close them all while the daemon cannot
     // reopen them, so that only the plugin could be what starts one here.
     const pid = daemonPid(e)!;
     process.kill(pid, 'SIGSTOP');

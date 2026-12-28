@@ -306,18 +306,22 @@ describe('read-only', () => {
 
   // UX.4a had no file that could decide. UX.4b adds exactly one, which only takes what a decision card sends
   // (test/unit/pluginCards.test.ts). The feed, the list and the methods still cannot.
-  it('only the feed and the decider connect to the daemon, and only the decider names a method that changes a run', () => {
+  // UX.8 added two: canvasLink.ts only answers whether a step was selected, and control.ts only takes what the canvas
+  // sends for a person's key (test/unit/canvasBlock.test.ts).
+  it('four files connect to the daemon, and only the decider and the control of the canvas can change a run', () => {
+    const may: Record<string, string[]> = { 'decider.ts': ['gate_decide'], 'control.ts': ['recover'], 'canvasLink.ts': ['canvas_focus_ack'] };
     const dir = path.join(import.meta.dirname, '..', '..', 'src', 'plugin');
     const using = new Set<string>();
     for (const f of fs.readdirSync(dir)) {
       const src = fs.readFileSync(path.join(dir, f), 'utf8');
-      const named = [...src.matchAll(/['"`.](gate_decide|recover|start_run|run_start|run_stop|shutdown_daemon|pause_run|startDaemonProcess|canvas_focus_ack)\b/g)].map((m) => m[1]);
-      expect(named, f).toEqual(f === 'decider.ts' ? ['gate_decide'] : []);
+      const named = new Set([...src.matchAll(/['"`.](gate_decide|recover|start_run|run_start|run_stop|shutdown_daemon|pause_run|startDaemonProcess|canvas_focus_ack)\b/g)].map((m) => m[1]));
+      expect([...named], f).toEqual(may[f] ?? []);
       if (/\b(IpcClient|connectDaemon|daemonSocket)\b/.test(src)) using.add(f);
       for (const m of src.matchAll(/connectDaemon\(([^)]*)\)/g)) expect(m[1], f).toBe('{ autostart: false }');
       if (/\bcardDecider\b/.test(src)) expect(['decider.ts', 'index.ts'], f).toContain(f);
+      if (/\brunControl\b/.test(src)) expect(['control.ts', 'canvasBlock.ts'], f).toContain(f);
       expect(src, f).not.toContain('docs/discussion');
     }
-    expect([...using].sort()).toEqual(['daemonFeed.ts', 'decider.ts']);
+    expect([...using].sort()).toEqual(['canvasBlock.ts', 'canvasLink.ts', 'control.ts', 'daemonFeed.ts', 'decider.ts']);
   });
 });

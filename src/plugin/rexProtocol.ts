@@ -1,7 +1,7 @@
 /**
  * The pipe protocol between Rex and an external block plugin (`rex.plugin{ command = … }`). Rex does not
- * document it: this file has all that rex-wf knows about it, measured on API revision 69
- * (docs/UX0_REX_BLOCK_SPIKE.md §4, §8 and §9), and refuses every other revision.
+ * document it: this file has all that rex-wf knows about it, measured on API revision 69,
+ * and refuses every other revision.
  *
  * Control messages are JSON lines on two inherited descriptors (`REX_PLUGIN_PIPES=in,out`). Each open
  * terminal is a Unix socket: the plugin sends 0x01 and a 16-byte token and then plain terminal output;
@@ -49,6 +49,8 @@ export interface MethodDef {
 
 export interface BlockContext {
   readonly id: string;
+  /** Where it was made. It may have been moved since. */
+  readonly session?: string;
   /** Terminal output. Dropped while no terminal is open. */
   write(s: string): void;
   emit(name: string, payload: object): void;
@@ -60,6 +62,8 @@ export interface PluginBlock {
   /** A terminal opened, possibly in place of an earlier one: start it from nothing. */
   open(size: Size): void;
   resize(size: Size): void;
+  /** Its terminal was closed. There may be another one later. */
+  detach?(): void;
   /**
    * `actions`: what the key in `data` is bound to, for the block to do or to leave (in a text field it is
    * text). Undefined when Rex does not say: a key release, or input that did not come from a keyboard.
@@ -70,7 +74,8 @@ export interface PluginBlock {
   call(method: string, args: Record<string, unknown>): unknown;
   /** Presentation preferences only: Rex writes them to disk. */
   save(): unknown;
-  close(): void;
+  /** Of what still goes on after this, the end of the process waits for a moment. */
+  close(): void | Promise<void>;
 }
 
 export interface FlavorDef {
@@ -169,7 +174,7 @@ class TerminalStream {
   private readonly text = new StringDecoder('utf8');
   /** From the frame before the next input. */
   private actions: BoundAction[] | undefined;
-  private readonly on: { input(d: string, actions?: BoundAction[]): void; resize(s: Size): void };
+  private readonly on: { input(d: string, actions?: BoundAction[]): void; resize(s: Size): void; closed(): void };
 
   constructor(id: number, sock: Duplex, token: string, on: TerminalStream['on']) {
     const secret = Buffer.from(token, 'base64url');
@@ -182,6 +187,7 @@ class TerminalStream {
     });
     sock.write(Buffer.concat([Buffer.from([1]), secret]));
     sock.on('data', (d: Buffer) => this.read(d));
+    sock.on('close', () => on.closed());
   }
 
   private read(d: Buffer): void {
@@ -258,6 +264,8 @@ export function pipeIO(pipes: { input: number; output: number }): PluginIO {
 }
 
 const STATE_FILE = 'state.json';
+/** How long the end of the process waits for blocks that have something to put away. */
+const LAST_WORD_MS = 1000;
 
 export class PluginConnection {
   private readonly def: PluginDef;
@@ -313,7 +321,7 @@ export class PluginConnection {
         this.event(m);
         return this.send({ type: 'ack', block_id: m.block_id, seq: m.seq });
       case 'shutdown':
-        return this.shutdown();
+        return void this.shutdown();
       case 'cancel': // names a request that is under way: it is answered when it is done
         return;
     }
@@ -334,13 +342,18 @@ export class PluginConnection {
     if (e && m.event?.type === 'keys_changed') this.guard(() => e.block.keysChanged(reportedKeys(this.def, m.event.payload)));
   }
 
-  private shutdown(): void {
+  private async shutdown(): Promise<void> {
+    const closing: Promise<void>[] = [];
     for (const [block_id, e] of this.blocks) {
-      this.guard(() => e.block.close());
+      this.guard(() => {
+        const done = e.block.close();
+        if (done) closing.push(done.catch(() => undefined));
+      });
       if (e.stream) this.send({ type: 'data.closed', block_id, stream_id: e.stream.id, code: 7, count: e.stream.sent, message: 'the plugin is shutting down' });
       e.stream?.end();
     }
     this.blocks.clear();
+    if (closing.length) await Promise.race([Promise.all(closing), new Promise((r) => setTimeout(r, LAST_WORD_MS).unref())]);
     this.bye('shutdown');
   }
 
@@ -359,7 +372,7 @@ export class PluginConnection {
     const e = this.blocks.get(m.block_id ?? '');
     switch (m.type) {
       case 'block.close':
-        if (e) this.guard(() => e.block.close());
+        if (e) this.guard(() => void e.block.close());
         e?.stream?.end();
         this.blocks.delete(m.block_id ?? '');
         return;
@@ -388,12 +401,13 @@ export class PluginConnection {
     };
     const ctx: BlockContext = {
       id: block_id,
+      ...(typeof m.session_id === 'string' ? { session: m.session_id } : {}),
       write: (s) => entry?.stream?.write(s),
       emit: (name, payload) => act('event', { name, payload }),
       // An action like any other: Rex ignores a `checkpoint` message of its own without a word.
       checkpoint: () => act('checkpoint', {}),
     };
-    this.blocks.get(block_id)?.block.close();
+    void this.blocks.get(block_id)?.block.close();
     const block = flavor.create(ctx, m.options ?? {}, m.type === 'block.restore' ? this.savedState(m.dir) : null);
     entry = { block, seq: 0, stream: null };
     this.blocks.set(block_id, entry);
@@ -410,9 +424,14 @@ export class PluginConnection {
 
   private async openTerminal(e: Entry, m: Msg): Promise<void> {
     const size: Size = { cols: m.size.columns, rows: m.size.rows, cellW: m.size.cell_width, cellH: m.size.cell_height };
-    const stream = new TerminalStream(m.stream_id, this.io.connect(this.endpoint), String(m.token), {
+    const stream: TerminalStream = new TerminalStream(m.stream_id, this.io.connect(this.endpoint), String(m.token), {
       input: (d, actions) => e.stream === stream && this.guard(() => e.block.input(d, actions)),
       resize: (s) => e.stream === stream && this.guard(() => e.block.resize(s)),
+      closed: () => {
+        if (e.stream !== stream) return;
+        e.stream = null;
+        this.guard(() => e.block.detach?.());
+      },
     });
     e.stream?.end();
     e.stream = stream;

@@ -6,20 +6,24 @@ set -eu
 cd "$(dirname "$0")/../.."
 [ "$#" -gt 0 ] || set -- test/e2e/projectCases.test.ts
 
-# UX.7 tests the file viewer, which needs the file methods of the server. No other case gets a server with them.
+# UX.7 and UX.8 test the file viewer, which needs the file methods of the server. Each runs by itself, and no other
+# case gets a server with them.
 viewer=0 others=0 some=0
 for arg in "$@"; do
   case "$arg" in
     --testNamePattern=*) some=1 ;;
     -*) printf 'Not an option here: %s\n' "$arg" >&2; exit 2 ;;
     *)
-      # A folder or a part of a name would bring ux7 to a server without the file methods, or another case to one with them.
+      # A folder or a part of a name would bring one of the two to a server without the file methods, or another case to one with them.
       [ -f "$arg" ] || { printf 'Not a test file: %s\n' "$arg" >&2; exit 2; }
-      if [ "${arg##*/}" = ux7.test.ts ]; then viewer=1; else others=1; fi ;;
+      case "${arg##*/}" in
+        ux7.test.ts | ux8.test.ts) viewer=$((viewer + 1)) ;;
+        *) others=1 ;;
+      esac ;;
   esac
 done
-if [ "$viewer$others" = 11 ]; then
-  echo 'Run test/e2e/ux7.test.ts by itself: only it has a server with file methods.' >&2
+if [ "$viewer" -gt 1 ] || { [ "$viewer" -eq 1 ] && [ "$others" -eq 1 ]; }; then
+  echo 'Run test/e2e/ux7.test.ts and test/e2e/ux8.test.ts each by itself: only they have a server with file methods.' >&2
   exit 2
 fi
 if [ "$viewer$others" = 00 ]; then

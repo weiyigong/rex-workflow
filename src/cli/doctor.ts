@@ -174,7 +174,7 @@ function pluginCheck(checks: Check[], bin: string | null, env: NodeJS.ProcessEnv
   } else if (can.version !== PLUGIN_VERSION) {
     checks.push({ name, status: 'warn', message: `Rex runs version ${can.version ?? '?'}, and this rex-wf has ${PLUGIN_VERSION}`, hint: `Restart it: ${RESTART_COMMAND}. Blocks that are open now get new actions when Rex restarts, or when you open them again.`, details });
   } else {
-    checks.push({ name, status: 'pass', message: `Home, Needs You and Monitor with the decision card: version ${can.version}, pid ${details?.pid ?? '?'}${details?.restarts ? `, restarted ${details.restarts} times` : ''}`, details });
+    checks.push({ name, status: 'pass', message: `Home, Needs You, Monitor and Canvas with the decision card: version ${can.version}, pid ${details?.pid ?? '?'}${details?.restarts ? `, restarted ${details.restarts} times` : ''}`, details });
   }
 }
 

@@ -1,8 +1,9 @@
 /** `rex-wf plugin`: the rex-wf blocks for Rex 1.1. Rex starts it, from `rex.plugin{ command = … }`. */
 import { binPath } from '../engine/ipcClient.ts';
-import { TerminalPresentationHost } from '../engine/presentationHost.ts';
+import { BlockPresentationHost } from '../engine/presentationHost.ts';
 import { RexClient } from '../engine/rexClient.ts';
-import { CREATOR, HOME, MONITOR, NEEDS_YOU, PLUGIN_VERSION } from './contract.ts';
+import { CANVAS_OPTIONS, CanvasBlock, type CanvasDeps } from './canvasBlock.ts';
+import { CANVAS, CREATOR, HOME, MONITOR, NEEDS_YOU, PLUGIN_VERSION } from './contract.ts';
 import { DaemonFeed } from './daemonFeed.ts';
 import { cardDecider } from './decider.ts';
 import type { DiscoveryOptions } from './discovery.ts';
@@ -15,7 +16,7 @@ import { NeedsYouBlock } from './needsYou.ts';
 import { PluginConnection, type PluginDef, pipeIO, pluginPipes } from './rexProtocol.ts';
 import type { BlockDeps } from './stepList.ts';
 
-export function pluginDef(deps: BlockDeps & { discovery?: DiscoveryOptions }): PluginDef {
+export function pluginDef(deps: BlockDeps & CanvasDeps & { discovery?: DiscoveryOptions }): PluginDef {
   return {
     version: PLUGIN_VERSION,
     creator: CREATOR,
@@ -42,10 +43,17 @@ export function pluginDef(deps: BlockDeps & { discovery?: DiscoveryOptions }): P
         options_schema: { type: 'object', properties: { repo: { type: 'string', description: 'The repository whose active runs, workflows, new ones and recent runs to show. Left out: all runs, and the workflows of the repositories used last. What needs you is always of all repositories.' } }, additionalProperties: false },
         create: (ctx, options, saved) => new HomeBlock(ctx, deps, options, saved),
       },
+      {
+        name: CANVAS,
+        title: 'Workflow: Canvas',
+        description: 'One rex-wf run as a graph or a list, with its steps, files and decisions.',
+        options_schema: CANVAS_OPTIONS,
+        create: (ctx, options, saved) => new CanvasBlock(ctx, deps, options, saved),
+      },
     ],
     events: {
       selection_changed: { type: 'object', properties: { key: { type: 'string', description: 'The key of the item, as list returns it.' } }, required: ['key'], additionalProperties: false },
-      opened: { type: 'object', properties: { status: { type: 'string', description: 'focused, manual, stale or failed.' }, message: { type: 'string' } }, required: ['status', 'message'], additionalProperties: false },
+      opened: { type: 'object', properties: { status: { type: 'string', description: 'focused, manual, stale or failed. Of a canvas also shown, refused or merged (something else was asked for meanwhile).' }, message: { type: 'string' } }, required: ['status', 'message'], additionalProperties: false },
     },
     methods: Object.fromEntries(Object.entries(ACTIONS).map(([name, { hint: _, ...method }]) => [name, method])),
     keys: DEFAULT_KEYS,
@@ -80,8 +88,10 @@ export function runPlugin(o: PluginOptions = {}): boolean {
   // The server that runs the plugin is the one its blocks are in.
   const rex = new RexClient({ server: process.env.REX_SERVER ?? process.env.REX_WF_REX_SERVER ?? null, autostart: false });
   const feed = new DaemonFeed();
-  const host = new TerminalPresentationHost({ rex, navigate: (p) => feed.focus(p) });
+  // A run opens in a canvas block of this plugin, or in a terminal where that fails.
+  const host = new BlockPresentationHost({ rex, navigate: (p) => feed.focus(p), log: io.log });
   const path = process.env.PATH;
-  new PluginConnection(pluginDef({ feed, navigator: new Navigator(rex, host, { bin: binPath(), ...(path ? { path } : {}) }), submit: cardDecider({ live: () => feed.link === 'live' }) }), io);
+  const navigator = new Navigator(rex, host, { bin: binPath(), ...(path ? { path } : {}) });
+  new PluginConnection(pluginDef({ feed, navigator, submit: cardDecider({ live: () => feed.link === 'live' }), canvas: { rex, log: io.log } }), io);
   return true;
 }

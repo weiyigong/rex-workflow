@@ -13,8 +13,8 @@ export const COLS = 100;
 export interface Item { key: string; kind: string; run_id: string; node_id: string; iter: number; type: string; status: string; reason: string; block_id: string | null; pending_gate: boolean }
 export interface Listed { link: string; selected: string | null; filter: string; deciding: string | null; last: { status: string; message: string; block_id: string } | null; items: Item[] }
 
-/** `ok`: whether this may run here. Without it nothing is made. */
-export function blockServer(name: string, ok: boolean, rows = 20) {
+/** `ok`: whether this may run here. Without it nothing is made. `files`: with the file methods, so that Rex has a file viewer. */
+export function blockServer(name: string, ok: boolean, rows = 20, files = false) {
   const base = ok ? fs.realpathSync(fs.mkdtempSync(`/tmp/rexwf-${name}-`)) : '';
   const at = (...p: string[]) => path.join(base, ...p);
   const address = `unix://${at('rex.sock')}`;
@@ -47,7 +47,7 @@ export function blockServer(name: string, ok: boolean, rows = 20) {
   }, 20_000, 100);
   const start = async (): Promise<void> => {
     const log = fs.openSync(at('server.log'), 'a');
-    server = spawn('rex', ['server', 'run', '--config', at('init.lua'), '--restore=true', '--no-fs', '--listen', address, '--state-dir', at('server')], { env: serverEnv, cwd: base, stdio: ['ignore', log, log] });
+    server = spawn('rex', ['server', 'run', '--config', at('init.lua'), '--restore=true', ...(files ? [] : ['--no-fs']), '--listen', address, '--state-dir', at('server')], { env: serverEnv, cwd: base, stdio: ['ignore', log, log] });
     fs.closeSync(log);
     await waitFor('the isolated server', () => rex('ls').then(() => true), 15_000, 100);
     await pluginReady();

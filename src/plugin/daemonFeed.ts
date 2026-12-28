@@ -7,24 +7,30 @@
  * sent, and it never starts a daemon: when there is none it says so and keeps trying, slowly.
  */
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
-import { type CanvasFocus, type CanvasFocusResult, type IpcEvent, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
+import { type CanvasFocus, type CanvasFocusResult, type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
 
 export const READ_ONLY_METHODS = ['hello', 'status', 'subscribe', 'canvas_focus'] as const;
 export type ReadOnlyMethod = (typeof READ_ONLY_METHODS)[number];
 
-/** A daemon connection that cannot change a run. */
-export interface ReadOnlyDaemon {
-  call<M extends ReadOnlyMethod>(method: M, params: IpcMethods[M]['params'], timeoutMs?: number): Promise<IpcMethods[M]['result']>;
+/** A daemon connection on which nothing but the methods `A` can be called. */
+export interface LimitedDaemon<A extends IpcMethod> {
+  call<M extends A>(method: M, params: IpcMethods[M]['params'], timeoutMs?: number): Promise<IpcMethods[M]['result']>;
   onEvent(fn: (e: IpcEvent) => void): void;
   onClose(fn: () => void): void;
   close(): void;
 }
 
+/** One that cannot change a run. */
+export type ReadOnlyDaemon = LimitedDaemon<ReadOnlyMethod>;
+
+type Client = Pick<IpcClient, 'call' | 'onEvent' | 'onClose' | 'close'>;
+export const readOnly = (c: Client): ReadOnlyDaemon => only(c, READ_ONLY_METHODS);
+
 /** The client itself stays in this closure: no one who holds the result can reach it. */
-export function readOnly(c: Pick<IpcClient, 'call' | 'onEvent' | 'onClose' | 'close'>): ReadOnlyDaemon {
+export function only<A extends IpcMethod>(c: Client, methods: readonly A[]): LimitedDaemon<A> {
   return Object.freeze({
-    call: <M extends ReadOnlyMethod>(method: M, params: IpcMethods[M]['params'], timeoutMs?: number) =>
-      READ_ONLY_METHODS.includes(method) ? c.call(method, params, timeoutMs) : Promise.reject(new Error(`the plugin is read-only: ${String(method)} is not allowed`)),
+    call: <M extends A>(method: M, params: IpcMethods[M]['params'], timeoutMs?: number) =>
+      methods.includes(method) ? c.call(method, params, timeoutMs) : Promise.reject(new Error(`the plugin is read-only: ${String(method)} is not allowed`)),
     onEvent: (fn: (e: IpcEvent) => void) => c.onEvent(fn),
     onClose: (fn: () => void) => c.onClose(fn),
     close: () => c.close(),

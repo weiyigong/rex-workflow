@@ -924,20 +924,28 @@ Limits of the Rex Lua API (Rex 1.0.2-preview.3):
 if rex.plugin then rex.plugin{ name = "rex-wf", command = { "/opt/homebrew/bin/node", …, "plugin" } } end
 ```
 
-After `rex config reload` Rex has three more block types:
+After `rex config reload` Rex has four more block types:
 
 | Block | What it shows |
 |---|---|
 | **Workflow: Home** (`com.rexwf.home`) | What needs you, active runs, saved workflows, ways to create one, and recent runs. `{"repo":"<folder>"}` limits all but what needs you to one repository. Without it, you see the active and recent runs of all, and the workflows of those used last. |
 | **Workflow: Needs You** (`com.rexwf.needs_you`) | Decisions, blocked or quiet agents, holds and stalled runs, in all repositories. |
-| **Workflow: Monitor** (`com.rexwf.monitor`) | The live steps of one run (`{"run":"<id>"}`), or of all active runs: state, time, provider and what each waits for. A new run gets one below its canvas. |
+| **Workflow: Monitor** (`com.rexwf.monitor`) | The live steps of one run (`{"run":"<id>"}`), or of all active runs: state, time, provider and what each waits for. |
+| **Workflow: Canvas** (`com.rexwf.canvas`) | The canvas of one run (`{"run":"<id>"}`), or of the active run when you name none. |
+
+**A run now opens in a Canvas block**, and so does one that you open from Home, Needs You or Monitor. It is the canvas that
+you know from the terminal: graph, list, Inspector, decisions and the file viewer beside it, with the same keys. It
+replaces the terminal pane and the Monitor that a new run had below it.
 
 ```sh
 rex block new com.rexwf.home '{"repo":"~/code/my-app"}'
 rex block new com.rexwf.needs_you
 rex block new com.rexwf.monitor '{"run":"my-run"}'
+rex block new com.rexwf.canvas '{"run":"my-run"}'
 rex block call -b <block> list '{}'               # the same as data
 ```
+
+In Home, Needs You and Monitor:
 
 | Key | Action |
 |---|---|
@@ -950,8 +958,12 @@ rex block call -b <block> list '{}'               # the same as data
 | `r` | Read all runs again |
 | `?` | Show the keys |
 
+The Canvas block has the keys of the canvas. Six of them can be bound to other keys as well: `L` graph or list, `a` all routes,
+`i` Inspector, `v` files, `d` decide and `?` help. `r` is recovery there, as in the terminal, unless you bind it to
+something else. `q` does nothing: close the pane instead.
+
 - Click to select. Click again, or on the button, to open. The button of a decision opens its card.
-- **You decide on the card, and nowhere else.** It is the card of the canvas, with the same steps: a landing
+- **You decide on the card, or in the Inspector of a Canvas block, and nowhere else.** It is the card of the canvas, with the same steps: a landing
   shows its commit and asks again, untested code has to be accepted for that commit, and a card whose turn is
   over says `STALE`. While it is open, all keys are for the card, also those that you bound to something else.
 - No action or method of the blocks takes a choice, and one that is called with an argument it does not have
@@ -969,13 +981,21 @@ rex block call -b <block> list '{}'               # the same as data
 - All actions are in the Command Palette and `rex actions` as `com.rexwf.<name>`. Change a key with
   `rex.bind("x", "com.rexwf.open_selected")` or `rex.unbind("c", "com.rexwf.focus_selected")`. The
   footer and the help follow.
+- In a Canvas block, pause, stop and recovery need a key press. Text that a program writes into the block (`rex send`,
+  `rex block call … write`) changes nothing there, and no method does either. A program that presses keys
+  (`rex send-key`) is the same as you, as in any pane.
+- A script can read a Canvas block with `list`, and point it to a step or a file: `select`, `focus_node`
+  (`{"node":"<id>","iter":2}`), `open_file` (`{"file":"diff.patch"}` or `{"index":0}`), `view_files`, `toggle_view`,
+  `toggle_routes`, `toggle_inspector`. `focus_node` answers `stale` when the step does not need you any more (`"any_state":true`
+  takes it anyway). `open_file` takes only the files of the selected step that are in the folder of the run.
 - Called from a script, `open_selected`, `focus_selected` and `edit_selected` answer `opening` at once. The outcome is
   then in `last` of `list`, and in the block's `opened` event. On a decision in Home, `open_selected` opens the
   card and answers `shown` or `refused` instead.
 - The blocks never start the daemon. Without one they show the last list as offline, and reconnect. Home then still
   lists workflows, past runs, and the active ones as they were last known (`○`). Opening one starts its canvas,
   and that starts the daemon. `rex-wf` in a terminal does not start it by itself either.
-- A block keeps its selection and filter when Rex or the plugin restarts. Nothing else is saved.
+- A block keeps its selection and filter when Rex or the plugin restarts. A Canvas block also keeps its run, graph or list,
+  all routes, Inspector and which file viewer is its own, so the next file opens in that same viewer. Nothing else is saved.
 - The plugin keeps only a short list of environment variables, such as `PATH` and `HOME`. Tokens and
   passwords are not on it.
 - `--server` and `--state-dir` (or `$REX_WF_STATE_DIR` in the shell that runs `init-lua --plugin`) are
@@ -985,9 +1005,12 @@ rex block call -b <block> list '{}'               # the same as data
 
 Rex does not document this plugin protocol, so the plugin works with the tested API revision only
 (69, Rex 1.1.0-preview.4). With any other Rex, or when the plugin is not running, runs have their
-canvas in a terminal pane as before, you decide there, and `rex-wf` in a terminal is Home.
+canvas in a terminal pane as before, you decide there, and `rex-wf` in a terminal is Home. The same goes for a run
+whose Canvas block Rex cannot make. `rex-wf canvas --run <id>` works in any terminal, also over SSH and outside Rex, and
+the editor (`rex-wf canvas --edit`) is always a terminal program.
 
-After you update rex-wf, restart the plugin. `rex config reload` keeps the old one running:
+After you update rex-wf, restart the plugin. `rex config reload` keeps the old one running, and one from before 0.3.0 has no
+Canvas block, so runs open in a terminal until then:
 
 ```sh
 rex api call server.plugin_restart '{"name":"rex-wf"}'

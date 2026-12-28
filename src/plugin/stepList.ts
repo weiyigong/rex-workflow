@@ -3,18 +3,18 @@
  * and a help box with the keys that work now, and the mouse. The list itself only shows and navigates.
  * A decision is made on the card that can be opened over it (cardPanel.ts), and nowhere else.
  */
-import { PassThrough } from 'node:stream';
 import { Screen, type Style, fit, textWidth, wrap } from '../canvas/buffer.ts';
 import { type Palette, palette } from '../canvas/renderer.ts';
-import { type Key, type Mouse, Term } from '../canvas/term.ts';
+import type { Key, Mouse, Term } from '../canvas/term.ts';
 import { ThemeProbe } from '../canvas/theme.ts';
 import type { Submit } from '../canvas/decisionDesk.ts';
 import { type BoxScroll, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, hasScrollMark, listHit, listKey, listWheel, newBoxScroll, newList } from '../canvas/widgets.ts';
 import { attentionReason } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
+import { BoundInput, blockTerm, boundedSize } from './blockTerm.ts';
 import { CardPanel } from './cardPanel.ts';
 import type { DaemonFeed } from './daemonFeed.ts';
-import { ACTIONS, type ActionName, Keymap, isAction } from './keymap.ts';
+import { ACTIONS, type ActionName, Keymap, isAction, listCan } from './keymap.ts';
 import { type Navigator, type Outcome, type Step, isPendingGate, paneOf, stepToShow } from './navigator.ts';
 import { type BlockContext, type BoundAction, type KeyBinding, MethodError, type PluginBlock, type Size } from './rexProtocol.ts';
 
@@ -88,17 +88,6 @@ export type Where = 'open' | 'canvas' | 'edit';
 /** Pointer moves without a button (hover), which Term does not ask for. */
 const HOVER = { on: '\x1b[?1003h', off: '\x1b[?1003l' };
 
-/** All blocks share one process, so no terminal may ask for more than this. A larger one is drawn in part. */
-const MAX_COLS = 512;
-const MAX_ROWS = 256;
-const MAX_CELLS = 65_536;
-
-export function boundedSize(cols: number, rows: number): { cols: number; rows: number } {
-  const within = (n: number, max: number) => (Number.isNaN(n) ? 1 : Math.max(1, Math.min(max, Math.floor(n))));
-  const c = within(cols, MAX_COLS);
-  return { cols: c, rows: Math.min(within(rows, MAX_ROWS), Math.floor(MAX_CELLS / c)) };
-}
-
 export function readPreferences(saved: unknown): Preferences {
   const s = (saved && typeof saved === 'object' ? saved : {}) as Partial<Record<keyof Preferences, unknown>>;
   return { selected: typeof s.selected === 'string' && s.selected.length <= 512 ? s.selected : null, filter: s.filter === true };
@@ -138,8 +127,7 @@ export abstract class StepListBlock implements PluginBlock {
   private busy: string | null = null;
   /** How the last opening ended. */
   private last: Outcome | null = null;
-  /** What Rex says that the key now coming in is bound to: for that one key, also when it comes in parts. */
-  private bound: { actions: BoundAction[]; used: boolean } | null = null;
+  private readonly bound = new BoundInput();
   private hints: { action: ActionName; x: number; w: number }[] = [];
   private timer: NodeJS.Timeout | null = null;
 
@@ -209,10 +197,7 @@ export abstract class StepListBlock implements PluginBlock {
 
   open(size: Size): void {
     this.closeTerm();
-    const output = new PassThrough({ encoding: 'utf8' });
-    output.on('data', (s: string) => this.ctx.write(s));
-    // Releases, so that a key that is held down is not taken for two (DecisionCard).
-    const term = new Term(new PassThrough() as never, output as never, { releases: true });
+    const term = blockTerm(this.ctx);
     this.term = term;
     const themes = new ThemeProbe();
     const theme = async (reported: boolean | null) => {
@@ -224,7 +209,7 @@ export abstract class StepListBlock implements PluginBlock {
     term.on('key', (k) => this.onKey(k));
     // A key that has no name here still does what it is bound to.
     term.on('unknown_key', () => {
-      const [b] = this.take() ?? [];
+      const [b] = this.bound.take() ?? [];
       if (b && !this.panel.active) this.run(b.method, 'call', b.args);
     });
     term.on('mouse', (m) => this.onMouse(m));
@@ -263,19 +248,7 @@ export abstract class StepListBlock implements PluginBlock {
   }
 
   input(data: string, actions?: BoundAction[]): void {
-    if (actions) this.bound = { actions, used: false };
-    else if (!this.term?.pending) this.bound = null;
-    this.term?.feed(data);
-    if (!this.term?.pending) this.bound = null; // it was no key, or it is done
-  }
-
-  /** For the key that is complete now. Undefined: Rex does not say. More keys that came with it are bound to nothing. */
-  private take(): BoundAction[] | undefined {
-    const b = this.bound;
-    if (!b) return undefined;
-    const { used } = b;
-    b.used = true;
-    return used ? [] : b.actions;
+    this.bound.feed(this.term, data, actions);
   }
 
   keysChanged(keys: KeyBinding[]): void {
@@ -297,7 +270,7 @@ export abstract class StepListBlock implements PluginBlock {
   private closeTerm(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    this.bound = null;
+    this.bound.clear();
     this.panel.blur();
     this.term?.write(HOVER.off);
     this.term?.leave();
@@ -306,6 +279,7 @@ export abstract class StepListBlock implements PluginBlock {
 
   call(method: string, args: Record<string, unknown>): unknown {
     if (!isAction(method)) throw new MethodError('not_found', `no method ${method}`);
+    if (!listCan(method)) throw new MethodError('bad_request', `only a canvas has ${method}`);
     checkArgs(method, args);
     if (this.panel.active && !BESIDE_CARD.has(method)) throw new MethodError('conflict', 'a decision card or a file is open in this block: close it there first');
     return this.act(method, 'call', args);
@@ -343,6 +317,8 @@ export abstract class StepListBlock implements PluginBlock {
         this.help = this.help ? null : newBoxScroll();
         this.draw();
         return { shown: !!this.help };
+      default:
+        return; // of a canvas: `call` and `run` let none of them through
     }
   }
 
@@ -515,13 +491,14 @@ export abstract class StepListBlock implements PluginBlock {
   // --- input ----------------------------------------------------------------------------------------
 
   private onKey(k: Key): void {
-    const says = this.take();
+    const says = this.bound.take();
     if (this.panel.onKey(k)) return this.draw();
     if (this.help && k.kind === 'key' && k.name === 'esc') {
       this.help = null;
       return this.draw();
     }
-    const bound = says ? says[0] && { action: says[0].method, args: says[0].args } : this.keymap.find(k);
+    const now = says ? says[0] && { action: says[0].method, args: says[0].args } : this.keymap.find(k);
+    const bound = now && isAction(now.action) && !listCan(now.action) ? undefined : now;
     if (this.help && !bound) {
       boxScrollKey(this.help, k);
       return this.draw();
@@ -540,7 +517,7 @@ export abstract class StepListBlock implements PluginBlock {
   /** For a key or a click: there is no caller to tell about a failure. */
   private run(action: string, by: Asker, args?: Record<string, unknown>): void {
     try {
-      if (!isAction(action)) return;
+      if (!isAction(action) || !listCan(action)) return;
       checkArgs(action, args ?? {});
       void Promise.resolve(this.act(action, by, args)).catch((e: Error) => this.say(e.message, false));
     } catch (e) {
@@ -698,7 +675,7 @@ export abstract class StepListBlock implements PluginBlock {
 
   private helpLines(): string[] {
     const { keymap } = this;
-    const rows = (Object.keys(ACTIONS) as ActionName[]).filter((a) => ACTIONS[a].hint && (a !== 'edit_selected' || this.footer.includes(a))).map((a) => [keymap.of(a).join(' ') || '(no key)', ACTIONS[a].title.replace(/^rex-wf: /, '')] as const);
+    const rows = (Object.keys(ACTIONS) as ActionName[]).filter((a) => ACTIONS[a].hint && listCan(a) && (a !== 'edit_selected' || this.footer.includes(a))).map((a) => [keymap.of(a).join(' ') || '(no key)', ACTIONS[a].title.replace(/^rex-wf: /, '')] as const);
     const w = Math.max(...rows.map(([keys]) => textWidth(keys)), 'pgup pgdn home end'.length);
     const pad = (s: string) => s + ' '.repeat(w - textWidth(s));
     return [

@@ -33,6 +33,8 @@ const EMPTY = { nodes: [], edges: [], view: { ox: 0, oy: 0, cols: 0, rows: 0 } }
 export class PixelTier {
   private layer: SpriteLayer | null = null;
   private supported = false;
+  /** What the user chose with `g`: also for a terminal that comes in place of this one. */
+  private chosen: boolean | null = null;
   private theme: Theme = { fg: null, bg: null, dark: true };
   /** The cell size changed and no frame has been drawn since. */
   private cellChanged = false;
@@ -45,7 +47,7 @@ export class PixelTier {
     this.theme = theme;
     const g = await term.probeGraphics();
     this.supported = g.kitty;
-    this.layer = new SpriteLayer({ enabled: startsInPixels(pixelMode(), { ...g, bg: theme.bg }), ...(g.cell ? { cell: g.cell } : {}) });
+    this.layer = new SpriteLayer({ enabled: this.chosen === null ? startsInPixels(pixelMode(), { ...g, bg: theme.bg }) : g.kitty && this.chosen, ...(g.cell ? { cell: g.cell } : {}) });
     term.on('cellsize', (c) => {
       if (!this.layer?.setCellSize(c) || !this.layer.enabled) return;
       // Deferred: a mode-2048 report is followed at once by 'resize', whose render already redraws
@@ -68,7 +70,8 @@ export class PixelTier {
   /** `g`: returns a message for the status bar. */
   toggle(): string {
     if (!this.layer || !this.supported) return 'pixel tier unavailable: this terminal does not answer the Kitty graphics probe';
-    return this.layer.toggle() ? 'pixel tier (g: back to cells)' : 'cells tier (g: pixels)';
+    this.chosen = this.layer.toggle();
+    return this.chosen ? 'pixel tier (g: back to cells)' : 'cells tier (g: pixels)';
   }
 
   /** Edges the sprites cannot draw (too large): drawGraph keeps their cell glyphs in pixel mode. */
@@ -91,6 +94,13 @@ export class PixelTier {
     this.cellChanged = false;
     const f = g && scene ? sceneToSprites(g, scene, view, p, this.theme, { cols: area.cols, rows: overlay ? 0 : area.rows, left: area.left, top: area.top }) : EMPTY;
     return this.layer.frame(f);
+  }
+
+  /** The terminal is to go: what takes every image off it. In cells until the next `init`. */
+  close(): string {
+    const gone = this.clear();
+    this.layer = null;
+    return gone;
   }
 
   clear(): string {

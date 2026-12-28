@@ -142,12 +142,15 @@ export function equalSplit(blocks: LayoutNode[], direction: 'horizontal' | 'vert
   return { split: { direction, ratio: 1 / blocks.length, before: first!, after: equalSplit(rest, direction) } };
 }
 
+/** The type of a block with a shell or a program in it. */
+export const TERMINAL = 'com.superlogical.terminal.shell';
+
 export function shellBlock(b: BlockSpec): LayoutNode {
   const options: Record<string, unknown> = { command: b.argv, cwd: b.cwd };
   if (b.env && Object.keys(b.env).length) options.env = b.env;
   if (b.size) options.size = b.size;
   if (b.keepOpen) options.exit = { on_completion: false };
-  return { block: { flavor: 'com.superlogical.terminal.shell', label: b.label, options } };
+  return { block: { flavor: TERMINAL, label: b.label, options } };
 }
 
 /**
@@ -230,20 +233,6 @@ export class RexClient {
       focus: false,
       ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
       layout: node,
-    }, session);
-  }
-
-  /** Put `layout` (a block of any type) beside `anchorBlock`, which keeps `ratio` of the space and the focus. */
-  newBlockSplit(session: string, anchorBlock: string, layout: LayoutNode, o: { direction: 'right' | 'below'; ratio: number; idempotencyKey?: string }): Promise<{ block_ids: string[] }> {
-    return this.api('session.new_split', {
-      session_id: session,
-      anchor_id: anchorBlock,
-      direction: o.direction === 'right' ? 'horizontal' : 'vertical',
-      side: 'after',
-      ratio: o.ratio,
-      focus: false,
-      ...(o.idempotencyKey ? { idempotency_key: o.idempotencyKey } : {}),
-      layout,
     }, session);
   }
 

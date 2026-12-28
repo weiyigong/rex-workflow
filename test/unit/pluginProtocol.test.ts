@@ -76,12 +76,14 @@ describe('hello', () => {
   });
 
   it('declares action, actions and default keys for every titled method of the real plugin', () => {
-    const real = pluginDef({ feed: new DaemonFeed(), navigator: {} as never, submit: (async () => {}) as never });
+    const real = pluginDef({ feed: new DaemonFeed(), navigator: {} as never, submit: (async () => {}) as never, canvas: { rex: {} as never } });
     const [creator] = (welcome(real) as any).creators;
     expect(creator.name).toBe('com.rexwf');
-    expect(creator.flavors.map((f: any) => f.name)).toEqual(['needs_you', 'monitor', 'home']);
+    expect(creator.flavors.map((f: any) => f.name)).toEqual(['needs_you', 'monitor', 'home', 'canvas']);
     for (const f of creator.flavors) expect(f).toMatchObject({ ui: ['terminal'], bound_actions: true });
     expect(creator.flavors[2].options_schema.properties).toHaveProperty('repo');
+    expect(creator.flavors[3]).toMatchObject({ title: 'Workflow: Canvas', options_schema: { additionalProperties: false } });
+    expect(Object.fromEntries(Object.entries<any>(creator.flavors[3].options_schema.properties).map(([k, v]) => [k, v.type]))).toEqual({ run: 'string', node: 'string', iter: 'integer', pending_gate: 'boolean', any_state: 'boolean' });
     // A card is opened by a method, and used by a person: no method carries a choice.
     expect(Object.keys(creator.api.methods).filter((m) => /decide|gate|approve/.test(m))).toEqual(['decide_selected']);
     expect(creator.api.methods.decide_selected.input_schema).toEqual({ type: 'object', additionalProperties: false });
@@ -93,6 +95,8 @@ describe('hello', () => {
     }
     for (const k of creator.api.keys) expect(k.title).toBe(creator.api.methods[k.action].action.title);
     expect(creator.api.keys).toContainEqual({ key: 'enter', action: 'open_selected', title: expect.any(String) });
+    for (const [key, action] of [['L', 'toggle_view'], ['a', 'toggle_routes'], ['i', 'toggle_inspector'], ['v', 'view_files']]) expect(creator.api.keys).toContainEqual({ key, action, title: expect.any(String) });
+    expect(new Set(creator.api.keys.map((k: any) => k.key)).size).toBe(creator.api.keys.length);
   });
 });
 

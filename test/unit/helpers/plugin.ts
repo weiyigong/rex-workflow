@@ -5,6 +5,8 @@ import path from 'node:path';
 import { Duplex, PassThrough } from 'node:stream';
 import { afterEach } from 'vitest';
 import type { Submit } from '../../../src/canvas/decisionDesk.ts';
+import type { RexClient } from '../../../src/engine/rexClient.ts';
+import type { CanvasDeps } from '../../../src/plugin/canvasBlock.ts';
 import { DaemonFeed, type ReadOnlyDaemon } from '../../../src/plugin/daemonFeed.ts';
 import type { DiscoveryOptions } from '../../../src/plugin/discovery.ts';
 import { pluginDef } from '../../../src/plugin/index.ts';
@@ -135,6 +137,10 @@ export interface BlockSetup {
   start?: (p: Program) => Promise<Outcome>;
   discovery?: DiscoveryOptions;
   now?: () => number;
+  /** What a canvas block needs besides. */
+  rex?: object;
+  control?: CanvasDeps['canvas']['connect'];
+  join?: CanvasDeps['canvas']['join'];
 }
 
 /** The whole plugin on a fake Rex and a fake daemon, and what a person at a block can do. */
@@ -157,6 +163,7 @@ export async function setupBlocks(runs: RunSnapshot[], o: BlockSetup | BlockSetu
     submit: s.submit ?? (async () => { throw new Error('nothing may be decided here'); }),
     discovery: { readIndex: () => ({}), ...s.discovery },
     ...(s.now ? { now: s.now } : {}),
+    canvas: { rex: (s.rex ?? {}) as RexClient, ...(s.control ? { connect: s.control } : {}), join: s.join ?? (async () => { throw new Error('no daemon'); }) },
   });
   const made = new Map<string, any>();
   const def: PluginDef = { ...base, flavors: base.flavors.map((f) => ({ ...f, create: (ctx, opts, saved) => { const b = f.create(ctx, opts, saved); made.set(ctx.id, b); return b; } })) };
@@ -166,7 +173,7 @@ export async function setupBlocks(runs: RunSnapshot[], o: BlockSetup | BlockSetu
     await rex.open(id, cols, rows);
     await settle();
     const stream = rex.streams.at(-1)!;
-    const screen = (): string => made.get(id).scr.dump();
+    const screen = (): string => (made.get(id).scr ?? made.get(id).app.scr).dump();
     const lines = () => screen().split('\n');
     const at = (text: string): [number, number] => {
       const y = lines().findIndex((l) => l.includes(text));

@@ -178,7 +178,7 @@ describe('the opt-in plugin', () => {
   it('passes when Rex runs this version', async () => {
     installed();
     answering(plugin({ restarts: 2 }));
-    expect((await doctor('--json')).check('plugin')).toMatchObject({ status: 'pass', message: `Home, Needs You and Monitor with the decision card: version ${PLUGIN_VERSION}, pid 77, restarted 2 times` });
+    expect((await doctor('--json')).check('plugin')).toMatchObject({ status: 'pass', message: `Home, Needs You, Monitor and Canvas with the decision card: version ${PLUGIN_VERSION}, pid 77, restarted 2 times` });
     const asked = vi.mocked(spawnSync).mock.calls.map(([, argv]) => argv as string[]).filter((a) => a.includes('api'));
     expect(asked.map((a) => a.slice(a.indexOf('api')))).toEqual([['api', 'call', 'server.status']]);
   });
