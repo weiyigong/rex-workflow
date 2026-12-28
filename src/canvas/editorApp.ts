@@ -561,7 +561,7 @@ export class EditorApp {
       // They are where the selected step has its lines; while a step is dragged, wherever it can go.
       const dropping = d?.kind === 'create' || (d?.kind === 'order' && d.iso);
       if (live && (!d || dropping)) drawSlots(scr, p, this.slotsNow(), sv, g, (s) => dropping || this.slotShows(s));
-      if (live) drawHandles(scr, p, this.handlesNow(), sv, g, { pixels, selected: this.view.selected, scene });
+      if (live) drawHandles(scr, p, this.handlesNow(), sv, g, { pixels, selected: graph.aside ? null : this.view.selected, scene });
       if (d?.kind === 'link') {
         const ok = !d.check || d.check.ok;
         drawRubberBand(scr, p, rubberBand({ x: d.ax, y: d.ay }, { x: d.x, y: d.y }), g, ok, { scene, sv });

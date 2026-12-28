@@ -39,7 +39,7 @@ import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
 import { type Theme, ThemeProbe } from './theme.ts';
-import { checkFile, runRoot } from './runFiles.ts';
+import { GONE, type FileCheck, NOT_READABLE, canRead, checkFile, runRoot } from './runFiles.ts';
 import { inRect, screenView } from './viewport.ts';
 
 /**
@@ -1587,7 +1587,15 @@ export class CanvasApp {
   private fileViewer(): FileViewerCoordinator | null {
     const self = process.env.REX_BLOCK;
     if (!self || !this.live) return null;
-    return (this.viewer ??= new FileViewerCoordinator({ rex: this.rex, beside: self, live: (f) => isWritten(this.snap, f), onChange: () => this.guard(() => this.render()) }));
+    return (this.viewer ??= new FileViewerCoordinator({
+      rex: this.rex,
+      beside: self,
+      live: (f) => isWritten(this.snap, f),
+      check: (f) => this.check(f),
+      onChange: () => this.guard(() => this.render()),
+      // It is told on two lines of its own; an older message must not stand beside it.
+      onRefuse: () => void (this.message = null),
+    }));
   }
 
   /** The user picked the file at `wanted`, to read it among `files`. If that is gone, or not to be read, no other one takes its place. */
@@ -1595,33 +1603,48 @@ export class CanvasApp {
     const turn = ++this.picks;
     const from = this.mode;
     if (wanted === null) return this.flash('nothing to view yet', true);
-    const no = this.unreadable(wanted);
-    if (no) return this.flash(`${path.basename(wanted)} ${no}`, true);
-    const items = files.flatMap((f) => (f.path !== null && !this.unreadable(f.path) ? [{ name: f.name, path: f.path }] : []));
+    const no = this.denied(wanted);
+    if (no) return this.refuse(step, wanted, no);
+    const items = files.flatMap((f) => (f.path !== null && !this.denied(f.path) ? [{ name: f.name, path: f.path }] : []));
     const at = items.findIndex((f) => f.path === wanted);
-    if (at < 0) return this.flash(`${path.basename(wanted)} is not there any more`, true);
+    if (at < 0) return this.refuse(step, wanted, GONE);
     const viewer = this.fileViewer();
     let why = '';
     if (viewer) {
       const r = await viewer.pick({ step, items, index: at });
       if (this.closed) return;
+      if (r.status === 'shown' && turn === this.picks) this.message = null;
       if (r.status !== 'unavailable') return this.render();
       if (turn !== this.picks) return; // another file was asked for meanwhile
       why = r.why;
     }
-    await this.openFiles(alone ?? step, alone === undefined ? [...items.slice(at), ...items.slice(0, at)].map((f) => f.path) : [wanted], from, turn);
+    await this.openFiles(step, alone ?? step, alone === undefined ? [...items.slice(at), ...items.slice(0, at)].map((f) => f.path) : [wanted], from, turn);
     if (why && !this.closed && !this.message && turn === this.picks) this.flash(`no file viewer: ${why}`, true);
   }
 
-  /** Why a file is not to be opened; null if it can be. */
-  private unreadable(file: string): string | null {
-    const at = checkFile(file, runRoot(this.snap!, this.simulated));
-    return at.status === 'ok' ? null : at.status === 'gone' ? 'is not there any more' : `is ${at.why}`;
+  /** The picked file is not opened: said beside the one that stays, if there is a viewer, else in the last row. */
+  private refuse(step: string, file: string, why: string): void {
+    if (this.viewer?.active) this.viewer.refuse({ step, file: path.basename(file) }, why);
+    else this.flash(`${path.basename(file)} is ${why}`, true);
   }
 
-  private async openFiles(label: string, wanted: string[], from: Mode, turn: number): Promise<void> {
-    const files = wanted.filter((f) => !this.unreadable(f));
-    if (!files.length) return this.flash('nothing to view yet', true);
+  private check(file: string): FileCheck {
+    return checkFile(file, runRoot(this.snap!, this.simulated));
+  }
+
+  /** Why a file is not to be opened; null if it can be. `self`: by a program of this user, not by Rex, which says itself what it cannot read. */
+  private denied(file: string, self = false): string | null {
+    const at = this.check(file);
+    if (at.status === 'ok') return self && !canRead(at.real) ? NOT_READABLE : null;
+    return at.status === 'gone' ? GONE : at.why;
+  }
+
+  /** Without a file viewer: `wanted`, the picked one first, in a pager or in the canvas. */
+  private async openFiles(step: string, label: string, wanted: string[], from: Mode, turn: number): Promise<void> {
+    const picked = wanted[0]!;
+    const no = this.denied(picked, true);
+    if (no) return this.refuse(step, picked, no);
+    const files = wanted.filter((f) => !this.denied(f, true));
     const self = process.env.REX_BLOCK;
     let why = '';
     if (self) {
@@ -1639,7 +1662,9 @@ export class CanvasApp {
       }
     }
     if (this.closed || this.mode !== from || turn !== this.picks) return;
-    this.cover({ kind: 'file', view: new FileView(label, files.filter((f) => !this.unreadable(f))), back: from });
+    const late = this.denied(picked, true); // Rex took its time to say no
+    if (late) return this.refuse(step, picked, late);
+    this.cover({ kind: 'file', view: new FileView(label, files.filter((f) => !this.denied(f, true))), back: from });
     if (why) this.flash(`no pane for the files: ${why}`, true);
     else this.render();
   }

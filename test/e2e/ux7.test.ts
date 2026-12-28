@@ -82,6 +82,16 @@ function open(e: Env, args: string[], o: { size?: { columns: number; rows: numbe
       mouse('release', x, y);
     },
     mouse,
+    /** Whole clicks on these, `ms` apart, where they are now. */
+    clicks: async (whats: string[], ms: number) => {
+      await apart();
+      const spots = whats.map(find);
+      for (const [i, { x, y }] of spots.entries()) {
+        if (i) await sleep(ms);
+        mouse('press', x, y);
+        mouse('release', x, y);
+      }
+    },
     resize: (columns: number, rows: number) => void (Object.assign(size, { columns, rows }), rex(['api', 'call', '-s', s, 'com.superlogical.terminal.resize', '-'], JSON.stringify({ session_id: s, block_id: b, args: { columns, rows } }))),
     blocks: () => (JSON.parse(rex(['api', 'call', '-s', s, 'session.list_blocks', '-'], JSON.stringify({ session_id: s }))) as { blocks: { block_id: string }[] }).blocks.map((x) => x.block_id),
   };
@@ -267,7 +277,7 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     cleanups.push(() => fs.chmodSync(log, 0o600));
     await p.click('shell.log');
     await p.shows(/Cannot show shell\.log of land_gate · last opened: gate\.md of land_gate/);
-    expect(inspector(p)).toContain('Rex cannot show shell.log of land_gate');
+    expect(inspector(p)).toContain('Cannot show shell.log of land_gate');
     expect(inspector(p)).toContain('Last opened from here: gate.md of land_gate');
     expect(shown(v)).toContain('Integration');
     expect([viewers(p), decided(e, run)]).toEqual([[v], []]);
@@ -321,5 +331,79 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     await p.gone('❯');
     await none('going back');
     expect(git(e, 'rev-parse', 'main')).not.toBe(git(e, 'rev-parse', `wf/${run}/integration`));
+  }, 120_000);
+
+  it('ux7.5 · a link out of the run that takes the place of the open log is not followed, and what was read stays', async () => {
+    const { e, run } = await start('ux7-link', 90);
+    const p = open(e, ['canvas', '--run', run]);
+    await step(e, run, 'test', 'working');
+    await p.shows(/test +working/);
+    p.key('tab');
+    await p.shows(/❯ shell\.log +writing/);
+    p.key('enter');
+    const v = await viewerOf(p);
+    await shows(v, /line \d+ of the tests/);
+    const log = path.join(e.repo, '.rex-wf', 'runs', run, 'nodes', 'test', 'iter-1', 'shell.log');
+    const secret = path.join(e.dir, 'outside.txt');
+    fs.writeFileSync(secret, 'NOT OF THIS RUN\n');
+    // In one step, as a command of the workflow could do it: the shell goes on writing into the old file.
+    fs.renameSync(log, `${log}.old`);
+    fs.symlinkSync(secret, log);
+    await p.shows('Cannot show shell.log of test again · the viewer keeps what it read before · outside the run: not opened');
+    for (let i = 0; i < 12; i++) {
+      expect(shown(v)).not.toContain('NOT OF THIS RUN');
+      expect(shown(v)).toMatch(/line \d+ of the tests/);
+      await sleep(300);
+    }
+    expect(inspector(p)).toContain('Cannot show shell.log of test again: outside the run: not opened');
+    // Back in its place, it is followed again.
+    const last = () => Number([...shown(v).matchAll(/line (\d+) of the tests/g)].at(-1)?.[1] ?? 0);
+    const before = last();
+    fs.unlinkSync(log);
+    fs.renameSync(`${log}.old`, log);
+    await waitFor('the log goes on in the viewer', () => last() >= before + 5, 15_000, 200);
+    await p.gone('Cannot show');
+    expect([viewers(p), focus(p), decided(e, run)]).toEqual([[v], p.b, []]);
+  }, 120_000);
+
+  it('ux7.6 · in a decision two files that are clicked fast are both asked for, and one that is missing or leads out is told in both places', async () => {
+    const { e, run } = await start('ux7-picks', 3);
+    await step(e, run, 'land_gate', 'waiting on you');
+    const p = open(e, ['canvas', '--run', run]);
+    await p.shows('d decides');
+    p.press('d');
+    await p.shows(/❯ 1  \S+/);
+    p.press('v');
+    const v = await viewerOf(p);
+    await shows(v, 'Integration');
+    const has = { 'output.md': OUTPUT, 'shell.log': 'line 3 of the tests' };
+    for (const two of [['output.md', 'shell.log'], ['shell.log', 'output.md']] as const) {
+      await p.clicks([...two], 0);
+      await shows(v, has[two[1]]);
+      await sleep(1000);
+      expect(shown(v)).toContain(has[two[1]]);
+      expect([viewers(p), focus(p), decided(e, run)]).toEqual([[v], p.b, []]);
+    }
+
+    // output.md is there now. The first file of the decision cannot be read in the second step either.
+    const gate = path.join(e.repo, '.rex-wf', 'runs', run, 'nodes', 'land_gate', 'iter-1', 'gate.md');
+    const secret = path.join(e.dir, 'outside.txt');
+    fs.writeFileSync(secret, 'NOT OF THIS RUN\n');
+    p.press('y');
+    await p.shows('step 2 of 2');
+    fs.renameSync(gate, `${gate}.old`);
+    cleanups.push(() => { fs.rmSync(gate, { force: true }); fs.renameSync(`${gate}.old`, gate); });
+    for (const why of ['not there any more', 'outside the run: not opened']) {
+      if (why.startsWith('outside')) fs.symlinkSync(secret, gate);
+      p.press('v');
+      await p.shows(`Cannot show gate.md of land_gate · last opened: output.md of land_gate · ${why}`);
+      const said = inspector(p);
+      expect(said).toContain('step 2 of 2');
+      expect(said).toContain(`Cannot show gate.md of land_gate: ${why}`);
+      expect(said).toContain('Last opened from here: output.md of land_gate');
+      expect(p.text().split('\n').at(-1)).toContain('y land');
+      expect(shown(v)).toContain(OUTPUT);
+    }
+    expect([viewers(p), focus(p), decided(e, run)]).toEqual([[v], p.b, []]);
   }, 120_000);
 });

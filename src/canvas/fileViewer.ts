@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import { textWidth } from './buffer.ts';
 import { clip } from './inspectorRows.ts';
+import { type FileCheck, GONE } from './runFiles.ts';
 import { FILE_VIEWER, type RexClient, RexError, type ViewerItem, isBlockClosedError, reasonOf } from '../engine/rexClient.ts';
 
 export type ViewerRex = Pick<RexClient, 'offers' | 'newFileViewer' | 'viewerOpen' | 'viewerReload' | 'closeBlock'>;
@@ -24,6 +25,8 @@ export interface Refusal {
   asked: { step: string; file: string };
   why: string;
   stays: { step: string; file: string } | null;
+  /** It is the file on screen, which is not to be read again: the viewer has it as it was. */
+  again?: boolean;
 }
 
 /** `merged`: a later pick took its place, or the viewer or its canvas was closed meanwhile: nothing more is to be done for it. `unavailable`: read it some other way (`why`: what went wrong, if anything did). */
@@ -35,12 +38,16 @@ export interface FileViewerOptions {
   beside: string;
   /** Is this file being written now? */
   live?: (file: string) => boolean;
+  /** May this file be read now (`checkFile`)? Asked every time before Rex is told to read it. */
+  check?: (file: string) => FileCheck;
   /** A viewer kept from before. */
   block?: string | null;
   /** The id to keep changed. */
   onBlock?: (id: string | null) => void;
   /** Something here changed that a view shows. */
   onChange?: () => void;
+  /** There is a new `refused`. */
+  onRefuse?: () => void;
   now?: () => number;
   /** Changes whenever the file does. */
   stamp?: (file: string) => string | null;
@@ -67,13 +74,16 @@ export class FileViewerCoordinator {
   /** Rex's answer to whether it has such viewers. Asked once; an error is no answer. */
   private offered: boolean | null = null;
   /** The latest pick that is not sent yet. */
-  private wanted: { pick: FilePick; done: (r: PickOutcome) => void } | null = null;
+  private wanted: { pick: FilePick; turn: number; done: (r: PickOutcome) => void } | null = null;
+  /** Counts what the user asked for. `refusedTurn`: which of these the refusal is about. */
+  private turns = 0;
+  private refusedTurn = 0;
   /** The work on the picks, and a reload that is under way. The two never speak to a viewer at the same time. */
   private busy = false;
   private working: Promise<void> | null = null;
   private reloading: Promise<void> | null = null;
   /** What was opened last, the file as it was when the viewer last read it, and whether it is known to be another now. */
-  private shown: { pick: FilePick; stamp: string | null; behind: boolean; refused: string | null } | null = null;
+  private shown: { pick: FilePick; stamp: string | null; behind: boolean; refused: string | null; denied: Refusal | null } | null = null;
   private refusal: Refusal | null = null;
   private readAt = -Infinity;
   private lookedAt = -Infinity;
@@ -99,6 +109,24 @@ export class FileViewerCoordinator {
     return this.refusal;
   }
 
+  /** Is there a viewer, or one on its way? Then this is where a refusal is told. */
+  get active(): boolean {
+    return !this.disposed && (this.id !== null || this.busy);
+  }
+
+  /** The user picked a file that is not even to be asked for. The viewer stays as it is. */
+  refuse(asked: Refusal['asked'], why: string): void {
+    if (this.disposed) return;
+    this.record({ asked, why, stays: this.shown && place(this.shown.pick) }, ++this.turns);
+    this.o.onChange?.();
+  }
+
+  private record(r: Refusal, turn: number): void {
+    this.refusal = r;
+    this.refusedTurn = turn;
+    this.o.onRefuse?.();
+  }
+
   /** Has the file changed since the viewer read it? As of the last `tick`. */
   get behind(): boolean {
     return !!this.shown?.behind;
@@ -109,7 +137,7 @@ export class FileViewerCoordinator {
     if (this.disposed) return Promise.resolve({ status: 'merged' });
     return new Promise((done) => {
       this.wanted?.done({ status: 'merged' });
-      this.wanted = { pick, done };
+      this.wanted = { pick, turn: ++this.turns, done };
       if (!this.busy) this.working = this.work();
     });
   }
@@ -121,7 +149,7 @@ export class FileViewerCoordinator {
       let r: PickOutcome;
       try {
         await this.reloading;
-        r = this.over(life) ? { status: 'merged' } : await this.show(w.pick, life);
+        r = this.over(life) ? { status: 'merged' } : await this.show(w.pick, w.turn, life);
       } catch (e) {
         r = { status: 'unavailable', why: reasonOf(e) };
       }
@@ -144,13 +172,16 @@ export class FileViewerCoordinator {
     return life !== this.life || this.wanted !== null;
   }
 
-  private async show(pick: FilePick, life: number): Promise<PickOutcome> {
+  private async show(asked: FilePick, turn: number, life: number): Promise<PickOutcome> {
     const merged: PickOutcome = { status: 'merged' };
     this.offered ??= await this.o.rex.offers(FILE_VIEWER);
     if (this.over(life)) return merged;
     if (!this.offered) return { status: 'unavailable', why: '' };
     // It may have been closed since: then there is a new one, once.
     for (let again = false; ; again = true) {
+      // The files may be others than when they were picked.
+      const why = this.denies(asked.items[asked.index]!.path);
+      if (why !== null) return this.no(asked, why, turn);
       if (!this.id) {
         const made = await this.o.rex.newFileViewer(this.o.beside);
         this.unused = made;
@@ -160,27 +191,43 @@ export class FileViewerCoordinator {
       }
       if (this.over(life)) return merged;
       const id = this.id!;
-      const file = pick.items[pick.index]!.path;
+      const { path: file } = asked.items[asked.index]!;
+      const now = this.denies(file);
+      if (now !== null) return this.no(asked, now, turn);
+      const items = asked.items.filter((i) => this.denies(i.path) === null);
+      const pick = { step: asked.step, items, index: items.findIndex((i) => i.path === file) };
       const stamp = this.stamp(file);
       const at = this.now();
       const r = await this.o.rex.viewerOpen(id, pick.items, pick.index);
       if (r.status === 'ok' && this.unused === id) this.unused = null; // it is the user's now, whatever happens here
       if (life !== this.life) return merged;
       if (r.status === 'ok') {
-        this.shown = { pick, stamp, behind: false, refused: null };
-        this.refusal = null;
+        this.shown = { pick, stamp, behind: false, refused: null, denied: null };
+        // What was refused after this pick is still news.
+        if (this.refusal && this.refusedTurn > turn) this.refusal = { ...this.refusal, stays: place(pick) };
+        else this.refusal = null;
         this.readAt = this.lookedAt = at;
         return { status: 'shown' };
       }
       if (r.status === 'refused') {
         if (this.wanted) return merged;
-        this.refusal = { asked: place(pick), why: r.why, stays: this.shown && place(this.shown.pick) };
-        return { status: 'refused' };
+        return this.no(pick, r.why, turn);
       }
       this.gone();
       if (this.wanted) return merged;
       if (again) throw new Error('the viewer was closed at once');
     }
+  }
+
+  private no(pick: FilePick, why: string, turn: number): PickOutcome {
+    if (this.refusedTurn < turn) this.record({ asked: place(pick), why, stays: this.shown && place(this.shown.pick) }, turn);
+    return { status: 'refused' };
+  }
+
+  /** Why this file is not to be read now; null if it can be. */
+  private denies(file: string): string | null {
+    const at = this.o.check?.(file);
+    return !at || at.status === 'ok' ? null : at.status === 'gone' ? GONE : at.why;
   }
 
   /** Close a pane that nothing was ever shown in. If Rex does not do it now, it is kept, for the next pick or the next try. */
@@ -214,11 +261,37 @@ export class FileViewerCoordinator {
     const live = !!this.o.live?.(file);
     if (!live && now - this.lookedAt < RELOAD_MS) return;
     this.lookedAt = now;
+    if (this.deny(shown)) return;
     const stamp = this.stamp(file);
     if (stamp === shown.stamp) return void (shown.behind = false);
     if (!live || shown.refused === stamp) return this.fell(shown);
     this.readAt = now;
     return (this.reloading = this.reload(id, shown, stamp).finally(() => (this.reloading = null)));
+  }
+
+  /**
+   * Is the file on screen not to be read any more? A step may have put a link in its place, and Rex would follow it. Said
+   * once, and taken back when the file is as it should be again.
+   */
+  private deny(shown: NonNullable<FileViewerCoordinator['shown']>): boolean {
+    const { pick } = shown;
+    const at = pick.items[pick.index]!;
+    // In the viewer itself the user may have gone on to another file of the step, and that is the one it would read. One that is gone does no harm.
+    const bad = this.denies(at.path) !== null ? at : pick.items.find((i) => this.o.check?.(i.path).status === 'denied');
+    const no = bad && { file: bad.name, why: this.denies(bad.path) ?? GONE };
+    const was = shown.denied;
+    if (!no) {
+      shown.denied = null;
+      if (was && this.refusal === was) this.refusal = null;
+      if (was) this.o.onChange?.();
+      return false;
+    }
+    if (was?.asked.file === no.file && was.why === no.why) return true;
+    shown.behind = true;
+    shown.denied = { asked: { step: pick.step, file: no.file }, why: no.why, stays: place(pick), again: true };
+    this.record(shown.denied, this.turns);
+    this.o.onChange?.();
+    return true;
   }
 
   private async reload(id: string, shown: NonNullable<FileViewerCoordinator['shown']>, stamp: string | null): Promise<void> {
@@ -307,8 +380,9 @@ const named = (x: { step: string; file: string }, w = MAX_NAME) => `${clip(x.fil
 
 /** The refusal in words: what was asked for, and what is still there. */
 export function refusalText(r: Refusal): { asked: string; stays: string } {
+  if (r.again) return { asked: `Cannot show ${named(r.asked)} again: ${r.why}`, stays: 'The viewer keeps what it read before' };
   return {
-    asked: `Rex cannot show ${named(r.asked)}: ${r.why}`,
+    asked: `Cannot show ${named(r.asked)}: ${r.why}`,
     // In the viewer itself the user may have gone on to another of its files.
     stays: r.stays ? `Last opened from here: ${named(r.stays)}` : 'Nothing else is open in the viewer',
   };
@@ -316,7 +390,7 @@ export function refusalText(r: Refusal): { asked: string; stays: string } {
 
 /** Both in one line of `w` columns: the two files are named in any, and the reason has what is left. */
 export function refusalLine(r: Refusal, w: number): string {
-  const line = (n: number) => `Cannot show ${named(r.asked, n)} · ${r.stays ? `last opened: ${named(r.stays, n)}` : 'nothing else is open'}`;
+  const line = (n: number) => r.again ? `Cannot show ${named(r.asked, n)} again · the viewer keeps what it read before` : `Cannot show ${named(r.asked, n)} · ${r.stays ? `last opened: ${named(r.stays, n)}` : 'nothing else is open'}`;
   let n = MAX_NAME;
   while (n > 6 && textWidth(line(n)) > w) n--;
   return clip(`${line(n)} · ${r.why}`, w);

@@ -408,7 +408,7 @@ describe('beside a file viewer', () => {
     t.a.viewer = viewer({ refused: { asked: { step: 'g', file: 'a.md' }, why: 'no', stays: null } });
     t.a.render();
     expect(t.a.inline).toBe(true);
-    expect(words(t)).toContain('Rex cannot show a.md of g: no');
+    expect(words(t)).toContain('Cannot show a.md of g: no');
     expect(squashed(t)).toContain(SHA);
     expect(words(t)).toContain('Accept & land');
   });
@@ -594,6 +594,29 @@ describe('`i` in the editor', () => {
     const work = JSON.parse(text).nodes.find((x: { id: string }) => x.id === 'work');
     expect(work).toMatchObject({ label: 'Ai', prompt: 'Do ii' });
     expect(h.a.form).toBeNull();
+    h.close();
+  });
+
+  it.each([true, false])('leaves nothing on the graph in the colour of what is selected while the form or anything else has the keyboard (new layout: %s)', async (flow) => {
+    const wf = { version: 1, name: 'mine', nodes: [{ id: 'start', type: 'start' }, { id: 'work', type: 'agent', agent: 'claude', prompt: 'x', verdicts: ['done', 'changes'] }, { id: 'done', type: 'end' }].map((n, i) => (flow ? n : { ...n, ui: { x: 16 + 200 * i, y: 40 } })), edges: [{ from: 'start.out', to: 'work' }, { from: 'work.done', to: 'done' }] };
+    const h = editorHarness(savedFile(wf), { cols: 150, rows: 48 });
+    h.select('work');
+    const raised = () => {
+      h.a.render();
+      const [g, scr, bg] = [h.a.layout().graph, h.a.scr, `4${h.a.p.selBg.slice(1)}`];
+      return scr.back.filter((c: any, i: number) => {
+        const [x, y] = [i % scr.cols, Math.floor(i / scr.cols)];
+        return x >= g.x && x < g.x + g.w && y >= g.y && y < g.y + g.h && c.sgr.includes(bg);
+      }).length;
+    };
+    expect(raised()).toBeGreaterThan(1);
+    await h.a.onKey(ch('i'));
+    expect([h.a.mode.kind, raised()]).toEqual(['form', 0]);
+    await h.esc();
+    expect(raised()).toBeGreaterThan(1);
+    h.a.mode = { kind: 'conflict' };
+    h.a.box = () => {};
+    expect(raised()).toBe(0);
     h.close();
   });
 

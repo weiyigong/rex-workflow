@@ -58,6 +58,8 @@ export class DecisionCard {
   private up: number;
   /** What a button went down on, as `bind` names it: only its release on the very same thing uses that. */
   private press: { on: string; x: number; y: number } | null = null;
+  /** The last click on a file. */
+  private opened: { on: string; x: number; y: number; at: number } | null = null;
   /** Of whoever shows the card: also keys pressed before it opened, or that did nothing, may still be down. */
   private readonly keys: HeldKeys;
   /** The key being handled, when it may still be held down from the step before: it must not take the next one. */
@@ -278,7 +280,9 @@ export class DecisionCard {
   /**
    * One event of the pointer over `on` (null: over nothing here). True: this ends a click on it. Every click on the card
    * comes through here, as each may give consent: it takes a press and a release on one thing, which must not have changed
-   * meanwhile in anything that it stands for, and no less than a double click after the last such step.
+   * meanwhile in anything that it stands for, and no less than a double click after the last such step. A file is only
+   * read: the next one may be clicked at once, and neither click starts that time again. The second click of a double
+   * click on one does nothing, whatever is under it by then.
    */
   private pointer(m: Mouse, on: string | null): boolean {
     const { press } = this;
@@ -290,14 +294,17 @@ export class DecisionCard {
     this.held = null;
     if (on === null || m.button !== 0) return false;
     if (!m.release) {
-      if (this.now() - this.since >= DOUBLE_CLICK_MS) this.press = { on: this.bind(on), x: m.x, y: m.y };
+      const { opened } = this;
+      const twice = opened && this.now() - opened.at < DOUBLE_CLICK_MS && (opened.on === on || (opened.x === m.x && opened.y === m.y));
+      if (!twice && this.now() - this.since >= DOUBLE_CLICK_MS) this.press = { on: this.bind(on), x: m.x, y: m.y };
       return false;
     }
     if (press?.on !== this.bind(on)) return false;
     this.guard = null;
     if (on === '') return false;
     // The second click of a double click must not reach what this one brings up.
-    this.since = this.now();
+    if (on.startsWith('see:')) this.opened = { on, x: m.x, y: m.y, at: this.now() };
+    else this.since = this.now();
     return true;
   }
 

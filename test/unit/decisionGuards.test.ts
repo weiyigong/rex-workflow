@@ -192,6 +192,88 @@ describe('clicks', () => {
   });
 });
 
+describe.each([[140, 40], [90, 40]] as const)('clicks on the files of a decision in %i × %i', (cols, rows) => {
+  const FILES = ['gate.md', 'output.md', 'shell.log'].map((f) => `/r/.rex-wf/runs/r1/nodes/x/iter-1/${f}`);
+  /** `seen`: the files that are asked for. */
+  const files = async () => {
+    const run = waiting();
+    Object.assign(run.node('review_gate'), { artifact: FILES[0], artifacts: FILES.slice(1) });
+    const t = open(cols, rows, { answer: UNTESTED });
+    t.a.facts.of = () => ({ step: () => undefined, params: {}, file: () => ({ size: 1, lines: null }), summary: null });
+    t.update(run);
+    const seen: string[] = [];
+    t.a.read = async (_: unknown, item: string) => void seen.push(item.split('/').at(-1)!);
+    await t.press('d');
+    wait(1000);
+    const spot = (f: string): [number, number] => {
+      const c = t.a.mode.card;
+      const at = c.controls.find((x: any) => x.id === `see:${FILES.find((p) => p.endsWith(f))}`);
+      return [c.body.x + at.x + 1, c.body.y + at.y - c.scroll];
+    };
+    return { t, seen, spot };
+  };
+
+  it.each([25, 70, 250])('two different ones %i ms apart are both opened', async (ms) => {
+    const { t, seen, spot } = await files();
+    for (const f of ['output.md', 'shell.log', 'gate.md']) {
+      await click(t, spot(f));
+      wait(ms);
+    }
+    expect(seen).toEqual(['output.md', 'shell.log', 'gate.md']);
+    expect(t.sent).toEqual([]);
+  });
+
+  it('a double click on one opens it once, and does nothing to what is under it by then', async () => {
+    const { t, seen, spot } = await files();
+    const at0 = spot('output.md');
+    await click(t, at0);
+    wait(70);
+    await click(t, at0);
+    expect(seen).toEqual(['output.md']);
+    wait(1000);
+    // The rows move: a choice is where the file was.
+    const c = t.a.mode.card;
+    const stop = at(t, 'Stop here');
+    c.opened = { on: 'see:x', x: stop[0], y: stop[1], at: Date.now() - 70 };
+    await click(t, stop);
+    expect(t.sent).toEqual([]);
+  });
+
+  it('neither gives nor takes time for consent: what comes just after a step further does nothing', async () => {
+    const { t, seen, spot } = await files();
+    const log = spot('shell.log');
+    // A file does not start the time again ...
+    await click(t, spot('output.md'));
+    wait(70);
+    await click(t, at(t, 'Accept & land'));
+    expect(phase(t)).toBe('confirming');
+    // ... nor is one opened by the second click of what brought it up, nor does trying end that time.
+    wait(70);
+    await click(t, log);
+    expect([seen, phase(t)]).toEqual([['output.md'], 'confirming']);
+    if (cols >= 100) return; // this page has no files in the Inspector
+    const box = t.a.mode.card.controls.find((x: any) => x.id === 'ack');
+    const ack: [number, number] = [t.a.mode.card.body.x + box.x + 1, t.a.mode.card.body.y + box.y - t.a.mode.card.scroll];
+    wait(70);
+    await click(t, ack);
+    expect(t.a.mode.card.model.phase.acked).toBe(false);
+    wait(400);
+    await click(t, spot('shell.log'));
+    wait(70);
+    await click(t, ack);
+    expect([seen, t.a.mode.card.model.phase.acked]).toEqual([['output.md', 'shell.log'], true]);
+    // The acceptance does.
+    wait(70);
+    await click(t, spot('gate.md'));
+    wait(70);
+    const confirm = [...t.a.mode.card.controls, ...t.a.mode.card.foot].find((x: any) => x.id === 'confirm');
+    const inFoot = t.a.mode.card.foot.includes(confirm);
+    const last: [number, number] = inFoot ? [confirm.x + 1, confirm.y] : [t.a.mode.card.body.x + confirm.x + 1, t.a.mode.card.body.y + confirm.y - t.a.mode.card.scroll];
+    await click(t, last);
+    expect([seen.length, t.sent.filter((s) => s.params.confirm_sha)]).toEqual([2, []]);
+  });
+});
+
 describe('the graph beside an open decision', () => {
   const graphCell = (t: OpenRun, id: string): [number, number] => {
     const [b, area] = [t.a.seen.boxes.get(id), t.a.graphRect()];

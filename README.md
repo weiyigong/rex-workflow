@@ -277,10 +277,11 @@ card) opens in Rex's file viewer, in a split on the right. The keyboard stays in
   or Rex could not read it again, the Inspector says `changed · open again`.
 - While the viewer is open, the Inspector needs a pane of 100 columns. In a narrower one it makes room, and comes back
   when you close the viewer or widen the pane. `d` opens a decision in any pane.
-- If Rex cannot show a file, the canvas and the Inspector say which one, and which one was last opened from the canvas.
+- If a file cannot be shown, the canvas and the Inspector say which one, and which one was last opened from the canvas.
   `Esc` on the graph dismisses that.
 - Only files that are in the folder of the run are opened, counted or previewed. A link that a step left there and that
-  leads somewhere else is named, and stays closed.
+  leads somewhere else is named, and stays closed. If such a link takes the place of the file in the viewer, that file
+  is not read again: the viewer keeps what it had.
 - Close the viewer when you like. It opens again only with the next file that you pick.
 
 In an older Rex the files open in a floating pager, and outside Rex in the canvas. The demo always uses those.
