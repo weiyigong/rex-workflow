@@ -228,8 +228,10 @@ for the cheat sheet:
 | Key | Action |
 |---|---|
 | arrows, `hjkl`, `Tab` / `Shift-Tab` | select a node |
-| `L` or click **Graph** / **List** | switch monitor view |
-| `Enter` or click | agent: go to its pane (`↗` marks an open one) · shell: open its log, [live](#live-logs) while it runs · report: open it · gate: open its [decision card](#decide-a-gate) (opening it never decides) |
+| `L` | switch between Graph and List |
+| `a` | show every route, or only those that matter now |
+| `d` | open the decision that waits |
+| `Enter` or click | agent: go to its pane (`↗` in the list, or on the line over the keys, marks an open one) · shell: open its log, [live](#live-logs) while it runs · report: open it · gate: open its [decision card](#decide-a-gate) (opening it never decides) |
 | `v` | view the output, log, report or diff: in a floating pager in Rex, else in the canvas |
 | `r` | [recovery menu](#recovery) |
 | `p` / `S` | pause or resume scheduling / stop the run |
@@ -242,9 +244,7 @@ Remote Control. When that is off, or it is unclear which app you are using, noth
 canvas names the session, tab and pane to go to. Run **Workflow: Return to canvas** from the palette
 to come back to it as you left it.
 
-**Graph** shows the workflow topology: the way to a successful end runs straight from left to right,
-other ways leave it below, shortcuts pass above, and loops return underneath with their count. Select a
-node to light up every line in and out of it. **List** shows a compact row per node with its provider,
+**Graph** shows the workflow ([how to read it](#reading-the-graph)). **List** shows a compact row per node with its provider,
 status, elapsed time and live blocking reason. Use the wheel, arrow keys or `j` / `k` to navigate.
 
 Open a **Needs you** row in Home to jump to the exact node iteration, or use
@@ -291,7 +291,7 @@ is not possible, nothing is sent; it is tried again as the run goes on. A hold t
 #### Notification hooks
 
 A workflow can also tell a program or a web address. Hooks belong to the workflow, not to a step: add them
-under `[ Settings ]` (`,`) in the editor, or in the file:
+under **Workflow settings** (`,`) in the editor, or in the file:
 
 ```json
 "notifications": [
@@ -354,19 +354,20 @@ key; `?` lists both.
 The editor lays the graph out for you after every change. Positions are worked out when the graph is
 drawn, to suit the width of the pane, and are not saved: opening or resizing never changes the file.
 
-- **Toolbar** (top row): `[+ Add step] [ Undo ] [ Redo ] [ Layout ] [ Fit ] [ Settings ] [ Validate ] [ Run ▶ ] [ ? ]`.
-  Each button is its key (`a` `u` `U` `L` `0` `,` `V` `R` `?`), and shows only that in a narrow pane. A button acts when you release on it.
-- **Workflow settings** (`[ Settings ]` or `,`): name, description, how agents are laid out, how many run at
+- **Keys** (bottom row): `+` add, `enter` edit, `c` connect, `a` all routes, `u` undo, `s` save or `r` run, `?` for the
+  rest: `U` redo, `L` layout, `0` fit, `,` settings, `V` validate, `d` delete. You can click a key there. The top row says how
+  many steps there are, what is wrong, and whether the file is saved.
+- **Workflow settings** (`,`): name, description, how agents are laid out, how many run at
   once, and the [notification hooks](#notification-hooks). `Ctrl-S` applies them as one undo step.
 - **Set up a step**: click it (or `e` / `Enter`). Its form opens, as a popup, or beside the graph from
   145 columns. See [Setting up a step](#setting-up-a-step).
-- **Insert**: click a `+` on a line to put a step there, or the `+` under a box to add a branch
+- **Insert**: click a `+` on a line to put a step there, or the `+` under a card to add a branch
   beside it. Each change, with its connections, is one undo step.
 - **Name a line**: click its label for the line's form: where it goes, label, loop limit, what happens
   when the loop runs out, delete (`x` lists every line of the selected node). A line without a label of
   its own shows its output's name where there is a choice.
-- **Add a step**: `[+ Add step]` lists what there is. Click an item to put it into the line after the
-  selected step or to leave it unconnected (choose which at the top of the list), or drag it onto a
+- **Add a step**: `+` lists what there is. Click an item, or press its key, to put it after the
+  selected step, before it, or on its own (`Tab` or a click at the top of the list chooses), or drag it onto a
   line or a `+`. `t` keeps the list open as a toolbox on the left. The items are starting points for
   the same few node types:
 
@@ -381,7 +382,7 @@ drawn, to suit the width of the pane, and are not saved: opening or resizing nev
   and opens its form on the limit.
 - **Reorder**: drag a node up or down among its parallel siblings (`J` / `K`). Drag a node with no
   edges onto a line to insert it into that edge.
-- **Pan**: drag empty space, use the wheel, or drag with the middle button. `0` or `[ Fit ]` fits the
+- **Pan**: drag empty space, use the wheel, or drag with the middle button. `0` fits the
   graph in the pane (there is no zoom). Panning is never saved.
 - **Menus**: `[1]`, `[Enter] ok`, `[y] yes` and the other bracketed keys are clickable. A click outside
   a menu closes it.
@@ -536,27 +537,30 @@ and saves `.rex-wf/agents/<name>.json`, ready for any workflow in the repo. In a
 reusable** does the same with the step's current settings. Settings the form does not show, such as
 `env` and `mcp_config`, are kept when you save an agent again.
 
-### Shapes and pixels
+### Reading the graph
 
-Shape and colour say what a node is; the badge and its icon say how it is doing, in words as well as
-colour.
+Every step has the same quiet card. A small sign says what it is, and the second line says how it is doing. Only
+what is at work (`●`, blue), needs you (amber) or failed (red) has a strong colour.
 
-| Node | Looks like |
-|---|---|
-| start, end | mint circle `▶`, slate double circle `■` |
-| agent | rounded card in its provider's colour: Claude coral, Codex blue, Agy lavender |
-| command, script, test | blue-gray box with cut corners, `>_` |
-| gate | amber diamond beside its label |
-| join | violet hexagon `⊕` |
-| wait | sky-blue pill `◷` |
-| report | teal page with a folded corner |
+| Sign | Step | Sign | Point on the way |
+|---|---|---|---|
+| `◉` | agent | `○` | start |
+| `>_` | command, script, test | `⊕` | join, on the border of its stage |
+| `◇` | gate | `≡` | report |
+| `◷` | wait | `◎` `⊘` | end, a way to stop the run |
 
-`g` switches between text characters (**cells**) and drawn shapes (**pixels**), in terminals with
+The way the run goes when all goes well is one straight line. Steps that run in parallel stand in one frame,
+`Parallel · 3`. A step that repairs something is above the step it answers, and a gate that a failure leads to is
+below it. A run draws the last transition and the routes of the step you select (`Esc` follows the run again); **`a`** draws
+every route, and no card moves. Where the pane is too narrow, whole steps are left out and counted on the line:
+`‹ 2 ─`, `─ 3 ›`, or `end ›`. Click one of these to go there.
+
+`g` switches between text characters (**cells**) and drawn cards and lines (**pixels**), in terminals with
 Kitty graphics. `REX_WF_PIXELS` sets how a canvas starts:
 
 | Value | Starts in |
 |---|---|
-| `auto` (default) | cells for now, until the pixel shapes have been checked by eye in the Rex app |
+| `auto` (default) | cells for now, until the drawn ones have been checked by eye in the Rex app |
 | `1` | pixels, if the terminal supports them |
 | `0` | cells |
 
