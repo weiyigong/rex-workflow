@@ -10,7 +10,7 @@ import type { Diagnostic } from '../schema/validate.ts';
 import { FAILURE_PORT, type NodeType } from '../schema/workflow.ts';
 import { fit, textWidth } from './buffer.ts';
 
-export type BadgeTone = 'working' | 'quiet' | 'needs' | 'gate' | 'queued' | 'dim' | 'ok' | 'error';
+export type BadgeTone = 'working' | 'quiet' | 'needs' | 'gate' | 'queued' | 'dim' | 'muted' | 'ok' | 'error';
 
 /** How a node is doing. */
 export interface GraphBadge {
@@ -186,7 +186,7 @@ export function edgeText(e: GraphEdge): string | null {
 }
 
 /** What a node's badge is told from. */
-export type RunState = Pick<NodeView, 'type' | 'status' | 'iter' | 'finished_at' | 'holds'>;
+export type RunState = Pick<NodeView, 'type' | 'status' | 'iter' | 'finished_at' | 'holds' | 'outcome'>;
 
 /** How a list marks a step that is over but did not take the run on along its way. */
 const TURNED: Record<string, string> = { escalated: '→', 'sent back': '↺' };
@@ -194,6 +194,7 @@ const TURNED: Record<string, string> = { escalated: '→', 'sent back': '↺' };
 /** The badge of a run's node. `state`: what its card says, where the deliveries are known. Both tell the same. */
 export function runBadge(n: RunState, state?: CardState | null): GraphBadge {
   const b = statusBadge(n);
+  if (n.type === 'end') return b; // it says itself how the run went
   if (state?.phase !== 'turned' || (b.tone !== 'ok' && b.tone !== 'error')) return b;
   return b.tone === 'error' ? { ...b, tone: 'dim' } : { icon: TURNED[state.text] ?? '⊘', text: state.text, tone: 'dim' };
 }
@@ -224,6 +225,9 @@ function statusBadge(n: RunState): GraphBadge {
   if (awaitsSignal(n)) return { icon: '◷', text: s, tone: 'queued' }; // nothing works there, and nobody has to
   if (n.type === 'wait' && s === 'timeout') return { icon: '◷', text: s, tone: 'queued' }; // over: what comes next is its other way's
   if (s === 'idle' && n.iter) return { icon: '○', text: s, tone: 'working' };
+  // An end that the run got to: only one that completes it is a success.
+  if (n.type === 'end' && n.outcome === 'stopped') return { icon: '⊘', text: 'stopped', tone: 'muted' };
+  if (n.type === 'end' && n.outcome === 'failed') return { icon: '✗', text: 'failed', tone: 'error' };
   return { icon: '✓', text: s, tone: 'ok' }; // done, with its verdicts
 }
 
@@ -335,6 +339,8 @@ function cardState(n: NodeView, sent: readonly { kind: DeliveryKind; stops: bool
     case 'superseded':
       return quiet('skipped', 'turned');
   }
+  if (n.type === 'end' && n.outcome === 'stopped') return quiet('stopped', 'turned');
+  if (n.type === 'end' && n.outcome === 'failed') return { text: 'failed', tone: 'error', alert: 'error', phase: 'turned' };
   const failed = n.status === 'error' || n.status === 'fail' || n.status === FAILURE_PORT[n.type as NodeType];
   const words = n.status === 'timeout' ? 'timed out' : 'failed';
   if (sent.some((d) => d.kind === 'exhausted')) return quiet('escalated', 'turned');

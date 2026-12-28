@@ -45,7 +45,7 @@ function kindOfStage(members: string[]): string {
 }
 /** How a stage and its members are called in words: `both coders`, `all 4 steps`. */
 export const stageName = (members: string[]): string => `${allOf(members.length)} ${kindOfStage(members)}`;
-/** What the card says that counts them: `4 coders`. */
+/** What the card says that counts them: `4 coders`. With no glyph before it, that is never wider than their own cards. */
 export const stageTitle = (members: string[]): string => `${members.length} ${kindOfStage(members)}`;
 
 /** The edges that the way takes from its place `i` to the next. */
@@ -84,8 +84,9 @@ function layout(flow: Flow, gap: number, plan: boolean, compact?: ReadonlyMap<nu
     // One blank row between two members. The way meets the middle: that row, or the title of the middle member.
     const small = compact?.get(unit);
     const label = `Parallel · ${step.length}`;
+    // The card with the counts is no wider than those that it stands for: nothing on the way moves when the pane gets lower.
     // Its name stands in the border, between the corners: a column before it, and a blank on both sides.
-    const inner = Math.max(...step.map(widthOf), small ? cardWidth(flow.node.get(step[0]!)!.kind, stageTitle(step)) : 0, textWidth(label) + 1);
+    const inner = Math.max(...step.map(widthOf), textWidth(label) + 1);
     const frame = { x, w: inner + 4, label, unit, members: step, join: flow.joins.get(unit)! };
     if (small) {
       // The counts stand on the way. Members come and go under them, in rows that are kept, so nothing else moves.
@@ -574,6 +575,8 @@ export interface Look {
   taken: (unit: number) => boolean;
   /** An edge of the graph that was ever travelled. */
   travelled: (edge: string) => boolean;
+  /** Is it an end that the run got to, and failed with? */
+  broke: (id: string) => boolean;
   /** The marker that failed, if one did: its words take the row under it. */
   failed: string | null;
   titleOf: (id: string) => string;
@@ -584,7 +587,8 @@ export interface Picture {
   /** Lines on screen, clipped to it. */
   drawn: Drawn[];
   glyphs: { x: number; y: number; ch: string; tone: Tone }[];
-  words: (Word & { tone: Tone })[];
+  /** `failed`: it says that the run failed. */
+  words: (Word & { tone: Tone; failed?: boolean })[];
   /** `✗ report failed`, where it fits. */
   failed: Word | null;
 }
@@ -739,11 +743,11 @@ export function picture(flow: Flow, plan: Plan, p: Window, cols: number, rows: r
     return true;
   };
   const words: Picture['words'] = [];
-  const write = (list: Word[], tone: Tone) => {
+  const write = (list: Word[], tone: Tone, failed = false) => {
     for (const w of list) {
       // A blank on both sides of what interrupts a line.
       for (const x of [w.x - 1, w.x + textWidth(w.text)]) if (owner.get(key(x, w.y))?.straight && mask.has(key(x, w.y)) && x >= edgeL && x <= edgeR) words.push({ x, y: w.y, text: ' ', tone });
-      words.push({ ...w, tone });
+      words.push({ ...w, tone, failed });
     }
   };
   /** The first of the places where all of it is free. */
@@ -758,7 +762,8 @@ export function picture(flow: Flow, plan: Plan, p: Window, cols: number, rows: r
   for (const r of seen) {
     if (!r.label) continue;
     const tense = tenseOf(r, k);
-    const say = r.stop && tense !== 'possible' ? `${r.label.text.slice(0, 1)} ${k.titleOf(r.to)}` : r.label.text;
+    const broke = !!r.stop && tense !== 'possible' && k.broke(r.to);
+    const say = r.stop && tense !== 'possible' ? `${broke ? '✗' : r.label.text.slice(0, 1)} ${k.titleOf(r.to)}` : r.label.text;
     const [cut, loop] = [say.lastIndexOf(' '), say.indexOf(' ↺')];
     const aside = !!r.stop && r.points[1]![0] < r.points[0]![0];
     const home = { x: aside ? r.label.x + textWidth(r.label.text) - textWidth(say) : r.label.x, y: r.label.y, text: say };
@@ -783,7 +788,7 @@ export function picture(flow: Flow, plan: Plan, p: Window, cols: number, rows: r
     const silent = r.link && !k.all && tense === 'possible' && !(k.selected !== null && r.nodes.includes(k.selected));
     if (!show(r) || silent) continue;
     placed.set(r, at);
-    write(at, inkOf(r).wordTone);
+    write(at, inkOf(r).wordTone, broke);
   }
 
   // Where a line goes on that leaves the screen, or comes from: on it, else as near to it as there is room. Lanes have

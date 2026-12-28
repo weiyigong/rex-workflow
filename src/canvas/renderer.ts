@@ -385,7 +385,7 @@ function drawNode(pen: Pen, g: GraphViewModel, n: GraphNode, b: Box, p: Palette,
   const spots = textSpots(b);
   if (!spots.state) {
     const failed = !!g.run && state?.alert === 'error';
-    pen.put(b.x, b.y, n.outcome && n.outcome !== 'completed' ? STOPPED : (ICON[n.kind] ?? '·'), { fg: failed ? p.error : sel ? p.fg : reached || n.kind === 'start' ? p.muted : p.dim, bold: failed || sel, bg: sel && !px ? p.selBg : null });
+    pen.put(b.x, b.y, failed && n.kind === 'end' ? '✗' : n.outcome && n.outcome !== 'completed' ? STOPPED : (ICON[n.kind] ?? '·'), { fg: failed ? p.error : sel ? p.fg : reached || n.kind === 'start' ? p.muted : p.dim, bold: failed || sel, bg: sel && !px ? p.selBg : null });
     return;
   }
   const bg = sel && !px ? p.selBg : null;
@@ -470,7 +470,8 @@ function lookOf(g: GraphViewModel, calm: Calm, all: boolean): Look {
   return {
     selected: g.selection, stage: calm.plan.layout.frames.find((f) => f.summary !== undefined && f.summary === g.selection)?.members, latest: g.run?.latest ?? new Set(), history: g.run?.history ?? new Set(), all, plan: !g.run,
     taken: takenOf(g, calm), travelled: (id) => travelled.has(id),
-    failed: g.run ? (g.nodes.find((n) => shapeOf(n.kind) === 'marker' && n.state?.alert === 'error')?.id ?? null) : null,
+    failed: g.run ? (g.nodes.find((n) => shapeOf(n.kind) === 'marker' && n.kind !== 'end' && n.state?.alert === 'error')?.id ?? null) : null,
+    broke: (id) => nodes.get(id)?.kind === 'end' && nodes.get(id)?.state?.alert === 'error',
     titleOf: (id) => nodes.get(id)?.title || id,
   };
 }
@@ -499,7 +500,7 @@ function drawCalm(pen: Pen, g: GraphViewModel, scene: Scene, calm: Calm, view: P
     text(f.x + 2, f.y, ` ${f.label} `, { fg: p.dim });
   }
   for (const c of pic.glyphs) put(c.x, c.y, c.ch, { fg: inkOf(c.tone, p) });
-  for (const w of pic.words) text(w.x, w.y, w.text, { fg: inkOf(w.tone, p) });
+  for (const w of pic.words) text(w.x, w.y, w.text, { fg: w.failed ? p.error : inkOf(w.tone, p) });
 
   const cues = cuesOf(g, scene);
   const boxes = new Map([...scene.boxes].filter(([id]) => onScreen(unitOf(l, id))));
@@ -552,9 +553,7 @@ function drawSummary(pen: Pen, g: GraphViewModel, { dx, dy }: Calm, f: Frame, c:
   // Its lines are always glyphs, so its fill is too.
   if (sel) for (let row = 1; row < CARD_H - 1; row++) for (let i = 1; i < c.w - 1; i++) pen.put(x + i, y + row, ' ', { bg });
   for (const o of outlineGlyphs({ w: c.w, h: CARD_H })) pen.put(x + o.x, y + o.y, o.ch, { fg: accent ?? (sel ? p.muted : p.hairline) });
-  const icon = ICON[nodes[0]!.kind] ?? '·';
-  pen.text(x + 2, y + 1, `${icon} ${stageTitle(members)}`, { bg, fg: by.length || !g.run ? p.fg : p.muted, bold: sel || !!accent });
-  pen.text(x + 2, y + 1, icon, { bg, fg: accent ?? (by.length ? p.muted : p.dim) });
+  pen.text(x + 2, y + 1, stageTitle(members), { bg, fg: by.length || !g.run ? p.fg : p.muted, bold: sel || !!accent });
   let at = x + 2;
   for (const seg of forms.find((f) => f.reduce((n, s) => n + textWidth(s.text) + 1, -1) <= room) ?? []) {
     pen.text(at, y + 2, seg.text, { bg, fg: seg.fg });

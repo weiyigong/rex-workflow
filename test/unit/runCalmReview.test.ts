@@ -339,6 +339,49 @@ describe('V5 and V6: the same truth on card, list, footer and header', () => {
     expect(text(shoot(went, { cols: 180, rows: 40 }), 'plan_gate')).toBe('✓ approve');
   });
 
+  it.each([['stopped', '⊘', 'muted'], ['failed', '✗', 'error']] as const)('an end that the run %s at says that in the list, the footer and the graph, with no green', async (outcome, icon, tone) => {
+    const run = stopped();
+    run.node('aborted').outcome = outcome;
+    Object.assign(run.snap, { state: 'ended', detail: outcome });
+    expect(runBadge(run.node('aborted'))).toEqual({ icon, text: outcome, tone });
+    expect(runBadge(run.node('aborted'), statesOf(run.snap).get('aborted'))).toEqual({ icon, text: outcome, tone });
+    const t = openRun(run);
+    const p = t.a.p;
+    const cells = (y: number) => [...t.screen()[y]!].map((c, x) => ({ c, sgr: t.a.scr.back[y * t.a.scr.cols + x].sgr as string }));
+    const says = (y: number) => {
+      const row = cells(y);
+      expect(row.filter((x) => x.c !== ' ' && x.sgr.includes(p.ok))).toEqual([]);
+      const at = t.screen()[y]!.indexOf(`${icon} ${outcome}`);
+      expect(at).toBeGreaterThanOrEqual(0);
+      for (const x of row.slice(at, at + outcome.length + 2)) if (x.c !== ' ') expect(x.sgr).toContain(p[tone]);
+    };
+    // The graph: at the gate that sent it there.
+    const y = t.screen().findIndex((r) => r.includes(`${icon} aborted`));
+    expect(y).toBeGreaterThan(0);
+    const mark = cells(y)[t.screen()[y]!.indexOf(`${icon} aborted`)]!;
+    expect(mark.sgr.includes(p.error)).toBe(outcome === 'failed');
+    expect(t.screen()[0]).toContain('1/9 main path');
+    await t.press('L');
+    for (const selected of ['planner', 'aborted']) { // its row on its own, and selected
+      t.a.select(selected);
+      t.a.render();
+      says(t.screen().findIndex((r, i) => i > 1 && i < t.screen().length - 2 && / aborted\b/.test(r)));
+    }
+    says(t.screen().length - 2);
+    expect(t.screen().at(-2)).toMatch(new RegExp(`^ aborted ${icon} ${outcome}`));
+    // Nor does it flash as something that went well.
+    const m = new MotionModel({ reduced: false });
+    const before = stopped();
+    before.node('aborted').status = 'not reached';
+    m.observe(before.snap, NOW);
+    m.observe(run.snap, NOW + 10);
+    expect([...m.inMotion(NOW + 20).badges]).toEqual([]);
+  });
+
+  it('an end that completes the run keeps its check', () => {
+    expect(runBadge({ type: 'end', status: 'done', iter: 1, finished_at: 'x', outcome: 'completed' })).toEqual({ icon: '✓', text: 'done', tone: 'ok' });
+  });
+
   it('a step that escalated says so everywhere, and never flashes green', async () => {
     const run = gatedRun();
     const n = run.node('reviewer');
@@ -387,7 +430,7 @@ describe('V7: the counts of a stage', () => {
     const s = shoot(r, { cols: 140, rows: 30, selected });
     const y = s.rows.findIndex((x) => x.includes('5 coders'));
     expect(y).toBeGreaterThan(0);
-    const x = s.rows[y]!.indexOf('5 coders') - 4;
+    const x = s.rows[y]!.indexOf('5 coders') - 2;
     return s.rows[y + 1]!.slice(x + 1, s.rows[y]!.indexOf('│', x + 4)).trim();
   };
   it('only what is done counts as done', () => {

@@ -390,6 +390,7 @@ describe('a parallel stage', () => {
       expect(!!s.scene.calm!.plan.layout.frames[0]!.summary).toBe(compact);
       expect(s.rows.some((r) => r.includes('4 coders'))).toBe(compact);
       expect(s.scene.calm!.plan.height).toBeLessThanOrEqual(rows - 5);
+      expect(s.scene.calm!.plan.layout.width).toBeLessThanOrEqual(132);
       expect(s.rows.join('\n')).toContain('replan ↺ 0/2');
       if (compact) expect(s.rows.join('\n')).toContain('4 done');
     }
@@ -397,6 +398,20 @@ describe('a parallel stage', () => {
     const [a, b] = [null, 'coder_3'].map((selected) => shoot(gatedRun(4), { cols: 140, rows: 30, selected }));
     expect(b!.seen.boxes.has('coder_3')).toBe(true);
     for (const id of ['planner', 'reviewer', 'review_gate']) expect(places(b!)[id]).toBe(places(a!)[id]);
+  });
+
+  it('four coders in 30 rows take the 132 columns that they take in 40, and fit whole at 134', () => {
+    for (const run of [gatedRun(4), fresh('gated', 4)]) for (const all of [false, true]) {
+      const [low, high] = [30, 40].map((rows) => shoot(run, { cols: 134, rows, all }));
+      expect([low, high].map((s) => !!s!.scene.calm!.plan.layout.frames[0]!.summary)).toEqual([true, false]);
+      for (const s of [low!, high!]) {
+        expect(s.scene.calm!.plan.layout.width).toBeLessThanOrEqual(132);
+        expect(s.rows.join('\n')).not.toContain('end ›');
+        expect(s.seen.boxes.has('done')).toBe(true);
+      }
+      const x = (s: Shot, id: string) => s.at(s.seen.boxes.get(id)!.x, 0)[0];
+      for (const id of ['planner', 'plan_gate', 'reviewer', 'land', 'done']) expect(x(low!, id), id).toBe(x(high!, id));
+    }
   });
 
   it.each([2, 3, 4])('a lane that leaves on the left says that it goes to the whole stage (%i coders)', (n) => {
