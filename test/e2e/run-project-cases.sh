@@ -9,7 +9,10 @@ printf 'Project case evidence in %s\n' "$work"
 export REXWF_E2E_SERVER="unix://$work/rex.sock" REXWF_E2E_DIR="$work/runs" REXWF_E2E_CONFIG="$work/init.lua"
 [ "$#" -gt 0 ] || set -- test/e2e/projectCases.test.ts
 touch "$work/init.lua"
-rex server run --config "$work/init.lua" --restore=false --no-fs \
+# Its file viewer needs the file methods, so ux7 has a server with them, under a home of its own.
+fs=--no-fs home=$HOME
+case "$*" in *ux7*) fs= home=$work/home; mkdir -p "$home" ;; esac
+HOME="$home" rex server run --config "$work/init.lua" --restore=false $fs \
   --listen "$REXWF_E2E_SERVER" --state-dir "$work/server" > "$work/server.log" 2>&1 &
 server_pid=$!
 stop_case_server() {

@@ -138,7 +138,7 @@ describe.skipIf(!ok)('Phase 3a acceptance (isolated Rex)', () => {
     // Remote Control off: the canvas says where the pane is and changes no focus anywhere.
     const before = activeWindow(panes.session);
     const away = SLOTS.find((s) => windowOf(panes.session, panes.blocks[s]!) !== before)!;
-    await canvas.click(`Visit ${away}`);
+    await canvas.click(`◉ Visit ${away}`);
     const notice = await waitFor('the fallback', () => { const s = canvas.screen().join('\n'); return /another Rex session/.test(s) && s; });
     expect(notice).toContain('user panes');
     expect(notice).toMatch(new RegExp(`tab +\\d: ${away}`));
@@ -151,7 +151,7 @@ describe.skipIf(!ok)('Phase 3a acceptance (isolated Rex)', () => {
     for (const slot of SLOTS) {
       const block = panes.blocks[slot]!;
       const window = windowOf(panes.session, block);
-      await canvas.click(`Visit ${slot}`);
+      await canvas.click(`◉ Visit ${slot}`);
       await waitFor(`${slot} entered`, () => canvas.selected().startsWith(`Visit ${slot}`) && canvas.selects().at(-1)?.includes(window) && activeWindow(panes.session) === window);
       await waitFor('the way back', () => fs.readFileSync(path.join(e.env.REX_WF_STATE_DIR!, 'canvas-returns.json'), 'utf8').includes(block));
       rex(['focus', '-s', canvas.session, canvas.otherWindow]); // the canvas tab is no longer in front
@@ -161,8 +161,8 @@ describe.skipIf(!ok)('Phase 3a acceptance (isolated Rex)', () => {
       expect(canvas.selected()).toMatch(new RegExp(`^Visit ${slot}`));
     }
 
-    for (let i = 0; i < 3; i++) await canvas.click('Verdict');
-    await canvas.shows('Your decision · Verdict · iter 1');
+    for (let i = 0; i < 3; i++) await canvas.click('◇ Verdict');
+    await canvas.shows('◇ your decision · iter 1');
     expect(events(e, run).filter((ev) => ev.t === 'gate_decided')).toEqual([]);
 
     // The canvas and the way back survive a daemon restart; so does the undecided gate.
@@ -242,7 +242,7 @@ describe.skipIf(!ok)('Phase 3a acceptance (isolated Rex)', () => {
     await home.shows('│ ◉ panel_1');
     const shown = activeWindow(panes.session);
     const away = names.findIndex((n) => windowOf(panes.session, panes.blocks[n]!) !== shown);
-    await home.click(`panel_${away + 1}`);
+    await home.click(`◉ panel_${away + 1}`);
     await home.shows('Remote Control is off');
     expect(activeWindow(panes.session)).toBe(shown);
     expect(home.selects()).toEqual([]);
@@ -250,7 +250,7 @@ describe.skipIf(!ok)('Phase 3a acceptance (isolated Rex)', () => {
     home.remoteControl(true);
     for (const [i, name] of names.entries()) {
       const window = windowOf(panes.session, panes.blocks[name]!);
-      await home.click(`panel_${i + 1}`);
+      await home.click(`◉ panel_${i + 1}`);
       await waitFor(`${name} entered`, () => home.selects().at(-1)?.includes(window) && activeWindow(panes.session) === window);
       await waitFor('the way back', () => fs.readFileSync(path.join(e.env.REX_WF_STATE_DIR!, 'canvas-returns.json'), 'utf8').includes(`"panel_${i + 1}"`));
       rex(['focus', '-s', home.session, home.otherWindow]);
@@ -293,8 +293,8 @@ describe.skipIf(!ok)('Phase 3a acceptance (isolated Rex)', () => {
     await waitFor('the gate', waiting);
     const decided = () => fs.readFileSync(path.join(e.env.REX_WF_STATE_DIR!, 'runs', run, 'engine', 'events.jsonl'), 'utf8').includes('"gate_decided"');
     const canvas = openCanvas(e, run);
-    for (let i = 0; i < 3; i++) await canvas.click(' gate');
-    await canvas.shows('Your decision · gate · iter 1');
+    for (let i = 0; i < 3; i++) await canvas.click('◇ gate');
+    await canvas.shows('◇ your decision · iter 1');
     const old = daemonPid(e)!;
     process.kill(old, 'SIGTERM');
     await waitFor('the daemon to stop', () => daemonPid(e) !== old); // an open canvas may already have started the next one

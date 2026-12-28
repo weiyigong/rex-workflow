@@ -224,7 +224,7 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     const text = p.text();
     for (const s of ['○', '◎', '◇ sign', '⚠ you', '◉ work', /✓ \d+s/]) expect(text).toMatch(s);
     await p.click(p.find('◇ sign'));
-    await p.shows('Your decision · sign · iter 1');
+    await p.shows('◇ your decision · iter 1');
     await sleep(500);
     expect(events(e, run).filter((x) => x.t === 'gate_decided')).toEqual([]);
     p.type('y');

@@ -81,7 +81,7 @@ describe.skipIf(!isolatedServerOk())('A theme that changes under an open canvas 
     p.type('\x1b[I'); // in focus, and never out of it again
     p.set('dark');
     await new Promise((r) => setTimeout(r, 1000));
-    p.type('\t'); // a step is selected
+    p.type(args[0] === 'demo' ? '\x1b[D' : '\t'); // a step is selected
     await new Promise((r) => setTimeout(r, 1000));
     const screen = p.text();
     for (const look of ['light', 'dark', 'light'] as const) {

@@ -23,13 +23,13 @@ const SPINNER = /[⠁-⣿]/;
 const settled = () => sleep(2500);
 
 /** `rex-wf <args>` in a pane of its own. `since(mark)`: what it wrote after `mark()`. */
-function open(e: Env, name: string, args: string[], extra: Record<string, string> = {}) {
+function open(e: Env, name: string, args: string[], extra: Record<string, string> = {}, columns = 140) {
   const log = path.join(e.dir, `${name}.bytes`);
   const env = { ...Object.fromEntries(Object.entries(e.env).filter(([k, v]) => v !== undefined && /^(REX_WF_|REX_SERVER|FAKE_|PATH|HOME|SHELL|TERM|USER|LANG)/.test(k))), REX_WF_REDUCE_MOTION: '0', ...extra }; // whatever the user of this machine prefers
   const r = JSON.parse(rex(['api', 'call', 'session.create', '-'], JSON.stringify({
     label: `ux3b ${name}`,
     initial_windows: [{ window_label: 'canvas', layout: { block: { flavor: 'com.superlogical.terminal.shell', label: 'canvas', options: {
-      command: recorded(log, [BIN, ...args]), cwd: e.repo, env, size: { columns: 140, rows: 40 }, exit: { on_completion: false },
+      command: recorded(log, [BIN, ...args]), cwd: e.repo, env, size: { columns, rows: 40 }, exit: { on_completion: false },
     } } } }],
   }))) as { session_id: string; initial_windows: { block_ids: string[] }[] };
   cleanups.push(() => {
@@ -207,7 +207,7 @@ describe.skipIf(!isolatedServerOk())('Live motion (isolated Rex)', { timeout: 15
     const reviewer = (await status(e, run)).nodes.find((n) => n.id === 'reviewer')!;
     expect(reviewer.arrivals![0]!.via!.map((a) => a.edgeId).sort()).toEqual(['coder_1.done->join_coders', 'coder_2.done->join_coders']);
 
-    const p = open(e, 'canvas', ['canvas', '--run', run, '--node', 'land_gate', '--iter', '1']);
+    const p = open(e, 'canvas', ['canvas', '--run', run, '--node', 'land_gate', '--iter', '1'], {}, 95); // the card, not the Inspector
     await p.shows('Your decision · ');
     const card = p.text();
     expect(card).toMatch(/\[ .*log · iter 2 \]/); // configured in the workflow

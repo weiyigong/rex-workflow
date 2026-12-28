@@ -28,7 +28,7 @@ type Pane = ReturnType<typeof open>;
 /** `rex-wf <args>` in a session of its own. `wrap` makes the command that runs it. */
 function open(e: Env, args: string[], o: { size?: { columns: number; rows: number }; wrap?: (argv: string[]) => string[]; env?: Record<string, string> } = {}) {
   const env = { ...Object.fromEntries(Object.entries(e.env).filter(([k, v]) => v !== undefined && /^(REX_WF_|REX_SERVER|FAKE_|PATH|HOME|SHELL|TERM|USER|LANG)/.test(k))), ...o.env };
-  const size = o.size ?? { columns: 120, rows: 40 };
+  const size = o.size ?? { columns: 95, rows: 40 }; // too narrow for the Inspector: what is judged here is the card
   const r = JSON.parse(rex(['api', 'call', 'session.create', '-'], JSON.stringify({
     label: `ux3a ${path.basename(e.dir)}`,
     initial_windows: [{ window_label: 'canvas', layout: { block: { flavor: 'com.superlogical.terminal.shell', label: 'canvas', options: { command: (o.wrap ?? ((argv) => argv))([BIN, ...args]), cwd: e.repo, env, size, exit: { on_completion: false } } } } }],

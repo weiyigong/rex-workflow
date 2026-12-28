@@ -66,7 +66,7 @@ describe.skipIf(!ok)('M8 acceptance (isolated Rex)', () => {
     await record('hold/test');
     expect(demoFiles()).toHaveLength(1);
     await send('L');
-    await screen(/needs you.*Test.*check failed/);
+    await screen(/⚠.*Test title.*check failed/);
     await send('v');
     const blocks = () => rex.listBlocks(session.session_id);
     const pager = await waitFor('floating sample log', async () => (await blocks()).find((x) => x.block_id !== b));
@@ -78,7 +78,7 @@ describe.skipIf(!ok)('M8 acceptance (isolated Rex)', () => {
     await send('1');
     await screen(/Review · Enter to decide/);
     await record('gate/gate');
-    await screen(/› ◆ your call/);
+    await screen(/› ◆.*Review diff/);
     await press('enter');
     await screen(/Your decision · Review diff · iter 1/);
     await send('y');
