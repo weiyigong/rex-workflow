@@ -24,6 +24,10 @@ export interface TextRow {
   cells: { at: number; x: number; w: number; g: string }[];
 }
 
+/**
+ * The rows of a text in `width` columns. A row breaks after its last space, which stays on it, so every character has
+ * its cell; only a word that is wider than a row breaks inside.
+ */
 export function textRows(text: string, width: number): TextRow[] {
   const rows: TextRow[] = [];
   let start = 0;
@@ -33,10 +37,13 @@ export function textRows(text: string, width: number): TextRow[] {
     for (const g of graphemes(line)) {
       const shown = clusterWidth(g) ? g : g === '\t' ? ' ' : '·'; // control characters take a cell, so the cursor can stand on them
       const w = clusterWidth(shown);
-      if (x + w > width && row.cells.length) {
-        rows.push(row);
-        row = { start: row.end, end: row.end, cells: [] };
-        x = 0;
+      while (x + w > width && row.cells.length) {
+        const cells = row.cells.splice(row.cells.findLastIndex((c) => c.g === ' ') + 1 || row.cells.length);
+        const from = cells[0]?.at ?? row.end;
+        rows.push({ ...row, end: from });
+        const x0 = cells[0]?.x ?? x;
+        row = { start: from, end: row.end, cells: cells.map((c) => ({ ...c, x: c.x - x0 })) };
+        x -= x0;
       }
       row.cells.push({ at: row.end, x, w, g: shown });
       row.end += g.length;
@@ -52,8 +59,11 @@ export function textRows(text: string, width: number): TextRow[] {
 const rowOf = (rows: readonly TextRow[], pos: number) => rows.findLastIndex((r) => r.start <= pos && pos <= r.end);
 const endX = (r: TextRow) => (r.cells.length ? r.cells.at(-1)!.x + r.cells.at(-1)!.w : 0);
 const xOf = (r: TextRow, pos: number) => r.cells.find((c) => c.at === pos)?.x ?? endX(r);
-/** The position at column `x` of a row. */
-const at = (r: TextRow, x: number) => r.cells.find((c) => x < c.x + c.w)?.at ?? r.end;
+/** The position at column `x` of row `i`. Past the end of a wrapped row it is its last character: its end is on the next one. */
+const at = (rows: readonly TextRow[], i: number, x: number) => {
+  const r = rows[i]!;
+  return (r.cells.find((c) => x < c.x + c.w) ?? (rows[i + 1]?.start === r.end ? r.cells.at(-1) : undefined))?.at ?? r.end;
+};
 
 const lineStart = (text: string, pos: number) => (pos ? text.lastIndexOf('\n', pos - 1) + 1 : 0);
 
@@ -117,13 +127,14 @@ export function editKey(e: TextEdit, k: Key, o: EditSize): 'changed' | 'moved' |
   if (k.name === 'left') e.pos = before(e.text, e.pos);
   else if (k.name === 'right') e.pos = after(e.text, e.pos);
   else if (k.name === 'home') e.pos = rows[i]!.start;
-  else if (k.name === 'end') e.pos = rows[i]!.end;
+  // Before the space that a row wraps at; inside a word that goes on, after its last character.
+  else if (k.name === 'end') e.pos = rows[i]!.cells.at(-1)?.g === ' ' ? at(rows, i, Infinity) : rows[i]!.end;
   else {
     const d = ({ up: -1, down: 1, pgup: -(o.page ?? 8), pgdn: o.page ?? 8 } as Record<string, number>)[k.name];
     if (!d) return null;
     const to = Math.max(0, Math.min(rows.length - 1, i + d));
     if (to === i) return null;
-    e.pos = at(rows[to]!, xOf(rows[i]!, e.pos));
+    e.pos = at(rows, to, xOf(rows[i]!, e.pos));
   }
   return 'moved';
 }
@@ -139,8 +150,9 @@ function shift(row: TextRow, pos: number, w: number): number {
 /** A click at column `x`, row `y` of the field as last drawn: one line that was not `focused` then showed its start. */
 export function editClick(e: TextEdit, x: number, y: number, o: EditSize, focused = true): void {
   const rows = rowsFor(e, o);
-  const row = rows[o.multiline ? e.top + y : 0];
-  e.pos = row ? at(row, x + (o.multiline || !focused ? 0 : shift(row, e.pos, o.width))) : e.text.length;
+  const i = o.multiline ? e.top + y : 0;
+  const row = rows[i];
+  e.pos = row ? at(rows, i, x + (o.multiline || !focused ? 0 : shift(row, e.pos, o.width))) : e.text.length;
 }
 
 /** The wheel over a long text: true when it moved. */

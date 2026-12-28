@@ -11,6 +11,7 @@ import type { Key } from '../../src/canvas/term.ts';
 import { type Harness, ch as char, editorHarness, savedFile } from './helpers/editorHarness.ts';
 import { NOW, Run, type Shot, type ShotOptions, type Template, coderIds, demoRun, gatedRun, openRun, shoot, teamRun, templateOf } from './helpers/calm.ts';
 import { type Raw, graphOf, runOf } from './helpers/graph.ts';
+import { snapped } from './helpers/rexTheme.ts';
 
 const WIDTHS = Array.from({ length: 85 }, (_, i) => 96 + i);
 const HEIGHTS = [30, 40];
@@ -168,22 +169,6 @@ const isHue = (hex: Hex) => { const { r, g, b } = hexRgb(hex); return Math.max(r
 const inks = (sgr: string, layer: 3 | 4): Hex | null => {
   const m = new RegExp(`(?:^|;)${layer}8;2;(\\d+);(\\d+);(\\d+)`).exec(sgr);
   return m && `#${m.slice(1).map((v) => Number(v).toString(16).padStart(2, '0')).join('')}`.toUpperCase();
-};
-/** Rex.app with `terminalUseThemePalette = 1` draws letters in the nearest (OKLab) colour of its theme: 16, and the text's. */
-const REX = {
-  dark: ['#888681', '#D47563', '#9ACA86', '#E8C96B', '#6A9BCC', '#9B87F5', '#3CBE8C', '#E2E1DA', '#A6A59B', '#F4A9A9', '#A8D166', '#FAB319', '#9FC5F4', '#F3AAC5', '#79D7B3', '#EFEEEB', '#E5E4E1'],
-  light: ['#0A0A0A', '#A84B3A', '#2E7C4C', '#8A6220', '#184E95', '#882B4D', '#066049', '#B6B5AA', '#51504D', '#E34A4A', '#639900', '#B87700', '#3886E5', '#D55382', '#199F70', '#E2E1DA', '#141413'],
-} as const;
-function oklab(hex: Hex): number[] {
-  const { r, g, b } = hexRgb(hex);
-  const [x, y, z] = [r, g, b].map((v) => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }) as [number, number, number];
-  const [l, m, s] = [0.4122214708 * x + 0.5363325363 * y + 0.0514459929 * z, 0.2119034982 * x + 0.6806995451 * y + 0.1073969566 * z, 0.0883024619 * x + 0.2817188376 * y + 0.6299787005 * z].map(Math.cbrt) as [number, number, number];
-  return [0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s, 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s];
-}
-const snapped = (theme: 'dark' | 'light', hex: Hex): Hex => {
-  const at = oklab(hex);
-  const far = (c: Hex) => Math.hypot(...oklab(c).map((v, i) => v - at[i]!));
-  return REX[theme].reduce<Hex>((a, b) => (far(b) < far(a) ? b : a), REX[theme][0]);
 };
 const against = (a: Hex, b: Hex) => contrast(hexRgb(a), hexRgb(b));
 

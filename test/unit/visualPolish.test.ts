@@ -12,13 +12,14 @@ import { NodeFormModel } from '../../src/canvas/nodeFormModel.ts';
 import { buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
 import { outlineGlyphs } from '../../src/canvas/shapes.ts';
 import { sgrToRgb } from '../../src/canvas/sprites.ts';
-import { contrast as contrastOf } from '../../src/canvas/theme.ts';
-import { drawEdit, editClick, editKey, newEdit } from '../../src/canvas/textEdit.ts';
+import { TOKENS, contrast as contrastOf, hexRgb } from '../../src/canvas/theme.ts';
+import { drawEdit, editClick, editKey, insertText, newEdit, textRows } from '../../src/canvas/textEdit.ts';
 import { commitsOver, landingText } from '../../src/engine/render.ts';
 import type { NodeView } from '../../src/schema/ipc.ts';
 import { decision, needs } from './helpers/decision.ts';
 import { opts, savedFile } from './helpers/editorHarness.ts';
 import { run, setupBlocks } from './helpers/plugin.ts';
+import { snapped } from './helpers/rexTheme.ts';
 
 const P = palette(true);
 const sgrAt = (scr: Screen, x: number, y: number): string[] => {
@@ -89,6 +90,148 @@ function dataForm(w: number, fields = FIELDS) {
   const draw = () => (scr.clear(), v.draw(scr, P, { drawer: { x: 0, y: 0, w, h: 60 } }), scr.dump().split('\n'));
   return { v, scr, draw };
 }
+
+describe('the title of a form', () => {
+  const inks = (scr: Screen, x: number, y: number, layer: '38' | '48') => {
+    const rgb = sgrAt(scr, x, y).find((s) => s.startsWith(`${layer};2;`))!.split(';').slice(2).map(Number);
+    return `#${rgb.map((v) => v.toString(16).padStart(2, '0')).join('')}`.toUpperCase();
+  };
+
+  it.each((['dark', 'light'] as const).flatMap((theme) => [true, false].map((drawer) => [theme, drawer] as const)))('%s, in a drawer %s: it can be read, as sent and in the colours of the theme; its edge stays a rail', (theme, drawer) => {
+    const { v } = dataForm(80);
+    const scr = new Screen(80, 60);
+    v.draw(scr, palette(theme === 'dark'), drawer ? { drawer: { x: 0, y: 0, w: 80, h: 60 } } : {});
+    const { x, y } = v.rect!;
+    const top = drawer ? y : y + 1;
+    const title = v.model.title;
+    expect(scr.dump().split('\n')[top]).toContain(title);
+    [...title].forEach((c, i) => {
+      if (c === ' ') return;
+      const [fg, bg] = [inks(scr, x + 2 + i, top, '38'), inks(scr, x + 2 + i, top, '48')];
+      expect(bg).toBe(TOKENS[theme].card);
+      for (const ink of [fg, snapped(theme, fg)]) expect(contrastOf(hexRgb(ink), hexRgb(bg)), `${c} ${ink} on ${bg}`).toBeGreaterThanOrEqual(4.5);
+      expect(sgrAt(scr, x + 2 + i, top)).toContain('1'); // bold
+    });
+    expect(inks(scr, x, top, '38')).toBe(TOKENS[theme].rail);
+  });
+});
+
+describe('a text of several lines', () => {
+  const rows = (text: string, w: number) => textRows(text, w).map((r) => text.slice(r.start, r.end));
+  const size = (width: number) => ({ multiline: true, width, page: 5 });
+  const at = (text: string, pos: number) => ({ ...newEdit(text), pos });
+  const key = (name: 'up' | 'down' | 'left' | 'right' | 'home' | 'end' | 'backspace' | 'delete') => ({ kind: 'key' as const, name, shift: false });
+
+  it('wraps after a space, which stays on the upper row', () => {
+    expect(rows('Reject blank titles before saving. Add a test.', 28)).toEqual(['Reject blank titles before ', 'saving. Add a test.']);
+    expect(rows('one two', 7)).toEqual(['one two']);
+    // A space with no room left takes its word along: no row starts with it.
+    expect(rows('one two ', 7)).toEqual(['one ', 'two ']);
+    expect(rows('one\ttwo', 5)).toEqual(['one\t', 'two']);
+    expect(rows('one two\n\nthree four', 6)).toEqual(['one ', 'two', '', 'three ', 'four']);
+  });
+
+  it('breaks inside a word only if that is wider than a row', () => {
+    expect(rows('see abcdefghijkl now', 5)).toEqual(['see ', 'abcde', 'fghij', 'kl ', 'now']);
+    expect(rows('漢字漢字漢', 4)).toEqual(['漢字', '漢字', '漢']);
+    expect(rows('a 漢字漢', 5)).toEqual(['a ', '漢字', '漢']);
+    expect(rows('     ', 2)).toEqual(['  ', '  ', ' ']);
+  });
+
+  it('gives every character one cell, inside the width, in every width', () => {
+    const text = 'Reject  blank titles\tbefore 漢字漢字 saving. 👩‍💻 e\u0301 https://example.com/a/very/long/path?x=1 \n\n   end ';
+    const chars = [...new Intl.Segmenter().segment(text)].filter((s) => s.segment !== '\n').map((s) => s.index);
+    for (let w = 2; w <= 80; w++) {
+      const all = textRows(text, w);
+      expect(all.flatMap((r) => r.cells.map((c) => c.at)), `${w}`).toEqual(chars);
+      for (const [i, r] of all.entries()) {
+        let x = 0;
+        for (const c of r.cells) {
+          expect(c.x).toBe(x);
+          x += c.w;
+        }
+        expect(x).toBeLessThanOrEqual(w);
+        expect(r.start).toBe(i ? all[i - 1]!.end + (text[all[i - 1]!.end] === '\n' ? 1 : 0) : 0);
+        // A row that goes on inside a word has nothing but that word on it.
+        const next = all[i + 1];
+        if (next?.start === r.end && r.cells.at(-1)!.g !== ' ') expect(r.cells.map((c) => c.g)).not.toContain(' ');
+      }
+    }
+  });
+
+  it('↑ and ↓ go one row at a time, also onto a shorter one', () => {
+    const text = 'abcdefgh ij klmnopqrs tu vwxyz';
+    expect(rows(text, 12)).toEqual(['abcdefgh ij ', 'klmnopqrs ', 'tu vwxyz']);
+    const e = at(text, 11); // column 11, after `ij`
+    editKey(e, key('down'), size(12));
+    expect(e.pos).toBe(21); // the space at the end of the second row, not the start of the third
+    editKey(e, key('down'), size(12));
+    expect(e.pos).toBe(text.length); // its end is on it
+    for (const pos of [21, 8]) {
+      editKey(e, key('up'), size(12));
+      expect(e.pos).toBe(pos === 21 ? 20 : 8);
+    }
+    expect(editKey(e, key('up'), size(12))).toBeNull();
+  });
+
+  it('← and → pass the end of a row in one step; Home and End stay on the row', () => {
+    const text = 'one two three';
+    const o = size(8); // `one two ` / `three`
+    const e = at(text, 7);
+    editKey(e, key('right'), o);
+    expect(e.pos).toBe(8);
+    editKey(e, key('left'), o);
+    expect(e.pos).toBe(7);
+    editKey(e, key('home'), o);
+    expect(e.pos).toBe(0);
+    for (let i = 0; i < 2; i++) {
+      editKey(e, key('end'), o);
+      expect(e.pos).toBe(7); // after `two`
+    }
+    // Inside a word that goes on, End is after the last character that shows, so what is typed goes there.
+    const long = at('abcdefghij', 1);
+    editKey(long, key('end'), size(4));
+    expect(long.pos).toBe(4);
+  });
+
+  it('a click is the character under it; right of a wrapped row it is the end of that row', () => {
+    const text = 'one two three four';
+    const o = size(9);
+    expect(rows(text, 9)).toEqual(['one two ', 'three ', 'four']);
+    const click = (x: number, y: number) => {
+      const e = at(text, 0);
+      editClick(e, x, y, o);
+      return e.pos;
+    };
+    for (const r of textRows(text, 9).entries()) for (const c of r[1].cells) expect(click(c.x, r[0])).toBe(c.at);
+    expect([click(9, 0), click(8, 1), click(8, 2)]).toEqual([7, 13, 18]);
+  });
+
+  it('types and deletes over the end of a row without losing a character', () => {
+    const o = size(8);
+    const e = at('one two three', 8);
+    editKey(e, key('backspace'), o);
+    expect([e.text, e.pos]).toEqual(['one twothree', 7]);
+    expect(rows(e.text, 8)).toEqual(['one ', 'twothree']);
+    insertText(e, ' ');
+    expect([e.text, e.pos]).toEqual(['one two three', 8]);
+    editKey(e, key('left'), o);
+    editKey(e, key('delete'), o);
+    expect([e.text, e.pos]).toEqual(['one twothree', 7]);
+  });
+
+  it('shows the cursor on every position, inside its field', () => {
+    const text = 'Reject blank titles before saving. Add a test.';
+    const [w, h] = [12, 8];
+    for (let pos = 0; pos <= text.length; pos++) {
+      const scr = new Screen(w + 2, h);
+      drawEdit(scr, P, { x: 1, y: 0, w, h }, at(text, pos), { multiline: true, focused: true, bg: P.selBg, fg: null });
+      const on = Array.from({ length: (w + 2) * h }, (_, i) => i).filter((i) => sgrAt(scr, i % (w + 2), Math.floor(i / (w + 2))).includes('7'));
+      expect(on, `${pos}`).toHaveLength(1);
+      expect(scr.get(on[0]! % (w + 2), Math.floor(on[0]! / (w + 2)))).toBe(text[pos] ?? ' ');
+    }
+  });
+});
 
 describe('the data fields of a step', () => {
   it('take one line each in the drawer of a wide editor, with their whole names', () => {

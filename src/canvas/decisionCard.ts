@@ -656,6 +656,9 @@ export class DecisionCard {
 
     const bg = { bg: p.barBg };
     const edge: Style = { ...bg, fg: p.rail };
+    // A cell of space around it, so nothing that it cuts off under it touches its border. Not in the header, nor in the bar.
+    const [left, above] = [Math.max(0, x - 1), Math.max(2, y - 1)];
+    scr.fill(left, above, Math.min(scr.cols, x + w + 1) - left, Math.min(scr.rows - 2, y + h + 1) - above, ' ');
     scr.fill(x, y, w, h, ' ', bg);
     scr.text(x, y, '╭' + '─'.repeat(w - 2) + '╮', edge);
     scr.text(x, y + h - 1, '╰' + '─'.repeat(w - 2) + '╯', edge);

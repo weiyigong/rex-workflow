@@ -1293,9 +1293,10 @@ export class CanvasApp {
   /** What the keys do in a decision that is made in the Inspector. */
   private decisionKeys({ model: { phase, choices }, using }: DecisionCard): KeyHint[] {
     const esc = (words: string) => hint('esc', words, 'back');
+    const out = esc(this.listView ? 'back to the list' : 'back to the graph');
     switch (phase.kind) {
       case 'choosing':
-        return [note(choices.length > 1 ? `1-${Math.min(9, choices.length)}` : '1', 'choose'), hint('enter', using?.startsWith('see:') ? 'open the file' : 'choose', 'use', { node: using ?? '' }), note('↑↓', 'pick'), hint('v', 'read', 'read'), esc('back to the graph')];
+        return [note(choices.length > 1 ? `1-${Math.min(9, choices.length)}` : '1', 'choose'), hint('enter', using?.startsWith('see:') ? 'open the file' : 'choose', 'use', { node: using ?? '' }), note('↑↓', 'pick'), hint('v', 'read', 'read'), out];
       case 'writing':
         return [hint(ctrlKey('s'), 'send', 'send'), note('enter', 'new line'), esc('back to the choices')];
       case 'confirming': {
@@ -1304,7 +1305,7 @@ export class CanvasApp {
         return [...(audit.ackRequired && !acked ? [hint('A', 'accept untested', 'ack'), note('y', `${does}, once accepted`)] : [hint('y', does, 'confirm', { node: audit.token })]), { ...esc('back to the choices'), label: 'n / esc' }];
       }
       default:
-        return [esc('back to the graph')];
+        return [out];
     }
   }
 

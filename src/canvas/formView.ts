@@ -407,7 +407,7 @@ export class FormView {
     const top = d ? y : y + 1;
     const last = d ? y + h - 1 : y + h - 2;
     const W = this.width;
-    scr.text(x + 2, top, fit(this.model.title, W), { ...edge, bold: true });
+    scr.text(x + 2, top, fit(this.model.title, W), { ...bg, fg: p.fg, bold: true });
     const b = (this.body = { x: x + 2, y: top + 2, w: W, h: Math.max(1, last - top - 4) });
     if (this.follow) this.show(L.placed, b.h);
     this.scroll = Math.max(0, Math.min(this.scroll, L.height - b.h));

@@ -467,10 +467,29 @@ describe('one list of files', () => {
     t.a.select('review_gate');
     t.a.render();
     const [v] = await picked(t, () => t.press('v'));
-    expect(v!.items.map((x) => x.name)).toEqual(['gate.md', 'output.md (coder_1 · iter 4)', 'output.md (coder_2 · iter 4)']);
+    expect(v!.items.map((x) => x.name)).toEqual(['gate.md', 'coder_1 · i4 · output.md', 'coder_2 · i4 · output.md']);
     await t.press('d');
     const [d] = await picked(t, () => t.press('v'));
     expect(d!.items).toEqual(v!.items);
+  });
+
+  it('files of one name differ in the 14 characters that a narrow file viewer shows of them', async () => {
+    const r = run();
+    r.snap.state = 'paused';
+    r.done('coder_1', 'done', { iter: 4, artifact: put('nodes/coder_1/iter-4/output.md') }).done('coder_2');
+    const files = [put('nodes/coder_1/iter-4/diff.patch'), put('nodes/coder_2/iter-1/diff.patch')];
+    const gate = r.node('review_gate');
+    // Two of one step and one name too, which only their folders tell apart.
+    const twins = [put('nodes/coder_1/iter-4/a/log.txt'), put('nodes/coder_1/iter-4/b/log.txt')];
+    Object.assign(gate, { artifact: null, artifacts: [...files, ...twins] });
+    const t = open(r);
+    t.a.select('review_gate');
+    t.a.render();
+    const [v] = await picked(t, () => t.press('v'));
+    const named = (path: string) => v!.items.find((x) => x.path === path)!.name;
+    expect(files.map(named)).toEqual(['coder_1 · i4 · diff.patch', 'coder_2 · diff.patch']);
+    const shown = [...files, ...twins].map((f) => [...named(f)].slice(0, 14).join(''));
+    expect(new Set(shown).size, shown.join(' | ')).toBe(4);
   });
 
   it('a file that comes meanwhile moves no other one under the pointer', async () => {
@@ -513,6 +532,34 @@ describe('one list of files', () => {
       t.a.render();
       expect(t.screen().at(-1)!.includes('v view'), `${id} ${on}`).toBe(has);
     }
+  });
+});
+
+describe('where Esc leads from a decision', () => {
+  it.each([['graph', []], ['list', ['L']]] as const)('from the %s, the footer says that it goes back there, and it does', async (view, first) => {
+    const t = open(waiting(), 140, 40, needs({ choice: 'accept' }));
+    await t.press(...first);
+    const footer = () => t.screen().at(-1)!;
+    await t.press('d');
+    expect(t.a.inline).toBe(true);
+    expect(footer()).toContain(`esc back to the ${view}`);
+    await t.press('2');
+    expect(footer()).toContain('back to the choices');
+    await t.press(key('esc'));
+    expect(footer()).toContain(`esc back to the ${view}`);
+    await t.press(key('esc'));
+    expect([t.a.mode.kind, t.a.listView]).toEqual(['normal', view === 'list']);
+  });
+
+  it('says so too once the decision was made elsewhere', async () => {
+    const r = waiting();
+    const t = open(r);
+    await t.press('L', 'd');
+    r.done('review_gate', 'accept');
+    t.update(r);
+    t.a.render();
+    expect(t.a.mode.card.model.phase.kind).toBe('stale');
+    expect(t.screen().at(-1)).toContain('esc back to the list');
   });
 });
 

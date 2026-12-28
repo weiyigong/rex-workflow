@@ -1252,7 +1252,7 @@ describe('files that are not what they were', () => {
     expect(t.b.screen()).toContain('report.md is the name of 2 files');
     expect(await t.b.call('open_file', { file: s.artifacts[1] })).toMatchObject({ status: 'opening' });
     await settle();
-    expect(t.rexCalls.at(-1)).toBe('open block:v1 report.md (iter-2/b)');
+    expect(t.rexCalls.at(-1)).toBe('open block:v1 iter-2/b · report.md');
   });
 });
 

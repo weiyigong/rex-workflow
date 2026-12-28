@@ -115,16 +115,16 @@ export class StepInspectorModel {
     return { files, index: files.findIndex((f) => f.path === wanted), wanted };
   }
 
-  /** The files that can be opened. Where two have one name, it says whose they are. */
+  /** The files that can be opened. Where two have one name, it says first whose they are: Rex cuts a long one at its end. */
   private named(): StepFile[] {
     const files = this.files.filter((f) => f.path !== null);
     const alone = (all: StepFile[], f: StepFile) => all.filter((x) => x.name === f.name).length === 1;
     const whose = files.map((f) => {
       const [, id, iter] = IN_STEP.exec(f.path!) ?? [];
       const of = this.o.snap.nodes.find((n) => (id ? n.id === id : n.artifact === f.path))?.label ?? id;
-      return alone(files, f) || !of ? f : { ...f, name: `${f.name} (${of}${iter && iter !== '1' ? ` · iter ${iter}` : ''})` };
+      return alone(files, f) || !of ? f : { ...f, name: `${of}${iter && iter !== '1' ? ` · i${iter}` : ''} · ${f.name}` };
     });
-    return whose.map((f) => (alone(whose, f) ? f : { ...f, name: `${f.name} (${f.path!.split('/').slice(-3, -1).join('/')})` }));
+    return whose.map((f) => (alone(whose, f) ? f : { ...f, name: `${f.path!.split('/').slice(-3, -1).join('/')} · ${f.name}` }));
   }
 
   rows(w: number, o: { textRows?: number; active?: boolean } = {}): Row<ItemId>[] {

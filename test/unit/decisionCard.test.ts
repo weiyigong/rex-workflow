@@ -5,6 +5,7 @@ import { DecisionCard } from '../../src/canvas/decisionCard.ts';
 import { DecisionModel } from '../../src/canvas/decisionModel.ts';
 import { palette } from '../../src/canvas/renderer.ts';
 import { type Key, type KeyName, type Mouse, Term } from '../../src/canvas/term.ts';
+import type { Rect } from '../../src/canvas/widgets.ts';
 import type { ConfirmInfo, RunSnapshot } from '../../src/schema/ipc.ts';
 import { GATE, SHA, decision, needs } from './helpers/decision.ts';
 
@@ -57,6 +58,23 @@ function show(o: { size?: [number, number]; snap?: RunSnapshot; guarded?: boolea
   return { model, card, scr, sent, viewed, press, mouse, click, at, wait, answer, draw, closed: () => closed, text: () => scr.dump(), last: () => sent.at(-1) };
 }
 const approved = { run_id: 'r1', node: 'land_gate', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo' };
+
+describe('what is under the card', () => {
+  const under = (cols: number, rows: number) => {
+    const c = show({ size: [cols, rows] });
+    for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) c.scr.put(x, y, '‹');
+    c.card.draw(c.scr, palette(true));
+    return { r: (c.card as unknown as { rect: Rect }).rect, lines: c.text().split('\n').map((l) => [...l.padEnd(cols)]) };
+  };
+
+  it.each([[100, 40], [95, 34], [60, 24], [48, 16], [40, 20], [30, 12], [24, 8]])('touches it nowhere in %i×%i, and goes on a cell further; the header and the bar stay', (cols, rows) => {
+    const { r, lines } = under(cols, rows);
+    for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+      const out = Math.max(r.x - x, x - (r.x + r.w - 1), r.y - y, y - (r.y + r.h - 1));
+      if (out > 0) expect(lines[y]![x], `${x},${y}`).toBe(out === 1 && y >= 2 && y < rows - 2 ? ' ' : '‹');
+    }
+  });
+});
 
 describe('choosing', () => {
   it('shows the gate, what to read, and where every choice leads', () => {
