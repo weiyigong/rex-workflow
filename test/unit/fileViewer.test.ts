@@ -396,14 +396,44 @@ describe('when things cross', () => {
       expect([t.reloads(), t.v.behind, t.v.refused]).toEqual([2, false, null]);
     });
 
-    it('takes back what it said when the file is as before, and looks at one whose step is over too', async () => {
+    it('says nothing by itself once the step is over, as nothing is read again then; it only knows that the viewer is behind', async () => {
       const t = await setup(false);
       t.bad.set('/run/a/a.log', OUT);
-      await t.tick();
-      expect([t.reloads(), t.v.refused?.why]).toEqual([0, OUTSIDE]);
-      t.bad.clear();
-      await t.tick();
-      expect([t.reloads(), t.v.behind, t.v.refused]).toEqual([0, true, null]);
+      t.bad.set('/run/a/b.md', OUT);
+      await t.tick(3);
+      expect([t.reloads(), t.v.refused, t.v.behind, t.changed.mock.calls.length, t.refused.mock.calls.length]).toEqual([0, null, true, 1, 0]);
+    });
+
+    it.each([['over', false], ['at work', true]])('leaves the answer to a pick as it is, with the file that stays, while the step is %s', async (_n, live) => {
+      const t = await setup(live);
+      t.bad.set('/run/a/b.md', OUT);
+      t.v.refuse({ step: 'a', file: 'b.md' }, OUTSIDE);
+      const said = t.v.refused;
+      expect(refusalText(said!).stays).toBe('Last opened from here: a.log of a');
+      await t.tick(5);
+      expect([t.v.refused, t.reloads()]).toEqual([said, 0]);
+      expect(refusalLine(t.v.refused!, 200)).toBe(`Cannot show b.md of a · last opened: a.log of a · ${OUTSIDE}`);
+      // The same for one that Rex would have got.
+      expect(await t.v.pick({ ...pick('a', 'a.log', 'b.md'), index: 1 })).toEqual({ status: 'refused' });
+      await t.tick(3);
+      expect(t.v.refused).toEqual(said);
+    });
+
+    it('takes back what it said while the step was at work, also when the file is back only after it', async () => {
+      let live = true;
+      const bad = new Map<string, FileCheck>();
+      const { r, v, clock } = viewer(rex(), { live: () => live, check: (f) => bad.get(f) ?? { status: 'ok', real: f } });
+      const tick = async () => { clock.now += RELOAD_MS; await v.tick(); };
+      await v.pick(pick('a', 'a.log', 'b.md'));
+      bad.set('/run/a/b.md', OUT);
+      await tick();
+      expect(v.refused).toMatchObject({ again: true, asked: { file: 'b.md' } });
+      live = false;
+      await tick();
+      expect(v.refused).toMatchObject({ again: true }); // it still is so
+      bad.clear();
+      await tick();
+      expect([v.refused, r.calls.some((c) => c.startsWith('reload'))]).toEqual([null, false]);
     });
 
     it('reads nothing while another file of the pick leads out, as the user may have gone on to it in the viewer', async () => {
@@ -779,6 +809,74 @@ describe('in the canvas', () => {
       await pickOutput();
       expect([t.a.viewer.refused, t.a.message]).toEqual([null, null]);
       expect(decided.filter(Boolean)).toEqual([]);
+    });
+  });
+
+  describe.each([[100, 30], [140, 40]] as const)('gate.md that is gone, also from the next snapshot, in %i × %i', (cols, rows) => {
+    const setup = async () => {
+      const t = canvas(rex(), [cols, rows]);
+      const file = (f: string) => { const p = path.join(dir, '.rex-wf/runs/r1', f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, 'text\n'); return p; };
+      const gate = t.run.node('review_gate');
+      const [md, diff, output] = [gate.artifact!, file('engine/integration.diff'), t.run.node('coder_1').artifact!];
+      Object.assign(gate, { choices: [{ id: 'accept', label: 'Accept & land', key: 'y', note: 'none', landing: true }], artifacts: [md, diff, output] });
+      t.update(t.run);
+      t.a.ipc.call = async () => needs({ choice: 'accept' });
+      /** What the daemon says once it does not find the file any more, or does again. */
+      const told = (there: boolean) => { Object.assign(gate, { artifact: there ? md : null, artifacts: [...(there ? [md] : []), diff, output] }); t.update(t.run); t.a.render(); };
+      const refused = () => {
+        t.a.render();
+        expect(t.screen().at(-2)).toMatch(/Cannot show gate\.md of review_\S* · last opened: output\.md of review_/);
+        expect(words(t)).toContain('Cannot show gate.md of review_gate: not there any more');
+        expect(words(t)).toContain('Last opened from here: output.md of review_gate');
+        expect(t.r.calls.at(-1)).toMatch(/^open block:v1 .*output\.md/);
+        expect([t.r.calls.length, t.floated]).toEqual([2, []]);
+      };
+      const opened = async () => { await t.a.read(t.a.node('review_gate'), `see:${output}`, t.a.card()?.model); await flush(); };
+      return { t, md, told, refused, opened };
+    };
+
+    it.each(['choosing', 'confirming'])('is what `v` asks for while %s, and nothing else opens in its place', async (phase) => {
+      const { t, md, told, refused, opened } = await setup();
+      await t.press('d');
+      await opened();
+      if (phase === 'confirming') await t.press('y');
+      fs.rmSync(md);
+      await t.press('v'); // before the snapshot
+      await flush();
+      refused();
+      for (let i = 0; i < 2; i++) {
+        told(false);
+        expect(t.a.mode.card.model.phase.kind).toBe(phase);
+        expect(t.a.mode.card.model.evidence.map((e: any) => path.basename(e.file))).toEqual(['gate.md', 'integration.diff', 'output.md']);
+        t.a.viewer.dismiss();
+        await t.press('v');
+        await flush();
+        refused();
+      }
+      if (phase === 'choosing') expect(words(t)).toMatch(/gate\.md not there any more/);
+      // It is back: the same key opens it.
+      fs.writeFileSync(md, 'text\n');
+      told(true);
+      await t.press('v');
+      await flush();
+      expect([t.r.calls.length, t.a.viewer.file, t.a.viewer.refused]).toEqual([3, md, null]);
+    });
+
+    it('nor when the decision was closed meanwhile, on the graph or once it is open again', async () => {
+      const { t, md, told, refused, opened } = await setup();
+      t.a.select('review_gate');
+      t.a.render();
+      await opened();
+      fs.rmSync(md);
+      told(false);
+      await t.press('v');
+      await flush();
+      refused();
+      t.a.viewer.dismiss();
+      await t.press('d', 'v');
+      await flush();
+      expect(t.a.mode.kind).toBe('card');
+      refused();
     });
   });
 

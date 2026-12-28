@@ -106,12 +106,13 @@ export class StepInspectorModel {
 
   /**
    * All that there is to read of the step, under names that tell them apart, and which of it `item` is (without one, the
-   * first). -1: it is not there any more, and nothing else is to take its place.
+   * first; for a decision that is the first that it is about). -1: `wanted` is not there any more, and nothing else is to
+   * take its place.
    */
-  pickOf(item: string | null): { files: StepFile[]; index: number } {
+  pickOf(item: string | null): { files: StepFile[]; index: number; wanted: string | null } {
     const files = this.named();
-    const at = item && fileOf(item);
-    return { files, index: at ? files.findIndex((f) => f.path === at) : Math.min(0, files.length - 1) };
+    const wanted = (item ? fileOf(item) : this.o.decision?.evidence[0]?.file) ?? files[0]?.path ?? null;
+    return { files, index: files.findIndex((f) => f.path === wanted), wanted };
   }
 
   /** The files that can be opened. Where two have one name, it says whose they are. */

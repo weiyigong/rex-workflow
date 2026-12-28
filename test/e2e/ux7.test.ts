@@ -395,14 +395,21 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     cleanups.push(() => { fs.rmSync(gate, { force: true }); fs.renameSync(`${gate}.old`, gate); });
     for (const why of ['not there any more', 'outside the run: not opened']) {
       if (why.startsWith('outside')) fs.symlinkSync(secret, gate);
-      p.press('v');
-      await p.shows(`Cannot show gate.md of land_gate · last opened: output.md of land_gate · ${why}`);
-      const said = inspector(p);
-      expect(said).toContain('step 2 of 2');
-      expect(said).toContain(`Cannot show gate.md of land_gate: ${why}`);
-      expect(said).toContain('Last opened from here: output.md of land_gate');
-      expect(p.text().split('\n').at(-1)).toContain('y land');
-      expect(shown(v)).toContain(OUTPUT);
+      // At once, and when the daemon has long told what it finds now.
+      for (const ms of [0, 2500]) {
+        await sleep(ms);
+        p.press('v');
+        await p.shows(`Cannot show gate.md of land_gate · last opened: output.md of land_gate · ${why}`);
+        await sleep(2500); // and so it stays
+        expect(p.text()).toContain(`Cannot show gate.md of land_gate · last opened: output.md of land_gate · ${why}`);
+        const said = inspector(p);
+        expect(said).toContain('step 2 of 2');
+        expect(said).toContain(`Cannot show gate.md of land_gate: ${why}`);
+        expect(said).toContain('Last opened from here: output.md of land_gate');
+        expect(p.text().split('\n').at(-1)).toContain('y land');
+        expect(shown(v)).toContain(OUTPUT);
+        expect(shown(v)).not.toContain('+++ b/greet.txt');
+      }
     }
     expect([viewers(p), focus(p), decided(e, run)]).toEqual([[v], p.b, []]);
   }, 120_000);

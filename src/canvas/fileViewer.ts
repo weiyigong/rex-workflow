@@ -261,7 +261,12 @@ export class FileViewerCoordinator {
     const live = !!this.o.live?.(file);
     if (!live && now - this.lookedAt < RELOAD_MS) return;
     this.lookedAt = now;
-    if (this.deny(shown)) return;
+    if (live && this.deny(shown)) return;
+    // Rex is told nothing of a file whose step is over, so there is nothing new to say of it either.
+    if (!live) {
+      if (shown.denied && !this.barred(shown)) this.allow(shown);
+      if (this.denies(file) !== null) return this.fell(shown);
+    }
     const stamp = this.stamp(file);
     if (stamp === shown.stamp) return void (shown.behind = false);
     if (!live || shown.refused === stamp) return this.fell(shown);
@@ -269,27 +274,39 @@ export class FileViewerCoordinator {
     return (this.reloading = this.reload(id, shown, stamp).finally(() => (this.reloading = null)));
   }
 
-  /**
-   * Is the file on screen not to be read any more? A step may have put a link in its place, and Rex would follow it. Said
-   * once, and taken back when the file is as it should be again.
-   */
-  private deny(shown: NonNullable<FileViewerCoordinator['shown']>): boolean {
-    const { pick } = shown;
+  /** The file that keeps Rex from being told to read again what is on screen. */
+  private barred({ pick }: NonNullable<FileViewerCoordinator['shown']>): { file: string; why: string } | null {
     const at = pick.items[pick.index]!;
     // In the viewer itself the user may have gone on to another file of the step, and that is the one it would read. One that is gone does no harm.
     const bad = this.denies(at.path) !== null ? at : pick.items.find((i) => this.o.check?.(i.path).status === 'denied');
-    const no = bad && { file: bad.name, why: this.denies(bad.path) ?? GONE };
+    return bad ? { file: bad.name, why: this.denies(bad.path) ?? GONE } : null;
+  }
+
+  /** What was said of a file that could not be read again is over. */
+  private allow(shown: NonNullable<FileViewerCoordinator['shown']>): void {
+    if (this.refusal === shown.denied) this.refusal = null;
+    shown.denied = null;
+    this.o.onChange?.();
+  }
+
+  /**
+   * Before a file that is being written is read again: is it not to be read any more? A step may have put a link in its
+   * place, and Rex would follow it. Said once, and taken back when the file is as it should be again.
+   */
+  private deny(shown: NonNullable<FileViewerCoordinator['shown']>): boolean {
+    const { pick } = shown;
+    const no = this.barred(shown);
     const was = shown.denied;
     if (!no) {
-      shown.denied = null;
-      if (was && this.refusal === was) this.refusal = null;
-      if (was) this.o.onChange?.();
+      if (was) this.allow(shown);
       return false;
     }
     if (was?.asked.file === no.file && was.why === no.why) return true;
     shown.behind = true;
     shown.denied = { asked: { step: pick.step, file: no.file }, why: no.why, stays: place(pick), again: true };
-    this.record(shown.denied, this.turns);
+    // The user asked for that very file and has the answer, which says more: also what stays.
+    const told = this.refusal && !this.refusal.again && this.refusal.asked.file === no.file && this.refusal.asked.step === pick.step && this.refusal.why === no.why;
+    if (!told) this.record(shown.denied, this.turns);
     this.o.onChange?.();
     return true;
   }

@@ -6,7 +6,7 @@
 import path from 'node:path';
 import type { IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { DecisionCard } from './decisionCard.ts';
-import { DecisionModel, sameRun } from './decisionModel.ts';
+import { DecisionModel, type SeenEvidence, sameRun } from './decisionModel.ts';
 import { readHead } from './fileView.ts';
 import { HeldKeys } from './heldKeys.ts';
 import { checkFile, runRoot } from './runFiles.ts';
@@ -36,6 +36,8 @@ export class DecisionDesk {
   private readonly sending = new Set<DecisionCard>();
   /** Feedback written on cards that were closed. */
   private readonly drafts = new Map<string, Draft>();
+  /** What each gate that waits was about so far, whether a card is open or not. */
+  private readonly evidence = new Map<string, { run: RunId; node: string; iter: number; seen: SeenEvidence }>();
   private readonly now: () => number;
   private readonly sample: () => boolean;
   /** Shared by all cards, and told of every key that the host takes itself. */
@@ -68,17 +70,27 @@ export class DecisionDesk {
     }
     const kept = this.drafts.get(draftKey(run.run_id, gate.id, gate.iter));
     const draft = kept && sameRun(kept.run, run) ? kept.text : undefined;
-    const card = new DecisionCard(new DecisionModel(run, { node_id: gate.id, iter: gate.iter }, draft), { ...o, now: this.now, keys: this.keys });
+    const card = new DecisionCard(this.model(run, gate, draft), { ...o, now: this.now, keys: this.keys });
     this.readReview(card);
     return card;
   }
 
+  /** The decision of this iteration of a gate, with all the files that it was about so far. */
+  model(run: RunSnapshot, gate: Pick<NodeView, 'id' | 'iter'>, draft?: string): DecisionModel {
+    const key = draftKey(run.run_id, gate.id, gate.iter);
+    const kept = this.evidence.get(key);
+    const m = new DecisionModel(run, { node_id: gate.id, iter: gate.iter }, draft, kept && sameRun(kept.run, run) ? kept.seen : undefined);
+    this.evidence.set(key, { run: runOf(m), node: gate.id, iter: gate.iter, seen: m.seen });
+    return m;
+  }
+
   /** The run changed, or (null) is gone. `shown`: the card on the screen, whichever run it is of. */
   observe(runId: string, run: RunSnapshot | null, shown: DecisionCard | null): void {
-    for (const [key, d] of this.drafts) {
+    for (const kept of [this.drafts, this.evidence]) for (const [key, d] of kept) {
       if (d.run.run_id !== runId) continue;
-      if (!run || run.state === 'ended' || !sameRun(d.run, run) || !run.nodes.some((n) => n.status === 'waiting on you' && n.id === d.node && n.iter === d.iter)) this.drafts.delete(key);
+      if (!run || run.state === 'ended' || !sameRun(d.run, run) || !run.nodes.some((n) => n.status === 'waiting on you' && n.id === d.node && n.iter === d.iter)) kept.delete(key);
     }
+    if (run && run.state !== 'ended') for (const n of run.nodes) if (n.type === 'gate' && n.status === 'waiting on you') this.model(run, n);
     for (const card of new Set([...this.sending, ...(shown ? [shown] : [])])) {
       if (card.model.runId !== runId) continue;
       card.model.observe(run);

@@ -18,12 +18,12 @@ import { runPathsOf } from '../engine/runsIndex.ts';
 import { Screen, fit, fitTail, graphemes, plainText, textWidth, wrap } from './buffer.ts';
 import type { CardEvent, DecisionCard } from './decisionCard.ts';
 import { DecisionDesk } from './decisionDesk.ts';
-import { DecisionModel, choiceFor } from './decisionModel.ts';
+import { type DecisionModel, choiceFor } from './decisionModel.ts';
 import { openFloatingPane } from './filePane.ts';
 import { FileView } from './fileView.ts';
 import { FileViewerCoordinator, refusalLine, refusalText } from './fileViewer.ts';
 import { FactReader } from './inspectorFacts.ts';
-import { type ItemId, StepInspectorModel, fileOf, isWritten, stageRows } from './inspectorModel.ts';
+import { type ItemId, StepInspectorModel, isWritten, stageRows } from './inspectorModel.ts';
 import { type StepFile, prose } from './inspectorRows.ts';
 import { INLINE_MIN, INSPECTOR_MIN_COLS, StepInspectorView, drawDock, inspectorRect, inspectorWidth } from './inspectorView.ts';
 import type { Frame } from './calm.ts';
@@ -755,7 +755,7 @@ export class CanvasApp {
     const snap = this.snap!;
     let open = decision ?? null;
     if (!open && n.type === 'gate' && n.status === 'waiting on you') {
-      open = new DecisionModel(snap, { node_id: n.id, iter: n.iter });
+      open = this.desk.model(snap, n);
       const review = open.evidence.find((e) => path.basename(e.file) === 'gate.md');
       open.review = review ? this.facts.text(review.file) : null;
     }
@@ -1579,8 +1579,8 @@ export class CanvasApp {
   private async read(n: NodeView | null, item: ItemId | null, decision?: DecisionModel, alone?: string): Promise<void> {
     if (!n || !this.snap) return;
     this.facts.refresh(); // what is there now, not at the last frame
-    const { files, index } = this.inspect(n, Date.now(), decision).pickOf(item);
-    await this.pickFile(n.label, files, files[index]?.path ?? (item && fileOf(item)) ?? null, alone);
+    const { files, wanted } = this.inspect(n, Date.now(), decision).pickOf(item);
+    await this.pickFile(n.label, files, wanted, alone);
   }
 
   /** Rex's own file viewer, beside this canvas. The sample has none: what it shows is gone with it. */

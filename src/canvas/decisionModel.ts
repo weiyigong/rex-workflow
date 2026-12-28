@@ -78,6 +78,26 @@ export function sameRun(a: Pick<RunSnapshot, 'run_id' | 'repo' | 'started_at'>, 
   return a.run_id === b.run_id && a.repo === b.repo && (!a.started_at || !b.started_at || a.started_at === b.started_at);
 }
 
+/**
+ * The files that a gate was about so far. One that is gone from the disk is gone from the next snapshot too, but still is
+ * what the user means by its place: nothing else may take that. `extra`: only there while the workflow picks nothing.
+ */
+export interface SeenEvidence {
+  picked: boolean;
+  files: readonly { file: string; extra: boolean }[];
+}
+
+/** `now`, and what `was` there before, each after the one that it came after. */
+function withSeen(was: SeenEvidence, now: SeenEvidence): SeenEvidence {
+  const picked = was.picked || now.picked;
+  const files = [...now.files];
+  was.files.forEach((f, i) => {
+    if (files.some((x) => x.file === f.file)) return;
+    files.splice(i ? files.findIndex((x) => x.file === was.files[i - 1]!.file) + 1 : 0, 0, f);
+  });
+  return { picked, files: picked ? files.filter((f) => !f.extra) : files };
+}
+
 export class DecisionModel {
   readonly runId: string;
   readonly repo: string;
@@ -89,14 +109,17 @@ export class DecisionModel {
   notice: { text: string; error: boolean } | null = null;
   review: string | null = null;
   private lastWaiting: RunSnapshot;
+  private known: SeenEvidence;
 
-  constructor(snap: RunSnapshot, target: Pick<FocusTarget, 'node_id' | 'iter'>, draft = '') {
+  /** `seen`: what another model of this very iteration knew. */
+  constructor(snap: RunSnapshot, target: Pick<FocusTarget, 'node_id' | 'iter'>, draft = '', seen: SeenEvidence = { picked: false, files: [] }) {
     this.runId = snap.run_id;
     this.repo = snap.repo;
     this.startedAt = snap.started_at;
     this.node = target.node_id;
     this.iter = target.iter;
     this.draft = draft;
+    this.known = seen;
     this.lastWaiting = snap;
     this.observe(snap);
   }
@@ -182,13 +205,20 @@ export class DecisionModel {
   }
 
   get evidence(): Evidence[] {
+    return this.seen.files.map(({ file }) => ({ label: this.nameOf(file), file }));
+  }
+
+  /** Every file that the gate was about in this iteration, in its place, also if it is not there any more. */
+  get seen(): SeenEvidence {
     const g = this.gate;
     const own = g?.artifacts ?? [];
     // Where the workflow picks nothing to show, the changes of the agents before the gate are part of what it is about.
     const picked = own.some((f) => f !== g?.artifact && baseName(f) !== 'gate.md' && baseName(f) !== 'prompt.md');
-    const diffs = (n: NodeView) => (picked ? [] : (n.artifacts ?? []).filter((f) => baseName(f) === 'diff.patch'));
-    const files = [g?.artifact, ...own, ...this.before().flatMap((n) => [n.artifact, ...diffs(n)])];
-    return [...new Set(files)].flatMap((file) => (file && baseName(file) !== 'prompt.md' ? [{ label: this.nameOf(file), file }] : []));
+    const diffs = (n: NodeView) => (n.artifacts ?? []).filter((f) => baseName(f) === 'diff.patch').map((file) => ({ file, extra: true }));
+    const shown = (file: string | null | undefined) => (file ? [{ file, extra: false }] : []);
+    const all = [...[g?.artifact, ...own].flatMap(shown), ...this.before().flatMap((n) => [...shown(n.artifact), ...diffs(n)])];
+    const files = all.filter((f, i) => baseName(f.file) !== 'prompt.md' && all.findIndex((x) => x.file === f.file) === i);
+    return withSeen(this.known, { picked, files });
   }
 
   private nameOf(file: string): string {
@@ -231,7 +261,10 @@ export class DecisionModel {
     const p = this.phase;
     if (p.kind === 'stale' || p.kind === 'decided') return;
     const waits = snap && this.isOf(snap) && attentionNode(snap, { node_id: this.node, iter: this.iter, pending_gate: true });
-    if (waits) this.lastWaiting = snap;
+    if (waits) {
+      this.lastWaiting = snap;
+      this.known = this.seen;
+    }
     const why = waits ? null : this.whyGone(snap);
     // Once it is another run, what that one says later is not about this decision.
     if (p.kind === 'sending') p.goneWhy = p.goneWhy === OTHER_RUN ? OTHER_RUN : why; // the answer settles it

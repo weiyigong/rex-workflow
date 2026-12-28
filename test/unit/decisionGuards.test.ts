@@ -1,5 +1,6 @@
 /** What may give consent in a decision, on the card and in the Inspector: never a key or a click that was meant for something else. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DecisionDesk } from '../../src/canvas/decisionDesk.ts';
 import { DecisionModel } from '../../src/canvas/decisionModel.ts';
 import type { Key } from '../../src/canvas/term.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
@@ -503,5 +504,55 @@ describe('what a confirm is about', () => {
     m.pick('approved');
     m.answered(needs({ text: `Land it?: ${SHA.slice(0, 10)} (3 commits over fix(ui)-2); tests: passed` }));
     expect(m.phase).toMatchObject({ audit: { question: 'Land it?', commits: '3 commits over fix(ui)-2' } });
+  });
+});
+
+describe('the files that a decision is about', () => {
+  const G = '/r/.rex-wf/runs/r1/nodes/land_gate/iter-1';
+  const [MD, DIFF, LOG, OUT] = [`${G}/gate.md`, '/r/.rex-wf/runs/r1/engine/integration.diff', '/r/.rex-wf/runs/r1/nodes/test/iter-1/shell.log', '/r/.rex-wf/runs/r1/nodes/coder/iter-1/output.md'];
+  const at = (artifacts: string[], artifact: string | null = artifacts.includes(MD) ? MD : null) => decision({ gate: { artifact, artifacts, arrivals: [] } });
+  const files = (m: DecisionModel) => m.evidence.map((e) => e.file);
+  const model = (artifacts: string[]) => new DecisionModel(at(artifacts), { node_id: 'land_gate', iter: 1 });
+
+  it('keep their places when some are gone, and new ones come where they belong', () => {
+    const m = model([MD, DIFF, OUT]);
+    for (const [now, want] of [[[DIFF, OUT], [MD, DIFF, OUT]], [[OUT], [MD, DIFF, OUT]], [[], [MD, DIFF, OUT]], [[DIFF, LOG], [MD, DIFF, OUT, LOG]], [[MD, DIFF, LOG], [MD, DIFF, OUT, LOG]]] as const) {
+      m.observe(at([...now]));
+      expect([...files(m)].sort()).toEqual([...want].sort());
+      expect(files(m).filter((f) => f !== LOG)).toEqual([MD, DIFF, OUT]);
+    }
+    const late = model([DIFF]);
+    late.observe(at([MD, DIFF]));
+    expect(files(late)).toEqual([MD, DIFF]);
+  });
+
+  it('are those of this iteration of this gate in this run alone', () => {
+    const desk = new DecisionDesk(async () => ({ ok: true }));
+    const gate = { id: 'land_gate', iter: 1 };
+    expect(files(desk.model(at([MD, DIFF]), gate))).toEqual([MD, DIFF]);
+    expect(files(desk.card(at([DIFF]), gate).model)).toEqual([MD, DIFF]);
+    expect(files(desk.model({ ...at([DIFF]), repo: '/other' }, gate))).toEqual([DIFF]);
+    const next = decision({ gate: { artifact: null, artifacts: [DIFF], arrivals: [], iter: 2 } });
+    desk.model(at([MD, DIFF]), gate);
+    desk.observe('r1', next, null);
+    expect(files(desk.model(next, { id: 'land_gate', iter: 2 }))).toEqual([DIFF]);
+    expect(files(desk.model(at([DIFF]), gate))).toEqual([DIFF]); // forgotten with its iteration
+  });
+
+  it('do not keep the changes that stood in only while the workflow had picked nothing', () => {
+    const run = (artifacts: string[]) => {
+      const s = at(artifacts);
+      const before = s.nodes.find((n) => n.finished_at && n.type === 'agent')!;
+      Object.assign(before, { artifact: OUT, artifacts: ['/r/.rex-wf/runs/r1/nodes/coder/iter-1/diff.patch'] });
+      Object.assign(s.nodes.find((n) => n.id === 'land_gate')!, { arrivals: [{ edgeId: 'e', fromIteration: before.iter, generation: 1, kind: 'forward' }] });
+      s.edges = [{ ...edge(before.id, 'done', 'land_gate'), id: 'e' }];
+      return s;
+    };
+    const m = new DecisionModel(run([MD]), { node_id: 'land_gate', iter: 1 });
+    expect(files(m).map((f) => f.split('/').at(-1))).toEqual(['gate.md', 'output.md', 'diff.patch']);
+    for (const now of [[MD, DIFF], [MD]]) {
+      m.observe(run(now));
+      expect(files(m).map((f) => f.split('/').at(-1))).toEqual(['gate.md', 'integration.diff', 'output.md']);
+    }
   });
 });
