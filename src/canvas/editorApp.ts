@@ -10,7 +10,7 @@
  * reorder its branch (an unconnected one onto a line inserts it; in a hand-placed layout a drag moves
  * the box); drag a `●` handle, or a step's right border, onto a node to connect; drag empty space to pan;
  * `[k]` tokens in boxes and the keys on the last row are clickable.
- * Keys: + add · a all routes · i insert after · b branch · J/K reorder · d delete · e/Enter edit · c connect · x lines · L auto-layout · 0 fit · t toolbox ·
+ * Keys: + add · a all routes · b branch · J/K reorder · d delete · e/Enter edit · c connect · x lines · L auto-layout · 0 fit · t toolbox ·
  * u undo · U redo · , workflow settings · V validate · r run · s save · q quit · ? help.
  */
 import fs from 'node:fs';
@@ -28,7 +28,7 @@ import { launcherArgv, runEnv } from '../cli/launch.ts';
 import { type LaunchPreview, buildPreview, previewArgs } from '../cli/preview.ts';
 import { Screen, fit, fitTail, textWidth, wrap } from './buffer.ts';
 import { blockingErrors, diagnosticLine, firstError, previewLines, slotsToPick } from './launchBox.ts';
-import { type BoxScroll, type KeyHint, type Seg, boxScrollKey, boxScrollWheel, drawBox, drawFrame, drawHeader, drawKeys, drawPrompt, keysWidth, newBoxScroll } from './widgets.ts';
+import { type BoxScroll, type HintSpot, type KeyHint, type Seg, boxScrollKey, boxScrollWheel, ctrlKey, drawBox, drawFrame, drawHeader, drawKeys, drawPrompt, hint, keysWidth, note, newBoxScroll } from './widgets.ts';
 import { type RawNode, WorkflowDoc } from './editor.ts';
 import { type FormEvent, FormView } from './formView.ts';
 import { type Ask, EdgeFormModel, NodeFormModel } from './nodeFormModel.ts';
@@ -38,7 +38,7 @@ import { AgentPicker, type AgentPick } from './agentPicker.ts';
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
 import { PRESETS, type Preset, presetOf } from './presets.ts';
 import { type EndOutcome, type GraphNode, type GraphViewModel, graphEdges, workflowEdgeId } from './graphModel.ts';
-import { type Palette, type Scene, SceneCache, type ViewState, clampView, dragView, drawGraph, edgesOf, hitTest, labelAt, labelledRoutes, neighbour, offscreenAt, palette, wheelView } from './renderer.ts';
+import { type Palette, type Scene, SceneCache, type ViewState, clampView, dragView, drawGraph, edgesOf, hitTest, labelAt, labelledRoutes, neighbour, offscreenAt, stageAt, palette, wheelView } from './renderer.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
@@ -129,14 +129,16 @@ interface Launch {
  * - pan: the view at the press, restored by Esc.
  */
 type Drag =
-  | { kind: 'order'; node: string; iso: boolean; col: string[]; to: number | null; over: string | null; beside: string | null; reason: string | null; x: number; y: number }
+  | { kind: 'order'; node: string; iso: boolean; col: string[]; to: number | null; over: string | null; beside: string | null; reason: string | null; x: number; y: number; y0: number }
   | { kind: 'move'; node: string; offX: number; offY: number; moved: boolean; iso: boolean; base: EdgeIndex; over: string | null; reason: string | null; x: number; y: number; before: string }
   | { kind: 'link'; from: string; port: string | null; ax: number; ay: number; x: number; y: number; to: string | null; check: ConnectCheck | null }
   | { kind: 'create'; preset: Preset; x: number; y: number; inGraph: boolean; over: string | null; beside: string | null; reason: string | null }
   | { kind: 'pan'; x0: number; y0: number; ox0: number; oy0: number; panned0: boolean; followed0: string | null; homes0: ViewState['homes'] };
 
 /** Why nothing goes into a line whose label was dropped on, when that label names several. */
-const SHARED_REASON = 'several lines share it: drop on one that is on its own';
+const SHARED_REASON = 'several lines share it: drop on the name of one, or on one that is on its own';
+/** The most lines of a step that `+` offers to insert into. */
+const MAX_AFTER = 4;
 
 const ESC_KEY: Key = { kind: 'key', name: 'esc', shift: false };
 const ENTER_KEY: Key = { kind: 'key', name: 'enter', shift: false };
@@ -219,7 +221,7 @@ export class EditorApp {
    * (a menu row opening a submenu, Enter on the task prompt opening the launch box), the second click
    * of the same double-click must not press whatever control the new dialog has under the pointer.
    */
-  private hotClick: { x: number; y: number; at: number; mode: Mode } | null = null;
+  private hotClick: { x0: number; x1: number; y: number; at: number; mode: Mode } | null = null;
 
   constructor(o: EditorOptions) {
     this.o = o;
@@ -465,7 +467,7 @@ export class EditorApp {
 
   /** The graph with the current selection. */
   private graphNow(): GraphViewModel | null {
-    return this.graph && { ...this.graph, selection: this.view.selected };
+    return this.graph && { ...this.graph, selection: this.view.selected, follow: this.mode.kind === 'target' ? this.mode.cursor : null };
   }
 
   private subtitle(n: RawNode): string {
@@ -537,13 +539,18 @@ export class EditorApp {
     if (graph && this.scene) {
       // Follow rule: the view tracks the selection until the mouse pans; a selection change made any
       // other way (keys, undo, an add) makes it follow again.
-      if (this.view.selected !== this.followed) {
+      // While a target is picked, the view goes with that instead.
+      const { selected } = this.view;
+      const eye = this.mode.kind === 'target' && this.mode.cursor ? this.mode.cursor : selected;
+      if (eye !== this.followed) {
         this.panned = false;
-        this.followed = this.view.selected;
+        this.followed = eye;
       }
       this.view.free = this.panned || undefined;
+      this.view.selected = eye;
       if (this.panned && !this.scene.calm) clampPan(this.view, this.scene, g);
       else clampView(this.view, this.scene, g.w, g.h, graph);
+      this.view.selected = selected;
       // The graph rect starts at (g.x, g.y): drawing with a shifted view puts it there.
       const sv = screenView(this.view, g);
       // Under a box the sprites are hidden: the cells draw the shapes and lines meanwhile.
@@ -552,7 +559,7 @@ export class EditorApp {
       this.seen = scene;
       // They are where the selected step has its lines; while a step is dragged, wherever it can go.
       const dropping = d?.kind === 'create' || (d?.kind === 'order' && d.iso);
-      if (live && (!d || dropping)) drawSlots(scr, p, this.slotsNow(), sv, g, (s) => dropping || this.slotTouches(s, this.view.selected));
+      if (live && (!d || dropping)) drawSlots(scr, p, this.slotsNow(), sv, g, (s) => dropping || this.slotShows(s));
       if (live) drawHandles(scr, p, this.handlesNow(), sv, g, { pixels, selected: this.view.selected, scene });
       if (d?.kind === 'link') {
         const ok = !d.check || d.check.ok;
@@ -642,8 +649,10 @@ export class EditorApp {
     return this.slotCache.slots;
   }
 
-  private slotTouches(s: Slot, id: string | null): boolean {
-    if (!id) return false;
+  /** Is this `+` drawn, and so there for a click? Those of the selected step are. */
+  private slotShows(s: Slot): boolean {
+    const id = this.view.selected;
+    if (!id || s.onHead) return false;
     if (s.kind === 'branch') return s.beside === id;
     const e = this.doc.edge(s.edge);
     return !!e && (parseEdgeFrom(e.from).node === id || e.to === id);
@@ -674,35 +683,36 @@ export class EditorApp {
     const scr = this.scr;
     const p = this.p;
     const m = this.mode;
-    const cancel: KeyHint = ['esc', 'cancel'];
+    const cancel = hint('esc', 'cancel', 'cancel');
     const say = (text: string, fg: string = p.fg, keys: KeyHint[] = []) => {
       this.barKeys = keyspots(drawPrompt(scr, p, y, text, fg, keys), y);
     };
-    const hint = this.live() ? this.dragHint() : null;
+    const drag = this.live() ? this.dragHint() : null;
     if (m.kind === 'input') {
-      const keys: KeyHint[] = [['enter', 'ok'], cancel];
+      const keys = [hint('enter', 'ok', 'ok'), cancel];
       const head = `${m.title}: `;
       return say(`${head}${fitTail(m.buf, scr.cols - 6 - textWidth(head) - keysWidth(keys))}█`, p.fg, keys);
     }
-    if (m.kind === 'confirm') return say(m.text, p.needs, [['y', 'yes'], ['n', 'no']]);
-    if (m.kind === 'target') return say(`Connect ${m.from}.${m.port} → ${m.cursor ?? '?'}`, p.fg, [['←→', 'pick'], ['enter', 'connect'], cancel]);
+    if (m.kind === 'confirm') return say(m.text, p.needs, [hint('y', 'yes', 'yes'), hint('n', 'no', 'no')]);
+    if (m.kind === 'target') return say(`Connect ${m.from}.${m.port} → ${m.cursor ?? '?'}`, p.fg, [note('←→', 'pick'), hint('enter', 'connect', 'connect', m.cursor ? { node: m.cursor } : {}), cancel]);
     if (m.kind === 'panes' || m.kind === 'agents') return say(m.picker.title);
     if (m.kind === 'busy') return say(m.text, p.fg, m.locked ? [] : [cancel]);
-    if (m.kind === 'launch') return say(`Run ${this.doc.json.name}`, p.fg, [['enter', 'start'], cancel]);
-    if (m.kind === 'form' && !hint) {
+    if (m.kind === 'launch') return say(`Run ${this.doc.json.name}`, p.fg, [hint('enter', 'start', 'start'), cancel]);
+    if (m.kind === 'form' && !drag) {
       const v = this.form!.view;
-      return v.picker ? say(v.picker.title) : say(v.model.title, p.fg, [['ctrl-s', 'apply'], ['esc', 'close']]);
+      return v.picker ? say(v.picker.title) : say(v.model.title, p.fg, [hint(ctrlKey('s'), 'apply', 'apply'), hint('esc', 'close', 'close')]);
     }
-    if (m.kind === 'add') return say('Add a step', p.fg, [...(m.places.length > 1 ? [['tab', 'where'] as const] : []), cancel]);
-    if (hint) return say(hint.text, hint.fg);
+    if (m.kind === 'add') return say('Add a step', p.fg, [...(m.places.length > 1 ? [hint('tab', 'where', 'where')] : []), cancel]);
+    if (drag) return say(drag.text, drag.fg);
     this.barKeys = keyspots(drawKeys(scr, p, y, this.keys()), y);
   }
 
   private keys(): KeyHint[] {
-    const sel = this.view.selected;
+    const node = this.view.selected;
     return [
-      ['+', 'add'], ...(sel ? [['enter', 'edit'], ['c', 'connect']] as const : []), ['a', this.allRoutes ? 'fewer routes' : 'routes'],
-      ...(this.doc.canUndo ? [['u', 'undo'] as const] : []), this.doc.dirty || this.conflict ? ['s', 'save'] : ['r', 'run'], ['?', 'help'],
+      hint('+', 'add', 'add'), ...(node ? [hint('enter', 'edit', 'edit', { node }), hint('c', 'connect', 'connect', { node })] : []),
+      this.allRoutes ? hint('a', 'fewer routes', 'fewer-routes') : hint('a', 'routes', 'all-routes'),
+      ...(this.doc.canUndo ? [hint('u', 'undo', 'undo')] : []), this.doc.dirty || this.conflict ? hint('s', 'save', 'save') : hint('r', 'run', 'run'), hint('?', 'help', 'help'),
     ];
   }
 
@@ -728,6 +738,7 @@ export class EditorApp {
       if (e) return { text: `release to insert ${d.node} into ${e.from} → ${e.to} · Esc cancels`, fg: p.accent };
       if (d.beside) return { text: `release to run ${d.node} in parallel with ${d.beside} · Esc cancels`, fg: p.accent };
       const others = d.col.filter((id) => id !== d.node);
+      if (d.to !== null && !d.col.every((id) => this.seen?.boxes.has(id))) return { text: `release to put ${d.node} ${d.to + 1}. of ${d.col.length}, ${d.to < others.length ? `before ${others[d.to]}` : `after ${others.at(-1)}`} · Esc cancels`, fg: p.accent };
       if (d.to !== null) return { text: `release to put ${d.node} ${d.to < others.length ? `above ${others[d.to]}` : `below ${others.at(-1)}`} · Esc cancels`, fg: p.accent };
       return { text: `${d.node}: ${others.length ? 'drag up or down to reorder its branch' : d.iso ? 'drag onto a line to insert it' : 'the layout places it'} · Esc cancels`, fg: p.dim };
     }
@@ -847,7 +858,7 @@ export class EditorApp {
     const m = this.mode;
     const hot = (): Target | null => {
       const h = hotspotAt(this.hotspots, x, y);
-      return h ? { kind: 'hotspot', key: h.key } : null;
+      return h ? { kind: 'hotspot', key: h.key, ...(h.does ? { does: h.does } : {}) } : null;
     };
     switch (m.kind) {
       case 'menu':
@@ -865,10 +876,16 @@ export class EditorApp {
       case 'agentForm':
         return { kind: 'inert' };
       case 'add':
-        return hitAddList(this.addBox(m), x, y);
+        return hot() ?? hitAddList(this.addBox(m), x, y);
       case 'target': {
+        const key = hot();
+        if (key) return key;
         const L = this.layout();
-        const id = this.seen && inRect(L.graph, x, y) ? hitTest(this.seen, screenView(this.view, L.graph), x, y) : null;
+        if (!this.seen || !inRect(L.graph, x, y)) return { kind: 'outside' };
+        const sv = screenView(this.view, L.graph);
+        const hidden = this.hiddenAt(this.seen, sv, x, y);
+        if (hidden) return { kind: 'offscreen', node: hidden };
+        const id = hitTest(this.seen, sv, x, y);
         return id ? { kind: 'node', node: id } : { kind: 'outside' };
       }
       default:
@@ -881,24 +898,31 @@ export class EditorApp {
     const seen = this.seen;
     if (!seen || !inRect(g, x, y)) return { kind: 'inert' };
     const sv = screenView(this.view, g);
-    const hidden = offscreenAt(seen, sv, x, y);
+    const hidden = this.hiddenAt(seen, sv, x, y);
     if (hidden) return { kind: 'offscreen', node: hidden };
     const s = toScene(this.view, g, x, y);
     const named = labelAt(seen, s.x, s.y);
     if (named) return { kind: 'edgeLabel', edges: [...new Set(labelledRoutes(seen, named).flatMap(edgesOf).map(workflowEdgeId))] };
-    const slot = slotAt(this.slotsNow(), s.x, s.y);
+    const slots = this.slotsNow().filter((q) => this.slotShows(q));
+    const slot = slotAt(slots, s.x, s.y);
     if (slot) return { kind: 'slot', slot };
     const h = handleAt(this.handlesNow(), s.x, s.y);
     if (h) return { kind: 'handle', node: h.node, port: h.port };
     const id = hitTest(seen, sv, x, y);
     if (!id) {
-      const near = slotAt(this.slotsNow(), s.x, s.y, true);
+      const near = slotAt(slots, s.x, s.y, true);
       return near ? { kind: 'slot', slot: near } : { kind: 'canvas' };
     }
     const b = seen.boxes.get(id)!;
     // Legacy rule: a press on the right border (off a handle row) links, the port asked on drop.
     if (s.x === b.x + b.w - 1 && this.doc.ports(id).length) return { kind: 'handle', node: id, port: null };
     return { kind: 'node', node: id };
+  }
+
+  /** The step that a click goes to on the words for what is off screen, or on the counts of a stage. */
+  private hiddenAt(seen: Scene, sv: ViewState, x: number, y: number): string | null {
+    const stage = stageAt(seen, sv, x, y);
+    return stage ? (stage.members.find((id) => !seen.boxes.has(id)) ?? stage.members[0]!) : offscreenAt(seen, sv, x, y);
   }
 
   private onGesture(e: GestureEvent<Target>): void {
@@ -927,6 +951,8 @@ export class EditorApp {
       case 'dragEnd':
         return this.endDrag(e.t, e.x, e.y);
       case 'click':
+        // The key, or what is off screen there, may be another one by the time of the release.
+        if ((e.t.kind === 'hotspot' || e.t.kind === 'offscreen') && targetKey(this.hitAt(e.x, e.y)) !== targetKey(e.t)) return void (this.pressTarget = null);
         return this.onClick(e.t, e.x, e.y, e.count);
     }
   }
@@ -979,7 +1005,7 @@ export class EditorApp {
       const b = scene.boxes.get(t.node);
       if (!b) return;
       if (!this.doc.manualLayout) {
-        this.drag = { kind: 'order', node: t.node, iso: this.isolated(t.node), col: this.rankOf(t.node), to: null, over: null, beside: null, reason: null, x: x0, y: y0 };
+        this.drag = { kind: 'order', node: t.node, iso: this.isolated(t.node), col: this.rankOf(t.node), to: null, over: null, beside: null, reason: null, x: x0, y: y0, y0 };
         return;
       }
       const s = toScreen(this.view, g, b.x, b.y);
@@ -991,8 +1017,8 @@ export class EditorApp {
   private rankOf(id: string): string[] {
     const { rank, side, calm } = this.scene ?? {};
     if (calm) {
-      const stage = calm.plan.layout.frames.find((f) => f.members.includes(id));
-      return stage && !stage.summary ? [...stage.members] : [];
+      // Of a stage with counts too, whose members are not all on screen.
+      return [...(calm.plan.layout.frames.find((f) => f.members.includes(id))?.members ?? [])];
     }
     const r = rank?.get(id);
     if (!rank || r === undefined) return [];
@@ -1054,11 +1080,12 @@ export class EditorApp {
       d.over = d.iso && inGraph && !d.beside ? edgeAt(idx, c.x, c.y, (e) => !!this.doc.insertCheck(e, s)) : null;
       d.reason = d.iso && inGraph && idx.get(cell) === SHARED_LABEL ? SHARED_REASON : null;
       const others = d.col.filter((id) => id !== d.node);
-      const at = others.filter((id) => {
-        const b = scene.boxes.get(id);
-        return !!b && b.y + b.h / 2 <= c.y;
-      }).length;
-      d.to = inGraph && others.length && at !== d.col.indexOf(d.node) ? at : null;
+      const from = d.col.indexOf(d.node);
+      // Members of a stage that have no card on screen have no place to drop on: two rows are one place there.
+      const at = others.every((id) => scene.boxes.has(id))
+        ? others.filter((id) => scene.boxes.get(id)!.y + scene.boxes.get(id)!.h / 2 <= c.y).length
+        : Math.max(0, Math.min(others.length, from + Math.round((y - d.y0) / 2)));
+      d.to = inGraph && others.length && at !== from ? at : null;
     } else {
       const id = d.node;
       this.place(id, toScene(this.view, g, x - d.offX, y - d.offY));
@@ -1089,7 +1116,7 @@ export class EditorApp {
     if (!d) {
       // Moving a little on a key is still a press of it.
       const h = this.hitAt(x, y);
-      if (t.kind === 'hotspot' && h.kind === 'hotspot' && targetKey(h) === targetKey(t)) this.pressKey(t.key);
+      if (t.kind === 'hotspot' && h.kind === 'hotspot' && targetKey(h) === targetKey(t)) this.onClick(t, x, y, 1);
       return;
     }
     try {
@@ -1191,7 +1218,7 @@ export class EditorApp {
     else if (preset.ask === 'slot') this.openForm(id, { fresh: true });
   }
 
-  /** A `+` was clicked (or `i` / `b` pressed): pick what goes there. */
+  /** A `+` was clicked (or `b` pressed): pick what goes there. */
   private slotMenu(slot: Slot): void {
     const e = slot.kind === 'edge' ? this.doc.edge(slot.edge) : null;
     if (slot.kind === 'edge' && !e) return;
@@ -1210,14 +1237,6 @@ export class EditorApp {
   private slotOn(id: string, edge: string): Slot {
     const b = this.scene?.boxes.get(id);
     return this.slotsNow().find((s) => s.kind === 'edge' && s.edge === edge) ?? { kind: 'edge', edge, x: (b?.x ?? 0) + (b?.w ?? 0) + 2, y: (b?.y ?? 0) + 1 };
-  }
-
-  /** `i`: insert after the selected node (asking which line when it has several). */
-  private insertAfter(id: string): void {
-    const out = this.doc.json.edges.filter((e) => !e.loop && parseEdgeFrom(e.from).node === id);
-    if (!out.length) return this.flash(`no line leaves ${id}: + adds a node, c connects it`, true);
-    if (out.length === 1) return this.slotMenu(this.slotOn(id, edgeId(out[0]!)));
-    this.mode = { kind: 'menu', title: `Insert after ${id}: on which line?`, items: out.map((e) => ({ label: `${e.from} → ${e.to}`, run: () => this.slotMenu(this.slotOn(id, edgeId(e))) })) };
   }
 
   /** `J` / `K`: the selected node one place down / up among its column. */
@@ -1312,26 +1331,38 @@ export class EditorApp {
     }
   }
 
+  /**
+   * A click at (x, y) that may change what is open: another one right after it, near where this one was pressed or
+   * released or anywhere on the same key, is its second half and must not answer what opened meanwhile.
+   */
+  private markHot(x: number, y: number, mode: Mode): void {
+    const key = hotspotAt(this.hotspots, x, y);
+    const from = this.press ?? { x };
+    this.hotClick = { x0: Math.min(x, from.x, key?.x ?? x) - 1, x1: Math.max(x, from.x, key ? key.x + key.w - 1 : x) + 1, y, at: this.now(), mode };
+  }
+
   private onClick(t: Target, x: number, y: number, count: 1 | 2): void {
     this.pressTarget = null;
     const hc = this.hotClick;
     this.hotClick = null;
     const pr = this.press;
-    const again = (c: { x: number; y: number; at: number } | null) => !!c && !!pr && pr.x === c.x && pr.y === c.y && pr.at - c.at <= this.dblMs;
+    const again = !!hc && !!pr && pr.y === hc.y && pr.x >= hc.x0 && pr.x <= hc.x1 && pr.at - hc.at <= this.dblMs;
     const m = this.mode;
-    if (again(hc) && (m !== hc!.mode || m.kind === 'form')) return; // its first click changed the dialog, or was refused by the form
-    if (m.kind === 'form' && t.kind !== 'inert') {
-      // Outside the form: it closes, unless that would lose changes, and the click then does what it does.
-      this.hotClick = { x, y, at: this.now(), mode: m };
+    if (again && (m !== hc.mode || m.kind === 'form')) return; // its first click changed the dialog, or was refused by the form
+    if (m.kind === 'form' && t.kind !== 'inert' && t.kind !== 'hotspot') {
+      // Outside the form: it closes, unless that would lose changes, and the click then does what it does. The keys
+      // on the last row are the form's own.
+      this.markHot(x, y, m);
       if (!this.closeForm()) return;
     }
     switch (t.kind) {
       case 'header':
         // As a hotspot: a double click on a control that opens a dialog must not close it again.
-        this.hotClick = { x, y, at: this.now(), mode: this.mode };
+        this.markHot(x, y, this.mode);
         return this.pressKey(charKey(this.conflict ? 's' : 'V'));
       case 'offscreen':
-        this.view.selected = t.node;
+        if (m.kind === 'target') m.cursor = t.node;
+        else this.view.selected = t.node;
         this.followed = null;
         return;
       case 'toolboxToggle':
@@ -1342,7 +1373,7 @@ export class EditorApp {
         return;
       case 'tool':
         if (m.kind === 'add') {
-          this.hotClick = { x, y, at: this.now(), mode: m };
+          this.markHot(x, y, m);
           return this.addPick(m, presetOf(t.preset));
         }
         // A click adds next to the selection as `+` + its key, but never over another box (a double
@@ -1354,10 +1385,10 @@ export class EditorApp {
         }
         return;
       case 'slot':
-        this.hotClick = { x, y, at: this.now(), mode: this.mode };
+        this.markHot(x, y, this.mode);
         return this.slotMenu(t.slot);
       case 'edgeLabel':
-        this.hotClick = { x, y, at: this.now(), mode: this.mode };
+        this.markHot(x, y, this.mode);
         return this.linesMenu('Which line?', t.edges, { x, y });
       case 'node':
         if (m.kind === 'target') {
@@ -1374,7 +1405,7 @@ export class EditorApp {
         }
         return;
       case 'hotspot':
-        this.hotClick = { x, y, at: this.now(), mode: m };
+        this.markHot(x, y, m);
         return this.pressKey(t.key);
       case 'outside':
         return this.pressKey(ESC_KEY);
@@ -1689,7 +1720,6 @@ export class EditorApp {
     else if (k.ch === '?') this.mode = { kind: 'help' };
     else if (k.ch === '+') this.openAdd();
     else if (k.ch === 'a') this.allRoutes = !this.allRoutes;
-    else if (k.ch === 'i' && sel) this.insertAfter(sel);
     else if (k.ch === 'b' && sel) {
       if (this.doc.manualLayout) this.flash('a hand-placed layout: L switches to the automatic one, which can add branches', true);
       else if (this.doc.branchRefusal(sel)) this.flash(this.doc.branchRefusal(sel)!, true);
@@ -1761,12 +1791,12 @@ export class EditorApp {
     const lines = this.doc.json.edges.filter((e) => !e.loop);
     const out = lines.filter((e) => parseEdgeFrom(e.from).node === sel);
     const ports = sel ? this.doc.ports(sel) : [];
-    const first = out.sort((a, b) => ports.indexOf(parseEdgeFrom(a.from).port) - ports.indexOf(parseEdgeFrom(b.from).port))[0];
+    out.sort((a, b) => ports.indexOf(parseEdgeFrom(a.from).port) - ports.indexOf(parseEdgeFrom(b.from).port));
     const into = lines.find((e) => e.to === sel);
-    const place = (e: typeof first, where: string): AddPlace[] => (e ? [{ line: edgeId(e), text: `${where}: into ${e.from} → ${e.to}` }] : []);
+    const place = (e: typeof into, where: string): AddPlace[] => (e ? [{ line: edgeId(e), text: `${where}: into ${e.from} → ${e.to}` }] : []);
     const b = sel ? this.seen?.boxes.get(sel) : null;
     const at = b && toScreen(this.view, this.layout().graph, b.x + b.w, b.y + 1);
-    this.mode = { kind: 'add', places: [...place(first, 'after'), ...place(into, 'before'), ALONE], place: 0, follow: true, cell: this.defaultAddCell(), ...(at ? { near: at } : {}) };
+    this.mode = { kind: 'add', places: [...out.slice(0, MAX_AFTER).flatMap((e) => place(e, 'after')), ...place(into, 'before'), ALONE], place: 0, follow: true, cell: this.defaultAddCell(), ...(at ? { near: at } : {}) };
   }
 
   private addBox(m: Extract<Mode, { kind: 'add' }>): AddList {
@@ -2303,11 +2333,7 @@ export class EditorApp {
 const editorText = (s: string) => s.replace(/\r\n?/g, '\n').replace(/\n$/, '');
 
 /** The keys on the last row that a click presses. */
-const keyspots = (spans: readonly { x: number; w: number; key: string }[], y: number): Hotspot[] =>
-  spans.flatMap(({ x, w, key }) => {
-    const k: Key | null = key === 'enter' ? ENTER_KEY : key === 'esc' ? ESC_KEY : key === 'ctrl-s' ? { kind: 'char', ch: 's', ctrl: true, alt: false } : key === 'tab' ? { kind: 'key', name: 'tab', shift: false } : key.length === 1 ? charKey(key) : null;
-    return k ? [{ x, y, w, key: k }] : [];
-  });
+const keyspots = (spots: readonly HintSpot[], y: number): Hotspot[] => spots.flatMap(({ x, w, does }) => (does ? [{ x, y, w, key: does.key, does }] : []));
 
 const ADDED_BY_MOUSE = (id: string) => `added ${id} (click it to edit, drag ● to connect)`;
 
@@ -2323,7 +2349,7 @@ const HELP = [
   '         double-click empty space: add · drag it, or wheel: pan',
   'arrows   select (hjkl too) · Tab cycles · Esc cancels a drag',
   '+        add: after the step, before it, or on its own',
-  'i        insert after · b parallel branch · J/K reorder · d delete',
+  'b        parallel branch · J/K reorder · d delete',
   'a        show every line, or only those of the selected step',
   'e/Enter  its settings: Tab next · ←→ change · Ctrl-S apply · Esc close',
   'c        connect: pick a port, then the target (a cycle becomes a loop)',

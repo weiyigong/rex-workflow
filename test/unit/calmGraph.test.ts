@@ -3,14 +3,13 @@
  * `team` and `gated` with two, three and four coders, in panes of 96 to 180 columns.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CanvasApp } from '../../src/canvas/app.ts';
 import { bends, cellsOf, isStep, stageName, unitOf } from '../../src/canvas/calm.ts';
 import { type Scene, SceneCache, type ViewState, edgesOf, labelParts, palette } from '../../src/canvas/renderer.ts';
 import { ICON, cardWidth, shapeOf } from '../../src/canvas/shapes.ts';
 import { TOKENS, contrast, hexRgb } from '../../src/canvas/theme.ts';
-import { type Key, Term } from '../../src/canvas/term.ts';
+import type { Key } from '../../src/canvas/term.ts';
 import { type Harness, ch as char, editorHarness, savedFile } from './helpers/editorHarness.ts';
-import { NOW, Run, type Shot, type ShotOptions, type Template, coderIds, demoRun, gatedRun, shoot, teamRun, templateOf } from './helpers/calm.ts';
+import { NOW, Run, type Shot, type ShotOptions, type Template, coderIds, demoRun, gatedRun, openRun, shoot, teamRun, templateOf } from './helpers/calm.ts';
 import { type Raw, graphOf, runOf } from './helpers/graph.ts';
 
 const WIDTHS = Array.from({ length: 85 }, (_, i) => 96 + i);
@@ -57,9 +56,14 @@ function faults(s: Shot): string[] {
   const cards = [...seen.boxes.values()].filter((b) => b.w > 1);
   const cardAt = (x: number, y: number) => cards.find((b) => x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h);
 
+  // Lines that share a lane share the words on it: that is one text, not two on top of each other.
   const said = new Map<string, string>();
+  const texts = new Map<string, string>();
   for (const r of seen.routes) for (const w of labelParts(r)) [...w.text].forEach((c, i) => {
     const [x, y] = [w.x + i, w.y];
+    const whole = `${w.text}@${w.x},${w.y}`;
+    if (texts.get(key(x, y)) === whole && get(x, y) === c) return;
+    texts.set(key(x, y), whole);
     if (said.has(key(x, y)) || get(x, y) !== c) out.push(`“${w.text}” of ${r.edge.id} has ${get(x, y)} for ${c}`);
     if (cardAt(x, y)) out.push(`“${w.text}” is on ${cardAt(x, y)!.id}`);
     said.set(key(x, y), r.edge.id);
@@ -103,6 +107,21 @@ function faults(s: Shot): string[] {
     if (!get(b.x + 2, b.y + 1).trim()) out.push(`${b.id} has no glyph`);
   }
   return out;
+}
+
+/** The frame of a stage on screen has its four corners, and its name between the upper two. */
+function frames(s: Shot): string[] {
+  const { layout: l } = s.scene.calm!.plan;
+  const { dx, dy } = s.scene.calm!;
+  const win = s.view.window!;
+  return l.frames.flatMap((f) => {
+    if (f.unit < win.from || f.unit > win.to) return [];
+    const at = (x: number, y: number) => s.scr.get(...s.at(x + dx, y + dy));
+    const [r, b] = [f.x + f.w - 1, f.y + f.h - 1];
+    const corners = [at(f.x, f.y), at(r, f.y), at(f.x, b), at(r, b)].join('');
+    const top = Array.from({ length: f.w }, (_, i) => at(f.x + i, f.y)).join('');
+    return [...(corners === '╭╮╰╯' ? [] : [`the frame has ${corners} for its corners`]), ...(top.includes(` ${f.label} `) ? [] : [`the frame says ${top}`])];
+  });
 }
 
 /** What the row of the way says is off to each side, and whether the end is on it or named. */
@@ -167,6 +186,16 @@ const snapped = (theme: 'dark' | 'light', hex: Hex): Hex => {
   return REX[theme].reduce<Hex>((a, b) => (far(b) < far(a) ? b : a), REX[theme][0]);
 };
 const against = (a: Hex, b: Hex) => contrast(hexRgb(a), hexRgb(b));
+
+/** Screen cells of the borders of cards and stages, and of the line under the header. */
+const bordersOf = (s: Shot): Set<string> => {
+  const { frames, cards } = s.scene.calm!.plan.layout;
+  const { dx, dy } = s.scene.calm!;
+  const out = new Set(s.rows[0]!.split('').map((_, x) => `${x},1`));
+  for (const b of [...frames, ...[...cards.values()].map((c) => ({ ...c, h: 4 }))]) for (let i = 0; i < b.w; i++) for (let j = 0; j < b.h; j++)
+    if (!i || !j || i === b.w - 1 || j === b.h - 1) out.add(s.at(b.x + dx + i, b.y + dy + j).join());
+  return out;
+};
 
 /** The hues of everything that is drawn. */
 const huesOf = (s: Shot): Set<Hex> => {
@@ -262,12 +291,58 @@ describe('the final cells, from 96 to 180 columns, with 30 and 40 rows', () => {
     }
   });
 
-  it.each([2, 3, 4])('a workflow in the editor, which draws every route (gated, %i coders)', (n) => {
-    const g = graphOf(templateOf('gated', n));
-    const cache = new SceneCache();
-    sweep((o) => {
-      const s = shoot(g, { ...o, all: true, cache });
-      return [...faults(s), ...missing(s)];
+  describe.each([2, 3, 4])('the editor itself (gated, %i coders)', (n) => {
+    const wf = templateOf('gated', n);
+    /** The screen of the editor as it is in the end: the graph, then what is laid over it. */
+    const editor = () => {
+      const h = editorHarness(savedFile({ version: 1, name: 'calm', ...wf }), { cols: 180, rows: 40 });
+      return (o: { cols: number; rows: number; selected?: string | null; all?: boolean }): Shot => {
+        h.a.scr.resize(o.cols, o.rows);
+        h.a.view.selected = o.selected ?? null;
+        h.a.allRoutes = !!o.all;
+        h.a.render();
+        const { a } = h;
+        const area = a.layout().graph;
+        return {
+          g: a.graph, scene: a.scene, seen: a.seen, scr: a.scr, area, view: a.view,
+          rows: Array.from({ length: o.rows }, (_, y) => Array.from({ length: o.cols }, (_, x) => a.scr.get(x, y)).join('')),
+          at: (x, y) => [x - a.view.ox + area.x, y - a.view.oy + area.y],
+          sgr: (x, y) => a.scr.back[y * o.cols + x].sgr,
+        };
+      };
+    };
+
+    it('has every line of the file, before anything is cut off', () => {
+      const s = editor()({ cols: 180, rows: 40, all: true });
+      expect(s.g.run).toBeFalsy();
+      const drawn = new Set(s.scene.routes.flatMap(edgesOf));
+      const members = new Set(coderIds(n));
+      for (const e of s.g.edges) expect(drawn.has(e.id) || (members.has(e.from) && e.to === 'join_coders'), e.id).toBe(true);
+      expect(s.g.edges.length).toBeGreaterThanOrEqual(wf.edges.length);
+    });
+
+    it('shows every route whole, with the frame around the stage, at every width', () => {
+      const shot = editor();
+      sweep((o) => {
+        const s = shot({ ...o, all: true });
+        return [...faults(s), ...missing(s), ...frames(s)];
+      });
+    });
+
+    it('lays its handles and `+` over no corner, border or word', () => {
+      const shot = editor();
+      const bad: string[] = [];
+      let plus = 0;
+      for (const rows of HEIGHTS) for (let cols = 96; cols <= 180; cols += 7) for (const selected of ['planner', 'coder_1', 'reviewer', 'test_gate']) for (const all of [false, true]) {
+        const s = shot({ cols, rows, selected, all });
+        const text = s.rows.join('\n');
+        plus += text.split('+').length - 2;
+        // A `+` may stand on a straight piece of its line, and on nothing else.
+        const left = faults(s).filter((f) => !/^\+ for (─|│╎) at /.test(f));
+        for (const f of [...left, ...frames(s)]) bad.push(`${cols}x${rows} ${selected}: ${f}`);
+      }
+      expect(bad.slice(0, 6).join('\n')).toBe('');
+      expect(plus).toBeGreaterThan(20);
     });
   });
 });
@@ -357,7 +432,7 @@ describe('which routes are drawn', () => {
     expect(s.sgr(...s.at(latest.points[0]![0], latest.points[0]![1]))).toContain(p.muted);
   });
 
-  it('a selected step adds its own routes and takes them away again; `a` adds all others in hairline', () => {
+  it('a selected step adds its own routes and takes them away again; `a` adds all others, as rails that can be seen', () => {
     const [calm, coder, all] = [drawn({}), drawn({ selected: 'coder_1' }), drawn({ all: true })];
     const more = [...coder].filter((id) => !calm.has(id));
     expect(more.length).toBeGreaterThan(0);
@@ -369,7 +444,8 @@ describe('which routes are drawn', () => {
     const s = shoot(gatedRun(), { cols: 180, rows: 40, all: true });
     const extra = s.seen.routes.filter((r) => !edgesOf(r).some((id) => calm.has(id)));
     expect(extra.length).toBeGreaterThan(8);
-    for (const r of extra) expect(r.look?.tone).toBe('hairline');
+    for (const r of extra) expect(r.look?.tone).toBe('rail');
+    expect(extra.some((r) => r.style === 'dashed')).toBe(true);
   });
 });
 
@@ -424,9 +500,9 @@ describe('panning', () => {
     const run = RUNS['gated, the report failed']!();
     for (const cols of WIDTHS) for (const selected of [null, 'planner']) {
       const s = shoot(run, { cols, rows: 40, selected });
-      const y = s.rows.findIndex((r) => /✗ (report|end)/.test(r));
+      const y = s.rows.findIndex((r) => /✗ report( failed| ›)/.test(r));
       expect(y, `${cols}, ${selected}`).toBeGreaterThan(0);
-      expect(inks(s.sgr(s.rows[y]!.indexOf('✗'), y), 3)).toBe(TOKENS.dark.failed);
+      expect(inks(s.sgr(s.rows[y]!.indexOf('✗ report'), y), 3)).toBe(TOKENS.dark.failed);
     }
   });
 });
@@ -454,6 +530,7 @@ describe('contrast, as sent and with `terminalUseThemePalette = 1`', () => {
     for (const run of Object.values(RUNS)) for (const o of [{}, { all: true }, { selected: 'coder_1' }, { selected: 'review_gate', all: true }]) {
       if ('selected' in o && !run().snap.nodes.some((n) => n.id === o.selected)) continue;
       const s = shoot(run(), { cols: 140, rows: 40, dark, ...o });
+      const borders = bordersOf(s);
       s.rows.forEach((row, y) => [...row].forEach((c, x) => {
         if (c === ' ') return;
         const sgr = s.sgr(x, y);
@@ -462,8 +539,8 @@ describe('contrast, as sent and with `terminalUseThemePalette = 1`', () => {
         if (!fg) return void low.add(`no colour for ${c}`);
         expect(Object.values(t)).toContain(fg);
         if (/[─│╭╮╰╯├┤┬┴┼╌╎┄┆▴▾▸◂]/.test(c)) {
-          // Untravelled routes and the borders of idle cards may be hairlines; nothing else is that weak.
-          if (fg !== t.hairline && against(fg, bg) < 3) low.add(`${c} ${fg} on ${bg}`);
+          // The borders of idle cards may be hairlines; no route and nothing else is that weak.
+          if (!(fg === t.hairline && borders.has(`${x},${y}`)) && against(fg, bg) < 3) low.add(`${c} ${fg} on ${bg}`);
           return;
         }
         letters++;
@@ -599,21 +676,7 @@ describe('the run canvas', () => {
   beforeEach(() => void vi.useFakeTimers({ now: NOW, toFake: ['Date'] }));
   afterEach(() => void vi.useRealTimers());
 
-  function open(run = gatedRun(), cols = 140, rows = 40) {
-    const a = new CanvasApp('r1') as any;
-    a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write() {}, off() {} } as unknown as NodeJS.WriteStream);
-    a.term.probeTheme = async () => ({});
-    const calls: string[] = [];
-    a.ipc = { call: async (m: string) => (calls.push(m), { ok: true }), close() {} };
-    a.rex = { openBlocks: async () => new Set() };
-    a.online = true;
-    a.scr.resize(cols, rows);
-    a.update(Object.assign({ repo: '/r', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false, holds: [], overrides: [], generation: 1 }, run.snap));
-    const screen = (): string[] => a.scr.dump().split('\n');
-    const press = async (k: Key | string) => { await a.onKey(typeof k === 'string' ? char(k) : k); a.render(); };
-    const where = () => Object.fromEntries([...a.seen.boxes.values()].map((b: { id: string; x: number; y: number }) => [b.id, `${b.x - a.view.ox},${b.y - a.view.oy}`]));
-    return { a, calls, screen, press, where };
-  }
+  const open = (run = gatedRun(), cols = 140, rows = 40) => openRun(run, cols, rows);
   const esc: Key = { kind: 'key', name: 'esc', shift: false };
 
   it('follows until a step is picked; Esc follows again; `a` moves neither a card nor the selection', async () => {

@@ -47,9 +47,12 @@ export type Phase =
   | { kind: 'stale'; why: string }
   | { kind: 'decided'; choice: ChoiceRow };
 
-/** Space uses the control in use, so it is no choice's key. */
+/** What the canvas itself does with a letter (`a` routes, `d` decide, `i` details, and the keys on its last row): the same everywhere, so it is no choice's key anywhere. */
+const RESERVED: ReadonlySet<string> = new Set(['a', 'd', 'i', 'p', 'r', 'v', 'L', '?']);
+
+/** Space uses the control in use, so it is no choice's key either. Digits always choose. */
 export function choiceFor<T extends Pick<RawChoice, 'key'>>(choices: readonly T[], key: string): T | undefined {
-  return (/^[1-9]$/.test(key) ? choices[Number(key) - 1] : undefined) ?? (key === ' ' ? undefined : choices.find((c) => c.key === key));
+  return (/^[1-9]$/.test(key) ? choices[Number(key) - 1] : undefined) ?? (key === ' ' || RESERVED.has(key) ? undefined : choices.find((c) => c.key === key));
 }
 
 export const shortSha = (sha: string) => sha.slice(0, 10);

@@ -469,10 +469,11 @@ describe('badges in the colours of the terminal', () => {
     const words = tier === 'list' ? '✓ done' : '✓ 0s';
     const m = monitor(snap({ code: { status: 'working' } }), { light: theme === 'light', pixels: tier === 'pixels', list: tier === 'list' });
     m.a.update(snap({ code: { status: 'done' } }));
-    for (const c of badge(m, 'code', words, look)) {
-      expect(c).toMatchObject({ bold: true, fg: p.ok });
+    // The check alone is green: a theme's own green is too weak for words on a light background.
+    badge(m, 'code', words, look).forEach((c, i) => {
+      if (i !== 1) expect(c).toMatchObject({ bold: true, fg: i ? p.muted : p.ok });
       expect(c.contrast).toBeGreaterThanOrEqual(4.5);
-    }
+    });
     vi.advanceTimersByTime(2000);
     const still = badge(m, 'code', words, look);
     expect(still[0]).toMatchObject({ bold: false, fg: p.ok });

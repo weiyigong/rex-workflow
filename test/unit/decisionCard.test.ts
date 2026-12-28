@@ -106,7 +106,7 @@ describe('choosing', () => {
     expect(c.sent).toEqual([approved]);
   });
 
-  it('opens what there is to read with v, unless a choice has that key', () => {
+  it('opens what there is to read with v, also if a choice asked for that key', () => {
     const c = show();
     c.press('v');
     c.wait();
@@ -115,7 +115,9 @@ describe('choosing', () => {
     expect(c.viewed).toEqual(['Review file', 'Test log', 'Coder output · iter 2']);
     const v = show({ snap: decision({ gate: { choices: [{ id: 'view', label: 'Very good', key: 'v', note: 'none', landing: false }] } }) });
     v.press('v');
-    expect([v.viewed, v.last()]).toMatchObject([[], { choice: 'view' }]);
+    expect([v.viewed, v.last()]).toEqual([['Review file'], undefined]);
+    v.press('1');
+    expect(v.last()).toMatchObject({ choice: 'view' });
     const none = show({ snap: decision({ gate: { artifact: null, artifacts: [] }, edges: [] }) });
     none.press('v');
     expect(none.text()).toContain('Nothing to read yet');

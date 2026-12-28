@@ -15,7 +15,7 @@ export const TOKENS = {
     faint: '#9FA0A4', muted: '#B0B2B5', text: '#E8E8E5', working: '#83BDF1', attention: '#EDA35F', failed: '#F09A94', ok: '#86AE90',
   },
   light: {
-    canvas: '#FAF9F5', card: '#F5F3ED', raised: '#EDEAE2', hairline: '#C8C9CE', rail: '#86888F', line: '#7A776E',
+    canvas: '#FAF9F5', card: '#F5F3ED', raised: '#EDEAE2', hairline: '#C8C9CE', rail: '#86888F', line: '#6F7178',
     faint: '#63656B', muted: '#4C4E54', text: '#262522', working: '#1C6CB0', attention: '#935A08', failed: '#B93630', ok: '#446F50',
   },
 } as const;
@@ -34,10 +34,12 @@ export const contrast = (a: Rgb, b: Rgb): number => {
 };
 const mix = (a: Rgb, b: Rgb, t: number): Rgb => ({ r: Math.round(a.r + (b.r - a.r) * t), g: Math.round(a.g + (b.g - a.g) * t), b: Math.round(a.b + (b.b - a.b) * t) });
 
-/** Backgrounds this near to Rex's own (per channel) take the tokens as they are. */
+/** Backgrounds this near to Rex's own (per channel) take the tokens as they are, if these can all be read on them. */
 const NEAR = 16;
 const ON_BG = ['card', 'raised', 'hairline', 'rail', 'line', 'faint', 'muted'] as const;
 const ON_ALL = ['text', 'faint', 'muted', 'working', 'attention', 'failed', 'ok'] as const;
+/** Lines that say something. */
+const LINES = ['rail', 'line'] as const;
 
 /**
  * The colours to draw in. A terminal with a background of its own gets the greys from its own two colours, each as
@@ -46,7 +48,8 @@ const ON_ALL = ['text', 'faint', 'muted', 'working', 'attention', 'failed', 'ok'
 export function coloursFor(dark: boolean, t: { fg: Rgb | null; bg: Rgb | null } = { fg: null, bg: null }): Colours {
   const own = Object.fromEntries(Object.entries(TOKENS[dark ? 'dark' : 'light']).map(([k, v]) => [k, hexRgb(v)])) as Colours;
   const { bg } = t;
-  if (!bg || (['r', 'g', 'b'] as const).every((c) => Math.abs(bg[c] - own.canvas[c]) <= NEAR)) return own;
+  const clear = (b: Rgb) => ON_ALL.every((k) => contrast(own[k], b) >= 4.5) && LINES.every((k) => contrast(own[k], b) >= 3);
+  if (!bg || ((['r', 'g', 'b'] as const).every((c) => Math.abs(bg[c] - own.canvas[c]) <= NEAR) && clear(bg))) return own;
   const pole = dark ? { r: 255, g: 255, b: 255 } : { r: 0, g: 0, b: 0 };
   const text = t.fg && contrast(t.fg, bg) >= 7 ? t.fg : contrast(own.text, bg) >= 7 ? own.text : pole;
   /** From `from` towards `to`, no further than `want` against every one of `on` takes. */
@@ -60,7 +63,7 @@ export function coloursFor(dark: boolean, t: { fg: Rgb | null; bg: Rgb | null } 
   const out: Colours = { ...own, canvas: bg, text };
   for (const k of ON_BG) out[k] = reach(bg, text, contrast(own[k], own.canvas), [bg]);
   for (const k of ON_ALL) out[k] = reach(out[k], k === 'text' ? pole : text, 4.5, [bg, out.card, out.raised]);
-  for (const k of ['rail', 'line'] as const) out[k] = reach(out[k], text, 3, [bg]);
+  for (const k of LINES) out[k] = reach(out[k], text, 3, [bg]);
   return out;
 }
 

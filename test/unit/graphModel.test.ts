@@ -196,7 +196,7 @@ describe('selection', () => {
     };
     expect(toneOf('synthesize.done->gate', null)).toBe(p.rail);
     for (const id of ['gate.stop->aborted', 'agent_b.reply->agent_a']) {
-      expect(toneOf(id, null), id).toBe(p.hairline);
+      expect(toneOf(id, null), id).toBe(p.rail); // dashed, as nothing went there: weaker would be too weak to see
       expect(toneOf(id, id.split('.')[0]!), id).toBe(p.line);
     }
   });

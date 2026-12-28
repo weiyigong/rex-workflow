@@ -78,8 +78,10 @@ export interface GraphEdge {
 export interface RunTrace {
   /** Drawn edges of the last transition: one step may send several on at once. */
   latest: ReadonlySet<string>;
-  /** Of the loop that ran out just now: how the step it sends on got there. */
+  /** Loops gone back over in this pass: they stay until the run goes on past the step that sent it back. */
   history: ReadonlySet<string>;
+  /** Drawn edges that the run ever went along, as far as it is known. */
+  travelled?: ReadonlySet<string>;
   ended: boolean;
 }
 
@@ -186,8 +188,17 @@ export function edgeText(e: GraphEdge): string | null {
 /** What a node's badge is told from. */
 export type RunState = Pick<NodeView, 'type' | 'status' | 'iter' | 'finished_at' | 'holds'>;
 
-/** The badge of a run's node. */
-export function runBadge(n: RunState): GraphBadge {
+/** How a list marks a step that is over but did not take the run on along its way. */
+const TURNED: Record<string, string> = { escalated: '→', 'sent back': '↺' };
+
+/** The badge of a run's node. `state`: what its card says, where the deliveries are known. Both tell the same. */
+export function runBadge(n: RunState, state?: CardState | null): GraphBadge {
+  const b = statusBadge(n);
+  if (state?.phase !== 'turned' || (b.tone !== 'ok' && b.tone !== 'error')) return b;
+  return b.tone === 'error' ? { ...b, tone: 'dim' } : { icon: TURNED[state.text] ?? '⊘', text: state.text, tone: 'dim' };
+}
+
+function statusBadge(n: RunState): GraphBadge {
   const s = n.status;
   switch (s) {
     case 'needs you':
@@ -288,8 +299,8 @@ function deliveriesOf(snap: RunShape): EdgeDelivery[] {
   return [...(snap.transitions ?? []), ...flat(snap.nodes.flatMap((n) => n.arrivals ?? []))];
 }
 
-/** What the card of `n` says. `sent`: the deliveries of its latest iteration. */
-function cardState(n: NodeView, sent: readonly { kind: DeliveryKind }[], now?: number): CardState | null {
+/** What the card of `n` says. `sent`: the deliveries of its latest iteration. `stops`: one that ends the run short. */
+function cardState(n: NodeView, sent: readonly { kind: DeliveryKind; stops: boolean }[], now?: number): CardState | null {
   const active = (text: string, alert: NonNullable<CardState['alert']>): CardState => ({ text, tone: alert, alert, phase: 'active' });
   const quiet = (text: string, phase: CardState['phase'], ok = false): CardState => ({ text: ok ? `✓ ${text}` : text, tone: ok ? 'ok' : 'muted', alert: null, phase });
   const time = now === undefined || !n.started_at ? '' : duration(n, now);
@@ -324,45 +335,92 @@ function cardState(n: NodeView, sent: readonly { kind: DeliveryKind }[], now?: n
     case 'superseded':
       return quiet('skipped', 'turned');
   }
-  const failed = n.status === 'error' || n.status === FAILURE_PORT[n.type as NodeType];
+  const failed = n.status === 'error' || n.status === 'fail' || n.status === FAILURE_PORT[n.type as NodeType];
   const words = n.status === 'timeout' ? 'timed out' : 'failed';
   if (sent.some((d) => d.kind === 'exhausted')) return quiet('escalated', 'turned');
   if (sent.some((d) => d.kind === 'loop')) return quiet(failed ? words : 'sent back', 'turned');
   // A failure with a way on is that way's to deal with; one with none is where the run stands.
   if (failed) return sent.length ? quiet(words, 'turned') : active(words, 'error');
   if (n.type === 'shell' && n.detail?.startsWith('skipped')) return quiet('skipped', 'done');
+  // It is over, but nothing of the way was gone with it.
+  if (sent.some((d) => d.stops)) return quiet(n.type === 'gate' ? n.status.replace(/_/g, ' ') : 'stopped', 'turned');
   return quiet(n.type === 'gate' ? n.status.replace(/_/g, ' ') : time || 'done', 'done', true);
 }
 
-/** Where the run is: its last transition, and the loop that ran out in it. A join only hands on what came before. */
+/** Where a delivery goes. */
+const targetOf = (e: RunShape['edges'][number], kind: DeliveryKind): string => (kind === 'exhausted' ? (e.on_exhausted ?? e.to) : e.to);
+
+/** What the card of each step says, by its id: the one account of a run that every view of it shares. */
+export function statesOf(snap: RunShape, now?: number): Map<string, CardState | null> {
+  const edges = new Map(snap.edges.map((e) => [e.id, e]));
+  const short = new Set(snap.nodes.filter((n) => n.type === 'end' && n.outcome && n.outcome !== 'completed').map((n) => n.id));
+  const sent = Map.groupBy(deliveriesOf(snap).flatMap((d) => {
+    const e = edges.get(d.edgeId);
+    return e ? [{ at: `${e.from}:${d.fromIteration}`, kind: d.kind, stops: short.has(targetOf(e, d.kind)) }] : [];
+  }), (d) => d.at);
+  return new Map(snap.nodes.map((n) => [n.id, cardState(n, sent.get(`${n.id}:${n.iter}`) ?? [], now)]));
+}
+
+/** How far each step is from the start, going only forward. */
+function depthsOf(snap: RunShape): Map<string, number> {
+  const depth = new Map(snap.nodes.map((n) => [n.id, 0]));
+  const on = snap.edges.flatMap((e) => (!e.loop ? [[e.from, e.to] as const] : e.on_exhausted && depth.has(e.on_exhausted) ? [[e.from, e.on_exhausted] as const] : []));
+  // A way on that leads back would raise it for ever.
+  for (let i = 0, more = true; more && i < snap.nodes.length; i++) {
+    more = false;
+    for (const [from, to] of on) if (depth.get(to)! <= (depth.get(from) ?? 0)) {
+      depth.set(to, depth.get(from)! + 1);
+      more = true;
+    }
+  }
+  return depth;
+}
+
+/** Where the run is: its last transition, and the loops it took before that in this pass. A join only hands on what came before. */
 function traceOf(snap: RunShape): RunTrace {
   const kinds = new Map(snap.nodes.map((n) => [n.id, n.type]));
   const edges = new Map(snap.edges.map((e) => [e.id, e]));
+  const all = (snap.transitions ?? []).filter((t) => edges.has(t.edgeId));
   // A step that is done early waits at the join: that is no transition of the run yet.
-  const seen = (snap.transitions ?? []).filter((t) => edges.has(t.edgeId) && kinds.get(edges.get(t.edgeId)!.to) !== 'join');
+  const seen = all.filter((t) => kinds.get(edges.get(t.edgeId)!.to) !== 'join');
   const last = seen.at(-1);
   const from = last && edges.get(last.edgeId)!.from;
   const latest = seen.filter((t) => edges.get(t.edgeId)!.from === from && t.fromIteration === last!.fromIteration && t.generation === last!.generation);
+  const depth = depthsOf(snap);
+  const history = new Map<string, string>();
+  for (const t of all) {
+    const e = edges.get(t.edgeId)!;
+    // The run went on from there, or from further on: what led back before it is over.
+    for (const [id, source] of history) if ((source === e.from && t.kind === 'forward') || depth.get(e.from)! > depth.get(source)!) history.delete(id);
+    if (t.kind === 'loop' || (t.kind === 'exhausted' && e.traversals)) history.set(t.edgeId, e.from);
+  }
   return {
     latest: new Set(latest.map((t) => drawnEdgeId(t.edgeId, t.kind))),
-    history: new Set(latest.filter((t) => t.kind === 'exhausted' && edges.get(t.edgeId)!.traversals).map((t) => t.edgeId)),
+    history: new Set(history.keys()),
+    travelled: new Set([...snap.edges.filter((e) => e.loop && e.traversals).map((e) => e.id), ...deliveriesOf(snap).map((d) => drawnEdgeId(d.edgeId, d.kind))]),
     ended: snap.state === 'ended',
   };
 }
 
-/** The step a run is at: what wants someone first, then what works, then the last one that was reached. */
-export function followOf(snap: Pick<RunSnapshot, 'nodes'>): string | null {
+/**
+ * The step a run is at: what wants someone first, then what works, then the last one that was reached. Where that is
+ * an end that stops the run short, the step that sent it there: the graph says it at that one.
+ */
+export function followOf(snap: Pick<RunSnapshot, 'nodes'> & Partial<Pick<RunSnapshot, 'edges' | 'transitions'>>): string | null {
   const at = (f: (n: NodeView) => boolean) => snap.nodes.find(f);
   const reached = snap.nodes.filter((n) => n.started_at && n.type !== 'start').sort((a, b) => Date.parse(a.started_at!) - Date.parse(b.started_at!)).at(-1);
-  return (at((n) => n.status === 'waiting on you') ?? at(needsAttention) ?? at((n) => atWork(n)) ?? at((n) => awaitsSignal(n)) ?? reached ?? snap.nodes[0])?.id ?? null;
+  const is = at((n) => n.status === 'waiting on you') ?? at(needsAttention) ?? at((n) => atWork(n)) ?? at((n) => awaitsSignal(n)) ?? reached ?? snap.nodes[0];
+  if (is?.type !== 'end' || !is.outcome || is.outcome === 'completed') return is?.id ?? null;
+  const edges = new Map((snap.edges ?? []).map((e) => [e.id, e]));
+  const into = [...(is.arrivals ?? []), ...(snap.transitions ?? [])].filter((d) => edges.has(d.edgeId) && targetOf(edges.get(d.edgeId)!, d.kind) === is.id).at(-1);
+  return into ? edges.get(into.edgeId)!.from : is.id;
 }
 
 /** The live monitor's graph. `now`: nodes at work, and those that wait for a signal, say for how long. */
 export function graphOfRun(snap: RunShape, selection: string | null = null, now?: number, follow: string | null = null): GraphViewModel {
   const kinds = new Map(snap.nodes.map((n) => [n.id, n.type]));
   const run = traceOf(snap);
-  const from = new Map(snap.edges.map((e) => [e.id, e]));
-  const sent = Map.groupBy(deliveriesOf(snap).filter((d) => from.has(d.edgeId)), (d) => `${from.get(d.edgeId)!.from}:${d.fromIteration}`);
+  const states = statesOf(snap, now);
   return {
     nodes: snap.nodes.map((n) => ({
       id: n.id,
@@ -370,8 +428,8 @@ export function graphOfRun(snap: RunShape, selection: string | null = null, now?
       title: n.label,
       subtitle: null,
       provider: n.provider ?? null,
-      badge: runBadge(n),
-      state: cardState(n, sent.get(`${n.id}:${n.iter}`) ?? [], now),
+      badge: runBadge(n, states.get(n.id)),
+      state: states.get(n.id) ?? null,
       muted: n.status === 'not reached',
       diagnostics: [],
       outcome: n.outcome ?? null,

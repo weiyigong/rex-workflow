@@ -6,7 +6,7 @@
 import type { NodeType } from '../schema/workflow.ts';
 import type { PresetId } from './presets.ts';
 import type { Key } from './term.ts';
-import type { Rect } from './widgets.ts';
+import { type HintAction, type Rect, actionId } from './widgets.ts';
 
 export type { Rect };
 
@@ -42,7 +42,7 @@ export type Target =
   | { kind: 'offscreen'; node: string }                   // `‹ 1`, `2 ›` or the counts of a stage: the step it goes to
   | { kind: 'edgeLabel'; edges: string[] }               // an edge's label: the workflow edges it names
   | { kind: 'slot'; slot: Slot }                          // a `+` on a line or under a branch
-  | { kind: 'hotspot'; key: Key }                         // a "[k] …" token in a box, or a key on the last row
+  | { kind: 'hotspot'; key: Key; does?: HintAction }      // a "[k] …" token in a box, or a key on the last row
   | { kind: 'handle'; node: string; port: string | null } // port null = legacy right-border press
   | { kind: 'node'; node: string }
   | { kind: 'canvas' }                                    // empty graph space or edge cells
@@ -59,7 +59,7 @@ export function targetKey(t: Target): string {
     case 'tool': return `tool:${t.preset}`;
     case 'slot': return `slot:${t.slot.kind === 'edge' ? t.slot.edge : t.slot.beside}`;
     case 'edgeLabel': return `edgeLabel:${t.edges[0]}`;
-    case 'hotspot': return `hotspot:${t.key.kind === 'char' ? t.key.ch : t.key.name}`;
+    case 'hotspot': return t.does ? `hotspot:${actionId(t.does)}` : `hotspot:${t.key.kind === 'char' ? `${t.key.ctrl ? 'ctrl-' : ''}${t.key.ch}` : t.key.name}`;
     case 'addPlace': return `addPlace:${t.place}`;
     case 'offscreen': return `offscreen:${t.node}`;
     case 'handle': return t.port === null ? `handle:${t.node}` : `handle:${t.node}.${t.port}`;
@@ -85,7 +85,7 @@ export interface Handle {
 /** A clickable `+` (scene cell): puts a node on a line, or a branch beside a node. */
 export type Slot = { x: number; y: number; /** On an arrow head, which stays drawn. */ onHead?: true } & ({ kind: 'edge'; edge: string } | { kind: 'branch'; beside: string });
 
-export interface Hotspot { x: number; y: number; w: number; key: Key }
+export interface Hotspot { x: number; y: number; w: number; key: Key; does?: HintAction }
 
 export type GestureEvent<T> =
   | { kind: 'press'; t: T; x: number; y: number; button: number }

@@ -139,6 +139,8 @@ export interface SpriteEdge {
   bold: boolean;
   /** The way has no arrow heads: it is read from left to right. */
   arrow?: boolean;
+  /** The head as cells show it: which side of its target the line comes to. */
+  head?: string;
   /** Its place among the lines, 0 (under) to 4 (over): what shares an arrow head shows the heaviest. See routeTone. */
   weight?: number;
   /** Cells where a label is drawn over the line (scene coords, one row high). */
@@ -193,6 +195,7 @@ export function sceneToSprites(g: GraphViewModel, scene: Scene, view: Pan, p: Pa
       color: rgba(sgrToRgb(inkOf(tone.tone, p), fg), 1),
       bold: tone.selected,
       arrow: r.head.ch !== '',
+      head: r.head.ch,
       weight: tone.weight,
       gaps: labels.filter((l) => cells.some(([x, y]) => y === l.y && x >= l.x && x < l.x + l.w)),
     };
@@ -597,12 +600,22 @@ export class SpriteLayer {
     if (a && p0 && first) {
       if (p0[0] === a.x + a.w && p0[1] >= a.y && p0[1] < a.y + a.h) first.x = a.x * cw + anchorPx(a, this.cell, 'right');
       else if (p0[1] === a.y + a.h && p0[0] >= a.x && p0[0] < a.x + a.w) first.y = a.y * ch + anchorPx(a, this.cell, 'bottom');
+      else if (p0[1] === a.y - 1 && p0[0] >= a.x && p0[0] < a.x + a.w) first.y = a.y * ch + anchorPx(a, this.cell, 'top');
+      else if (p0[0] === a.x - 1 && p0[1] >= a.y && p0[1] < a.y + a.h) first.x = a.x * cw + anchorPx(a, this.cell, 'left');
     }
     if (b && pn && last) {
       // The tip touches the outside of the outline's stroke.
       if (pn[0] === b.x - 1 && pn[1] >= b.y && pn[1] < b.y + b.h) last.x = b.x * cw + anchorPx(b, this.cell, 'left') - half;
       else if (pn[1] === b.y + b.h && pn[0] >= b.x && pn[0] < b.x + b.w) last.y = b.y * ch + anchorPx(b, this.cell, 'bottom') + half;
-    }
+      else if (pn[1] === b.y - 1 && pn[0] >= b.x && pn[0] < b.x + b.w) last.y = b.y * ch + anchorPx(b, this.cell, 'top') - half;
+      else if (pn[0] === b.x + b.w && pn[1] >= b.y && pn[1] < b.y + b.h) last.x = b.x * cw + anchorPx(b, this.cell, 'right') + half;
+    } else if (e.head === '▾' && last) last.y += ch - half; // onto a card that is drawn in cells
+    const one = e.points.every(([x, y]) => x === p0![0] && y === p0![1]);
+    if (one && first && last && first.x === last.x && first.y === last.y) {
+      // A line of one cell still goes all the way across it.
+      first.x -= cw / 2;
+      last.x += cw / 2;
+    } else if (one && e.head === '' && first && last && first.x === last.x) last.y += (last.y < first.y ? -1 : 1) * (ch / 2);
     const turns = (end: Pt | undefined, cell: Pt | undefined, next: Pt | undefined) => !!end && !!cell && !!next && ((end.x !== cell.x && next.y !== cell.y) || (end.y !== cell.y && next.x !== cell.x));
     const px = [first, ...cells.slice(turns(first, cells[0], cells[1]) ? 0 : 1, turns(last, cells.at(-1), cells.at(-2)) ? undefined : -1), last].filter((p) => p !== undefined);
     const { x: ox, y: oy, cols, rows } = edgeBox([...e.points, ...[first, last].flatMap((p): [number, number][] => (p ? [[Math.floor(p.x / cw), Math.floor(p.y / ch)]] : []))]);

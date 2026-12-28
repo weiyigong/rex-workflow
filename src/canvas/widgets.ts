@@ -287,29 +287,62 @@ export function drawHeader(scr: Screen, p: Palette, left: readonly Seg[], right:
   return Math.max(1, at);
 }
 
-/** A key, and what it does now. */
-export type KeyHint = readonly [key: string, words: string];
-const hintWidth = ([k, w]: KeyHint) => textWidth(k) + (k && w ? 1 : 0) + textWidth(w);
+/** What a key does now, and to what: a click on its hint does that, and only while it is still the same. */
+export interface HintAction {
+  action: string;
+  key: Key;
+  node?: string;
+  iter?: number;
+  pane?: string | null;
+}
+
+/** A key as the user sees it, and what it does now in words. `does`: null where a click cannot press it. */
+export interface KeyHint {
+  label: string;
+  words: string;
+  does: HintAction | null;
+}
+
+export const plainKey = (k: string): Key => (['enter', 'esc', 'tab'].includes(k) ? { kind: 'key', name: k as 'enter', shift: false } : { kind: 'char', ch: k, ctrl: false, alt: false });
+export const ctrlKey = (ch: string): Key => ({ kind: 'char', ch, ctrl: true, alt: false });
+const labelOf = (k: Key) => (k.kind === 'char' ? `${k.ctrl ? 'ctrl-' : ''}${k.alt ? 'alt-' : ''}${k.ch}` : k.name);
+
+/** `key`: a letter, `enter`, `esc` or `tab`, or any key as the terminal reports it. */
+export function hint(key: string | Key, words: string, action: string, at: Pick<HintAction, 'node' | 'iter' | 'pane'> = {}): KeyHint {
+  const k = typeof key === 'string' ? plainKey(key) : key;
+  return { label: labelOf(k), words, does: { action, key: k, ...at } };
+}
+/** A hint, or just words, that nothing can be clicked on. */
+export const note = (label: string, words: string): KeyHint => ({ label, words, does: null });
+
+/** One text for each different thing that a hint does. */
+export const actionId = ({ action, key: k, node, iter, pane }: HintAction): string =>
+  JSON.stringify([action, k.kind === 'char' ? [k.ch, k.ctrl, k.alt] : [k.name, k.shift], node ?? null, iter ?? null, pane ?? null]);
+
+/** A hint on the screen. */
+export interface HintSpot { x: number; w: number; does: HintAction | null }
+
+const hintWidth = ({ label, words }: KeyHint) => textWidth(label) + (label && words ? 1 : 0) + textWidth(words);
 /** Columns that all of `keys` take. */
 export const keysWidth = (keys: readonly KeyHint[]): number => keys.reduce((n, k) => n + hintWidth(k) + 3, -3);
 
 /** Bold keys with quiet words on row `y` from `x` on, as many as fit whole. The last one (help) always does. Returns the columns of each. */
-export function drawKeys(scr: Screen, p: Palette, y: number, keys: readonly KeyHint[], x = 1): { x: number; w: number; key: string }[] {
+export function drawKeys(scr: Screen, p: Palette, y: number, keys: readonly KeyHint[], x = 1): HintSpot[] {
   scr.fill(x, y, scr.cols - x, 1, ' ', {});
   const shown = [...keys];
   while (shown.length > 1 && keysWidth(shown) > scr.cols - 1 - x) shown.splice(-2, 1);
-  const out: { x: number; w: number; key: string }[] = [];
+  const out: HintSpot[] = [];
   shown.forEach((k, i) => {
     if (i) x = scr.text(x, y, ' · ', { fg: p.hairline });
-    out.push({ x, w: hintWidth(k), key: k[0] });
-    if (k[0]) x = scr.text(x, y, k[0], { fg: p.fg, bold: true }) + (k[1] ? 1 : 0);
-    x = scr.text(x, y, k[1], { fg: p.dim });
+    out.push({ x, w: hintWidth(k), does: k.does });
+    if (k.label) x = scr.text(x, y, k.label, { fg: p.fg, bold: true }) + (k.words ? 1 : 0);
+    x = scr.text(x, y, k.words, { fg: p.dim });
   });
   return out;
 }
 
 /** A question or a message on row `y` with the keys that answer it, which always fit. */
-export function drawPrompt(scr: Screen, p: Palette, y: number, text: string, fg: string, keys: readonly KeyHint[] = []): { x: number; w: number; key: string }[] {
+export function drawPrompt(scr: Screen, p: Palette, y: number, text: string, fg: string, keys: readonly KeyHint[] = []): HintSpot[] {
   scr.fill(0, y, scr.cols, 1, ' ', {});
   const room = scr.cols - 2 - (keys.length ? keysWidth(keys) + 3 : 0);
   const x = scr.text(1, y, fit(text, Math.max(0, room)), { fg, bold: true });

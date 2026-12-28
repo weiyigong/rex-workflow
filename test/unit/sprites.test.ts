@@ -6,7 +6,7 @@ import { PIXELS_SIGNED_OFF, PixelTier, pixelMode, startsInPixels } from '../../s
 import type { Term } from '../../src/canvas/term.ts';
 import { CHUNK_SIZE, apc, chunkBase64, deleteImage, deletePlacement, encodePayload, parseKittyReplies, place, probe, probeResult, transmit } from '../../src/canvas/kitty.ts';
 import { type Box, type LEdge, routeCells, routeEdges } from '../../src/canvas/layout.ts';
-import { buildScene, drawGraph, labelParts, palette } from '../../src/canvas/renderer.ts';
+import { buildScene, clampView, drawGraph, edgesOf, labelParts, palette } from '../../src/canvas/renderer.ts';
 import { Canvas, type Raster, type RectPx, type ShapeStyle, drawShape, pixelScale, rasterEdge, rasterNode, smoothRoute } from '../../src/canvas/sdf.ts';
 import { boxSize, outlinePx, sdOutline, sdRoundRect } from '../../src/canvas/shapes.ts';
 import { MAX_SPRITE_PX, type SpriteEdge, type SpriteFrame, type SpriteNode, SpriteLayer, coveredCells, findCellSizeReports, oversizedEdges, parseCellSizeReport, parseCsiT, sceneToSprites, sgrToRgb, xterm256 } from '../../src/canvas/sprites.ts';
@@ -692,5 +692,56 @@ describe('pixel tier review fixes', () => {
       if (prev === undefined) delete process.env.REX_WF_PIXELS;
       else process.env.REX_WF_PIXELS = prev;
     }
+  });
+});
+
+describe('the calm graph in pixels', () => {
+  const frameOf = (wf: Raw, cols: number, rows = 60) => {
+    const g = graphOf(wf);
+    const scene = buildScene(g, { cols, rows });
+    const view = { ox: 0, oy: 0, selected: null };
+    clampView(view, scene, cols, rows, g);
+    const seen = drawGraph(new Screen(cols + 2, rows + 2), g, scene, view, palette(true), rows, { allRoutes: true, area: { x: 0, y: 0, w: cols, h: rows } });
+    return { seen, f: sceneToSprites(g, seen, view, palette(true), { dark: true }, { cols, rows }) };
+  };
+  const pathOf = (f: SpriteFrame, e: SpriteEdge, cell: { w: number; h: number }) => {
+    const by = new Map(f.nodes.map((n) => [n.id, n]));
+    const l = (new SpriteLayer({ enabled: true, cell }) as any).edgeLayout(e, by.get(e.from), by.get(e.to));
+    return (l.spec().path as { x: number; y: number }[]).map((p) => ({ x: p.x + l.x * cell.w, y: p.y + l.y * cell.h }));
+  };
+
+  it.each([2, 3, 4])('every arrow points the way that its glyph does, onto the side of the card where it ends (%i coders)', (n) => {
+    const { f, seen } = frameOf(generateWorkflow('gated', { coders: Array.from({ length: n }, () => 'claude') } as never) as unknown as Raw, 180);
+    const heads = new Set<string>();
+    for (const cell of [{ w: 8, h: 16 }, { w: 10, h: 21 }]) for (const e of f.edges.filter((x) => x.head)) {
+      const path = pathOf(f, e, cell);
+      const tip = path.at(-1)!;
+      // The last straight piece: a corner before it is a few short ones.
+      const from = path.findLast((p) => Math.hypot(p.x - tip.x, p.y - tip.y) > 1.5)!;
+      const [dx, dy] = [tip.x - from.x, tip.y - from.y];
+      const way = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? '▸' : '◂') : dy > 0 ? '▾' : '▴';
+      expect(way, `${e.id} at ${cell.w}x${cell.h}`).toBe(e.head);
+      heads.add(e.head!);
+      const b = f.nodes.find((x) => x.id === e.to);
+      // A lane to a whole stage ends at its frame, which is drawn in cells.
+      if (!b || edgesOf(seen.routes.find((r) => r.edge.id === e.id)!).length > 1) continue;
+      const [x, y] = [tip.x / cell.w, tip.y / cell.h];
+      const near = { '▸': x - b.x, '◂': b.x + b.w - x, '▾': y - b.y, '▴': b.y + b.h - y }[e.head!]!;
+      expect(Math.abs(near), `${e.id} ends at its card`).toBeLessThan(1);
+    }
+    expect([...heads].sort()).toEqual(expect.arrayContaining(n === 3 ? ['▴', '▾', '◂'] : ['▴', '▾']));
+  });
+
+  it('a rail of one cell goes all the way across it', () => {
+    const { f } = frameOf(generateWorkflow('gated', {}) as unknown as Raw, 180);
+    const e = f.edges.find((x) => x.id.startsWith('report.out'))!;
+    expect(new Set(e.points.map(String)).size).toBe(1);
+    const cell = { w: 10, h: 20 };
+    const path = pathOf(f, e, cell);
+    expect([path[0]!.x, path.at(-1)!.x]).toEqual([e.points[0]![0] * cell.w, (e.points[0]![0] + 1) * cell.w]);
+    expect(path[0]!.y).toBe(path.at(-1)!.y);
+    const L = new SpriteLayer({ cell });
+    L.frame(f);
+    expect(L.stats.placed.some((id) => id.includes('report.out'))).toBe(true);
   });
 });

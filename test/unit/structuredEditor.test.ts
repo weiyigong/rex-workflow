@@ -43,14 +43,16 @@ const overlapping = (h: Harness): string[] => {
   const bs = [...h.a.scene.boxes.values()] as B[];
   return bs.flatMap((a) => bs.filter((b) => a.id < b.id && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h).map((b) => `${a.id}/${b.id}`));
 };
-const slotCell = (h: Harness, pick: (s: any) => boolean): Cell => {
+/** A `+` is there for the step that is selected, and for no other. */
+const slotCell = (h: Harness, at: string, pick: (s: any) => boolean): Cell => {
+  h.select(at);
   h.a.render();
   const s = h.a.slotsNow().find(pick);
   if (!s) throw new Error(`no slot\n${h.dump()}`);
   return toScreen(h.a.view, h.a.layout().graph, s.x, s.y);
 };
-const edgeSlot = (h: Harness, id: string) => slotCell(h, (s) => s.kind === 'edge' && s.edge === id);
-const branchSlot = (h: Harness, id: string) => slotCell(h, (s) => s.kind === 'branch' && s.beside === id);
+const edgeSlot = (h: Harness, id: string) => slotCell(h, id.split('.')[0]!, (s) => s.kind === 'edge' && s.edge === id);
+const branchSlot = (h: Harness, id: string) => slotCell(h, id, (s) => s.kind === 'branch' && s.beside === id);
 /** The menu digit for a preset in the open menu. */
 const digit = (h: Harness, id: PresetId): string => String((h.a.mode.items.findIndex((i: { label: string }) => i.label === presetOf(id).label) + 1) % 10);
 
@@ -263,13 +265,16 @@ describe('keyboard', () => {
     expect(h.a.doc.text()).toBe(before);
   });
 
-  it('i inserts after the selection, b adds a branch beside it, J / K reorder', async () => {
+  it('+ inserts after the selection, b adds a branch beside it, J / K reorder', async () => {
     const h = open();
     h.a.view.selected = 'start';
-    await h.key(ch('i'));
-    expect(h.a.mode).toMatchObject({ kind: 'menu', title: 'Insert into start.out → done' });
-    await h.key(ch(digit(h, 'command')));
+    await h.key(ch('i')); // belongs to the details of a step (UX.7)
+    expect(h.a.mode.kind).toBe('normal');
+    await h.key(ch('+'));
+    expect(h.dump()).toContain('after: into start.out → done');
+    await h.key(ch(presetOf('command').key));
     expect(h.a.view.selected).toBe('command_1');
+    expect(edges(h)).toEqual(['start.out->command_1', 'command_1.ok->done']);
     await h.key(ch('b'));
     await h.key(ch(digit(h, 'command')));
     expect(h.a.view.selected).toBe('command_2');
@@ -280,9 +285,6 @@ describe('keyboard', () => {
     expect(y(h, 'command_2')).toBeGreaterThan(y(h, 'command_1'));
     expect(undoDepth(h)).toBe(4);
     await h.key(ch('J'));
-    expect(h.a.message).toMatchObject({ error: true });
-    h.a.view.selected = 'done';
-    await h.key(ch('i'));
     expect(h.a.message).toMatchObject({ error: true });
   });
 });

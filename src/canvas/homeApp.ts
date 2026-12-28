@@ -462,7 +462,7 @@ export class HomeApp {
     for (const e of active) {
       const s = this.snaps.get(e.run_id);
       const color = !s ? p.dim : s.state === 'paused' ? (s.detail === 'you paused' ? p.quiet : p.needs) : s.state === 'ended' ? p.ok : p.working;
-      const sub = [e.run_id, repoName(e.repo), s ? progress(s, p) : null].filter(Boolean).join(' · ');
+      const sub = [e.run_id, repoName(e.repo), s ? progress(s) : null].filter(Boolean).join(' · ');
       const note = s?.detail ? s.detail : undefined;
       item({ key: `run:${e.run_id}`, section: 'running', text: e.workflow, badge: { text: `● ${s?.state ?? 'active'}`, color }, sub, note, noteColor: color, enter: () => ({ kind: 'canvas', runId: e.run_id }) });
     }

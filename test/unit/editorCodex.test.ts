@@ -70,6 +70,30 @@ describe('Codex M6 review: dialogs and hotspots', () => {
     await until(() => splits.length === 1);
   });
 
+  it('[P1] nor does one whose second release is a cell further on, or that turned into a small drag', async () => {
+    for (const [dx, far] of [[1, false], [-1, false], [1, true]] as const) {
+      const { h, splits } = launch({ ...generateWorkflow('solo'), name: 'test-project-name' });
+      await h.key(ch('R'));
+      await until(() => h.a.mode.kind === 'input');
+      h.feed('hi');
+      const ok = hotspot(h, (k) => isKey(k, 'enter'));
+      const slip = (dt: number) => {
+        h.press(ok.x, ok.y, { dt });
+        h.move(ok.x + dx, ok.y);
+        if (far) h.move(ok.x + 2 * dx, ok.y);
+        h.release(ok.x + (far ? 2 : 1) * dx, ok.y);
+      };
+      slip(1000);
+      await tick();
+      expect(h.a.mode.kind, h.dump()).toBe('launch'); // it does press the key
+      slip(200);
+      await tick();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(splits).toEqual([]);
+      expect(h.a.mode.kind).toBe('launch');
+    }
+  });
+
   it('[P1] a double-click on a row of a three-line x menu opens that line and deletes nothing', async () => {
     const h = open();
     const id = h.a.doc.addNode('shell', { x: 400, y: 300 });
@@ -179,6 +203,7 @@ describe('Codex M6 review: drops and drags', () => {
         { from: 'b.fail', to: 'a', loop: true, max_traversals: 2, on_exhausted: 'done' },
       ],
     }, { toolbox: true });
+    h.a.allRoutes = true;
     h.a.render();
     const scene = h.a.scene;
     const ok = scene.routes.find((r: any) => r.edge.id === 'b.ok->done');

@@ -2,7 +2,7 @@
 import { type Screen, type Style, textWidth } from './buffer.ts';
 import { type GraphViewModel, drawnEdgeId } from './graphModel.ts';
 import { routeCells } from './layout.ts';
-import { rowBadge } from './listView.ts';
+import { type RunRow, rowBadge } from './listView.ts';
 import type { MotionFrame, Moving } from './motion.ts';
 import { type Area, type Palette, type Pan, type Scene, edgesOf, labelParts, stateBadge } from './renderer.ts';
 import type { NodeView } from '../schema/ipc.ts';
@@ -41,9 +41,9 @@ function paintBadge(f: MotionFrame, id: string, at: (soft: boolean) => { x: numb
   if (!b) return;
   if (f.spinner.nodes.includes(id)) return paint(b.x, b.y, f.spinner.glyph);
   if (!as) return;
-  // Just finished: it is bold for a moment.
-  const style = as === 'soft' ? b.style : { ...b.style, fg: p.ok, bold: true };
-  for (let i = 0; i < motionCells(as, b.text); i++) paint(b.x + i, b.y, null, style);
+  // Just finished: it is bold for a moment. Its words keep their colour, as only the `✓` is ever green.
+  const cells = motionCells(as, b.text);
+  for (let i = 0; i < cells; i++) paint(b.x + i, b.y, null, as === 'soft' ? b.style : { ...b.style, bold: true, ...(i ? {} : { fg: p.ok }) });
 }
 
 const inArea = (a: Area, x: number, y: number) => x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h;
@@ -88,7 +88,7 @@ export function listMotionShows(m: Moving, r: Rect, st: ListState, nodes: readon
 }
 
 /** Over what drawRunList drew with the same arguments. */
-export function paintListMotion(scr: Screen, f: MotionFrame, p: Palette, r: Rect, st: ListState, nodes: readonly NodeView[]): void {
+export function paintListMotion(scr: Screen, f: MotionFrame, p: Palette, r: Rect, st: ListState, nodes: readonly RunRow[]): void {
   nodes.slice(st.scroll, st.scroll + r.h).forEach((n, i) =>
     paintBadge(f, n.id, (soft) => ({ y: r.y + i, ...rowBadge(n, r, p, st.scroll + i === st.cursor, soft) }), p, (x, y, ch, style) => scr.overlay(x, y, ch, style)),
   );

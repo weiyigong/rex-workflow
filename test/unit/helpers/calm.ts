@@ -2,9 +2,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { CanvasApp } from '../../../src/canvas/app.ts';
 import { Screen } from '../../../src/canvas/buffer.ts';
 import { type GraphViewModel, followOf, graphOfRun } from '../../../src/canvas/graphModel.ts';
 import { type Area, type Scene, SceneCache, type ViewState, clampView, drawGraph, palette } from '../../../src/canvas/renderer.ts';
+import { type Key, Term } from '../../../src/canvas/term.ts';
 import { screenView } from '../../../src/canvas/viewport.ts';
 import { DemoDriver } from '../../../src/cli/demo.ts';
 import { generateWorkflow } from '../../../src/cli/new.ts';
@@ -127,5 +129,44 @@ export function shoot(run: Run | GraphViewModel, o: ShotOptions): Shot {
     rows: Array.from({ length: o.rows }, (_, y) => Array.from({ length: o.cols }, (_, x) => scr.get(x, y)).join('')),
     at: (x, y) => [x - sv.ox, y - sv.oy],
     sgr: (x, y) => back[y * o.cols + x]!.sgr,
+  };
+}
+
+export interface OpenRun {
+  a: any;
+  /** The IPC methods that were called, and their parameters. */
+  calls: string[];
+  sent: { method: string; params: any }[];
+  screen(): string[];
+  press(...keys: (Key | string)[]): Promise<void>;
+  /** Where each card is on screen. */
+  where(): Record<string, string>;
+  mouse(x: number, y: number, o?: { release?: boolean; wheel?: number }): void;
+  click(x: number, y: number): void;
+  /** The run is there now. */
+  update(run: Run): void;
+}
+export const key = (name: 'enter' | 'esc' | 'tab' | 'up' | 'down' | 'left' | 'right'): Key => ({ kind: 'key', name, shift: false });
+
+/** The run canvas on `run`, with no terminal, daemon or Rex. The clock is the test's (`vi.useFakeTimers`, at NOW). */
+export function openRun(run: Run, cols = 140, rows = 40): OpenRun {
+  const a = new CanvasApp('r1') as any;
+  a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write() {}, off() {} } as unknown as NodeJS.WriteStream);
+  a.term.probeTheme = async () => ({});
+  const calls: string[] = [];
+  const sent: OpenRun['sent'] = [];
+  a.ipc = { call: async (method: string, params: unknown) => (calls.push(method), sent.push({ method, params }), { ok: true }), close() {} };
+  a.rex = { openBlocks: async () => new Set() };
+  a.online = true;
+  a.scr.resize(cols, rows);
+  const update = (r: Run) => a.update(Object.assign({ repo: '/r', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false, holds: [], overrides: [], generation: 1 }, structuredClone(r.snap)));
+  update(run);
+  const mouse: OpenRun['mouse'] = (x, y, o = {}) => a.onMouse({ x, y, button: 0, release: !!o.release, drag: false, wheel: o.wheel ?? 0 });
+  return {
+    a, calls, sent, update, mouse,
+    screen: () => a.scr.dump().split('\n'),
+    press: async (...keys) => { for (const k of keys) { await a.onKey(typeof k === 'string' ? { kind: 'char', ch: k, ctrl: false, alt: false } : k); a.render(); } },
+    where: () => Object.fromEntries([...a.seen.boxes.values()].map((b: { id: string; x: number; y: number }) => [b.id, `${b.x - a.view.ox},${b.y - a.view.oy}`])),
+    click: (x, y) => { mouse(x, y); mouse(x, y, { release: true }); },
   };
 }

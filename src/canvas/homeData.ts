@@ -7,7 +7,7 @@ import type { RunPaths } from '../engine/paths.ts';
 import { type RunIndexEntry, entryPaths } from '../engine/runsIndex.ts';
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { isWorkflowShape } from './editor.ts';
-import { type Palette, statusStyle } from './renderer.ts';
+import { runBadge, statesOf } from './graphModel.ts';
 
 export interface WorkflowCheck {
   ok: boolean;
@@ -141,9 +141,10 @@ export function runFiles(e: RunIndexEntry): string[] {
 }
 
 /** `done/total` over the work nodes (start / end markers do not count). */
-export function progress(s: RunSnapshot, p: Palette): string {
+export function progress(s: RunSnapshot): string {
   const work = s.nodes.filter((n: NodeView) => n.type !== 'start' && n.type !== 'end');
-  const done = work.filter((n) => statusStyle(n, p).badge.startsWith('✓')).length;
+  const states = statesOf(s);
+  const done = work.filter((n) => runBadge(n, states.get(n.id)).icon === '✓').length;
   return `${done}/${work.length} done`;
 }
 

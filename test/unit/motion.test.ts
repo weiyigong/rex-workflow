@@ -8,9 +8,9 @@ type N = [id: string, status: string, iter?: number, arrivals?: EdgeDelivery[]];
 const came = (edgeId: string, o: Partial<EdgeDelivery> = {}): EdgeDelivery => ({ edgeId, fromIteration: 1, generation: 1, kind: 'forward', ...o });
 const sent = (sequence: number, edgeId: string, kind: DeliveryKind = 'forward'): EdgeTransition => ({ sequence, edgeId, kind, fromIteration: 1, generation: 1 });
 const run = (nodes: N[], transitions: EdgeTransition[] = [], state = 'running'): RunSnapshot => ({
-  state, transitions,
+  state, transitions, edges: [],
   nodes: nodes.map(([id, status, iter = 1, arrivals]): NodeView => ({ id, type: 'agent', label: id, status, iter, started_at: new Date(T0).toISOString(), ...(arrivals ? { arrivals } : {}) })),
-} as RunSnapshot);
+} as unknown as RunSnapshot);
 const watch = (first: RunSnapshot, o = { reduced: false }) => {
   const m = new MotionModel(o);
   m.observe(first, T0);

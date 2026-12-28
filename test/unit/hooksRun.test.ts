@@ -455,7 +455,10 @@ describe('where a person sees them', () => {
     };
     for (const sel of ['a', null]) {
       const text = show(bad, sel);
-      expect(text).toContain('! notifications: 1 failed, 2 unknown · rex-wf hooks --run r1');
+      // Beside a step it is only a remark: what the line says of the step stays.
+      expect(text).toContain('! notifications: 1 failed, 2 unknown');
+      expect(text.includes('rex-wf hooks --run r1')).toBe(sel === null);
+      if (sel) expect(text).toMatch(/ a ✓ ok .*! notifications/);
       expect(text).toContain('ended (completed)');
       expect(show(summary(), sel)).not.toContain('notifications');
     }

@@ -532,15 +532,28 @@ describe('CanvasApp', () => {
     expect(shown(a)).not.toContain('1. tests');
   });
 
-  it('leaves the canvas its own keys on a selected gate, and the card every choice key', async () => {
-    const { a, calls } = app();
-    a.update(snap([gate({ choices: [{ id: 'view', label: 'Very good', key: 'v', note: 'none', landing: false }] })]));
-    await a.onKey(ch('v'));
-    expect(a.mode.kind).toBe('normal');
-    await a.onKey(named('enter'));
-    later();
-    await a.onKey(ch('v'));
-    expect(calls).toMatchObject([{ method: 'gate_decide', params: { choice: 'view' } }]);
+  it('a letter of the canvas is no choice, on the graph, in the list or on the card; its digit is', async () => {
+    for (const list of [false, true]) for (const key of ['a', 'd', 'i', 'v', 'p', 'r']) {
+      const { a, calls } = app();
+      a.update(snap([gate({ choices: [{ id: 'odd', label: 'Odd one', key, note: 'none', landing: false }] })]));
+      if (list) await a.onKey(ch('L'));
+      for (let i = 0; i < 2; i++) {
+        later();
+        await a.onKey(ch(key));
+      }
+      if (a.mode.kind !== 'card') await a.onKey(named('enter'));
+      expect(a.mode.kind, key).toBe('card');
+      expect(shown(a)).toContain('[ 1 Odd one ]');
+      for (let i = 0; i < 2; i++) {
+        later();
+        await a.onKey(ch(key));
+      }
+      expect(calls.filter((c) => c.method === 'gate_decide'), `${key}, list ${list}`).toEqual([]);
+      if (a.mode.kind === 'file') await a.onKey(named('esc'));
+      later();
+      await a.onKey(ch('1'));
+      expect(calls.at(-1)).toMatchObject({ method: 'gate_decide', params: { choice: 'odd' } });
+    }
   });
 
   it('moves the selection to a newly urgent node only when idle, and only selects it', async () => {

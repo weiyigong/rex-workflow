@@ -90,21 +90,35 @@ describe('a drop on a label', () => {
     });
   }
 
-  it('calm: a stage is entered once, by all the names together: a drop there takes nothing in', () => {
+  it('calm: a stage is entered once, but each name on that line is its own branch, and takes a drop in', () => {
     calm.on = true;
     const h = open(NAMES, 150, true);
     const way = h.a.seen.routes.find((r: Route) => edgesOf(r).includes('start.out->bob'));
     expect(edgesOf(way)).toEqual(['start.out->alice', 'start.out->bob']);
     expect(way.label.text).toBe('Alice · Bob');
     const before = edges(h);
-    const g = h.a.layout().graph;
-    for (const [x, y] of [[way.label.x + 2, way.label.y], routeCells(way.points)[2]!]) {
-      h.drag(toolCell(h, 'command'), toScreen(h.a.view, g, x, y));
-      expect(edges(h)).toEqual(before);
-      expect(h.a.message.text).toMatch(/not inserted: several lines share it/);
+    const drop = (x: number, y: number) => {
+      h.drag(toolCell(h, 'command'), toScreen(h.a.view, h.a.layout().graph, x, y));
+      const [after, text] = [edges(h), h.a.message?.text];
       h.a.doc.undo();
       h.a.rebuild();
       h.a.render();
+      expect(edges(h)).toEqual(before);
+      return { after, text };
+    };
+    const { x, y } = way.label;
+    for (const [name, at] of [['alice', 0], ['alice', 4], ['bob', 8], ['bob', 10]] as const) {
+      const { after } = drop(x + at, y);
+      expect(after, `${name} at ${at}`).toContain('start.out->command_1');
+      expect(after).toContain(`command_1.ok->${name}`);
+      expect(after).not.toContain(`start.out->${name}`);
+      expect(after).toContain(`start.out->${name === 'bob' ? 'alice' : 'bob'}`);
+    }
+    // Between the names, and on the line itself, it could be either.
+    for (const [cx, cy] of [[x + 6, y], routeCells(way.points)[2]!] as const) {
+      const { after, text } = drop(cx, cy);
+      expect(after).toEqual(before);
+      expect(text).toMatch(/not inserted: several lines share it/);
     }
   });
 
@@ -188,6 +202,8 @@ describe('what a label names', () => {
 
   it('the menu lists, and a selection lights, only what the label names', async () => {
     const h = open(wf, 200);
+    h.a.allRoutes = true;
+    h.a.render();
     const s: Scene = h.a.scene;
     const [one, two] = ['0/1', '0/2'].map((t) => loops(s).find((r) => r.label?.text.includes(t))!);
     const at = (r: Route) => toScreen(h.a.view, h.a.layout().graph, r.label!.x + 2, r.label!.y);

@@ -85,12 +85,12 @@ describe('how a waiting step reads', () => {
       const n = said(status, type);
       expect(runBadge(n), `${type} ${status}`).toMatchObject({ icon: '✓', tone: 'ok' });
       expect(runSummary(run('r1', [n]), T0)).toContain('1/1 done');
-      expect(progress(run('r1', [n]), palette(true))).toBe('1/1 done');
+      expect(progress(run('r1', [n]))).toBe('1/1 done');
       expect(graphOfRun({ nodes: [n], edges: [] }, null, T0 + 60_000).nodes[0]!.state!.text).not.toMatch(/◷|left/);
     }
     for (const n of [said('timeout', 'wait'), waiting()]) {
       expect(runSummary(run('r1', [n]), T0)).toContain('0/1 done');
-      expect(progress(run('r1', [n]), palette(true))).toBe('0/1 done');
+      expect(progress(run('r1', [n]))).toBe('0/1 done');
     }
     expect(graphOfRun({ nodes: [waiting()], edges: [] }, null, T0 + 60_000).nodes[0]!.state!.text).toBe('◷ 59m left');
   });

@@ -6,14 +6,16 @@
  */
 import { fit, textWidth } from './buffer.ts';
 import type { Flow, FlowEdge } from './flow.ts';
-import { CARD_H, ICON, STOPPED, TITLE_ROW as TITLE, cardWidth, shapeOf } from './shapes.ts';
+import { CARD_H, ICON, STOPPED, TITLE_ROW as TITLE, cardWidth, fitName, shapeOf } from './shapes.ts';
 
 /** `unit`: its place on the way, or that of the step it stands at. */
 export interface Card { id: string; x: number; y: number; w: number; unit: number }
 export interface Unit { x: number; w: number; ids: string[] }
 export interface Marker { x: number; y: number; unit: number }
-/** `summary`: the id of the card that counts the members of a stage too tall for the pane. */
-export interface Frame { x: number; y: number; w: number; h: number; label: string; unit: number; members: string[]; join: string; summary?: string }
+/** The members on the rows that a stage too tall for the pane keeps under its counts. */
+export type Slots = readonly (string | null)[];
+/** `summary`: the id of the card that counts the members of a stage too tall for the pane. `slots`: who stands under it. */
+export interface Frame { x: number; y: number; w: number; h: number; label: string; unit: number; members: string[]; join: string; summary?: string; slots?: Slots }
 export interface Layout {
   cards: Map<string, Card>;
   markers: Map<string, Marker>;
@@ -25,9 +27,6 @@ export interface Layout {
   bottom: number;
   gap: number;
 }
-
-/** Of a stage too tall: rows kept for this many members, and the ones in them now. */
-interface Compact { slots: number; members: ReadonlySet<string> }
 
 /** A workflow this narrow keeps an open rhythm. */
 export const ROOMY = 90;
@@ -53,12 +52,15 @@ export const stageTitle = (members: string[]): string => `${members.length} ${ki
 const wayEdges = (flow: Flow, i: number): FlowEdge[] => {
   const [from, to] = [[flow.spine[i] ?? []].flat(), [flow.spine[i + 1] ?? []].flat()];
   const join = flow.joins.get(i);
-  return flow.edges.filter((e) => (from.includes(e.from) || e.from === join) && to.includes(e.to) && e.kind !== 'loop' && e.kind !== 'exhausted');
+  const on = flow.edges.filter((e) => (from.includes(e.from) || e.from === join) && to.includes(e.to) && e.kind !== 'loop');
+  const usual = on.filter((e) => e.kind !== 'exhausted');
+  // A step may have no way on but the one it takes when its loop has run out.
+  return usual.length ? usual : on;
 };
 /** What somebody called that piece of the way. It has no other words. */
-const wayWords = (flow: Flow, i: number): string => fit([...new Set(wayEdges(flow, i).filter((e) => e.own).map((e) => e.name))].join(' · '), WAY_W);
+const wayWords = (flow: Flow, i: number): string => fit([...new Set(wayEdges(flow, i).flatMap((e) => (e.own ? [e.name] : e.kind === 'exhausted' ? [retries(e)] : [])))].join(' · '), WAY_W);
 
-function layout(flow: Flow, gap: number, plan: boolean, compact?: ReadonlyMap<number, Compact>): Layout {
+function layout(flow: Flow, gap: number, plan: boolean, compact?: ReadonlyMap<number, Slots>): Layout {
   const isMarker = (x: string | string[] | undefined) => typeof x === 'string' && shapeOf(flow.node.get(x)!.kind) === 'marker';
   const widthOf = (id: string) => cardWidth(flow.node.get(id)!.kind, flow.node.get(id)!.title);
   const cards: Layout['cards'] = new Map();
@@ -81,16 +83,17 @@ function layout(flow: Flow, gap: number, plan: boolean, compact?: ReadonlyMap<nu
     }
     // One blank row between two members. The way meets the middle: that row, or the title of the middle member.
     const small = compact?.get(unit);
-    const inner = Math.max(...step.map(widthOf), small ? cardWidth(flow.node.get(step[0]!)!.kind, stageTitle(step)) : 0);
-    const frame = { x, w: inner + 4, label: `Parallel · ${step.length}`, unit, members: step, join: flow.joins.get(unit)! };
+    const label = `Parallel · ${step.length}`;
+    // Its name stands in the border, between the corners: a column before it, and a blank on both sides.
+    const inner = Math.max(...step.map(widthOf), small ? cardWidth(flow.node.get(step[0]!)!.kind, stageTitle(step)) : 0, textWidth(label) + 1);
+    const frame = { x, w: inner + 4, label, unit, members: step, join: flow.joins.get(unit)! };
     if (small) {
       // The counts stand on the way. Members come and go under them, in rows that are kept, so nothing else moves.
       const summary = `(stage ${unit})`;
-      const shown = step.filter((id) => small.members.has(id));
       cards.set(summary, { id: summary, x: x + 2, y: -TITLE, w: inner, unit });
-      shown.forEach((id, i) => cards.set(id, { id, x: x + 2, y: -TITLE + (i + 1) * CARD_H, w: inner, unit }));
-      frames.push({ ...frame, y: -TITLE - 2, h: 3 + (shown.length + 1) * CARD_H, summary });
-      kept = Math.max(kept, small.slots * CARD_H);
+      small.forEach((id, i) => id !== null && cards.set(id, { id, x: x + 2, y: -TITLE + (i + 1) * CARD_H, w: inner, unit }));
+      frames.push({ ...frame, y: -TITLE - 2, h: 3 + (small.findLastIndex((id) => id !== null) + 2) * CARD_H, summary, slots: small });
+      kept = Math.max(kept, small.length * CARD_H);
     } else {
       const y = -1 - Math.floor(step.length / 2) * (CARD_H + 1) + (step.length % 2 ? -TITLE : 1);
       step.forEach((id, i) => cards.set(id, { id, x: x + 2, y: y + 1 + i * (CARD_H + 1), w: inner, unit }));
@@ -219,14 +222,17 @@ export function linesOf(flow: Flow, l: Layout, plan: boolean): Line[] | null {
     });
 
   // The way itself: straight, on row 0. What happens inside a stage is said by its frame.
+  let gone = false;
   l.units.slice(1).forEach((u, i) => {
     if (flow.apart.has(i + 1)) return;
     const p = l.units[i]!;
     const over = wayEdges(flow, i);
+    if (!over.length) return void (gone = true); // not a line that this layout knows how to draw
     const words = wayWords(flow, i);
     out.push({ id: `way ${i}`, from: p.ids[0]!, to: u.ids[0]!, edges: over.map((e) => e.id), nodes: over.flatMap((e) => [e.from, e.to]), spine: i, points: [[p.x + p.w, 0], [u.x - 1, 0]], head: null, label: words ? { x: p.x + p.w + 1, y: -1, text: words } : null });
     claim([[p.x + p.w, 0], [u.x - 1, 0]], 'way');
   });
+  if (gone) return null;
   const done = new Set(out.flatMap((r) => r.edges));
   for (const e of flow.edges) if (isJoin(flow, e.to) && frameOf(e.from)) done.add(e.id);
 
@@ -292,9 +298,8 @@ export function linesOf(flow: Flow, l: Layout, plan: boolean): Line[] | null {
       // without a card share the line to the counts, which says the most used of them.
       const hidden = b.id === f.summary ? flow.edges.filter((o) => o.from === e.from && o.kind === e.kind && f.members.includes(o.to) && !l.cards.has(o.to)) : [e];
       const most = hidden.reduce((p, o) => (o.count > p.count ? o : p));
-      const cardsUnder = f.members.filter((id) => l.cards.has(id));
       const n = f.summary ? 1 : f.members.length;
-      const off = f.summary ? cardsUnder.indexOf(e.to) + 1 : f.members.indexOf(e.to) - (n - 1) / 2;
+      const off = f.summary ? f.slots!.indexOf(e.to) + 1 : f.members.indexOf(e.to) - (n - 1) / 2;
       const first = a.x + (f.summary ? 5 : n % 2 ? 6 : 5) + 2 * Math.ceil(Math.abs(off));
       const y = off < 0 ? b.row : off > 0 ? Math.max(ab, b.row) : a.top - 1;
       const label = { x: f.x + f.w + 1, y, text: loop ? `${most.own ? `${most.name} ` : ''}${loopText(most, plan)}` : said };
@@ -381,11 +386,12 @@ export interface Plan { layout: Layout; lines: Line[]; height: number }
 /**
  * From the workflow and the pane's height (`rows`): no status and no selection ever moves a card. A stage of more
  * than four, or one that leaves no rows for its lanes, is one card with counts, and under it at most two members
- * of `wanted` (the first ones): more lines back would not fit under the next step. Null: some line has no clear way.
+ * of `wanted` (the first ones): more lines back would not fit under the next step. One that was there before keeps
+ * its rows (`were`, by the place of its stage). Null: some line has no clear way.
  */
-export function planOf(flow: Flow, rows: number, plan: boolean, wanted: readonly string[] = []): Plan | null {
+export function planOf(flow: Flow, rows: number, plan: boolean, wanted: readonly string[] = [], were: ReadonlyMap<number, Slots> = new Map()): Plan | null {
   const gap = layout(flow, 4, plan).width <= ROOMY ? 4 : 2;
-  const at = (compact?: ReadonlyMap<number, Compact>): Plan | null => {
+  const at = (compact?: ReadonlyMap<number, Slots>): Plan | null => {
     const l = layout(flow, gap, plan, compact);
     if (overlaps(l)) return null;
     const lines = linesOf(flow, l, plan);
@@ -396,7 +402,13 @@ export function planOf(flow: Flow, rows: number, plan: boolean, wanted: readonly
     return { layout: l, lines, height: placeLoose(flow, l, low) - l.top + 1 };
   };
   const stages = flow.spine.flatMap((x, unit) => (typeof x === 'string' ? [] : [{ unit, members: x }]));
-  const small = (slots: number, which: typeof stages) => at(new Map(which.map(({ unit, members }) => [unit, { slots, members: new Set(wanted.filter((id) => members.includes(id)).slice(0, slots)) }])));
+  const slotsOf = (n: number, unit: number, members: string[]): Slots => {
+    const shown = wanted.filter((id) => members.includes(id)).slice(0, n);
+    const kept = Array.from({ length: n }, (_, i) => shown.find((id) => id === were.get(unit)?.[i]) ?? null);
+    const rest = members.filter((id) => shown.includes(id) && !kept.includes(id));
+    return kept.map((id) => id ?? rest.shift() ?? null);
+  };
+  const small = (n: number, which: typeof stages) => at(new Map(which.map(({ unit, members }) => [unit, slotsOf(n, unit, members)])));
   const large = stages.filter((s) => s.members.length > MEMBERS);
   const full = large.length ? null : at();
   if (!stages.length || (full && full.height <= rows)) return full;
@@ -442,7 +454,7 @@ export const alertRank = (a: Alert | null): number => (a ? ALERTS[a].rank : 0);
 export type AlertOf = (id: string) => Alert | null;
 
 /** What is off one side of the screen, in words. `border`: no column is left for it, so the last card's border says it. */
-export interface Off { text: string; /** For the border of a card. */ short: string; steps: number; alert: Alert | null; border: boolean }
+export interface Off { text: string; steps: number; alert: Alert | null; border: boolean }
 /** The part of the graph on screen: whole units, with everything that stands at them. `ox`: the layout's column at the left edge. */
 export interface Window { from: number; to: number; ox: number; left: Off | null; right: Off | null }
 
@@ -454,24 +466,38 @@ export const unitOf = (l: Layout, id: string): number => {
   return on >= 0 ? on : (l.cards.get(id)?.unit ?? l.markers.get(id)?.unit ?? -1);
 };
 
-/** Every way to show whole units in `cols` columns, with what it has to say about the rest, all of it paid for. */
+/** Columns beside a count that are kept for the sign of what wants something there: it comes and goes, and no card moves. */
+const GUTTER = 2;
+
+/**
+ * Every way to show whole units in `cols` columns, with what it has to say about the rest, all of it paid for. Where
+ * a card stands never depends on what is wrong off screen: that only changes the words in the columns kept for them.
+ */
 export function windows(l: Layout, alertOf: AlertOf, cols: number): Window[] {
   const last = l.units.length - 1;
   const out: Window[] = [];
-  const off = (i: number, j: number, dir: 'left' | 'right'): Off | null => {
+  const off = (i: number, j: number, dir: 'left' | 'right') => {
     if (j < i) return null;
     const ids = l.units.slice(i, j + 1).flatMap((u) => u.ids);
     // Steps of the way, as the header counts them. A card beside it goes with its step, and is named if it wants something.
     const steps = ids.filter((id) => isStep(l, id)).length;
     const beside = Array.from({ length: j - i + 1 }, (_, k) => cardsAt(l, i + k)).flat().map((c) => c.id);
     const worst = [...new Set([...ids, ...beside])].flatMap((id) => { const alert = alertOf(id); return alert ? [{ id, alert }] : []; }).sort((a, b) => alertRank(b.alert) - alertRank(a.alert))[0];
+    const count = steps ? `${steps}` : dir === 'left' ? 'start' : 'end';
     const glyph = worst ? ALERTS[worst.alert].glyph : '';
-    const words = (m: string) => {
-      const what = [steps ? `${steps}` : '', m, !steps && !m.includes(' ') ? (dir === 'left' ? 'start' : 'end') : ''].filter(Boolean).join(' ');
-      return dir === 'left' ? `‹ ${what} ─` : `─ ${what} ›`;
-    };
     // A report has no card, so a failed one is named.
-    return { text: words(worst && l.markers.has(worst.id) ? `${glyph} ${worst.id}` : glyph), short: words(glyph), steps, alert: worst?.alert ?? null, border: false };
+    const named = worst && l.markers.has(worst.id) ? [`${steps ? `${steps} ` : ''}${glyph} ${worst.id}`] : [];
+    const signed = steps ? `${count} ${glyph}` : `${glyph} ${count}`;
+    /** What fits in `w` columns, the most telling first. The last one always does: its sign stands in place of the line. */
+    const said = (w: number): string => {
+      const forms = (worst ? [...named, signed] : [count]).map((s) => (dir === 'left' ? `‹ ${s} ─` : `─ ${s} ›`));
+      const short = dir === 'left' ? `‹ ${signed}` : `${signed} ›`;
+      const text = forms.find((s) => textWidth(s) <= w) ?? short;
+      // What the sign would take is a piece of the line meanwhile.
+      const rest = dir === 'left' ? '─'.repeat(Math.max(0, w - textWidth(text))) : '';
+      return text + rest;
+    };
+    return { steps, alert: worst?.alert ?? null, w: textWidth(`‹ ${count} ─`), said, onBorder: [...named, ...(worst ? [signed] : []), count].map((s) => `${s} ›`) };
   };
   const right = (i: number) => Math.max(l.units[i]!.x + l.units[i]!.w, ...cardsAt(l, i).map((c) => c.x + c.w));
   for (let from = 0; from <= last; from++) for (let to = from, cards = 0; to <= last; to++) {
@@ -481,15 +507,28 @@ export function windows(l: Layout, alertOf: AlertOf, cols: number): Window[] {
     const [lo, hi] = [off(0, from - 1, 'left'), off(to + 1, last, 'right')];
     // The start costs less than saying that it is missing. The end is shown whole, or said.
     if ((lo && !lo.steps) || (hi && !hi.steps && !isStep(l, b.ids[0]!))) continue;
-    const x0 = a.x - (lo ? textWidth(lo.text) : 0);
-    if (cards - x0 > cols) continue;
-    if (hi && b.x + b.w + textWidth(hi.text) - x0 > cols) {
-      if (hi.steps || textWidth(hi.short) + 2 > b.w) continue;
-      hi.border = true;
-    }
-    out.push({ from, to, ox: x0, left: lo, right: hi });
+    const end = b.x + b.w;
+    const short = hi && !hi.steps ? hi.onBorder.filter((t) => textWidth(t) + 4 <= b.w) : [];
+    const ways = [false, ...(short.length ? [true] : [])].flatMap((border) => (lo ? [lo.w + GUTTER, lo.w] : [0]).map((w) => ({ border, w })));
+    const way = ways.find(({ border, w }) => cards - (a.x - w) <= cols && (!hi || border || end + hi.w - (a.x - w) <= cols));
+    if (!way) continue;
+    const ox = a.x - way.w;
+    out.push({
+      from, to, ox,
+      left: lo && { text: lo.said(way.w), steps: lo.steps, alert: lo.alert, border: false },
+      right: hi && { text: way.border ? short[0]! : hi.said(cols - (end - ox)), steps: hi.steps, alert: hi.alert, border: way.border },
+    });
   }
   return out;
+}
+
+/** Where the words for what is off a side of the screen stand. */
+export function offAt(l: Layout, p: Window, side: 'left' | 'right'): Word | null {
+  const o = p[side];
+  if (!o) return null;
+  if (side === 'left') return { x: p.ox, y: 0, text: o.text };
+  const u = l.units[p.to]!;
+  return o.border ? { x: Math.max(u.x + 1, u.x + u.w - 4 - textWidth(o.text)), y: CARD_H - TITLE - 1, text: ` ${o.text} ` } : { x: u.x + u.w, y: 0, text: o.text };
 }
 
 /**
@@ -523,6 +562,8 @@ export type Tense = 'latest' | 'history' | 'possible';
 export type Tone = 'hairline' | 'rail' | 'line' | 'faint' | 'muted' | 'text';
 export interface Look {
   selected: string | null;
+  /** The members of the stage that is selected, if it is one. */
+  stage?: readonly string[];
   latest: ReadonlySet<string>;
   history: ReadonlySet<string>;
   /** Every route, not only what matters now. */
@@ -556,9 +597,21 @@ const GLYPH: Record<number, string> = { [N]: '│', [S]: '│', [E]: '─', [W]:
 const DASH: Record<string, string> = { '─': '╌', '│': '╎' };
 const WEIGHT: readonly Tone[] = ['hairline', 'rail', 'line', 'muted'];
 
+/** Does it concern what is selected? */
+const concerns = (r: Line, k: Pick<Look, 'selected' | 'stage'>): boolean => k.selected !== null && [k.selected, ...(k.stage ?? [])].some((id) => r.nodes.includes(id));
+
 /** The way, the ties of the cards beside it, the last transition, and what touches the selected step; or everything. */
-export const chosen = (r: Line, k: Pick<Look, 'selected' | 'latest' | 'history' | 'all'>): boolean =>
-  r.spine !== undefined || !!r.link || k.all || (k.selected !== null && r.nodes.includes(k.selected)) || tenseOf(r, k) !== 'possible';
+export const chosen = (r: Line, k: Pick<Look, 'selected' | 'stage' | 'latest' | 'history' | 'all'>): boolean =>
+  r.spine !== undefined || !!r.link || k.all || concerns(r, k) || tenseOf(r, k) !== 'possible';
+
+/** The part of a line from its start as far as column `edge`, which cuts off what is right (or left) of it. */
+function upTo(points: readonly Point[], edge: number, right: boolean): Point[] {
+  const over = (x: number) => (right ? x > edge : x < edge);
+  if (!points.length || over(points[0]![0])) return [];
+  const at = points.findIndex(([x]) => over(x));
+  const part: Point[] = at < 0 ? [...points] : [...points.slice(0, at), [edge, points[at]![1]]];
+  return part.some(([x, y]) => x !== part[0]![0] || y !== part[0]![1]) ? part : [];
+}
 
 /** `rows`: first and last row on screen; no word is cut at an edge. `inCells`: is this line drawn in glyphs (not by a sprite)? */
 export function picture(flow: Flow, plan: Plan, p: Window, cols: number, rows: readonly [number, number], k: Look, inCells: (r: Line) => boolean = () => true): Picture {
@@ -566,29 +619,40 @@ export function picture(flow: Flow, plan: Plan, p: Window, cols: number, rows: r
   const onScreen = (unit: number) => unit >= p.from && unit <= p.to;
   const cardSeen = (id: string) => onScreen(unitOf(l, id));
   const [edgeL, edgeR] = [p.ox, p.ox + cols - 1];
-  /** The part of a line on screen. If one end is off it, its lane runs to that edge. */
+  /** Lines without a lane that leave the screen: what stands at the end that is off it, and at which side that is. */
+  const cuts = new Map<Line, { out: Line; right: boolean }>();
+  /** The part of a line on screen. If one end is off it, it runs to that edge. */
   const clip = (r: Line): Line | null => {
     if (r.spine !== undefined) return onScreen(r.spine) && onScreen(r.spine + 1) ? r : null;
     const [a, b] = [cardSeen(r.from), r.stop ? cardSeen(r.from) : cardSeen(r.to)];
     if (a && b) return r;
-    if (r.lane === undefined || a === b) return null;
+    if (a === b) return null;
+    if (r.lane === undefined) {
+      const right = unitOf(l, a ? r.to : r.from) > p.to;
+      const part = upTo(a ? r.points : r.points.toReversed(), right ? edgeR : edgeL, right);
+      const cut = { ...r, points: a ? part : part.toReversed(), head: a ? null : r.head, label: null };
+      cuts.set(cut, { out: r, right });
+      return cut;
+    }
     const right = (b ? r.points[0]![0] : r.points.at(-1)![0]) > (b ? r.points.at(-1)![0] : r.points[0]![0]);
     const edge: Point = [right ? edgeR : edgeL, r.lane];
     return { ...r, points: b ? [edge, ...r.points.slice(2)] : [...r.points.slice(0, 2), edge], head: b ? r.head : null, label: b ? null : r.label };
   };
-  const seen = lines.flatMap((r) => clip(r) ?? []);
+  const all = lines.flatMap((r) => clip(r) ?? []);
+  // One whose card stands at the very edge has only words.
+  const seen = all.filter((r) => r.points.length > 1);
   const show = (r: Line) => chosen(r, k);
   const drawn = seen.filter(show);
   const inside = (x: number, y: number) => x >= edgeL && x <= edgeR && y >= rows[0] && y <= rows[1];
 
   const inkOf = (r: Line): { tone: Tone; wordTone: Tone; dashed: boolean; strong: boolean } => {
     const tense = tenseOf(r, k);
-    const mine = k.selected !== null && r.spine === undefined && r.nodes.includes(k.selected);
+    const mine = r.spine === undefined && concerns(r, k);
     if (tense === 'latest') return { tone: 'muted', wordTone: 'text', dashed: false, strong: true };
     if (tense === 'history') return { tone: 'rail', wordTone: 'faint', dashed: false, strong: false };
     if (r.spine !== undefined) return { tone: k.taken(r.spine) ? 'line' : 'rail', wordTone: 'faint', dashed: false, strong: false };
     const dashed = !k.plan && !r.edges.some(k.travelled);
-    return { tone: mine ? 'line' : r.link ? 'rail' : dashed || k.plan ? 'hairline' : 'rail', wordTone: mine ? 'muted' : 'faint', dashed, strong: mine };
+    return { tone: mine ? 'line' : 'rail', wordTone: mine ? 'muted' : 'faint', dashed, strong: mine };
   };
 
   // Lines meet in one grid of directions, so lanes that join become ┴ and not a pile of corners. The stronger one shows.
@@ -641,8 +705,28 @@ export function picture(flow: Flow, plan: Plan, p: Window, cols: number, rows: r
   ];
   const isBox = (x: number, y: number) => rects.some((c) => x >= c.x && x < c.x + c.w && y >= c.y && y < c.y + c.h);
   const isFrame = (x: number, y: number) => l.frames.some((f) => onScreen(f.unit) && x >= f.x && x < f.x + f.w && y >= f.y && y < f.y + f.h && (x === f.x || x === f.x + f.w - 1 || y === f.y || y === f.y + f.h - 1));
-  const failed = k.failed && cardSeen(k.failed) ? { text: `✗ ${k.titleOf(k.failed)} failed` } : null;
-  const failedAt = failed && { ...failed, x: Math.max(edgeL, l.width - textWidth(failed.text)), y: CARD_H - TITLE };
+  for (const o of [offAt(l, p, 'left'), offAt(l, p, 'right')]) if (o) for (let i = 0; i < textWidth(o.text); i++) held.add(key(o.x + i, o.y));
+  // Under the marker that failed, or as near to that as nothing else is: it covers no line and no arrow head, drawn or not.
+  // One that is off the screen is named at its edge, if the words for what is there had no room to do that.
+  const failedAt = ((): Word | null => {
+    if (!k.failed) return null;
+    const clean = (x: number, y: number, w: number) => Array.from({ length: w + 2 }, (_, i) => x - 1 + i).every((c, i) =>
+      !owner.has(key(c, y)) && !held.has(key(c, y)) && (i === 0 || i > w || (inside(c, y) && !isBox(c, y) && !isFrame(c, y))));
+    const under = CARD_H - TITLE;
+    if (!cardSeen(k.failed)) {
+      const text = `✗ ${k.failed} ›`;
+      const x = edgeR - textWidth(text) + 1;
+      const y = !p.right || p.right.text.includes(k.failed) ? undefined : [1, 2, 3, 4, 5, 6, 7, 8, 9, -2, -3, -4, -5].find((y) => clean(x, y, textWidth(text)));
+      return y === undefined ? null : { text, x, y };
+    }
+    const title = k.titleOf(k.failed);
+    const ys = [0, 1, 2, 3, 4, 5].map((d) => under + d).concat([-2, -3, -4, -5]);
+    for (const text of [...new Set([title, fitName(title, 16), fitName(title, 10)].map((t) => `✗ ${t} failed`)), '✗ failed']) {
+      const w = textWidth(text);
+      for (const y of ys) for (let x = Math.min(l.width, edgeR + 1) - w; x >= Math.max(edgeL, l.width - w - 12); x--) if (clean(x, y, w)) return { text, x, y };
+    }
+    return null;
+  })();
   const free = (x: number, y: number, text: string, line: string): boolean => {
     const w = textWidth(text);
     for (let i = -1; i <= w; i++) {
@@ -650,7 +734,7 @@ export function picture(flow: Flow, plan: Plan, p: Window, cols: number, rows: r
       const own = owner.get(at);
       const end = i < 0 || i === w;
       if (held.has(at) || (own && !(own.straight && own.of.size === 1 && own.of.has(line)))) return false;
-      if (!end && (!inside(x + i, y) || isBox(x + i, y) || isFrame(x + i, y) || (failedAt && y === failedAt.y && x + i >= failedAt.x - 1))) return false;
+      if (!end && (!inside(x + i, y) || isBox(x + i, y) || isFrame(x + i, y) || (failedAt && y === failedAt.y && x + i >= failedAt.x - 1 && x + i <= failedAt.x + textWidth(failedAt.text)))) return false;
     }
     return true;
   };
@@ -663,8 +747,9 @@ export function picture(flow: Flow, plan: Plan, p: Window, cols: number, rows: r
     }
   };
   /** The first of the places where all of it is free. */
-  const settle = (places: Word[][], line: string): Word[] => {
-    const at = places.find((ws) => ws.every((w) => free(w.x, w.y, w.text, line))) ?? [];
+  const settle = (places: Iterable<Word[]>, line: string): Word[] => {
+    let at: Word[] = [];
+    for (const ws of places) if (ws.every((w) => free(w.x, w.y, w.text, line))) { at = ws; break; }
     for (const w of at) for (let i = 0; i < textWidth(w.text); i++) held.add(key(w.x + i, w.y));
     return at;
   };
@@ -701,6 +786,31 @@ export function picture(flow: Flow, plan: Plan, p: Window, cols: number, rows: r
     write(at, inkOf(r).wordTone);
   }
 
+  // Where a line goes on that leaves the screen, or comes from: on it, else as near to it as there is room. Lanes have
+  // rows of their own under the graph, and so have the words for them.
+  const lanes = new Set(lines.flatMap((r) => (r.lane === undefined ? [] : [r.lane])));
+  for (const [r, { out, right }] of cuts) {
+    const leaves = cardSeen(out.from);
+    const far = leaves ? out.to : out.from;
+    const f = l.frames.find((x) => x.summary === far || (!!out.whole && x.members.includes(far)));
+    const name = f ? stageName(f.members) : far;
+    const names = [...new Set([name, fitName(name, 14), fitName(name, 9)])];
+    const texts = leaves ? [...(out.label ? names.slice(0, 2).map((n) => `${out.label!.text} → ${n}`) : []), ...names.map((n) => `to ${n}`)] : names.map((n) => `from ${n}`);
+    const end = (leaves ? r.points.at(-1) : r.points[0]) ?? (leaves ? out.points[0]! : out.points.at(-1)!);
+    const ys = Array.from({ length: rows[1] - rows[0] + 1 }, (_, i) => rows[0] + i).filter((y) => Math.abs(y - end[1]) <= 12).sort((a, b) => Math.abs(a - end[1]) - Math.abs(b - end[1]) || b - a);
+    const places = function* (): Generator<Word[]> {
+      for (const onLanes of [false, true]) for (const inward of [0, 1, 2, 4, 8, 16]) for (const t of texts) for (const y of ys) {
+        if (lanes.has(y) && !onLanes) continue;
+        const text = right ? `${t} ›` : `‹ ${t}`;
+        yield [{ x: right ? edgeR - textWidth(text) + 1 - inward : edgeL + inward, y, text }];
+      }
+    };
+    const at = settle(places(), lineOf(r));
+    if (!show(r)) continue;
+    if (r.points.length > 1) placed.set(r, at);
+    write(at, inkOf(r).wordTone);
+  }
+
   // What the lanes that leave the screen come from, or go to: on the lane, or if that has no room, under its arrow.
   for (const y of new Set(drawn.flatMap((r) => r.lane ?? []))) for (const right of [false, true]) {
     const leaves = drawn.filter((r) => r.lane === y && cardSeen(r.from) !== cardSeen(r.to) && [r.points[0]!, r.points.at(-1)!].some((q) => q[1] === y && q[0] === (right ? edgeR : edgeL)));
@@ -718,7 +828,10 @@ export function picture(flow: Flow, plan: Plan, p: Window, cols: number, rows: r
     const texts = incoming.length ? [`from ${ids.join(' · ')}`, ...(ids.length > 1 ? [`from ${ids.length} ${kind}s`] : [])] : [`to ${ids[0]}`];
     const on = (t: string): Word[] => [right ? { x: edgeR - textWidth(t) - 1, y, text: `${t} ›` } : { x: edgeL, y, text: `‹ ${t}` }];
     const under = (t: string, dy: number): Word[] => [{ x: right ? edgeR : edgeL, y, text: right ? '›' : '‹' }, { x: right ? edgeR - textWidth(t) + 1 : edgeL, y: y + dy, text: t }];
-    write(settle([...texts.map(on), ...texts.map((t) => under(t, 1)), ...texts.map((t) => under(t, -1))], line), 'faint');
+    const at = settle([...texts.map(on), ...texts.map((t) => under(t, 1)), ...texts.map((t) => under(t, -1))], line);
+    write(at, 'faint');
+    // They stand on the lines themselves, which have a gap there.
+    for (const r of leaves) placed.set(r, [...(placed.get(r) ?? []), ...at]);
   }
   return { drawn: drawn.map((line) => ({ line, words: placed.get(line) ?? [], ...inkOf(line) })), glyphs, words, failed: failedAt };
 }

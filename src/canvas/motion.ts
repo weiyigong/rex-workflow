@@ -4,7 +4,7 @@
  * happened while someone watched. Where a token will go next is never guessed.
  */
 import type { DeliveryKind, EdgeDelivery, NodeView, RunSnapshot } from '../schema/ipc.ts';
-import { atWork } from './graphModel.ts';
+import { type CardState, atWork, statesOf } from './graphModel.ts';
 
 /** Time between animation frames. */
 export const FRAME_MS = 125;
@@ -39,7 +39,8 @@ export interface MotionFrame {
 /** Statuses of a node that has not finished well; any other names the verdicts of one that has. Those of a wait step alone are verdicts like any other elsewhere. */
 const NOT_GOOD = new Set(['working', 'needs you', 'waiting on you', 'quiet', 'idle', 'queued', 'not reached', 'error', 'fail', 'cancelled', 'superseded']);
 const WAIT_NOT_GOOD = new Set(['waiting', 'timeout']);
-export const finishedWell = (n: Pick<NodeView, 'type' | 'status'>): boolean => !NOT_GOOD.has(n.status) && !(n.type === 'wait' && WAIT_NOT_GOOD.has(n.status));
+/** `state`: what its card says, where that is known: one that sent the run back, or stopped it, is over, but has no `✓`. */
+export const finishedWell = (n: Pick<NodeView, 'type' | 'status'>, state?: CardState | null): boolean => state?.phase !== 'turned' && !NOT_GOOD.has(n.status) && !(n.type === 'wait' && WAIT_NOT_GOOD.has(n.status));
 const calls = (status: string) => status === 'needs you' || status === 'waiting on you';
 
 type Way = Pick<EdgeDelivery, 'edgeId' | 'kind'>;
@@ -87,12 +88,16 @@ export class MotionModel {
     this.pulses = this.pulses.filter((p) => now - p.from < PULSE_MS);
     for (const t of s.transitions ?? []) if (t.sequence > seen) this.pulses.push({ edgeId: t.edgeId, kind: t.kind, from: now });
     const old = new Map(before.nodes.map((n) => [n.id, n]));
+    const [states, were] = [statesOf(s), statesOf(before)];
+    const well = (n: NodeView, of: typeof states) => finishedWell(n, of.get(n.id));
     for (const n of s.nodes) {
       const o = old.get(n.id);
+      // Where it went may be told after its verdict.
+      if (this.badges.get(n.id)?.as === 'check' && !well(n, states)) this.badges.delete(n.id);
       if (!o || (o.status === n.status && o.iter === n.iter)) continue;
       this.badges.delete(n.id);
       if (calls(n.status)) this.badges.set(n.id, { as: 'soft', from: now });
-      else if (finishedWell(n) && (o.iter !== n.iter || !finishedWell(o))) this.badges.set(n.id, { as: 'check', from: now });
+      else if (well(n, states) && (o.iter !== n.iter || !well(o, were))) this.badges.set(n.id, { as: 'check', from: now });
     }
   }
 

@@ -7,8 +7,8 @@
 import type { NodeType } from '../schema/workflow.ts';
 import { type Screen, type Style, clusterWidth, graphemes, textWidth } from './buffer.ts';
 import type { Handle, Rect, Slot } from './interaction.ts';
-import { LineGrid, routeCells } from './layout.ts';
-import { type Palette, type Scene, type ViewState, labelParts, labelledRoutes } from './renderer.ts';
+import { LineGrid, type Route, routeCells } from './layout.ts';
+import { type Palette, type Scene, type ViewState, edgesOf, labelParts, labelledRoutes } from './renderer.ts';
 import { ICON, boxSize, faceOf, midRow, portRows, shapeOf } from './shapes.ts';
 import { inRect } from './viewport.ts';
 
@@ -182,16 +182,29 @@ export function edgeIndex(scene: Scene): EdgeIndex {
     if (!r.label) continue;
     const named = labelledRoutes(scene, r);
     const id = named.every(ineligible) ? NO_INSERT : named.length > 1 || r.also ? SHARED_LABEL : r.edge.id;
-    for (const l of labelParts(r)) for (let i = 0; i < textWidth(l.text); i++) {
-      const cell = `${l.x + i},${l.y}`;
-      if (labels.has(cell)) continue;
-      labels.add(cell);
-      idx.set(cell, id);
+    for (const l of labelParts(r)) {
+      const byName = id === SHARED_LABEL && named.length === 1 ? namesOn(scene, r, l.text) : null;
+      for (let i = 0; i < textWidth(l.text); i++) {
+        const cell = `${l.x + i},${l.y}`;
+        if (labels.has(cell)) continue;
+        labels.add(cell);
+        idx.set(cell, byName?.[i] ?? id);
+      }
     }
   }
   const alone = new Set(labels);
   for (const b of scene.boxes.values()) if (b.h > 1) for (let y = b.y; y < b.y + b.h; y++) for (let x = b.x; x < b.x + b.w; x++) alone.add(`${x},${y}`);
   return Object.assign(idx, { labels, alone });
+}
+
+/** Column by column, the edge that the words `Alice · Bob` on one line of several edges name there: none between two names, or for a name that several have. */
+function namesOn(scene: Scene, r: Route, text: string): (string | null)[] {
+  const own = (scene.calm?.flow.edges ?? []).filter((e) => e.own && e.kind !== 'loop' && e.kind !== 'exhausted' && edgesOf(r).includes(e.id));
+  return text.split(' · ').flatMap((name, i) => {
+    const cut = name.endsWith('…') ? name.slice(0, -1) : null;
+    const of = own.filter((e) => (cut === null ? e.name === name : e.name.startsWith(cut)));
+    return [...(i ? [null, null, null] : []), ...Array.from({ length: textWidth(name) }, () => (of.length === 1 ? of[0]!.id : null))];
+  });
 }
 
 const NEIGHBOURS: readonly [number, number][] = [[0, -1], [1, 0], [0, 1], [-1, 0], [1, -1], [1, 1], [-1, 1], [-1, -1]];
@@ -361,7 +374,7 @@ export function drawGhost(scr: Screen, p: Palette, type: NodeType, label: string
  * pixel-tier sprite line mid-drag), with `✚` on the route cell nearest `cursor` (screen cells).
  */
 export function drawEdgeHighlight(scr: Screen, p: Palette, scene: Scene, sv: ViewState, g: Rect, edgeId: string, cursor?: { x: number; y: number }): void {
-  const r = scene.routes.find((q) => q.edge.id === edgeId);
+  const r = scene.routes.find((q) => edgesOf(q).includes(edgeId));
   if (!r) return;
   const st: Style = { fg: p.accent, bold: true };
   const grid = new LineGrid();

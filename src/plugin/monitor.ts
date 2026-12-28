@@ -1,8 +1,7 @@
 /** The compact Monitor block: the steps under way in one run, or in all of them. */
 import { fit } from '../canvas/buffer.ts';
-import { commandLines, duration } from '../canvas/graphModel.ts';
+import { commandLines, duration, statesOf } from '../canvas/graphModel.ts';
 import { drawRunRow } from '../canvas/listView.ts';
-import { finishedWell } from '../canvas/motion.ts';
 import { needsAttention } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { type Step, isLive, isPendingGate } from './navigator.ts';
@@ -17,7 +16,8 @@ export function monitorSteps(run: RunSnapshot, all: boolean): Step[] {
 
 export function runSummary(run: RunSnapshot, now: number): string {
   const steps = run.nodes.filter((n) => n.type !== 'start' && n.type !== 'end');
-  const done = steps.filter((n) => n.finished_at && !isLive(n) && finishedWell(n)).length;
+  const states = statesOf(run);
+  const done = steps.filter((n) => n.finished_at && !isLive(n) && states.get(n.id)?.phase === 'done').length;
   const waiting = run.nodes.filter(needsAttention).length;
   const state = run.state === 'ended' ? `ended: ${run.detail}` : run.paused ? 'paused' : run.state;
   // The snapshot has no end time of the run: the last step to finish has it.
@@ -74,12 +74,13 @@ export class MonitorBlock extends StepListBlock {
 
   protected build(): Line[] {
     return this.shown().flatMap((run): Line[] => {
+      const states = statesOf(run);
       const steps = monitorSteps(run, this.filter).flatMap((step): Line[] => {
         const entry = stepEntry(step);
         // Under a step that waits for a signal, the command that sends it: nothing else tells what to do there.
         const how = step.node.wait ? commandLines(step.node.wait.command, this.scr.cols - 6) : [];
         return [
-          { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, this.p, r, step.node, y, selected, this.now(), { signalFirst: true }) },
+          { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, this.p, r, { ...step.node, state: states.get(step.node.id) }, y, selected, this.now(), { signalFirst: true }) },
           ...how.map((text, i): Line => ({ selectable: false, entry, draw: (r, y, { selected }) => void this.scr.text(/[^ ]\\$/.test(how[i - 1] ?? '') ? r.x : r.x + 4, y, text, selected ? { fg: this.p.pillFg, bg: this.p.selBg } : { fg: this.p.dim }) })), // a word that goes on starts at the edge: a space before it would break the command
         ];
       });

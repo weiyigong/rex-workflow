@@ -3,8 +3,9 @@
  * is doing. Colour is for states alone. A workflow whose plan the calm layout knows (flow.ts, calm.ts) shows whole
  * cards and the routes that matter now; any other is a scrollable scene of ranks, and a legacy file keeps its places.
  */
+import { mainWay } from './autoLayout.ts';
 import { type Screen, type Style, fit, textWidth } from './buffer.ts';
-import { type AlertOf, type Drawn, type Line, type Look, type Plan, type Tone, type Window, alertRank, isStep, pan, picture, planOf, stageTitle, unitOf } from './calm.ts';
+import { type AlertOf, type Drawn, type Frame, type Line, type Look, type Plan, type Tone, type Window, alertRank, isStep, offAt, pan, picture, planOf, stageTitle, unitOf, windows } from './calm.ts';
 import { type Flow, flowOf, layoutInput } from './flow.ts';
 import { type BadgeTone, type CardState, type GraphNode, type GraphViewModel, type RunState, runBadge } from './graphModel.ts';
 import { type Box, type LEdge, LineGrid, type Placement, type Route, extent, placeNodes, routeEdges } from './layout.ts';
@@ -76,6 +77,9 @@ export interface Scene {
   side?: ReadonlySet<string>;
   /** Ids of the edges of the expected way. */
   main?: ReadonlySet<string>;
+  /** Its nodes, and for each card beside it the edge that leads there: a calm layout has them in its flow. */
+  way?: ReadonlySet<string>;
+  ties?: ReadonlySet<string>;
 }
 
 /** The graph's columns and rows on screen: a structured layout takes its density from them, a calm one the form of its stages. */
@@ -89,15 +93,16 @@ const alertsOf = (g: GraphViewModel): AlertOf => {
   return (id) => at.get(id) ?? null;
 };
 
-/** The members that a stage too tall for the pane shows, the first ones before the others. */
-function wantedOf(g: GraphViewModel): string[] {
+/** The members that a stage too tall for the pane shows, the first ones before the others. `here`: those it shows now, which stay among equals. */
+function wantedOf(g: GraphViewModel, here: ReadonlySet<string> = new Set()): string[] {
   const rank = (n: GraphNode) => (n.id === g.selection ? 9 : n.id === g.follow ? 8 : alertRank(n.state?.alert ?? null));
-  return g.nodes.filter(rank).sort((a, b) => rank(b) - rank(a)).map((n) => n.id);
+  return g.nodes.filter(rank).sort((a, b) => rank(b) - rank(a) || Number(here.has(b.id)) - Number(here.has(a.id))).map((n) => n.id);
 }
 
-function calmScene(g: GraphViewModel, edges: LEdge[], rows: number): Scene | null {
+function calmScene(g: GraphViewModel, edges: LEdge[], rows: number, before: Scene | null): Scene | null {
   const flow = flowOf(g);
-  const plan = flow && planOf(flow, rows, !g.run, wantedOf(g));
+  const were = new Map((before?.calm?.plan.layout.frames ?? []).flatMap((f) => (f.slots ? [[f.unit, f.slots] as const] : [])));
+  const plan = flow && planOf(flow, rows, !g.run, wantedOf(g, new Set([...were.values()].flat().filter((id) => id !== null))), were);
   if (!flow || !plan) return null;
   const { layout: l, lines, height } = plan;
   const calm = { flow, plan, dx: 1, dy: 1 - l.top };
@@ -124,17 +129,24 @@ function routeOf(r: Line, { dx, dy }: Calm, byId: ReadonlyMap<string, LEdge>, wo
   };
 }
 
-export function buildScene(g: GraphViewModel, size: SceneSize = {}): Scene {
+/** `before`: what was on screen, so that a card which is still wanted stays where it is. */
+export function buildScene(g: GraphViewModel, size: SceneSize = {}, before: Scene | null = null): Scene {
   const { nodes, edges } = layoutInput(g);
   const placed = placeNodes(nodes, edges, size.cols);
   if (placed.mode !== 'manual') {
-    const calm = calmScene(g, edges, size.rows ?? Infinity);
+    const calm = calmScene(g, edges, size.rows ?? Infinity, before);
     if (calm) return calm;
   }
-  const { boxes, mode, rank, side, main } = placed;
+  const { boxes, mode, rank, side } = placed;
   const routes = routeEdges(edges, boxes, placed.mode === 'manual' ? undefined : placed);
   const { w, h } = extent(boxes, routes);
-  return { boxes, routes, width: w, height: h, mode, rank, side, main };
+  // What the way is does not depend on who placed the steps.
+  const way = mainWay(nodes, edges);
+  const ties = nodes.filter((n) => shapeOf(n.type) === 'card' && !way.nodes.has(n.id)).flatMap((n) => {
+    const into = edges.filter((e) => e.to === n.id && !e.loop);
+    return (into.find((e) => way.nodes.has(e.from)) ?? into[0])?.id ?? [];
+  });
+  return { boxes, routes, width: w, height: h, mode, rank, side, main: way.lines, way: way.nodes, ties: new Set(ties) };
 }
 
 /** Every id a route stands for. */
@@ -148,14 +160,14 @@ export const touches = (scene: Pick<Scene, 'calm'>, r: Route, id: string): boole
 export const labelParts = (r: Pick<Route, 'label'>): { x: number; y: number; text: string }[] => (r.label ? [r.label, ...(r.label.rest ?? [])] : []);
 
 /**
- * How a route of a scene of ranks is drawn: the expected way is a rail, and the other lines are hairlines. The
- * routes of the selected node stand out over their whole way, shared stretches included. The heavier wins.
+ * How a route is drawn: as drawGraph chose, else as one of a scene at rest, all rails. The routes of the selected
+ * node stand out over their whole way, shared stretches included. The heavier wins.
  */
 export function routeTone(g: Pick<GraphViewModel, 'selection' | 'run'>, scene: Pick<Scene, 'main' | 'calm'>, r: Route): { tone: Tone; label: Tone; weight: number; selected: boolean } {
   if (r.look) return { tone: r.look.tone, label: r.look.label, weight: r.look.strong ? 3 : r.look.tone === 'line' ? 2 : r.look.tone === 'rail' ? 1 : 0, selected: r.look.strong };
   if (edgesOf(r).some((id) => g.run?.latest.has(id))) return { tone: 'muted', label: 'text', weight: 4, selected: true };
   if (g.selection !== null && touches(scene, r, g.selection)) return { tone: 'line', label: 'muted', weight: 3, selected: true };
-  return scene.main?.has(r.edge.id) ? { tone: 'rail', label: 'faint', weight: 2, selected: false } : { tone: g.run ? 'hairline' : 'rail', label: 'faint', weight: r.style === 'solid' ? 1 : 0, selected: false };
+  return { tone: 'rail', label: 'faint', weight: scene.main?.has(r.edge.id) ? 2 : r.style === 'solid' ? 1 : 0, selected: false };
 }
 
 /** The routes the label of `r` names, as the router grouped them. */
@@ -188,7 +200,7 @@ export class SceneCache {
       : [input.nodes, shape, !g.run]);
     const other = (s: Scene) => cols !== this.cols && !s.calm && s.mode !== 'manual' && placeNodes(input.nodes, input.edges, cols).mode !== s.mode;
     if (!this.scene || keyOf(this.scene) !== this.key || other(this.scene)) {
-      this.scene = buildScene(g, { cols, rows });
+      this.scene = buildScene(g, { cols, rows }, this.scene);
       this.key = keyOf(this.scene);
     } else if (!this.scene.calm) this.scene = retext(this.scene, input.edges);
     this.cols = cols;
@@ -286,8 +298,7 @@ export function cuesOf(g: GraphViewModel, scene: Pick<Scene, 'calm'>): Map<strin
 
 /** Steps of the way that the run has done, and all of them. One that sent the run another way is not done. */
 export function progressOf(g: GraphViewModel, scene: Scene): [done: number, all: number] {
-  const main = scene.main;
-  const on = scene.calm ? new Set(scene.calm.flow.spine.flat()) : new Set(g.edges.filter((e) => main?.has(e.id)).flatMap((e) => [e.from, e.to]));
+  const on = scene.calm ? new Set(scene.calm.flow.spine.flat()) : (scene.way ?? new Set());
   const steps = g.nodes.filter((n) => shapeOf(n.kind) === 'card' && (on.has(n.id) || !on.size));
   return [steps.filter((n) => n.state?.phase === 'done').length, steps.length];
 }
@@ -399,13 +410,30 @@ function drawNode(pen: Pen, g: GraphViewModel, n: GraphNode, b: Box, p: Palette,
   if (quiet) pen.text(b.x + spots.state.x, b.y + spots.state.y, quiet, { bg, fg: sel ? p.muted : p.dim });
 }
 
-/** A scene of ranks, or of a file's own coordinates. In a run, its loops show when they matter. */
+/**
+ * What a scene of ranks, or of a file's own coordinates, shows of its routes, and how: as a calm one does (`chosen`
+ * and `inkOf` there), except that the way itself stands out with the step that is selected.
+ */
+function rankRoutes(g: GraphViewModel, scene: Scene, all: boolean): Route[] {
+  const { run } = g;
+  return scene.routes.flatMap((r) => {
+    const any = (set: ReadonlySet<string> | undefined) => !!set && edgesOf(r).some((id) => set.has(id));
+    const mine = g.selection !== null && touches(scene, r, g.selection);
+    const [latest, history, way] = [any(run?.latest), any(run?.history), any(scene.main)];
+    if (!all && !mine && !latest && !history && !way && !any(scene.ties)) return [];
+    const gone = any(run?.travelled) || latest || history;
+    const look = latest
+      ? { tone: 'muted', label: 'text', strong: true } as const
+      : mine ? { tone: 'line', label: 'muted', strong: true } as const : { tone: way && gone ? 'line' : 'rail', label: 'faint', strong: false } as const;
+    return [{ ...r, style: !run ? r.style : gone || way ? 'solid' : 'dashed', look }];
+  });
+}
+
+/** A scene of ranks, or of a file's own coordinates. */
 function drawRanks(pen: Pen, g: GraphViewModel, scene: Scene, p: Palette, opts: DrawOptions): Scene {
   const px = !!opts.pixels;
   const glyph = (id: string) => !px || !!opts.glyphEdges?.has(id);
-  const matters = (r: Route) =>
-    !g.run || !!opts.allRoutes || r.style === 'solid' || (g.selection !== null && touches(scene, r, g.selection)) || edgesOf(r).some((id) => g.run!.latest.has(id) || g.run!.history.has(id));
-  const routes = scene.routes.filter(matters);
+  const routes = rankRoutes(g, scene, !!opts.allRoutes);
   const tones = new Map(routes.map((r) => [r, routeTone(g, scene, r)]));
   const grid = new LineGrid();
   for (const [r, t] of tones) if (glyph(r.edge.id)) grid.add(r, inkOf(t.tone, p), t.weight);
@@ -438,9 +466,9 @@ function takenOf(g: GraphViewModel, { flow, plan }: Calm): (unit: number) => boo
 
 function lookOf(g: GraphViewModel, calm: Calm, all: boolean): Look {
   const nodes = new Map(g.nodes.map((n) => [n.id, n]));
-  const travelled = new Set([...(g.run?.latest ?? []), ...(g.run?.history ?? []), ...g.edges.filter((e) => e.counter?.count).map((e) => e.id)]);
+  const travelled = new Set([...(g.run?.travelled ?? []), ...(g.run?.latest ?? []), ...(g.run?.history ?? []), ...g.edges.filter((e) => e.counter?.count).map((e) => e.id)]);
   return {
-    selected: g.selection, latest: g.run?.latest ?? new Set(), history: g.run?.history ?? new Set(), all, plan: !g.run,
+    selected: g.selection, stage: calm.plan.layout.frames.find((f) => f.summary !== undefined && f.summary === g.selection)?.members, latest: g.run?.latest ?? new Set(), history: g.run?.history ?? new Set(), all, plan: !g.run,
     taken: takenOf(g, calm), travelled: (id) => travelled.has(id),
     failed: g.run ? (g.nodes.find((n) => shapeOf(n.kind) === 'marker' && n.state?.alert === 'error')?.id ?? null) : null,
     titleOf: (id) => nodes.get(id)?.title || id,
@@ -479,44 +507,57 @@ function drawCalm(pen: Pen, g: GraphViewModel, scene: Scene, calm: Calm, view: P
     const b = boxes.get(n.id);
     if (b) drawNode(pen, g, n, b, p, px, cues.get(n.id) ?? []);
   }
-  for (const f of l.frames) if (f.summary && onScreen(f.unit)) drawSummary(pen, g, calm, f.members, l.cards.get(f.summary)!, p);
+  for (const f of l.frames) if (f.summary && onScreen(f.unit)) drawSummary(pen, g, calm, f, l.cards.get(f.summary)!, p);
   if (pic.failed) text(pic.failed.x, pic.failed.y, pic.failed.text, { fg: p.error, bold: true });
 
   // What is off screen, on the row that is read along. What wants something there keeps its colour.
   const cue = (o: NonNullable<Window['left']>): Style => ({ fg: o.alert ? p[o.alert] : p.dim });
-  if (win.left) text(win.ox, 0, win.left.text, cue(win.left));
-  if (win.right) {
-    const u = l.units[win.to]!;
-    if (!win.right.border) text(u.x + u.w, 0, win.right.text, cue(win.right));
-    else text(Math.max(u.x + 1, u.x + u.w - 2 - textWidth(win.right.short)), CARD_H - TITLE_ROW - 1, `${win.right.short.slice(1)} `, cue(win.right));
+  for (const side of ['left', 'right'] as const) {
+    const at = offAt(l, win, side);
+    if (at) text(at.x, at.y, at.text, cue(win[side]!));
   }
   const byId = new Map(layoutInput(g).edges.map((e) => [e.id, e]));
   return { ...scene, boxes, routes: pic.drawn.map((d) => routeOf(d.line, calm, byId, d.words, d)) };
 }
 
-/** The card that stands for a stage: how many of its members are in each state, what wants something first. */
-function drawSummary(pen: Pen, g: GraphViewModel, { dx, dy }: Calm, members: string[], c: { x: number; y: number; w: number }, p: Palette): void {
+/** What the counts of a stage tell apart, what wants something first. */
+const COUNTED = [
+  { key: 'error', word: 'on hold', glyph: '✗' }, { key: 'needs', word: 'waiting', glyph: '◇' }, { key: 'working', word: 'working', glyph: '●' },
+  { key: 'signal', word: 'for a signal', glyph: '◷' }, { key: 'queued', word: 'queued', glyph: '…' }, { key: 'done', word: 'done', glyph: '✓' },
+  { key: 'turned', word: 'went back', glyph: '↺' }, { key: 'skipped', word: 'skipped', glyph: '↷' }, { key: 'cancelled', word: 'cancelled', glyph: '⊘' },
+] as const;
+function countedAs(s: CardState | null | undefined): (typeof COUNTED)[number]['key'] | null {
+  if (!s) return null;
+  if (s.alert) return s.alert;
+  if (s.text === 'queued' || s.text === 'skipped' || s.text === 'cancelled') return s.text;
+  return s.phase === 'active' ? 'signal' : s.phase;
+}
+
+/** The card that stands for a stage: how many of its members are in each state. */
+function drawSummary(pen: Pen, g: GraphViewModel, { dx, dy }: Calm, f: Frame, c: { x: number; y: number; w: number }, p: Palette): void {
+  const { members } = f;
   const nodes = members.map((id) => g.nodes.find((n) => n.id === id)!);
-  const kinds = [
-    { key: 'error', word: 'on hold', glyph: '✗' }, { key: 'needs', word: 'waiting', glyph: '◇' }, { key: 'working', word: 'working', glyph: '●' }, { key: 'done', word: 'done', glyph: '✓' },
-  ] as const;
-  const by = kinds.flatMap((k) => {
-    const n = nodes.filter((x) => (x.state?.alert ?? (x.state ? 'done' : null)) === k.key).length;
-    return n ? [{ ...k, n, fg: k.key === 'done' ? p.muted : p[k.key] }] : [];
+  const by = COUNTED.flatMap((k) => {
+    const n = nodes.filter((x) => countedAs(x.state) === k.key).length;
+    return n ? [{ ...k, n, fg: k.key === 'error' || k.key === 'needs' || k.key === 'working' ? p[k.key] : p.muted }] : [];
   });
   const forms = [
     ...(by.length === 1 ? [[{ text: `${by[0]!.n} ${by[0]!.word}`, fg: by[0]!.fg }]] : []),
-    by.map((b) => ({ text: `${b.glyph} ${b.n}`, fg: b.fg })), by.map((b) => ({ text: `${b.glyph}${b.n}`, fg: b.fg })), by.slice(0, 3).map((b) => ({ text: `${b.glyph}${b.n}`, fg: b.fg })),
+    by.map((b) => ({ text: `${b.glyph} ${b.n}`, fg: b.fg })), by.map((b) => ({ text: `${b.glyph}${b.n}`, fg: b.fg })), ...[3, 2].map((n) => [...by.slice(0, n).map((b) => ({ text: `${b.glyph}${b.n}`, fg: b.fg })), { text: '+', fg: p.muted }]),
   ];
   const [x, y, room] = [c.x + dx, c.y + dy, c.w - 4];
-  const accent = by[0] && by[0].key !== 'done' ? by[0].fg : null;
-  for (const o of outlineGlyphs({ w: c.w, h: CARD_H })) pen.put(x + o.x, y + o.y, o.ch, { fg: accent ?? p.hairline });
+  const accent = by[0] && by[0].fg !== p.muted ? by[0].fg : null;
+  const sel = g.selection === f.summary;
+  const bg = sel ? p.selBg : null;
+  // Its lines are always glyphs, so its fill is too.
+  if (sel) for (let row = 1; row < CARD_H - 1; row++) for (let i = 1; i < c.w - 1; i++) pen.put(x + i, y + row, ' ', { bg });
+  for (const o of outlineGlyphs({ w: c.w, h: CARD_H })) pen.put(x + o.x, y + o.y, o.ch, { fg: accent ?? (sel ? p.muted : p.hairline) });
   const icon = ICON[nodes[0]!.kind] ?? '·';
-  pen.text(x + 2, y + 1, `${icon} ${stageTitle(members)}`, { fg: by.length || !g.run ? p.fg : p.muted, bold: !!accent });
-  pen.text(x + 2, y + 1, icon, { fg: accent ?? (by.length ? p.muted : p.dim) });
+  pen.text(x + 2, y + 1, `${icon} ${stageTitle(members)}`, { bg, fg: by.length || !g.run ? p.fg : p.muted, bold: sel || !!accent });
+  pen.text(x + 2, y + 1, icon, { bg, fg: accent ?? (by.length ? p.muted : p.dim) });
   let at = x + 2;
   for (const seg of forms.find((f) => f.reduce((n, s) => n + textWidth(s.text) + 1, -1) <= room) ?? []) {
-    pen.text(at, y + 2, seg.text, { fg: seg.fg });
+    pen.text(at, y + 2, seg.text, { bg, fg: seg.fg });
     at += textWidth(seg.text) + 1;
   }
 }
@@ -532,8 +573,8 @@ const INDENT = 2;
 export function clampView(view: ViewState, scene: Scene, cols: number, rows: number, g?: GraphViewModel): void {
   if (scene.calm) return clampCalm(view, scene, scene.calm, cols, rows, g);
   delete view.window;
-  const b = scene.boxes.get(view.selected ?? (view.free ? '' : (g?.follow ?? '')));
-  if (b && !(view.free && !view.selected)) {
+  const b = scene.boxes.get(view.selected ?? g?.follow ?? '');
+  if (b && !view.free) {
     if (b.x - view.ox < 1) view.ox = Math.max(0, b.x - 2);
     if (b.x + b.w - view.ox > cols - 1) view.ox = b.x + b.w - cols + 2;
     if (b.y - view.oy < 0) view.oy = Math.max(0, b.y - 1);
@@ -577,7 +618,11 @@ export function wheelView(view: ViewState, scene: Scene, cols: number, rows: num
   if (scene.calm.plan.height > rows) view.oy += d * WHEEL_ROWS;
   clampView(view, scene, cols, rows, g);
   if (view.oy !== oy || !view.window) return;
-  startAt(view, scene.calm, cols, view.window.from + d);
+  // Not every unit can stand at the left edge: on to the next one that can.
+  const { from } = view.window;
+  const ways = windows(scene.calm.plan.layout, g ? alertsOf(g) : () => null, cols).map((w) => w.from).filter((i) => (d > 0 ? i > from : i < from));
+  if (!ways.length) return;
+  startAt(view, scene.calm, cols, d > 0 ? Math.min(...ways) : Math.max(...ways));
   clampView(view, scene, cols, rows, g);
 }
 
@@ -594,30 +639,45 @@ export function dragView(view: ViewState, calm: Calm, cols: number, ox: number, 
   startAt(view, calm, cols, units.reduce((a, _, i) => (far(i) < far(a) ? i : a), 0));
 }
 
-/** The step that a click on `‹ 1 ─` or `─ 2 ›` goes to, or on the counts of a stage; null anywhere else. */
+/** The step that a click on `‹ 1 ─` or `─ 2 ›` goes to; null anywhere else. */
 export function offscreenAt(scene: Scene, view: Pan, x: number, y: number): string | null {
   const [c, w] = [scene.calm, view.window];
   if (!c || !w) return null;
   const l = c.plan.layout;
   const at = { x: x + view.ox - c.dx, y: y + view.oy - c.dy };
-  const over = (x0: number, y0: number, text: string) => at.y === y0 && at.x >= x0 && at.x < x0 + textWidth(text);
+  const over = (o: { x: number; y: number; text: string } | null) => !!o && at.y === o.y && at.x >= o.x && at.x < o.x + textWidth(o.text);
   const first = (units: number[]) => units.map((i) => l.units[i]?.ids.find((id) => isStep(l, id)) ?? l.units[i]?.ids[0]).find((id) => id !== undefined && c.flow.node.has(id)) ?? null;
   const range = (a: number, b: number) => Array.from({ length: Math.max(0, b - a + 1) }, (_, i) => a + i);
-  if (w.left && over(w.ox, 0, w.left.text)) return first(range(0, w.from - 1).reverse());
-  if (w.right) {
-    const u = l.units[w.to]!;
-    if (w.right.border ? over(Math.max(u.x + 1, u.x + u.w - 2 - textWidth(w.right.short)), CARD_H - TITLE_ROW - 1, w.right.short) : over(u.x + u.w, 0, w.right.text)) return first(range(w.to + 1, l.units.length - 1));
-  }
-  for (const f of l.frames) {
-    const s = f.summary && f.unit >= w.from && f.unit <= w.to ? l.cards.get(f.summary)! : null;
-    if (s && at.x >= s.x && at.x < s.x + s.w && at.y >= s.y && at.y < s.y + CARD_H) return f.members.find((id) => !l.cards.has(id)) ?? f.members[0]!;
-  }
+  if (over(offAt(l, w, 'left'))) return first(range(0, w.from - 1).reverse());
+  if (over(offAt(l, w, 'right'))) return first(range(w.to + 1, l.units.length - 1));
   return null;
 }
 
+/** A stage that is one card with counts, by the id of that card. */
+export const stageOf = (scene: Scene | null, id: string | null): Frame | null => scene?.calm?.plan.layout.frames.find((f) => f.summary !== undefined && f.summary === id) ?? null;
+
+/** The stage whose counts are on a screen cell. */
+export function stageAt(scene: Scene, view: Pan, x: number, y: number): Frame | null {
+  const [c, w] = [scene.calm, view.window];
+  if (!c || !w) return null;
+  return c.plan.layout.frames.find((f) => {
+    const s = f.summary && f.unit >= w.from && f.unit <= w.to ? c.plan.layout.cards.get(f.summary) : null;
+    return !!s && hits({ w: s.w, h: CARD_H }, x + view.ox - c.dx - s.x, y + view.oy - c.dy - s.y);
+  }) ?? null;
+}
+
+/** The step where the graph shows `id`: itself, or, for an end that a run draws nowhere, the one that leads there (did, in a run). */
+export function placeOf(g: GraphViewModel | null, scene: Scene | null, id: string): string {
+  const calm = scene?.calm;
+  if (!calm || !calm.flow.node.has(id) || unitOf(calm.plan.layout, id) >= 0) return id;
+  const into = calm.flow.edges.filter((e) => e.to === id);
+  return (into.find((e) => g?.run?.latest.has(e.id)) ?? into.find((e) => g?.run?.travelled?.has(e.id)) ?? into[0])?.from ?? calm.flow.spine.flat()[0]!;
+}
+
 /** On a calm graph: along the way to the next unit, and up and down in one, from what stands above it to what stands below. */
-function calmNeighbour({ plan, flow }: Calm, from: string | null, dir: 'up' | 'down' | 'left' | 'right'): string | null {
+function calmNeighbour({ plan, flow }: Calm, from: string | null, dir: 'up' | 'down' | 'left' | 'right', stages: boolean): string | null {
   const l = plan.layout;
+  const counts = (i: number) => (stages ? l.frames.find((f) => f.unit === i)?.summary : undefined);
   const loose = new Set(flow.loose);
   const row = (id: string) => l.cards.get(id)?.y ?? (l.markers.has(id) ? l.markers.get(id)!.y - TITLE_ROW : -TITLE_ROW);
   /** Everything at a unit, top to bottom. A stage's join comes after its members, and those without a card in their order. */
@@ -625,9 +685,9 @@ function calmNeighbour({ plan, flow }: Calm, from: string | null, dir: 'up' | 'd
     const ids = [...l.units[i]!.ids, ...[...flow.beside].filter(([id]) => l.cards.get(id)?.unit === i).map(([id]) => id), ...[...l.markers].filter(([id, m]) => m.unit === i && !l.units[i]!.ids.includes(id) && !loose.has(id)).map(([id]) => id)];
     const frame = l.frames.find((f) => f.unit === i);
     if (!frame) return ids.sort((a, b) => row(a) - row(b));
-    return ids;
+    return [counts(i) ?? [], ids].flat();
   };
-  if (from === null || !flow.node.has(from)) return column(0)[0] ?? null;
+  if (from === null || unitOf(l, from) < 0) return column(0)[0] ?? null;
   if (loose.has(from)) {
     const i = flow.loose.indexOf(from);
     if (dir === 'left' || dir === 'right') return flow.loose[i + (dir === 'left' ? -1 : 1)] ?? null;
@@ -640,14 +700,16 @@ function calmNeighbour({ plan, flow }: Calm, from: string | null, dir: 'up' | 'd
   }
   const to = l.units[unit + (dir === 'left' ? -1 : 1)];
   if (!to) return null;
+  const stage = counts(l.units.indexOf(to));
+  if (stage) return stage;
   // Onto the way, or onto the member nearest to the row it left.
   const near = to.ids.filter((id) => !l.frames.some((f) => f.join === id));
   return near.reduce((a, b) => (Math.abs(row(b) - row(from)) < Math.abs(row(a) - row(from)) ? b : a));
 }
 
-/** Spatial navigation: nearest box in a direction from the selected one. */
-export function neighbour(scene: Scene, from: string | null, dir: 'up' | 'down' | 'left' | 'right'): string | null {
-  if (scene.calm) return calmNeighbour(scene.calm, from, dir);
+/** Spatial navigation: nearest box in a direction from the selected one. `stages`: the counts of a stage are a stop too. */
+export function neighbour(scene: Scene, from: string | null, dir: 'up' | 'down' | 'left' | 'right', stages = false): string | null {
+  if (scene.calm) return calmNeighbour(scene.calm, from === null ? null : placeOf(null, scene, from), dir, stages);
   const boxes = [...scene.boxes.values()];
   if (!boxes.length) return null;
   const cur = from ? scene.boxes.get(from) : null;
