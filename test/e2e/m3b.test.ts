@@ -58,7 +58,7 @@ describe.skipIf(!ok)('M3b acceptance (isolated Rex server)', () => {
         /* gone */
       }
     });
-    await waitFor('editor up', () => capture(ed).includes('editing pix.json'), 20_000);
+    await waitFor('editor up', () => capture(ed).includes('pix · editing'), 20_000);
     const borders = () => (capture(ed).match(/[╭╮╰╯]/g) ?? []).length;
     expect(borders()).toBeGreaterThan(0);
 
@@ -71,8 +71,9 @@ describe.skipIf(!ok)('M3b acceptance (isolated Rex server)', () => {
     // Pixel mode: borders and edge lines are sprites; every label is still cell text.
     await waitFor('borders gone', () => borders() === 0, 5000);
     const screen = capture(ed);
-    for (const id of ['start', 'hub', 'left', 'right']) expect(screen).toContain(id);
-    const graph = screen.split('\n').slice(0, screen.split('\n').findIndex((l) => /^─{20,}/.test(l))).join('\n');
+    for (const text of ['○', '◉ hub', '◎']) expect(screen).toContain(text);
+    const graph = screen.trimEnd().split('\n').slice(2, -2).join('\n'); // between the header and the info line
+    expect(graph).toContain('◉ hub');
     expect(graph).not.toMatch(/[─│┌┐└┘▶▲]{2,}|[─│]/);
 
     // Drag `hub` (3 connected edges) six columns right.

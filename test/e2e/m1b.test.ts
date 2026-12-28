@@ -42,12 +42,8 @@ const apart = () => new Promise((r) => setTimeout(r, 2100));
 
 const node = async (e: Env, runId: string, id: string) => (await status(e, runId)).nodes.find((n) => n.id === id)!;
 
-/** The canvas info line (first line under the ──── rule) names the selected node. */
-function infoLine(canvas: string): string {
-  const lines = capture(canvas).split('\n');
-  const i = lines.findLastIndex((l) => /^─{20,}/.test(l));
-  return (lines[i + 1] ?? '').trim();
-}
+/** The canvas info line (over the keys) names the node in use. */
+const infoLine = (canvas: string): string => (capture(canvas).trimEnd().split('\n').at(-2) ?? '').trim();
 
 /** Move the canvas selection onto `label` (Tab cycles nodes; the info line names the selection). */
 async function select(canvas: string, label: string): Promise<void> {

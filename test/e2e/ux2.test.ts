@@ -63,7 +63,7 @@ async function editor(e: Env, size?: { columns: number; rows: number }) {
     ev('release', { x: c.x + 1, y: c.y });
     await sleep(500); // never a double click with the next one
   };
-  await shows('editing wf.json', 20_000).catch(() => shows(/saved/));
+  await shows('wf · editing', 20_000);
   const file = path.join(e.repo, '.rex-wf', 'workflows', 'wf.json');
   return {
     s, b, text, shows, find, click, file,
@@ -82,10 +82,10 @@ describe.skipIf(!ok)('UX.2 acceptance (isolated Rex)', () => {
     const p = await editor(e);
     // The graph has the whole width; there is no toolbox and nothing on the bottom line but the keys.
     expect(p.text()).not.toContain('Add nodes');
-    expect(p.find('start').x).toBeLessThan(19);
+    expect(p.find('○').x).toBeLessThan(19);
 
-    // + Add step: into the line after the selected step.
-    await p.click('+ Add step');
+    // `+`: into the line after the selected step.
+    p.type('+');
     await p.click('◉  Agent');
     await waitFor('agent inserted', () => edges(p.saved()).includes('start.out->agent_1'), 5000);
     const before = fs.readFileSync(p.file, 'utf8');
@@ -173,7 +173,7 @@ describe.skipIf(!ok)('UX.2 acceptance (isolated Rex)', () => {
     await p.click('code');
     await p.shows('code · agent');
     expect(p.find('code · agent').x).toBeGreaterThan(80);
-    expect(p.text()).toContain('▶');
+    expect(p.text()).toContain('│ ◉ plan'); // the graph is still there
     await p.click('○ Reuse earlier step');
     await p.shows('[ plan ▾ ]');
     await p.click('[ Apply ]');

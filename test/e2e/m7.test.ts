@@ -23,9 +23,8 @@ const capture = (b: string) => rex(['capture', '-s', b, '-b', b]);
 const send = (b: string, text: string) => rex(['send', '-s', b, '-b', b, text]);
 const key = (b: string, k: string) => rex(['send-key', '-s', b, '-b', b, k]);
 const selected = (b: string) => {
-  const lines = capture(b).split('\n');
-  const rule = lines.findLastIndex((line) => /^─{20,}/.test(line));
-  return lines[rule + 1]?.trim() ?? '';
+  const lines = capture(b).trimEnd().split('\n');
+  return lines.at(-2)?.trim() ?? ''; // the line over the keys
 };
 const shows = (b: string, what: string) => waitFor(`"${what}" on screen`, () => capture(b).includes(what)).catch((err: Error) => { throw new Error(`${err.message}\n${capture(b)}`); });
 const lua = (s: string) => JSON.stringify(s);
@@ -142,11 +141,13 @@ load().setup({ bin = ${lua(BIN)}, node = ${lua(process.execPath)}, state_dir = $
       const current = listRow();
       return current && current !== row && selected(block).startsWith('Second Gate');
     });
-    rex(['api', 'call', '-s', b.rex_session!, 'block.event', '-'], JSON.stringify({
+    const foot = capture(block).trimEnd().split('\n');
+    const at = { x: foot.at(-1)!.indexOf('L graph'), y: foot.length - 1 };
+    for (const action of ['press', 'release']) rex(['api', 'call', '-s', b.rex_session!, 'block.event', '-'], JSON.stringify({
       session_id: b.rex_session, block_id: block,
-      event: { type: 'mouse', payload: { action: 'press', button: 'left', buttons: { left: true }, x: 3, y: 0 } },
+      event: { type: 'mouse', payload: { action, button: 'left', buttons: { left: action === 'press' }, ...at } },
     }));
-    await waitFor('Graph restored by clicking Graph', () => !listRow() && selected(block).startsWith('Second Gate'));
+    await waitFor('Graph restored by clicking its key', () => !listRow() && selected(block).startsWith('Second Gate'));
 
     const pending = go('workflow_needs_you');
     // Ensure a timeout earlier in the test cannot leave a Rex action running.

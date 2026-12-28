@@ -217,7 +217,7 @@ describe.skipIf(!ok)('Phase 4a acceptance (isolated Rex)', () => {
     const key = (k: string) => rex(['send-key', '-s', block, '-b', block, k]);
     const type = (t: string) => rex(['send', '-s', block, '-b', block, t]);
     const shows = (what: string | RegExp) => waitFor(`${what} on screen`, () => (typeof what === 'string' ? screen().includes(what) : what.test(screen())), 20_000).catch((err: Error) => { throw new Error(`${err.message}\n${screen()}`); });
-    await shows('Validate');
+    await shows('· editing');
     // From step to step until the form of this one opens; each key is given once the last one shows.
     const changes = (from: string) => waitFor('the screen to change', () => (screen() === from ? undefined : screen()), 10_000);
     for (let i = 0; i < 6 && !screen().includes('say · command'); i++) {

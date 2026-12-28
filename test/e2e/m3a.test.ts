@@ -23,12 +23,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const mouse = (session: string, b: string, action: 'press' | 'motion' | 'release', x: number, y: number) =>
   rex(['api', 'call', '-s', session, 'block.event', '-'], JSON.stringify({ session_id: session, block_id: b, event: { type: 'mouse', payload: { action, button: 'left', buttons: { left: action !== 'release' }, x, y } } }));
 
-/** Selected node id: first word of the line under the ──── rule. */
-function selected(b: string): string {
-  const lines = capture(b).split('\n');
-  const i = lines.findLastIndex((l) => /^─{20,}/.test(l));
-  return (lines[i + 1] ?? '').trim().split(/\s+/)[0] ?? '';
-}
+/** Selected node id: first word of the line over the keys. */
+const selected = (b: string): string => (capture(b).trimEnd().split('\n').at(-2) ?? '').trim().split(/\s+/)[0] ?? '';
 
 async function select(b: string, id: string): Promise<void> {
   for (let i = 0; i < 12; i++) {
@@ -84,7 +80,7 @@ describe.skipIf(!ok)('M3a acceptance (isolated Rex server)', () => {
         /* gone */
       }
     });
-    await waitFor('editor up', () => capture(ed).includes('editing mine.json'), 20_000);
+    await waitFor('editor up', () => capture(ed).includes('mine · editing'), 20_000);
     expect(fs.existsSync(file)).toBe(true);
 
     // Replace start → done with: start → agent_1 → command_1 → gate_1 → done, plus two loops.
@@ -96,7 +92,7 @@ describe.skipIf(!ok)('M3a acceptance (isolated Rex server)', () => {
     mouse(session, ed, 'release', del.x + 3, del.y);
     await waitFor('line deleted', () => capture(ed).includes('deleted start.out->done'), 5000);
     for (const k of ['1', '4', '7']) {
-      typeKeys(ed, 'a');
+      typeKeys(ed, '+');
       await sleep(200);
       typeKeys(ed, k); // agent, command, gate
       await sleep(300);
@@ -156,7 +152,7 @@ describe.skipIf(!ok)('M3a acceptance (isolated Rex server)', () => {
     await waitFor('run prompt', () => capture(ed).includes('Run it: task input'), 5000);
     typeKeys(ed, 'make it so');
     press(ed, 'enter');
-    await waitFor('launch confirmation', () => capture(ed).includes('[Enter/S] start'), 10_000);
+    await waitFor('launch confirmation', () => capture(ed).includes('[Enter/S] Start'), 10_000);
     press(ed, 'enter');
     const runsDir = path.join(e.repo, '.rex-wf', 'runs');
     const runId = await waitFor('run created', () => (fs.existsSync(runsDir) ? fs.readdirSync(runsDir)[0] : undefined), 30_000);

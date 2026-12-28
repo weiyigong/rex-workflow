@@ -214,16 +214,15 @@ describe.skipIf(!ok)('Phase 4d acceptance (isolated Rex)', () => {
     };
     const saved = () => JSON.parse(fs.readFileSync(path.join(e.repo, '.rex-wf', 'workflows', 'wf.json'), 'utf8')) as { nodes: Record<string, unknown>[]; edges: { from: string; to: string }[] };
     const waitNode = () => saved().nodes.find((n) => n.type === 'wait');
-    await shows('Validate');
+    await shows('· editing');
     // Onto the line push → use: with `push` selected, the list offers that line.
     click('push', '>_ push');
     await shows('push · command');
     key('escape');
     await waitFor('the form closed', () => !screen().includes('push · command')).catch(onScreen);
-    type('a');
+    type('+');
     await shows('[w] ◷  Wait / Signal');
-    key('tab');
-    await shows('● into push.ok → use');
+    await shows('● after: into push.ok → use');
     type('w');
     await waitFor('the step saved', () => waitNode()).catch(onScreen);
     expect(waitNode()).toEqual({ id: 'wait_1', type: 'wait', signal: 'wait_1' });

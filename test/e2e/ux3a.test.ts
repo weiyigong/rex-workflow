@@ -135,7 +135,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     const p = open(e, ['canvas', '--run', run]);
     await p.shows('◆ your call');
 
-    await p.click('╱╲');
+    await p.click('◇ sign');
     await p.shows(CARD);
     for (const s of ['[ Review file ]', '[ check log ]', '[ 1 Approve (y) ]', '[ 2 Reject (n) ]', '[ 3 Publish (u) ]', '[ Cancel ]']) expect(p.text()).toContain(s);
     p.key('esc');
@@ -175,7 +175,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await atGate(e, run, 'sign');
     const p = open(e, ['canvas', '--run', run]);
     await p.shows('◆ your call');
-    await p.click('╱╲');
+    await p.click('◇ sign');
     await p.shows(CARD);
     expect(ipc(e, 'gate_decide', { run_id: run, node: 'sign', iter: 1, choice: 'rejected', note: 'by someone else', confirm_sha: null })).toEqual({ ok: true });
     await waiting(e, run, 'sign', 2);
@@ -209,7 +209,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await atGate(e, run, 'sign');
     const p = open(e, ['canvas', '--run', run]);
     await p.shows('◆ your call');
-    await p.shows('Enter decide');
+    await p.shows('d decide sign');
     const graph = p.text();
     const same = () => waitFor('the graph as it was', () => p.text() === graph, 10_000, 150).catch(() => expect(p.text()).toBe(graph));
     p.key('enter');
@@ -222,16 +222,18 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     p.key('esc');
     await same();
     await apart();
-    await p.click('╱╲');
+    await p.click('◇ sign');
     await p.shows(CARD);
     await p.click('[ Cancel ]');
+    await p.gone(CARD);
+    p.key('esc'); // the click picked the step, and with it its routes: back to following
     await same();
 
     const log = path.join(e.dir, 'pixels.log');
     const x = open(e, ['canvas', '--run', run], { env: { REX_WF_PIXELS: '1' }, wrap: (argv) => recorded(log, argv) });
     const images = () => placed(fs.readFileSync(log, 'latin1'));
     await x.shows('◆ your call');
-    await x.shows('Enter decide');
+    await x.shows('d decide sign');
     await waitFor('images', () => images().length > 0);
     await apart(); // all of the first frame is in the log
     const before = images();
@@ -374,7 +376,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
   it('ux3a.7 · keys held down, however slowly they repeat, take one step each; let go and pressed at once, they take the next', async () => {
     const { e, run, head } = await landing('ux3a-held', 'true');
     const p = open(e, ['canvas', '--run', run]);
-    await p.shows('Enter decide');
+    await p.shows('d decide land_gate');
     const hold = async (key: string) => {
       p.press(key, 'press');
       await sleep(1200); // a long delay before the first repeat

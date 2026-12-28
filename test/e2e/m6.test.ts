@@ -2,7 +2,7 @@
  * M6 acceptance (DESIGN-M6 §8, test 77) on the isolated Rex server: author
  * start → agent → shell → gate → report → done in `rex-wf canvas --edit` with the mouse only
  * (block.event press / motion / release in cells), out of the toolbox that `t` keeps open; insert on an
- * edge, pan and fit, click a step for its form, Undo / Redo / Layout from the toolbar, Validate and Run ▶. Every cell comes from
+ * edge, pan and fit, click a step for its form, undo, redo, layout, validate and run. Every cell comes from
  * `rex capture`; the only typed text is that `t` and the run's task.
  */
 import { execFileSync } from 'node:child_process';
@@ -31,7 +31,10 @@ interface Cell {
 
 /** Screen rows as code-point arrays (an index is a column: the editor's glyphs are all one cell wide). */
 const rows = (b: string): string[][] => capture(b).split('\n').map((l) => [...l]);
-const ruleRow = (rs: string[][]) => rs.findLastIndex((r) => /^─{20,}/.test(r.join('')));
+/** The info line, right under the graph. */
+const infoRow = (rs: string[][]) => rs.findLastIndex((r) => r.join('').trim()) - 1;
+/** Markers have no name on the canvas. */
+const MARKS: Record<string, string> = { start: '○', done: '◎', report_1: '≡' };
 
 /** The first cell where `text` starts (rows top-down), optionally only left of column `maxX`. */
 function findText(b: string, text: string, maxX = Infinity): Cell | null {
@@ -44,10 +47,11 @@ function findText(b: string, text: string, maxX = Infinity): Cell | null {
   return null;
 }
 
-/** The first cell of a node's name (under a circle, beside a gate's diamond, after the icon elsewhere). */
-function titleCell(b: string, id: string): Cell {
+/** The first cell of a node's name, or its marker. */
+function titleCell(b: string, node: string): Cell {
   const rs = rows(b);
-  for (let y = 1; y < ruleRow(rs); y++) {
+  const id = MARKS[node] ?? node;
+  for (let y = 2; y < infoRow(rs); y++) {
     const r = rs[y]!;
     for (let x = TOOLBOX; x + id.length <= r.length; x++)
       if (r.slice(x, x + id.length).join('') === id && !/\w/.test(r[x - 1] ?? ' ') && !/\w/.test(r[x + id.length] ?? ' ')) return { x, y };
@@ -70,22 +74,19 @@ function toolCell(b: string, label: string): Cell {
   return c;
 }
 
-/** The `+` on the line leaving `id`: the nearest one right of its name, on the box's own rows. */
+/** A cell in the middle of the way from `id` to the next step. */
 function lineAfter(b: string, id: string): Cell {
   const t = titleCell(b, id);
-  const rs = rows(b);
-  const plus: Cell[] = [];
-  for (const dy of [-2, -1, 0, 1, 2]) (rs[t.y + dy] ?? []).forEach((ch, x) => ch === '+' && x > t.x + id.length - 1 && plus.push({ x, y: t.y + dy }));
-  plus.sort((p, q) => p.x - q.x);
-  if (!plus.length) throw new Error(`no + after ${id}:\n${capture(b)}`);
-  return plus[0]!;
+  const r = rows(b)[t.y]!;
+  const x = r.findIndex((ch, i) => i > t.x && ch === '─' && /[─+]/.test(r[i + 1] ?? ''));
+  if (x < 0) throw new Error(`no line after ${id}:\n${capture(b)}`);
+  return { x: x + 1, y: t.y };
 }
 
 /** A blank cell of the graph with blank neighbours, away from every box and line. */
 function emptyCell(b: string, o: { minX?: number; maxX?: number } = {}): Cell {
   const rs = rows(b);
-  const rule = ruleRow(rs);
-  for (let y = rule - 3; y > 2; y--)
+  for (let y = infoRow(rs) - 3; y > 3; y--)
     for (let x = o.minX ?? 20; x < (o.maxX ?? 150); x++) {
       let blank = true;
       for (let dy = -2; dy <= 2 && blank; dy++) for (let dx = -4; dx <= 4 && blank; dx++) blank = (rs[y + dy]?.[x + dx] ?? ' ') === ' ';
@@ -95,7 +96,7 @@ function emptyCell(b: string, o: { minX?: number; maxX?: number } = {}): Cell {
 }
 
 describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
-  it('M6 acceptance (isolated Rex server): authors start→agent→shell→gate→report→done by mouse, inserts on an edge, pans/fits, opens a form, Undo/Redo, Validate and Run ▶', async () => {
+  it('M6 acceptance (isolated Rex server): authors start→agent→shell→gate→report→done by mouse, inserts on an edge, pans/fits, opens a form, undoes, redoes, validates and runs', async () => {
     const e = makeEnv('m6', { version: 1, name: 'wf', nodes: [{ id: 'start', type: 'start' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'done' }] }, { agent_1: { delay: 0.3 } });
     const env = Object.fromEntries(Object.entries({ ...e.env, REX_WF_DOUBLE_CLICK_MS: '1500' }).filter(([k, v]) => v !== undefined && /^(REX_WF_|REX_SERVER|FAKE_|PATH|HOME|SHELL|TERM|USER|LANG)/.test(k))) as Record<string, string>;
     const open = (name: string, extra: Record<string, string> = {}) => {
@@ -131,10 +132,11 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
       ev(o.s ?? session, o.b ?? ed, 'release', c);
       await sleep(300);
     };
-    const button = (label: string): Cell => {
+    /** A key on the bottom line. */
+    const hint = (label: string): Cell => {
       const c = findText(ed, label);
-      if (!c || c.y !== 0) throw new Error(`no toolbar button ${label}:\n${capture(ed)}`);
-      return { x: c.x + 2, y: 0 };
+      if (!c || c.y !== infoRow(rows(ed)) + 1) throw new Error(`no key ${label}:\n${capture(ed)}`);
+      return c;
     };
     type Wf = { nodes: { id: string; type: string; ui?: { x: number; y: number } }[]; edges: { from: string; to: string; loop?: boolean }[] };
     const saved = () => JSON.parse(fs.readFileSync(file, 'utf8')) as Wf;
@@ -144,12 +146,12 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
     };
     /** Every edit lays the graph out by itself; Fit brings the next drop target into view. */
     const layout = async () => {
-      await click(button('[ Fit ]'));
+      typeKeys(ed, '0');
       await sleep(1600); // never a double click with the next click
     };
 
-    // 1. Up, with the toolbar.
-    await waitFor('editor up', () => capture(ed).includes('editing m6.json') && capture(ed).includes('[ Run ▶ ]'), 20_000);
+    // 1. Up, with its keys.
+    await waitFor('editor up', () => capture(ed).includes('m6 · editing') && capture(ed).includes('r run'), 20_000);
     expect(fs.existsSync(file)).toBe(true);
     expect(capture(ed)).not.toContain('Add nodes');
     typeKeys(ed, 't');
@@ -182,7 +184,7 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
       const rs = rows(ed);
       for (const dy of [0, 1, -1, 2]) {
         const r = rs[gt.y + dy] ?? [];
-        for (let x = gt.x; x < r.length - 2; x++) if (r[x] === '─' && r[x + 1] === '─' && r[x + 2] === '●') return { x: x + 2, y: gt.y + dy };
+        for (let x = gt.x; x < r.length - 2; x++) if (/[│├]/.test(r[x]!) && r[x + 1] === '─' && r[x + 2] === '●') return { x: x + 2, y: gt.y + dy };
       }
       throw new Error(`no free handle on gate_1:\n${capture(ed)}`);
     })();
@@ -201,7 +203,7 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
       const t = titleCell(ed, 'report_1');
       for (const dy of [0, 1, -1, 2]) {
         const r = rs[t.y + dy] ?? [];
-        for (let x = t.x; x < r.length - 2; x++) if (/[│├]/.test(r[x]!) && r[x + 1] === '─' && r[x + 2] === '●') return { x: x + 2, y: t.y + dy };
+        for (let x = t.x; x < r.length - 2; x++) if (r[x] === '≡' && r[x + 1] === '─' && r[x + 2] === '●') return { x: x + 2, y: t.y + dy };
       }
       throw new Error(`no free handle on report_1:\n${capture(ed)}`);
     })();
@@ -220,7 +222,7 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
     await waitFor('panned', () => titleCell(ed, 'done').x === before.x - 10, 5000);
     expect(titleCell(ed, 'done').y).toBe(before.y);
     expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
-    await click(button('[ Fit ]'));
+    typeKeys(ed, '0');
     await waitFor('all six visible', () => ['start', 'agent_1', 'command_1', 'gate_1', 'report_1', 'done'].every((id) => visible(ed, id)), 5000);
     await sleep(1600);
 
@@ -234,16 +236,16 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
 
     // 8. Undo takes the last edit back whole; Redo restores the exact file; Layout has nothing to move.
     const post = fs.readFileSync(file, 'utf8');
-    await click(button('[ Undo ]'));
+    await click(hint('u undo'));
     await waitFor('undo saved', () => !hasEdges('report_1.out->done')(), 5000);
-    await click(button('[ Redo ]'));
+    typeKeys(ed, 'U');
     await waitFor('redo saved', () => fs.readFileSync(file, 'utf8') === post, 5000);
-    await click(button('[ Layout ]'));
+    typeKeys(ed, 'L');
     await sleep(1600);
     expect(fs.readFileSync(file, 'utf8')).toBe(post);
 
     // 9. Validate: valid, or a diagnostics menu whose first row (clicked) closes it and selects.
-    await click(button('[ Validate ]'));
+    typeKeys(ed, 'V');
     const verdict = await waitFor('validated', () => (capture(ed).includes('valid ✓') ? 'valid' : capture(ed).includes('[1] ') ? 'menu' : null), 5000);
     if (verdict === 'menu') {
       const row = findText(ed, '[1] ')!;
@@ -252,12 +254,12 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
     }
     execFileSync(BIN, ['validate', file], { cwd: e.repo, env: e.env, encoding: 'utf8' });
 
-    // 10. Run ▶ → task (typed) → [Enter] ok → [Enter/S] Start → the run starts.
-    await click(button('[ Run ▶ ]'));
+    // 10. `r run` → task (typed) → enter ok → [Enter/S] Start → the run starts.
+    await click(hint('r run'));
     await waitFor('run prompt', () => capture(ed).includes('Run it: task input'), 10_000);
     typeKeys(ed, 'make it so');
     await waitFor('task typed', () => capture(ed).includes('make it so'), 5000);
-    const okBtn = findText(ed, '[Enter] ok')!;
+    const okBtn = findText(ed, 'enter ok')!;
     await click({ x: okBtn.x + 1, y: okBtn.y });
     await waitFor('launch confirmation', () => capture(ed).includes('[Enter/S] Start'), 15_000);
     const start = findText(ed, '[Enter/S] Start')!;
@@ -281,7 +283,7 @@ async function pixelCheck(
 ): Promise<void> {
   const { session, ed } = open('m6p', { REX_WF_PIXELS: '1' });
   const file = path.join(e.repo, '.rex-wf', 'workflows', 'm6p.json');
-  await waitFor('pixel editor up', () => capture(ed).includes('editing m6p.json'), 20_000);
+  await waitFor('pixel editor up', () => capture(ed).includes('m6p · editing'), 20_000);
   await sleep(800);
   typeKeys(ed, 't');
   await sleep(300);
@@ -292,7 +294,7 @@ async function pixelCheck(
   }
   const s = titleCell(ed, 'start');
   const d = titleCell(ed, 'done');
-  const target = { x: Math.round((s.x + 5 + d.x) / 2), y: s.y - 2 }; // the start → done line runs between the circles, over their names
+  const target = { x: Math.round((s.x + d.x) / 2), y: s.y }; // on the start → done line
   const tool = toolCell(ed, '◉  Agent');
   ev(session, ed, 'press', tool);
   for (let i = 1; i <= 5; i++) ev(session, ed, 'motion', { x: Math.round(tool.x + ((target.x - tool.x) * i) / 5), y: Math.round(tool.y + ((target.y - tool.y) * i) / 5) });
@@ -304,7 +306,7 @@ async function pixelCheck(
   await sleep(500);
   const screen = capture(ed);
   expect(screen).not.toMatch(/[╭╮╰╯]/);
-  const lines = screen.split('\n');
-  const above = lines.slice(0, lines.findLastIndex((l) => /^─{20,}/.test(l))).join('\n');
+  const above = screen.trimEnd().split('\n').slice(2, -2).join('\n');
+  expect(above).toContain('◉ agent_1');
   expect(above).not.toMatch(/[─│┌┐└┘▶▲]{2,}|[─│]/);
 }

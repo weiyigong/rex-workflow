@@ -49,7 +49,7 @@ function open(name: string, args: string[], extra: Record<string, string>) {
   };
 }
 
-/** How bright each image in `bytes` is where it is filled, 0 to 255. Lines and arrows have no fill to speak of. */
+/** How bright each image in `bytes` is where it is filled, 0 to 255: only the card of the selected step is. */
 function fills(bytes: string): number[] {
   const out: number[] = [];
   let data = '';
@@ -62,8 +62,7 @@ function fills(bytes: string): number[] {
     if (k.get('m') === '1') continue;
     const px = inflateSync(Buffer.from(data, 'base64'));
     let [n, sum] = [0, 0];
-    // softFill's opacity, which no stroke and no plate has
-    for (let i = 0; i < px.length; i += 4) if (Math.abs(px[i + 3]! - 240) <= 1) (n++, (sum += 0.2126 * px[i]! + 0.7152 * px[i + 1]! + 0.0722 * px[i + 2]!));
+    for (let i = 0; i < px.length; i += 4) if (px[i + 3] === 255) (n++, (sum += 0.2126 * px[i]! + 0.7152 * px[i + 1]! + 0.0722 * px[i + 2]!));
     if (n > size * 0.3) out.push(sum / n);
     size = 0;
   }
@@ -73,7 +72,7 @@ function fills(bytes: string): number[] {
 describe.skipIf(!isolatedServerOk())('A theme that changes under an open canvas (isolated Rex)', { timeout: 90_000 }, () => {
   it.each([
     ['the monitor', ['demo'], '1', 'Test failed'],
-    ['the editor', ['canvas', '--edit', 'wf'], '1', 'editing wf.json'],
+    ['the editor', ['canvas', '--edit', 'wf'], '1', '· editing'],
     ['the monitor', ['demo'], '0', 'Test failed'],
   ] as const)('%s (%s) redraws in the new colours, dark and light and back, in focus (REX_WF_PIXELS=%s)', async (_name, args, pixels, ready) => {
     const p = open(`theme-${args[0]}-${pixels}`, [...args], { REX_WF_PIXELS: pixels });
@@ -82,17 +81,19 @@ describe.skipIf(!isolatedServerOk())('A theme that changes under an open canvas 
     p.type('\x1b[I'); // in focus, and never out of it again
     p.set('dark');
     await new Promise((r) => setTimeout(r, 1000));
+    p.type('\t'); // a step is selected
+    await new Promise((r) => setTimeout(r, 1000));
     const screen = p.text();
     for (const look of ['light', 'dark', 'light'] as const) {
       const from = p.mark();
       p.set(look);
       const [now, old] = [palette(look === 'dark'), palette(look !== 'dark')];
-      await waitFor(`${look} text`, () => p.since(from).includes(now.barBg), 5000, 50);
+      await waitFor(`${look} text`, () => p.since(from).includes(now.fg), 5000, 50);
       await new Promise((r) => setTimeout(r, 500));
       const wrote = p.since(from);
-      expect(wrote).not.toContain(old.barBg);
+      expect(wrote).not.toContain(old.fg);
       const lit = fills(wrote);
-      if (pixels === '1') expect(lit.length).toBeGreaterThanOrEqual(2);
+      if (pixels === '1') expect(lit.length).toBeGreaterThanOrEqual(1);
       else expect(wrote).not.toContain('\x1b_G');
       for (const l of lit) look === 'dark' ? expect(l).toBeLessThan(100) : expect(l).toBeGreaterThan(180);
       expect(p.text()).toBe(screen); // the report typed nothing, and no text moved

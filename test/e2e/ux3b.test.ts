@@ -178,7 +178,7 @@ describe.skipIf(!isolatedServerOk())('Live motion (isolated Rex)', { timeout: 15
     await sleep(6000); // the canvas looks every five seconds
     expect(deliveries(await status(r.e, 'again'))).toEqual(deliveries(before));
     expect(p.since(from)).toMatch(SPINNER);
-    expect(p.since(from)).not.toContain('●');
+    expect(p.since(from).replaceAll('● live', '')).not.toContain('●'); // the header says that it is connected again
     const mark = p.mark();
     r.go(2);
     await r.reaches('sign', 'waiting on you', 2);

@@ -181,7 +181,7 @@ fs.renameSync(out + '.tmp', out);
       for (let i = 0; i < old.length; i++) key('backspace');
       type(text);
     };
-    await shows('Validate');
+    await shows('· editing');
     for (let i = 0; i < 6 && !screen().includes('say · command'); i++) {
       let was = screen();
       key('tab');

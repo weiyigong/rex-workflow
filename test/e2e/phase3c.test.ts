@@ -101,7 +101,7 @@ describe.skipIf(!ok)('Phase 3c acceptance (isolated Rex)', () => {
     const run = 'vars';
     cleanups.push(() => teardown(e, run));
     const ed = openPane(e, ['canvas', '--edit', 'wf']);
-    await ed.shows('Validate');
+    await ed.shows('· editing');
     await ed.shows('say');
     for (let i = 0; i < 6 && !ed.screen().includes('say · command'); i++) {
       ed.key('tab');

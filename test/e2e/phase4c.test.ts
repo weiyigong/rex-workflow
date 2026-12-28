@@ -205,8 +205,8 @@ describe.skipIf(!ok)('Phase 4c acceptance (isolated Rex)', () => {
     const file = path.join(e.repo, '.rex-wf', 'workflows', 'wf.json');
     const saved = () => JSON.parse(fs.readFileSync(file, 'utf8')) as { nodes: object[]; edges: object[]; notifications?: object[] };
     const before = saved();
-    await shows('[ Settings ]');
-    click('[ Settings ]');
+    await shows('· editing');
+    type(',');
     await shows('Workflow settings');
     click('+ Command hook');
     await shows('./notify.sh');
@@ -226,7 +226,7 @@ describe.skipIf(!ok)('Phase 4c acceptance (isolated Rex)', () => {
     type('U');
     await waitFor('redo', () => saved().notifications);
     expect(saved()).toEqual({ ...before, notifications: [hook] });
-    // Opened again by its key, it shows the hook on one line.
+    // Opened again, it shows the hook on one line.
     type(',');
     await shows(/notify.*hold, finish · \.\/tell\.sh/);
     key('escape');

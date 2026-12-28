@@ -89,6 +89,13 @@ function slot(p: Pane, node: string, under = false): Cell {
   if (!near[0]) throw new Error(`no + ${under ? 'under' : 'after'} ${node}:\n${p.text()}`);
   return near[0];
 }
+/** Select a step by its key; its `+` marks then show. */
+const pick = async (p: Pane, node: string) => {
+  for (let i = 0; i < 12 && !p.text().trimEnd().split('\n').at(-2)!.startsWith(` ${node} `); i++) {
+    p.key('tab');
+    await sleep(250);
+  }
+};
 /** Click a menu row by its label. */
 const choose = async (p: Pane, label: string) => {
   await p.shows(`] ${label}`);
@@ -109,7 +116,7 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     const saved = () => JSON.parse(fs.readFileSync(file, 'utf8')) as Wf;
     const edges = () => saved().edges.map((x) => `${x.from}->${x.to}`);
     const p = open(e, ['canvas', '--edit', 'panel']);
-    await p.shows('editing panel.json', 20_000);
+    await p.shows('panel · editing', 20_000);
     for (const [cols, rows] of [[80, 24], [100, 30], [120, 40], [160, 45]] as const) {
       p.resize(cols, rows);
       await waitFor(`${cols} columns`, () => p.screen().some((l) => l.length === cols && l.join('').startsWith('────')), 10_000);
@@ -128,6 +135,7 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
       await waitFor('one undo restores the file', () => fs.readFileSync(file, 'utf8') === bytes, 5000);
     };
     // A gate into synthesize → report, from the + on that line.
+    await pick(p, 'synthesize');
     await p.click(slot(p, 'synthesize'));
     await p.shows('Insert into synthesize.done → report');
     await choose(p, 'Human Gate');
@@ -136,6 +144,7 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     await undone();
 
     // A test step beside the panel, dropped on the + under its last member.
+    await pick(p, 'panel_3');
     await p.drag(p.find('Test'), slot(p, 'panel_3', true));
     await waitFor('branch added', () => edges().includes('start.out->test_1') && edges().includes('test_1.ok->join_panel'), 5000).catch((err) => { throw new Error(`${err.message}\n${p.text()}\n${edges()}`); });
     expect(saved().nodes.some((n) => n.ui)).toBe(false);
@@ -158,8 +167,8 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     const file = path.join(e.repo, '.rex-wf', 'workflows', 'wf.json');
     const agent = () => (JSON.parse(fs.readFileSync(file, 'utf8')) as Wf).nodes.find((n) => n.type === 'agent')?.agent;
     let p = open(e, ['canvas', '--edit', 'wf']);
-    await p.shows('editing wf.json', 20_000);
-    await p.click(slot(p, 'start'));
+    await p.shows('wf · editing', 20_000);
+    await p.click(slot(p, '○'));
     await choose(p, 'Custom Agent');
     await p.shows('type to search');
     p.type('poet');
@@ -181,7 +190,7 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     p.close();
 
     p = open(e, ['canvas', '--edit', 'wf']);
-    await p.shows('editing wf.json', 20_000);
+    await p.shows('wf · editing', 20_000);
     await p.click(p.find('agent_1'));
     await p.shows('agent_1 · agent');
     for (const s of ['poet', 'opus', 'high', 'Answer in rhyme.', 'from the project library', 'inherited']) expect(p.text()).toContain(s);
@@ -199,7 +208,7 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     expect(JSON.parse(fs.readFileSync(lib, 'utf8'))).toEqual(want);
   }, 120_000);
 
-  it('3b.3 · a live run shows shapes and state badges; a click on a gate’s diamond opens its card and decides nothing', async () => {
+  it('3b.3 · a live run shows cards and their states; a click on a gate opens its card and decides nothing', async () => {
     const wf = {
       version: 1, name: 'wf', agents: { coder: { provider: 'claude' } },
       nodes: [{ id: 'start', type: 'start' }, { id: 'work', type: 'agent', agent: 'coder', prompt: '{{run.input}}' }, { id: 'sign', type: 'gate' }, { id: 'done', type: 'end', outcome: 'completed' }],
@@ -213,8 +222,8 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     const p = open(e, ['canvas', '--run', run]);
     await p.shows('◆ your call', 30_000);
     const text = p.text();
-    for (const s of ['│ ▶ ', '║ ■ ║', '╱╲  sign', '◉ work', '✓ done', 'claude']) expect(text).toContain(s);
-    await p.click(p.find('╱╲'));
+    for (const s of ['○', '◎', '◇ sign', '⚠ you', '◉ work', /✓ \d+s/]) expect(text).toMatch(s);
+    await p.click(p.find('◇ sign'));
     await p.shows('Your decision · sign · iter 1');
     await sleep(500);
     expect(events(e, run).filter((x) => x.t === 'gate_decided')).toEqual([]);
@@ -227,11 +236,11 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     const e = makeEnv('p3b-px', plain, {}, {}, (repo) => fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'duo.json'), JSON.stringify(generateWorkflow('solo', {}), null, 2)));
     const file = path.join(e.repo, '.rex-wf', 'workflows', 'duo.json');
     const bytes = fs.readFileSync(file, 'utf8');
-    const above = (p: Pane) => { const t = p.text().split('\n'); return t.slice(0, t.findLastIndex((l) => /^─{20,}/.test(l))).join('\n'); };
+    const above = (p: Pane) => p.text().trimEnd().split('\n').slice(2, -2).join('\n'); // the graph alone
     const outline = /[╭╮╰╯╱╲║═]/;
     for (const mode of ['0', 'auto', '1']) {
       const p = open(e, ['canvas', '--edit', 'duo'], { columns: 180, rows: 40 }, { REX_WF_PIXELS: mode });
-      await p.shows('editing duo.json', 20_000);
+      await p.shows('· editing', 20_000);
       await sleep(600);
       const cells = outline.test(above(p));
       if (mode !== '1') expect(cells, mode).toBe(true);
@@ -250,7 +259,7 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
       await waitFor(`${mode}: outlines are sprites`, () => !outline.test(above(p)), 5000);
       const t = above(p);
       expect(t).not.toMatch(/[─│┌┐└┘▶▲]{2,}|[─│]/);
-      for (const s of ['▶', '■', 'start', 'done', '◉ worker', '>_ test', 'land_gate', 'claude']) expect(t).toContain(s);
+      for (const s of ['○', '◎', '◉ worker', '>_ test', '◇ land_gate']) expect(t).toContain(s);
       p.type('g');
       await waitFor(`${mode}: cells back`, () => outline.test(above(p)), 5000);
       p.close();

@@ -474,7 +474,7 @@ describe.skipIf(!ok)('UX.4b without the plugin', { timeout: 90_000 }, () => {
       expect(blocks.filter((b: { flavor: string }) => b.flavor.startsWith('com.rexwf'))).toEqual([]);
       const screen = (b: string) => plain('capture', '-s', b, '-b', b);
       const on = (b: string, what: string) => waitFor(`${what} on the screen`, () => screen(b).includes(what), 20_000, 200).catch((err: Error) => { throw new Error(`${err.message}\n${screen(b)}`); });
-      await on(canvas, 'Enter decide');
+      await on(canvas, 'd decide sign');
       plain('send-key', '-s', canvas, '-b', canvas, 'enter');
       await on(canvas, 'Your decision · sign · iter 1');
       plain('send-key', '-s', canvas, '-b', canvas, 'y');

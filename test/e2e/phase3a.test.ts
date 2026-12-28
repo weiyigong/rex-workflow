@@ -74,7 +74,7 @@ exec rex "$@"
     },
     selected: () => {
       const l = screen();
-      return l[l.findLastIndex((x) => /^─{20,}/.test(x)) + 1]?.trim() ?? '';
+      return l[l.findLastIndex((x) => x.trim()) - 1]?.trim() ?? ''; // the line over the keys
     },
   };
 }
@@ -129,7 +129,11 @@ describe.skipIf(!ok)('Phase 3a acceptance (isolated Rex)', () => {
     expect(started.code, started.stderr).toBe(0);
     await waitFor('the gate', async () => (await status(e, run)).nodes.some((n) => n.id === 'verdict' && n.status === 'waiting on you'));
     const canvas = openCanvas(e, run);
+    await canvas.shows('◉ Visit one');
+    canvas.type('L'); // the list marks open panes
     await waitFor('three open panes marked', () => canvas.screen().join('\n').split('↗').length === 4, 15_000);
+    canvas.type('L');
+    await canvas.shows('│ ◉ Visit one');
 
     // Remote Control off: the canvas says where the pane is and changes no focus anywhere.
     const before = activeWindow(panes.session);
@@ -231,7 +235,11 @@ describe.skipIf(!ok)('Phase 3a acceptance (isolated Rex)', () => {
 
     // Home opens the run's canvas in the same pane. Remote Control off: told where, nothing moves.
     home.key('enter');
-    await waitFor('the panel on the canvas', () => home.screen().join('\n').split('↗').length > 4);
+    await home.shows('│ ◉ panel_1');
+    home.type('L');
+    await waitFor('the panel’s panes marked open', () => home.screen().join('\n').split('↗').length >= 4);
+    home.type('L');
+    await home.shows('│ ◉ panel_1');
     const shown = activeWindow(panes.session);
     const away = names.findIndex((n) => windowOf(panes.session, panes.blocks[n]!) !== shown);
     await home.click(`panel_${away + 1}`);
