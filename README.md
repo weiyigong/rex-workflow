@@ -58,8 +58,8 @@ run history untouched.
    next file and `q` to close the pager. Outside Rex, press `Esc` to close the inline view.
 3. Press `r`, then `1` to retry. To practice an override instead, choose `2` to complete
    manually. The confirmation will still show the failed test and the override.
-4. At **Review diff**, press `Enter` to open the decision card. Its buttons open the diff and the
-   log. Press `y` to see the sample commit and its test result. Press `y` again to confirm, or `n`
+4. At **Review diff**, press `d`. You decide on the right, beside the graph, or on a card over it in a
+   small pane. The diff and the log are listed there too. Press `y` to see the sample commit and its test result. Press `y` again to confirm, or `n`
    to go back. After simulated landing, the run reads **ended**. Press `q` to quit and discard the
    temporary files.
 
@@ -227,13 +227,15 @@ for the cheat sheet:
 
 | Key | Action |
 |---|---|
-| arrows, `hjkl`, `Tab` / `Shift-Tab` | select a node |
+| arrows, `hjkl` | select a node |
+| `i` | show or hide the [Inspector](#the-inspector) |
+| `Tab` | go into the Inspector. Without it, `Tab` / `Shift-Tab` go from node to node |
 | `L` | switch between Graph and List |
 | `a` | show every route, or only those that matter now |
 | `d` | open the decision that waits. When several wait, it always asks which: `1`–`9`, or the arrows and `Enter` |
-| `Enter` or click | agent: go to its pane (`↗` in the list, or on the line over the keys, marks an open one) · shell: open its log, [live](#live-logs) while it runs · report: open it · gate: open its [decision card](#decide-a-gate) (opening it never decides) · a stage that is one card with counts: the list of its members (`Esc` goes back) |
+| `Enter` or click | agent: go to its pane (`↗` in the list, or on the line over the keys, marks an open one) · shell: open its log, [live](#live-logs) while it runs · report: open it · gate: open its [decision card](#decide-a-gate) (opening it never decides) · a stage that is one card with counts: the list of its members (`Esc` goes back). With the Inspector, `Enter` on any other step goes into its details, and a click only selects it |
 | `Esc` | follow the run again, or go to the step that the bottom row names |
-| `v` | view the output, log, report or diff: in a floating pager in Rex, else in the canvas |
+| `v` | view the output, log, report or diff [beside the canvas](#files-beside-the-canvas) |
 | `r` | [recovery menu](#recovery) |
 | `p` / `S` | pause or resume scheduling / stop the run |
 | `q` | quit the canvas (the run keeps going) |
@@ -253,7 +255,36 @@ Open a **Needs you** row in Home to jump to the exact node iteration, or use
 jump to a gate its decision card is open. That card opened by itself, so it asks you to press the
 first choice key again. Pending gates and holds also appear in Rex’s Activity sidebar through OSC 7501.
 
+### The Inspector
+
+In a pane of 96 columns or more, the right side tells about the step in use: how it is doing and why, its
+command or what comes next, its files, and every route to and from it with the retries so far. `i` hides it
+and shows it again; the selection stays.
+
+The keyboard is in one place at a time. `Tab`, `d` or a click on a row goes into the Inspector: `❯` is then on
+the row in use, `↑` `↓` go on and `Enter` opens it. `Esc` goes back one step: from the landing page or the
+note to the choices, to the graph, and to following the run.
+
+### Files beside the canvas
+
+In Rex 1.1 or later, a file that you pick (`Enter` or a click in the Inspector, `v`, or a file on the decision
+card) opens in Rex's file viewer, in a split on the right. The keyboard stays in the canvas.
+
+- There is one viewer for each canvas. The next file that you pick takes its place, together with the other files of that step
+  (`[` and `]` in the viewer). Selecting another step changes nothing in it.
+- A file that a step is writing is read again about once a second, until the step ends. If it grew after that,
+  the Inspector says `changed · open again`.
+- In a narrow pane the viewer takes the place of the Inspector. `d` brings the decision back.
+- If Rex cannot show a file, the canvas and the Inspector say which one, and which one is still open.
+- Close the viewer when you like. It opens again only with the next file that you pick.
+
+In an older Rex the files open in a floating pager, and outside Rex in the canvas. The demo always uses those.
+
 ### Decide a gate
+
+In a pane of 100 × 30 or more with the Inspector on, you decide in the Inspector. Otherwise, or when the facts of
+a landing do not fit there, a card opens over the graph. Both take the same steps and keys. In the Inspector `❯` is
+on the first choice from the start, and `Esc` goes from the note back to the choices.
 
 A pending gate opens a card with a summary of the review, buttons for the files behind it, and the
 choices with where each one leads.
@@ -346,7 +377,7 @@ you close it.
 - Colours and other control sequences in the output are removed.
 
 Outside Rex the log opens inside the canvas. `rex-wf log <node> [--run <id>] [--iter <n>]` opens it from
-any terminal. A step that has ended opens in your pager, as before.
+any terminal. The log of a step that has ended is among its files: `v`, or `Enter` in the Inspector.
 
 ### Editing with the mouse
 
@@ -396,7 +427,8 @@ drawn, to suit the width of the pane, and are not saved: opening or resizing nev
 
 Everything about a step is in its one form. Nothing changes until **[ Apply ]** (`Ctrl-S`), which is one
 undo step. **[ Cancel ]** drops the changes. `Esc` or a click on empty canvas closes the form too, but
-asks once when there are changes. `Tab` goes from control to control, `←` `→` change a choice, and what is wrong is
+asks once when there are changes. `i` opens the form of the selected step and closes it again, except in a
+text, where it is a letter. `Tab` goes from control to control, `←` `→` change a choice, and what is wrong is
 written under its control until it is put right.
 
 - **Agent**: a name from the agent list. Model, effort, permissions and role instructions show whether
