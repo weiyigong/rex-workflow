@@ -33,13 +33,16 @@ export class BoundInput {
     if (!term?.pending) this.bound = null; // it was no key, or it is done
   }
 
-  /** For the key that is complete now. Undefined: Rex does not say. More keys that came with it are bound to nothing. */
-  take(): BoundAction[] | undefined {
+  /**
+   * For the key that is complete now. `actions` undefined: Rex does not say. `seen`: Rex says that this key was pressed.
+   * It says so of one key: more that came with it are bound to nothing, and nobody was seen to press them.
+   */
+  take(): { actions: BoundAction[] | undefined; seen: boolean } {
     const b = this.bound;
-    if (!b) return undefined;
+    if (!b) return { actions: undefined, seen: false };
     const { used } = b;
     b.used = true;
-    return used ? [] : b.actions;
+    return used ? { actions: [], seen: false } : { actions: b.actions, seen: true };
   }
 
   clear(): void {

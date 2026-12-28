@@ -669,6 +669,29 @@ describe('pixel tier review fixes', () => {
     expect(row(draw(new Set(['long'])))[short.points[0]![0] + 1]).toBe(' ');
   });
 
+  it('PixelTier takes nothing from a terminal that is gone by the time it answers', async () => {
+    const theme = { fg: null, bg: null, dark: true };
+    const terminal = () => {
+      let answer!: (g: object) => void;
+      const term = Object.assign(new EventEmitter(), { probeGraphics: () => new Promise((r) => (answer = r)) }) as unknown as Term;
+      return { term, answer: (kitty: boolean) => answer({ kitty, cell: { w: 10, h: 20 } }) };
+    };
+    const px = new PixelTier();
+    const [first, second] = [terminal(), terminal()];
+    const early = px.init(first.term, theme);
+    px.close();
+    first.answer(true);
+    await early;
+    expect(px.toggle()).toContain('unavailable'); // no terminal, no pixels
+    const [a, b] = [px.init(first.term, theme), px.init(second.term, theme)];
+    second.answer(false);
+    await b;
+    first.answer(true);
+    await a;
+    expect(px.toggle()).toContain('unavailable'); // the one that is there has none
+    expect(px.on).toBe(false);
+  });
+
   it('PixelTier re-renders after a cell-size change, once, and not when a resize render already drew it', async () => {
     const prev = process.env.REX_WF_PIXELS;
     process.env.REX_WF_PIXELS = '1';

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -7,6 +9,25 @@ export function stateDir(): string {
 }
 
 export const defaultStateDir = (env: NodeJS.ProcessEnv = process.env): string => path.join(env.HOME || os.homedir(), '.local', 'state', 'rex-wf');
+
+/**
+ * Which state folder this process uses, without saying where it is: two processes with the same one talk to the same
+ * daemon, whenever that was started. A folder that is not there yet has the id that it will have.
+ */
+export function stateId(dir = stateDir()): string {
+  let at = path.resolve(dir);
+  for (let rest: string[] = [], up = at; ; ) {
+    try {
+      at = path.join(fs.realpathSync(up), ...rest);
+      break;
+    } catch {
+      if (path.dirname(up) === up) break;
+      rest = [path.basename(up), ...rest];
+      up = path.dirname(up);
+    }
+  }
+  return createHash('sha256').update(at).digest('hex').slice(0, 32);
+}
 
 export const daemonSocket = () => path.join(stateDir(), 'daemon.sock');
 export const daemonPidFile = () => path.join(stateDir(), 'daemon.pid');

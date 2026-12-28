@@ -8,7 +8,7 @@ import { runPathsOf } from '../engine/runsIndex.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { readHead } from './fileView.ts';
 import { type FileFact, NO_FACTS, type RunFacts, type StepDef } from './inspectorModel.ts';
-import { checkFile, runRoot } from './runFiles.ts';
+import { checkFile, runRoot } from '../engine/runFiles.ts';
 
 /** A diff larger than this is not counted: only its size shows. */
 const MAX_DIFF = 2 * 1024 * 1024;

@@ -8,10 +8,12 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { PLUGIN_NAME } from '../../src/plugin/contract.ts';
+import { stateId } from '../../src/engine/paths.ts';
+import { shellBlock } from '../../src/engine/rexClient.ts';
+import { OTHER_STATE, PLUGIN_NAME } from '../../src/plugin/contract.ts';
 import type { RunEvent } from '../../src/schema/events.ts';
 import { blockServer } from './blockServer.ts';
-import { type Env, SERVER, cli, daemonPid, events, git, ipc, isolatedServerOk, linear, makeEnv, status, teardown, template, waitFor } from './harness.ts';
+import { BIN, type Env, SERVER, cli, daemonPid, events, git, ipc, isolatedServerOk, linear, makeEnv, status, teardown, template, waitFor } from './harness.ts';
 
 const ok = isolatedServerOk();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -38,7 +40,7 @@ const review = {
 };
 
 interface Shown {
-  link: string; run: { run_id: string; state: string } | null; view: 'graph' | 'list'; all_routes: boolean; selected: string | null; inspector: { on: boolean; shown: boolean };
+  link: string; state_id: string; run: { run_id: string; repo: string; state: string } | null; view: 'graph' | 'list'; all_routes: boolean; selected: string | null; inspector: { on: boolean; shown: boolean };
   files: { index: number; name: string; file: string }[]; viewer: { block_id: string | null; file: string | null; refused: string | null } | null; deciding: string | null;
   opening: string | null; last: { status: string; message: string } | null; steps: { key: string; node_id: string; status: string }[];
 }
@@ -116,7 +118,29 @@ const signing = async (): Promise<{ s: string; b: string }> => {
     return b ? { s: (await status(e, 'signing')).rex_session!, b } : null;
   });
 };
-const idle = async (b: string) => { while ((await list(b)).deciding) await type(b, '\x1b'); };
+const idle = (b: string) => waitFor('no card', async () => {
+  if (!(await list(b)).deciding) return true;
+  await type(b, '\x1b');
+  return false;
+}, 15_000, 150);
+/** The canvas `b` shows this run of this repository, and the daemon knows it as an open canvas of it. */
+async function isCanvasOf(x: Env, run: string, b: string): Promise<void> {
+  const l = await until(b, `${run} in its canvas`, (y) => y.run);
+  expect(l).toMatchObject({ run: { run_id: run, repo: x.repo } });
+  expect(await text(b)).toContain(`· ${run} ·`);
+  const [step] = (await status(x, run)).nodes.filter((n) => n.iter > 0);
+  await waitFor(`the daemon to know the canvas of ${run}`, () =>
+    ipc<{ handled?: string[] }>(x, 'canvas_focus', { run_id: run, canvas_id: b, node_id: step!.id, iter: step!.iter, any_state: true }).handled?.includes(b), 15_000, 200);
+}
+/** What this test started, and nobody else: asked to stop, and made to if it does not. */
+async function stopDaemon(x: Env): Promise<void> {
+  const pid = daemonPid(x);
+  if (!pid) return;
+  process.kill(pid, 'SIGTERM');
+  await waitFor('the daemon to stop', () => daemonPid(x) !== pid, 10_000, 100).catch(() => {
+    if (daemonPid(x) === pid) process.kill(pid, 'SIGKILL');
+  });
+}
 async function restartPlugin(): Promise<void> {
   const { pid } = await plugin();
   await api('server.plugin_restart', { name: PLUGIN_NAME });
@@ -126,11 +150,16 @@ async function restartPlugin(): Promise<void> {
   });
   await r.pluginReady();
 }
-/** What Rex keeps of the blocks that show `run`. */
-const states = (run: string): object[] => fs.readdirSync(at('server'), { recursive: true, withFileTypes: true })
-  .filter((f) => f.isFile() && f.name === 'state.json').map((f) => fs.readFileSync(path.join(f.parentPath, f.name), 'utf8')).filter((t) => t.includes(`"run":"${run}"`)).map((t) => JSON.parse(t));
+/** What Rex keeps of the block `b`: in a folder that has the id of the block in its path. Each is of that block alone, and there is one at least. */
+const states = (b: string): Record<string, unknown>[] => {
+  const id = b.replace(/^block:/, '');
+  const all = fs.readdirSync(at('server'), { recursive: true, withFileTypes: true })
+    .filter((f) => f.isFile() && f.name === 'state.json' && f.parentPath.includes(id)).map((f) => JSON.parse(fs.readFileSync(path.join(f.parentPath, f.name), 'utf8')) as Record<string, unknown>);
+  if (!all.length) throw new Error(`Rex keeps nothing of ${b}`);
+  return all;
+};
 
-describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 120_000 }, () => {
+describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, () => {
   beforeAll(async () => {
     await r.install();
     fs.writeFileSync(at('keys.lua'), KEYS_LUA);
@@ -142,11 +171,13 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 120_000 }, 
   }, 90_000);
 
   afterAll(async () => {
-    const pid = daemonPid(e);
-    if (pid) process.kill(pid, 'SIGTERM');
-    await r.stop();
-    console.log(`UX.8 evidence in ${base}`);
-  }, 30_000);
+    try {
+      if (e) await stopDaemon(e);
+    } finally {
+      await r.stop();
+      console.log(`UX.8 evidence in ${base}`);
+    }
+  }, 40_000);
 
   it('ux8.1 · a run opens in a canvas block of its own, goes on by itself there, and is landed in its Inspector in two steps', async () => {
     const { s, b } = await startRun('wf', 'landing', ['--param', 'test_cmd=for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo "line $i"; sleep 0.5; done; test -f greet.txt']);
@@ -189,6 +220,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 120_000 }, 
   it('ux8.2 · its file viewer is the same one after the plugin was restarted, and stays closed once the user closed it', async () => {
     const { s, b } = await startRun('wf', 'files', ['--param', 'test_cmd=echo TESTED']);
     await size(b);
+    await isCanvasOf(e, 'files', b);
     await waiting('files', 'land_gate');
     await until(b, 'the gate', (l) => l.steps.some((x) => x.node_id === 'land_gate' && x.status === 'waiting on you'));
     await call(b, 'select', { key: 'worker' });
@@ -208,12 +240,13 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 120_000 }, 
     await until(b, 'the card', (l) => l.deciding === 'files/land_gate@1');
     await press(b, s, letter('n'), ...[...'xyzzy'].map(letter));
     await shows(b, 'xyzzy');
-    await waitFor('Rex to save the block', () => states('files').some((x) => (x as { viewerBlockId?: string }).viewerBlockId === v), 20_000, 200);
+    await waitFor('Rex to save the block', () => states(b).some((x) => x.viewerBlockId === v), 20_000, 200);
     await restartPlugin();
     const back = await until(b, 'the canvas to be back', (l) => l.run);
     expect(back).toMatchObject({ run: { run_id: 'files' }, viewer: { block_id: v, file: null }, deciding: null });
-    for (const x of states('files')) {
-      expect(Object.keys(x).sort()).toEqual(['allRoutes', 'inspectorOn', 'listView', 'run', 'selected', 'viewerBlockId']);
+    for (const x of states(b)) {
+      expect(x).toMatchObject({ run: 'files', repo: e.repo });
+      expect(Object.keys(x).sort()).toEqual(['allRoutes', 'inspectorOn', 'listView', 'repo', 'run', 'selected', 'viewerBlockId']);
       expect(JSON.stringify(x)).not.toMatch(/xyzzy|approved|waiting/);
     }
     await size(b);
@@ -224,7 +257,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 120_000 }, 
 
     await closeBlock(s, v);
     await until(b, 'that it is gone', (l) => !l.viewer?.block_id);
-    await waitFor('Rex to save that', () => states('files').every((x) => (x as { viewerBlockId?: string }).viewerBlockId === null), 20_000, 200);
+    await waitFor('Rex to save that', () => states(b).every((x) => x.viewerBlockId === null), 20_000, 200);
     await restartPlugin();
     await until(b, 'the canvas to be back again', (l) => l.run);
     await call(b, 'select', { key: 'worker' });
@@ -286,7 +319,28 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 120_000 }, 
     await until(late, 'the run', (l) => l.run);
     expect(await list(late)).toMatchObject({ deciding: null, selected: null });
     expect((await list(made.block_id)).deciding).toBeNull();
-    for (const x of [late, needs, home]) await closeBlock(s, x);
+    // One that names no run takes the active one, and Rex keeps that at once.
+    const any = await newBlock(s, 'canvas', {});
+    const taken = await until(any, 'some run', (l) => l.run);
+    await waitFor('Rex to save which one', () => states(any).some((x) => x.run === taken.run!.run_id && x.repo === taken.run!.repo), 20_000, 200);
+
+    // Where a terminal has the run, they go there: the kind of the canvas is nothing to them.
+    for (const x of [any, late]) await closeBlock(s, x);
+    const layout = shellBlock({ label: 'terminal', argv: [BIN, 'canvas', '--run', 'signing'], cwd: e.repo, env: { ...r.runEnv, REX_WF_NODE_BIN: process.execPath, PATH: process.env.PATH! } });
+    const { block_ids: [term] } = await api('session.new_window', { session_id: s, window_label: 'terminal', focus: false, layout });
+    await waitFor('the canvas in the terminal', () => ipc<{ handled?: string[] }>(e, 'canvas_focus', { run_id: 'signing', canvas_id: term, node_id: 'check', iter: n + 1, any_state: true }).handled?.includes(term), 20_000, 200);
+    await closeBlock(s, made.block_id);
+    await listed(needs, `signing/sign@${n + 1}`);
+    await call(needs, 'select', { key: `signing/sign@${n + 1}` });
+    expect(await go(needs, 'open_selected')).toMatchObject({ status: 'focused', block_id: term });
+    expect(await focusedBlock(s)).toBe(term);
+    await waitFor('the decision in the terminal', async () => /your decision/i.test(await rex('capture', '-s', term, '-b', term)), 15_000, 200);
+    expect((await blocksOf(s)).filter((x) => x.flavor === CANVAS)).toEqual([]);
+    await closeBlock(s, term);
+    const next = await go(needs, 'open_selected');
+    expect(next).toMatchObject({ status: 'focused' });
+    expect(await flavorOf(s, next.block_id)).toBe(CANVAS);
+    for (const x of [needs, home]) await closeBlock(s, x); // only now: a session without blocks is gone
   });
 
   it('ux8.4 · its keys are those that the user bound, text stays text, and a call decides nothing', async () => {
@@ -296,6 +350,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 120_000 }, 
     const before = recordOf('signing');
     const n = await turn();
     const owned = spawn('rex', ['-S', address, '--autostart=false', 'do', at('own.lua'), `s=${s}`, `b=${b}`], { env, cwd: base, stdio: 'ignore' });
+    const reaped = new Promise((done) => owned.once('exit', done));
     try {
       const footer = async () => (await text(b)).split('\n').at(-1)!;
       await waitFor('the default keys', async () => /L list.*\? help/.test(await footer()));
@@ -308,20 +363,26 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 120_000 }, 
       expect(help).toMatch(/x +switch between graph and list/);
       expect(help).toMatch(/\(no key\) +show every route/);
       await call(b, 'toggle_help');
-    } finally {
       owned.kill();
+      await reaped;
+      await press(b, s, letter('x'));
+      expect((await list(b)).view).toBe('list');
+      await press(b, s, letter('L'), letter('a'));
+      expect(await list(b)).toMatchObject({ view: 'list', all_routes: false });
+      await press(b, s, letter('x'));
+      await press(b, s, letter('d'), letter('n'), ...[...'xLaivdq'].map(letter));
+      await shows(b, 'xLaivdq');
+      expect(await list(b)).toMatchObject({ view: 'graph', all_routes: false, inspector: { on: true }, deciding: `signing/sign@${n}` });
+      await expect(call(b, 'toggle_view')).rejects.toThrow(/close it there first/);
+      await idle(b);
+    } finally {
+      try {
+        owned.kill();
+        await reaped;
+      } finally {
+        await configure(); // the next case has the keys of every user
+      }
     }
-    await press(b, s, letter('x'));
-    expect((await list(b)).view).toBe('list');
-    await press(b, s, letter('L'), letter('a'));
-    expect(await list(b)).toMatchObject({ view: 'list', all_routes: false });
-    await press(b, s, letter('x'));
-    await press(b, s, letter('d'), letter('n'), ...[...'xLaivdq'].map(letter));
-    await shows(b, 'xLaivdq');
-    expect(await list(b)).toMatchObject({ view: 'graph', all_routes: false, inspector: { on: true }, deciding: `signing/sign@${n}` });
-    await expect(call(b, 'toggle_view')).rejects.toThrow(/close it there first/);
-    await idle(b);
-    await configure();
 
     // Over `rex block call`, as another program would.
     expect(await call(b, 'toggle_view')).toEqual({ view: 'list' });
@@ -338,7 +399,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 120_000 }, 
     expect((await until(b, 'the file', (l) => l.last)).last).toMatchObject({ status: 'shown' });
     expect(await call(b, 'decide_selected')).toEqual({ status: 'shown', key: `signing/sign@${n}` });
     for (const m of ['decide_selected', 'open_file', 'focus_node']) await expect(call(b, m, { ...(m === 'focus_node' ? { node: 'sign' } : {}), choice: 'approved' }), m).rejects.toThrow(/does not take choice/);
-    for (const m of ['decide', 'gate_decide', 'pause', 'stop', 'recover']) await expect(call(b, m, { choice: 'approved' }), m).rejects.toThrow();
+    for (const m of ['decide', 'gate_decide', 'pause', 'resume', 'stop', 'recover']) await expect(call(b, m, { choice: 'approved' }), m).rejects.toThrow();
     await type(b, 'y'); // a program that types: this is the guarded first key, and no other comes
     await shows(b, 'This card opened by itself');
     await idle(b);
@@ -349,44 +410,67 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 120_000 }, 
     expect((await list(b)).run!.state).not.toBe('ended');
   });
 
-  it('ux8.5 · a run opens in a terminal where the plugin is of a Rex that was not tested, or is not there, and in a block once it is', async () => {
+  it('ux8.5 · a run opens in a terminal where the plugin is of a Rex that was not tested, has the runs of another state folder, or is not there, and in a block where it is right', async () => {
     // The daemon asks Rex through this one, which says that it is a newer one.
     const real = execFileSync('/bin/sh', ['-c', 'command -v rex'], { encoding: 'utf8' }).trim();
     fs.mkdirSync(at('newer'));
     fs.writeFileSync(at('newer', 'rex'), `#!/bin/sh\ncase "$*" in\n  *server.status*) '${real}' "$@" | sed -E 's/("api_revision": *)69/\\170/' ;;\n  *) exec '${real}' "$@" ;;\nesac\n`, { mode: 0o755 });
-    const plain = async (name: string, more: Record<string, string> = {}): Promise<string | undefined> => {
+    const sessions = async (): Promise<string[]> => (await api('session.list', {})).sessions.map((x: { session_id: string }) => x.session_id).sort();
+    /** Runs of a daemon with a state folder of its own. The plugin has that of `e`. Says in what each one opened. */
+    const plain = async (name: string, more: Record<string, string> = {}, runs = [name]): Promise<{ flavors: string[]; log: string }> => {
       const t = makeEnv(`ux8-${name}`, linear(), { worker: { hang: true } }, { ...r.runEnv, REX_WF_STATE_DIR: at(`wf-${name}`), ...more });
+      const flavors: string[] = [];
+      const mine: string[] = [];
       try {
-        const done = await cli(t, ['run', 'wf', '--input', 'x', '--run-id', name]);
-        expect(done.code, done.stderr).toBe(0);
-        const v = await waitFor('the canvas', async () => {
-          const x = await status(t, name);
-          return x.canvas_block ? x : null;
-        });
-        const blocks = await blocksOf(v.rex_session!);
-        expect(blocks.filter((x) => x.label === 'rex-wf canvas')).toHaveLength(1);
-        expect(blocks.filter((x) => x.flavor === 'com.rexwf.monitor')).toEqual([]);
-        const { flavor } = blocks.find((x) => x.block_id === v.canvas_block)!;
-        if (flavor === TERMINAL) await waitFor('the run in it', async () => (await rex('capture', '-s', v.canvas_block!, '-b', v.canvas_block!)).includes(name), 20_000, 200);
-        await api('session.kill', { session_id: v.rex_session }).catch(() => rex('kill', v.rex_session!));
-        return flavor;
+        for (const run of runs) {
+          const before = await sessions();
+          const done = await cli(t, ['run', 'wf', '--input', 'x', '--run-id', run]);
+          expect(done.code, done.stderr).toBe(0);
+          const v = await waitFor('the canvas', async () => {
+            const x = await status(t, run);
+            return x.canvas_block ? x : null;
+          });
+          mine.push(v.rex_session!);
+          // One session and one canvas, whatever was tried before.
+          expect((await sessions()).filter((x) => !before.includes(x))).toEqual([v.rex_session]);
+          const blocks = await blocksOf(v.rex_session!);
+          expect(blocks.filter((x) => x.label === 'rex-wf canvas')).toHaveLength(1);
+          expect(blocks.filter((x) => x.flavor.startsWith('com.rexwf') && x.block_id !== v.canvas_block)).toEqual([]);
+          flavors.push(blocks.find((x) => x.block_id === v.canvas_block)!.flavor);
+          await waitFor('the run in it', async () => (await rex('capture', '-s', v.canvas_block!, '-b', v.canvas_block!)).includes(run), 20_000, 200);
+        }
+        return { flavors, log: fs.readFileSync(path.join(at(`wf-${name}`), 'daemon.log'), 'utf8') };
       } finally {
-        const pid = daemonPid(t);
-        if (pid) process.kill(pid, 'SIGTERM');
+        try {
+          await stopDaemon(t); // first, or it would bring the canvases back
+        } finally {
+          for (const s of mine) await rex('kill', s).catch(() => undefined);
+        }
       }
     };
-    expect(await plain('untested', { PATH: `${at('newer')}:${process.env.PATH}` })).toBe(TERMINAL);
-    expect(await plain('tested')).toBe(CANVAS);
+    expect((await plain('untested', { PATH: `${at('newer')}:${process.env.PATH}` })).flavors).toEqual([TERMINAL]);
+    // The plugin would show nothing, or a run of the other folder. It says so itself, once for all runs of that daemon.
+    const other = await plain('mismatch', {}, ['mismatch', 'mismatch2']);
+    expect(other.flavors).toEqual([TERMINAL, TERMINAL]);
+    expect(other.log.split('\n').filter((l) => l.includes(OTHER_STATE))).toHaveLength(1);
+    const { s, b } = await startRun('review', 'tested');
+    expect(await flavorOf(s, b)).toBe(CANVAS);
+    await size(b);
+    await isCanvasOf(e, 'tested', b);
+    expect(await list(b)).toMatchObject({ state_id: stateId(at('wf')) });
     const lua = fs.readFileSync(at('init.lua'), 'utf8');
     fs.writeFileSync(at('init.lua'), '');
     try {
       await rex('config', 'reload');
       await waitFor('no plugin', async () => !(await api('server.status', {})).plugins?.some((p: { name: string; availability?: { state: string } }) => p.name === PLUGIN_NAME && p.availability?.state === 'available'));
-      expect(await plain('without')).toBe(TERMINAL);
+      expect((await plain('without')).flavors).toEqual([TERMINAL]);
     } finally {
       fs.writeFileSync(at('init.lua'), lua);
-      await rex('config', 'reload');
-      await r.pluginReady();
+      try {
+        await rex('config', 'reload');
+      } finally {
+        await r.pluginReady();
+      }
     }
   });
 });

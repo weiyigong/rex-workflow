@@ -62,7 +62,7 @@ export interface PluginBlock {
   /** A terminal opened, possibly in place of an earlier one: start it from nothing. */
   open(size: Size): void;
   resize(size: Size): void;
-  /** Its terminal was closed. There may be another one later. */
+  /** Its terminal was closed, or another one is about to take its place. What is written in here still goes to the old one. */
   detach?(): void;
   /**
    * `actions`: what the key in `data` is bound to, for the block to do or to leave (in a text field it is
@@ -74,8 +74,11 @@ export interface PluginBlock {
   call(method: string, args: Record<string, unknown>): unknown;
   /** Presentation preferences only: Rex writes them to disk. */
   save(): unknown;
-  /** Of what still goes on after this, the end of the process waits for a moment. */
-  close(): void | Promise<void>;
+  /**
+   * `permanent`: the block is gone. Else only this process ends, and Rex brings the block back in the next one.
+   * Of what still goes on after this, the end of the process waits for a moment.
+   */
+  close(o: { permanent: boolean }): void | Promise<void>;
 }
 
 export interface FlavorDef {
@@ -265,12 +268,14 @@ export function pipeIO(pipes: { input: number; output: number }): PluginIO {
 
 const STATE_FILE = 'state.json';
 /** How long the end of the process waits for blocks that have something to put away. */
-const LAST_WORD_MS = 1000;
+const LAST_WORD_MS = 2500;
 
 export class PluginConnection {
   private readonly def: PluginDef;
   private readonly io: PluginIO;
   private readonly blocks = new Map<string, Entry>();
+  /** What blocks that were closed still put away. */
+  private readonly closing = new Set<Promise<void>>();
   private endpoint = '';
   private ended = false;
 
@@ -343,18 +348,24 @@ export class PluginConnection {
   }
 
   private async shutdown(): Promise<void> {
-    const closing: Promise<void>[] = [];
     for (const [block_id, e] of this.blocks) {
-      this.guard(() => {
-        const done = e.block.close();
-        if (done) closing.push(done.catch(() => undefined));
-      });
+      this.close(e, false);
       if (e.stream) this.send({ type: 'data.closed', block_id, stream_id: e.stream.id, code: 7, count: e.stream.sent, message: 'the plugin is shutting down' });
       e.stream?.end();
     }
     this.blocks.clear();
-    if (closing.length) await Promise.race([Promise.all(closing), new Promise((r) => setTimeout(r, LAST_WORD_MS).unref())]);
+    if (this.closing.size) await Promise.race([Promise.all(this.closing), new Promise((r) => setTimeout(r, LAST_WORD_MS).unref())]);
     this.bye('shutdown');
+  }
+
+  /** Nobody waits for what the block still has to do, but for the end of the process. */
+  private close(e: Entry, permanent: boolean): void {
+    this.guard(() => {
+      const done = e.block.close({ permanent });
+      if (!done) return;
+      const over: Promise<void> = done.catch((err: Error) => this.io.log(err.stack ?? String(err))).finally(() => this.closing.delete(over));
+      this.closing.add(over);
+    });
   }
 
   private async answer(m: Msg, id: number): Promise<void> {
@@ -372,7 +383,7 @@ export class PluginConnection {
     const e = this.blocks.get(m.block_id ?? '');
     switch (m.type) {
       case 'block.close':
-        if (e) this.guard(() => void e.block.close());
+        if (e) this.close(e, true);
         e?.stream?.end();
         this.blocks.delete(m.block_id ?? '');
         return;
@@ -396,8 +407,11 @@ export class PluginConnection {
     const flavor = this.def.flavors.find((f) => f.name === m.flavor);
     if (!flavor) throw new MethodError('not_found', `no block type ${String(m.flavor)}`);
     let entry: Entry | null = null;
+    /** What the block says while it is being made. */
+    const early: [string, object][] = [];
     const act = (type: string, payload: object) => {
       if (entry) this.send({ type: 'block.action', block_id, seq: ++entry.seq, action: { type, payload } });
+      else early.push([type, payload]);
     };
     const ctx: BlockContext = {
       id: block_id,
@@ -407,10 +421,17 @@ export class PluginConnection {
       // An action like any other: Rex ignores a `checkpoint` message of its own without a word.
       checkpoint: () => act('checkpoint', {}),
     };
-    void this.blocks.get(block_id)?.block.close();
+    const old = this.blocks.get(block_id);
+    if (old) {
+      this.close(old, false); // the block goes on, as another object
+      old.stream?.end();
+      old.stream = null; // so that nothing from it counts any more
+      this.blocks.delete(block_id);
+    }
     const block = flavor.create(ctx, m.options ?? {}, m.type === 'block.restore' ? this.savedState(m.dir) : null);
     entry = { block, seq: 0, stream: null };
     this.blocks.set(block_id, entry);
+    for (const [type, payload] of early) act(type, payload);
     block.keysChanged(defaultKeys(this.def));
   }
 
@@ -433,6 +454,7 @@ export class PluginConnection {
         this.guard(() => e.block.detach?.());
       },
     });
+    if (e.stream) this.guard(() => e.block.detach?.());
     e.stream?.end();
     e.stream = stream;
     e.block.open(size);

@@ -77,7 +77,10 @@ export function blockServer(name: string, ok: boolean, rows = 20, files = false)
       if (!s || s.exitCode !== null) return;
       const gone = new Promise((r) => s.once('exit', r));
       s.kill(signal);
+      // One that does not stop by itself is not left behind.
+      const late = setTimeout(() => s.kill('SIGKILL'), 10_000);
       await gone;
+      clearTimeout(late);
     },
     plugin, pluginReady,
     focusedBlock: async (session: string): Promise<string> => {

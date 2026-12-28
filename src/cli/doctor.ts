@@ -6,8 +6,8 @@ import { daemonSocket, runsIndexFile, stateDir } from '../engine/paths.ts';
 import { detectProviders } from '../engine/providers/detect.ts';
 import { PROTOCOL_VERSION } from '../schema/ipc.ts';
 import { pluginCapability } from '../engine/presentationHost.ts';
-import type { ServerStatus } from '../engine/rexClient.ts';
-import { PLUGIN_NAME, PLUGIN_VERSION, RESTART_COMMAND } from '../plugin/contract.ts';
+import { type ServerStatus, offersFlavor } from '../engine/rexClient.ts';
+import { CANVAS, PLUGIN_NAME, PLUGIN_VERSION, RESTART_COMMAND, flavorName } from '../plugin/contract.ts';
 import { defaultConfigPath, findBlock } from './initLua.ts';
 import { collisions, luaBindings, type Binding } from './luaBindings.ts';
 import { checkConfig, executable, readOnlyRex, rexBinary } from './rexCheck.ts';
@@ -155,13 +155,16 @@ function luaChecks(checks: Check[], bin: string | null, env: NodeJS.ProcessEnv) 
 /** The opt-in Rex 1.1 blocks. Everything else works without them, so nothing here is a failure. */
 function pluginCheck(checks: Check[], bin: string | null, env: NodeJS.ProcessEnv): void {
   const name = 'plugin';
+  const ask = (...args: string[]): unknown => {
+    if (!bin) throw new Error('Rex CLI not found');
+    const r = readOnlyRex(bin, args, env);
+    if (r.error) throw r.error;
+    if (r.status !== 0) throw new Error(r.stderr.trim() || `rex ${args.join(' ')} failed`);
+    return JSON.parse(r.stdout);
+  };
   let status: ServerStatus | null;
   try {
-    if (!bin) throw new Error('Rex CLI not found');
-    const r = readOnlyRex(bin, ['api', 'call', 'server.status'], env);
-    if (r.error) throw r.error;
-    if (r.status !== 0) throw new Error(r.stderr.trim() || 'server.status failed');
-    status = JSON.parse(r.stdout) as ServerStatus | null;
+    status = ask('api', 'call', 'server.status') as ServerStatus | null;
   } catch (e) {
     checks.push({ name, status: 'warn', message: `Configured, but its state is unknown: ${reason(e)}`, hint: 'Open Rex and retry.' });
     return;
@@ -174,6 +177,15 @@ function pluginCheck(checks: Check[], bin: string | null, env: NodeJS.ProcessEnv
   } else if (can.version !== PLUGIN_VERSION) {
     checks.push({ name, status: 'warn', message: `Rex runs version ${can.version ?? '?'}, and this rex-wf has ${PLUGIN_VERSION}`, hint: `Restart it: ${RESTART_COMMAND}. Blocks that are open now get new actions when Rex restarts, or when you open them again.`, details });
   } else {
+    // As a run asks before it opens in one: what the plugin's version says is not what Rex has of it.
+    let why = `Rex does not offer ${flavorName(CANVAS)}`;
+    let canvas = false;
+    try {
+      canvas = offersFlavor(ask('block', 'types', '--json'), flavorName(CANVAS));
+    } catch (e) {
+      why = `Rex did not say whether it has ${flavorName(CANVAS)}: ${reason(e)}`;
+    }
+    if (!canvas) return void checks.push({ name, status: 'warn', message: `Version ${can.version} is running, but runs use the terminal canvas: ${why}`, hint: `To try again: ${RESTART_COMMAND}`, details });
     checks.push({ name, status: 'pass', message: `Home, Needs You, Monitor and Canvas with the decision card: version ${can.version}, pid ${details?.pid ?? '?'}${details?.restarts ? `, restarted ${details.restarts} times` : ''}`, details });
   }
 }

@@ -71,7 +71,9 @@ const usedUp = (e: RunSnapshot['edges'][number]) => e.loop && e.traversals >= (e
 const sources = (d: EdgeDelivery): EdgeDelivery[] => d.via?.flatMap(sources) ?? [d];
 const baseName = (file: string) => file.slice(file.lastIndexOf('/') + 1);
 
-const OTHER_RUN = 'a different run now has this id';
+export const OTHER_RUN = 'a different run now has this id';
+/** The gate still waits, but what was confirmed is not what the choice does now. */
+const CHANGED = 'What you confirm changed: review it again';
 
 /** Not only the same id. The start is not known of a run that has only just begun. */
 export function sameRun(a: Pick<RunSnapshot, 'run_id' | 'repo' | 'started_at'>, b: Pick<RunSnapshot, 'run_id' | 'repo' | 'started_at'>): boolean {
@@ -266,8 +268,14 @@ export class DecisionModel {
       this.known = this.seen;
     }
     const why = waits ? null : this.whyGone(snap);
-    // Once it is another run, what that one says later is not about this decision.
-    if (p.kind === 'sending') p.goneWhy = p.goneWhy === OTHER_RUN ? OTHER_RUN : why; // the answer settles it
+    if (p.kind === 'sending') { // the answer settles it
+      // Once it is another run, what that one says later is not about this decision.
+      if (p.goneWhy === OTHER_RUN) return;
+      const changed = p.from.kind === 'confirming' && (p.goneWhy === CHANGED || this.termsOf(p.choice.id) !== p.terms);
+      // Also when it is as it was again: the user confirmed neither the change nor the way back.
+      if (changed && p.from.kind === 'confirming') p.from.acked = false;
+      p.goneWhy = why ?? (changed ? CHANGED : null);
+    }
     else if (why) this.phase = { kind: 'stale', why };
     else if (p.kind === 'confirming' && this.termsOf(p.choice.id) !== p.terms) this.changed(p.choice);
   }
@@ -368,8 +376,8 @@ export class DecisionModel {
     const p = this.phase;
     if (p.kind !== 'sending') return;
     if (r.ok) this.phase = { kind: 'decided', choice: p.choice };
-    else if (p.goneWhy) this.phase = { kind: 'stale', why: p.goneWhy };
-    else if (p.terms !== this.termsOf(p.choice.id)) this.changed(p.choice);
+    else if (p.goneWhy && p.goneWhy !== CHANGED) this.phase = { kind: 'stale', why: p.goneWhy };
+    else if (p.goneWhy || p.terms !== this.termsOf(p.choice.id)) this.changed(p.choice);
     else {
       this.phase = { kind: 'confirming', choice: p.choice, audit: auditOf(r.needs_confirm), acked: false, terms: p.terms };
       if (p.from.kind === 'confirming') this.notice = { text: 'What you confirm has changed: read it again', error: true };
@@ -380,9 +388,10 @@ export class DecisionModel {
   failed(message: string): void {
     const p = this.phase;
     if (p.kind !== 'sending') return;
-    this.notice = { text: message, error: true };
     // Back to the first step even from the confirm: its commit may be an old one now.
-    this.phase = p.goneWhy ? { kind: 'stale', why: p.goneWhy } : firstStep(p.choice);
+    if (p.goneWhy === CHANGED) this.changed(p.choice);
+    else this.phase = p.goneWhy ? { kind: 'stale', why: p.goneWhy } : firstStep(p.choice);
+    this.notice = { text: message, error: true };
   }
 }
 

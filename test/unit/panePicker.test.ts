@@ -265,7 +265,7 @@ describe('CanvasApp Rebind uses the pane picker', () => {
     // A slot not reached yet (no block_id) still holds its pane.
     a.update({ ...snap([{ id: 'agent_a', slot: 'a', block_id: 'b-fa' }, { id: 'agent_b', slot: 'b', block_id: null }]), bindings: { a: 'b-fa', b: 'b-fb' } });
     a.recoverMenu();
-    await a.onKey(ch('1'));
+    await a.onKey({ ...ch('1'), fresh: true });
     await a.mode.picker.refresh();
     expect(a.mode.picker.rows().map((r: any) => r.pane.block_id)).toEqual(['b-cl', 'b-fa']);
   });

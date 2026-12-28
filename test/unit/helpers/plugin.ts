@@ -151,6 +151,7 @@ export async function setupBlocks(runs: RunSnapshot[], o: BlockSetup | BlockSetu
   const went: [string, string, string][] = [];
   const started: Program[] = [];
   const viewed: [string, string[]][] = [];
+  const said: string[] = [];
   const feed = new DaemonFeed({ connect: daemon.connect, retryMs: 20, retryMaxMs: 40 });
   const go = (where: string) => async (from: string, step: Step) => (went.push([where, from, step.key]), outcome(where, step));
   const base = pluginDef({
@@ -163,7 +164,7 @@ export async function setupBlocks(runs: RunSnapshot[], o: BlockSetup | BlockSetu
     submit: s.submit ?? (async () => { throw new Error('nothing may be decided here'); }),
     discovery: { readIndex: () => ({}), ...s.discovery },
     ...(s.now ? { now: s.now } : {}),
-    canvas: { rex: (s.rex ?? {}) as RexClient, ...(s.control ? { connect: s.control } : {}), join: s.join ?? (async () => { throw new Error('no daemon'); }) },
+    canvas: { rex: { openBlocks: async () => new Set(), ...s.rex } as unknown as RexClient, log: (m) => void said.push(m), ...(s.control ? { connect: s.control } : {}), join: s.join ?? (async () => { throw new Error('no daemon'); }) },
   });
   const made = new Map<string, any>();
   const def: PluginDef = { ...base, flavors: base.flavors.map((f) => ({ ...f, create: (ctx, opts, saved) => { const b = f.create(ctx, opts, saved); made.set(ctx.id, b); return b; } })) };
@@ -214,5 +215,5 @@ export async function setupBlocks(runs: RunSnapshot[], o: BlockSetup | BlockSetu
     for (const b of made.values()) b.close();
     rex.cleanup();
   });
-  return { daemon, feed, rex, went, started, viewed, open, attach };
+  return { daemon, feed, rex, went, started, viewed, said, open, attach };
 }

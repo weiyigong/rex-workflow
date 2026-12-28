@@ -163,9 +163,10 @@ describe('offline shortcuts', () => {
 
 describe('the opt-in plugin', () => {
   const installed = () => fs.writeFileSync(config, renderBlock({ root: dir, bin: process.execPath, node: process.execPath, keys: 'none', plugin: true }));
-  const answering = (status: object | null) => {
+  const types = (...flavors: string[]) => ({ creators: [{ creator: 'com.rexwf', flavors: flavors.map((flavor) => ({ flavor })) }] });
+  const answering = (status: object | null, offered: object | null = types('com.rexwf.home', 'com.rexwf.canvas')) => {
     const normal = response;
-    response = (args) => (args[0] === 'api' ? status && JSON.stringify(status) : normal(args));
+    response = (args) => (args[0] === 'api' ? status && JSON.stringify(status) : args[0] === 'block' ? offered && JSON.stringify(offered) : normal(args));
   };
   const plugin = (more: object = {}) => ({ api_revision: 69, plugins: [{ name: PLUGIN_NAME, pid: 77, version: PLUGIN_VERSION, creators: ['com.rexwf'], ...more }] });
 
@@ -181,6 +182,24 @@ describe('the opt-in plugin', () => {
     expect((await doctor('--json')).check('plugin')).toMatchObject({ status: 'pass', message: `Home, Needs You, Monitor and Canvas with the decision card: version ${PLUGIN_VERSION}, pid 77, restarted 2 times` });
     const asked = vi.mocked(spawnSync).mock.calls.map(([, argv]) => argv as string[]).filter((a) => a.includes('api'));
     expect(asked.map((a) => a.slice(a.indexOf('api')))).toEqual([['api', 'call', 'server.status']]);
+  });
+
+  it.each([
+    ['does not offer it', types('com.rexwf.home', 'com.rexwf.needs_you'), /Rex does not offer com\.rexwf\.canvas/],
+    ['has no blocks at all', { creators: null }, /Rex does not offer com\.rexwf\.canvas/],
+    ['does not say', null, /Rex did not say whether it has com\.rexwf\.canvas: unavailable/],
+  ])('says that runs stay in a terminal where a healthy plugin of this version %s', async (_name, offered, message) => {
+    installed();
+    answering(plugin(), offered);
+    const r = await doctor('--json');
+    expect(r.check('plugin')).toMatchObject({ status: 'warn', message: expect.stringMatching(message), hint: expect.stringMatching(/plugin_restart/) });
+    expect(r.check('plugin')!.message).toMatch(/runs use the terminal canvas/);
+    expect(r.code).toBe(0);
+    // One more read-only call, in the same sandbox as the others.
+    const asked = vi.mocked(spawnSync).mock.calls.filter(([, argv]) => (argv as string[]).includes('types'));
+    expect(asked).toHaveLength(1);
+    expect((asked[0]![1] as string[]).slice(-3)).toEqual(['block', 'types', '--json']);
+    expect((asked[0]![2] as { timeout?: number }).timeout).toBeLessThanOrEqual(4000);
   });
 
   it.each([

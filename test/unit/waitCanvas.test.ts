@@ -159,9 +159,12 @@ describe('how a waiting step reads', () => {
     expect(a.mode.kind).toBe('normal');
     expect(text()).toContain('CI is in iteration 2 now');
     await a.onKey({ kind: 'char', ch: '1' });
+    await expect(items[0].run()).rejects.toThrow('nothing was done: CI is in iteration 2 now'); // chosen at the very moment at which it changed
     expect(call).not.toHaveBeenCalled();
-    await items[0].run(); // chosen at the very moment at which it changed: the daemon can tell
-    expect(call).toHaveBeenCalledWith('recover', expect.objectContaining({ node: 'w', action: 'complete', port: 'received', expected_iter: 1 }));
+    a.recoverMenu();
+    await a.mode.items[0].run();
+    expect(call).toHaveBeenCalledWith('recover', expect.objectContaining({ node: 'w', action: 'complete', port: 'received', expected_iter: 2 })); // so that the daemon can tell as well
+    a.uncover();
 
     await a.open();
     expect(a.mode.kind).toBe('signal');

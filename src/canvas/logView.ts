@@ -99,7 +99,7 @@ export class LogView {
     this.page = r.h - 2;
     this.wrapTo(r.w - 1);
     const top = this.top();
-    if (!this.rows.length) scr.text(r.x + 1, y, tail.exists || progress.finished_at ? '(no output)' : 'waiting for output…', { fg: p.dim }, r.w - 1);
+    if (!this.rows.length) scr.text(r.x + 1, y, tail.refused ? `the log is ${tail.refused}` : tail.exists || progress.finished_at ? '(no output)' : 'waiting for output…', { fg: tail.refused ? p.error : p.dim }, r.w - 1);
     for (let i = 0; i < this.page && top + i < this.rows.length; i++) scr.text(r.x, y + i, this.rows[top + i]!.text);
     if (top > 0) scr.put(end - 1, y, '↑', { fg: p.dim });
     if (top + this.page < this.rows.length) scr.put(end - 1, y + this.page - 1, '↓', { fg: p.dim });
@@ -108,6 +108,7 @@ export class LogView {
     scr.fill(r.x, foot, r.w, 1, ' ', bar);
     const keys = `${this.at ? '[G] follow' : progress.finished_at ? 'finished' : 'following'}  ↑↓ scroll  [q] close`;
     x = scr.text(r.x + 1, foot, keys, { ...bar, fg: this.at ? p.accent : p.dim }, r.w - 1);
+    if (tail.refused) return void scr.text(x + 3, foot, `the log is ${tail.refused}`, { ...bar, fg: p.error }, end - x - 3);
     if (tail.cut) x = scr.text(x + 3, foot, 'only the end is shown · all of it:', { ...bar, fg: p.quiet }, end - x - 3) - 2;
     if (end - x > 16) scr.text(x + 3, foot, fitTail(tail.file, end - x - 4), { ...bar, fg: p.dim });
   }

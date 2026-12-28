@@ -9,7 +9,8 @@ import { CANVAS_METHODS, type CanvasDaemon, CanvasLink } from '../../src/plugin/
 import { readCanvasPreferences, readOptions } from '../../src/plugin/canvasBlock.ts';
 import { runControl } from '../../src/plugin/control.ts';
 import { only } from '../../src/plugin/daemonFeed.ts';
-import { daemonSocket } from '../../src/engine/paths.ts';
+import { readReturns } from '../../src/engine/canvasReturn.ts';
+import { daemonSocket, stateId } from '../../src/engine/paths.ts';
 import type { ViewerAnswer } from '../../src/engine/rexClient.ts';
 import { type CanvasFocusEvent, type IpcEvent, type NodeView, PROTOCOL_VERSION, type RunSnapshot } from '../../src/schema/ipc.ts';
 import { SHA, decision, needs } from './helpers/decision.ts';
@@ -46,9 +47,11 @@ const working = (nodes: Partial<NodeView>[] = [CODER], over: Partial<RunSnapshot
 function viewerRex(o: { offers?: boolean; answer?: () => ViewerAnswer; wait?: Promise<void> } = {}) {
   const calls: string[] = [];
   const open = new Set<string>(['block:coder']);
+  /** Of blocks that are no viewers. */
+  const flavors: Record<string, string> = {};
   let made = 0;
   return {
-    calls, open,
+    calls, open, flavors,
     offers: async () => o.offers ?? true,
     openBlocks: async (ids: string[]) => new Set(ids.filter((b) => open.has(b))),
     blockExists: async (b: string) => open.has(b),
@@ -58,7 +61,7 @@ function viewerRex(o: { offers?: boolean; answer?: () => ViewerAnswer; wait?: Pr
     closeBlock: async (id: string) => { calls.push(`close ${id}`); open.delete(id); },
     jump: async (from: string, to: string) => { calls.push(`jump ${from} ${to}`); return { status: 'focused', origin: { session_id: 'session:s', window_id: null } }; },
     sessionOf: async () => 'session:s',
-    listBlocks: async () => [{ block_id: 'b', window_id: 'window:w' }],
+    listBlocks: async () => [{ block_id: 'b', window_id: 'window:w' }, ...[...open].map((block_id) => ({ block_id, window_id: 'window:w', flavor: flavors[block_id] ?? (block_id === 'block:coder' ? 'com.superlogical.terminal.shell' : 'com.superlogical.viewer.file') }))],
     newFloating: async (_s: string, _w: string, spec: { argv: string[] }) => void calls.push(`floating ${JSON.stringify(spec.argv)}`),
   };
 }
@@ -313,10 +316,10 @@ describe('the run it shows', () => {
 
   it('is refused with options that mean nothing, before there is a block', async () => {
     const t = await setupBlocks([]);
-    for (const options of [{ bogus: 1 }, { run: 5 }, { run: '' }, { iter: 2 }, { node: 'a', iter: 0 }, { node: 'a', iter: 1.5 }, { node: 'a', pending_gate: 'yes' }]) {
+    for (const options of [{ bogus: 1 }, { run: 5 }, { run: '' }, { iter: 2 }, { node: 'a', iter: 0 }, { node: 'a', iter: 1.5 }, { node: 'a', pending_gate: 'yes' }, { repo: '/repo' }, { run: 'r'.repeat(513) }, { run: 'r', repo: '/r'.repeat(300) }, { run: 'r', node: 'n'.repeat(513) }]) {
       expect((await t.rex.create('x', 'canvas', options)).error, JSON.stringify(options)).toMatchObject({ code: 'bad_request' });
     }
-    expect(readOptions({ run: 'r', node: 'n', iter: 2, pending_gate: true, any_state: false })).toEqual({ run: 'r', target: { node_id: 'n', iter: 2, pending_gate: true } });
+    expect(readOptions({ run: 'r', node: 'n', iter: 2, pending_gate: true, any_state: false })).toEqual({ run: 'r', repo: null, target: { node_id: 'n', iter: 2, pending_gate: true } });
   });
 });
 
@@ -427,8 +430,8 @@ describe('canvas_focus', () => {
 describe('what is saved', () => {
   it('is how it looks, with each change, and nothing else', async () => {
     const t = await canvas([landing(), working([CODER], { run_id: 'r2' })]);
-    expect(t.saved()).toEqual({ run: 'r1', listView: false, allRoutes: false, inspectorOn: true, selected: null, viewerBlockId: null });
-    expect(t.b.checkpoints()).toBe(0);
+    expect(t.saved()).toEqual({ run: 'r1', repo, listView: false, allRoutes: false, inspectorOn: true, selected: null, viewerBlockId: null });
+    expect(t.b.checkpoints()).toBe(1);
     for (const [k, want] of [['a', { allRoutes: true }], ['L', { listView: true }], ['i', { inspectorOn: false }]] as const) {
       const before = t.b.checkpoints();
       await t.keys(k);
@@ -450,18 +453,18 @@ describe('what is saved', () => {
     for (const c of 'my secret words') await t.b.press(c);
     expect(t.b.screen()).toContain('my secret words');
     const all = JSON.stringify(t.saved());
-    expect(Object.keys(t.saved()).sort()).toEqual(['allRoutes', 'inspectorOn', 'listView', 'run', 'selected', 'viewerBlockId']);
+    expect(Object.keys(t.saved()).sort()).toEqual(['allRoutes', 'inspectorOn', 'listView', 'repo', 'run', 'selected', 'viewerBlockId']);
     for (const no of ['secret', 'retry', 'approved', 'needs you', 'waiting', 'block:coder', 'agent-session', 'choices']) expect(all).not.toContain(no);
     expect(JSON.stringify(await t.b.list())).not.toContain('secret');
   });
 
   it('is read with care', () => {
-    expect(readCanvasPreferences('x')).toEqual({ run: null, selected: null, viewerBlockId: null });
-    expect(readCanvasPreferences({ listView: 'yes', allRoutes: true, selected: 5, run: 'r'.repeat(600), viewerBlockId: '--help', draft: 'x' })).toEqual({ allRoutes: true, run: null, selected: null, viewerBlockId: null });
+    expect(readCanvasPreferences('x')).toEqual({ run: null, repo: null, selected: null, viewerBlockId: null });
+    expect(readCanvasPreferences({ listView: 'yes', allRoutes: true, selected: 5, run: 'r'.repeat(600), repo: ['/repo'], viewerBlockId: '--help', draft: 'x' })).toEqual({ allRoutes: true, run: null, repo: null, selected: null, viewerBlockId: null });
   });
 
   it('brings a canvas back as it was, with the run that it had found', async () => {
-    const saved = { run: 'r1', listView: true, allRoutes: true, inspectorOn: false, selected: 'coder', viewerBlockId: null };
+    const saved = { run: 'r1', repo, listView: true, allRoutes: true, inspectorOn: false, selected: 'coder', viewerBlockId: null };
     const t = await setupBlocks([working(), run('r9', [CODER], { started_at: '2027-01-01T00:00:00Z' })], { rex: viewerRex() });
     fs.writeFileSync(path.join(t.rex.dir, 'state.json'), JSON.stringify(saved));
     const restore = (dir: string) => t.rex.request({ type: 'block.restore', session_id: 'session:s', block_id: 'b', creator: 'com.rexwf', flavor: 'canvas', options: {}, dir });
@@ -695,6 +698,23 @@ describe('decisions', () => {
     expect(connect).not.toHaveBeenCalled();
   });
 
+  it('nor does any call to any block, or their links to the daemon, send what changes a run', async () => {
+    const [submit, control] = [vi.fn(), vi.fn()];
+    const t = await canvas([working([CODER, landing().nodes.at(-1)!])], { submit, control });
+    const { methods } = (t.wire.sent.find((m) => m.type === 'welcome').creators[0].api);
+    for (const flavor of ['needs_you', 'monitor', 'home']) await t.open(flavor, flavor, flavor === 'monitor' ? { run: 'r1' } : {});
+    for (const id of ['b', 'needs_you', 'monitor', 'home']) for (const m of [...Object.keys(methods), 'pause', 'resume', 'stop', 'recover', 'gate_decide', 'start_run']) {
+      if (!methods[m]) expect((await t.wire.call(id, m, { run_id: 'r1' })).error.code, `${id} ${m}`).toBe('not_found');
+      else await t.wire.call(id, m, {});
+    }
+    await settle();
+    expect(submit).not.toHaveBeenCalled();
+    expect(control).not.toHaveBeenCalled();
+    const sent = new Set([...t.daemon.calls, ...t.link.calls].map((c) => c.method));
+    for (const m of sent) expect(CANVAS_METHODS as readonly string[]).toContain(m);
+    expect(sent).toContain('subscribe');
+  });
+
   it('opened by a call they are guarded, and what is written stays when something else is asked for', async () => {
     const submit = vi.fn(async () => needs() as never);
     const t = await canvas([landing()], { submit });
@@ -766,7 +786,7 @@ describe('what changes a run', () => {
     await expect(call('pause', { run_id: 'r1' })).rejects.toThrow('nothing was changed');
     expect(c.sent).toEqual([]);
     const none = runControl({ live: () => true, connect: async () => { throw Object.assign(new Error('x'), { code: 'ENOENT' }); } });
-    await expect(none('pause', { run_id: 'r1' })).rejects.toThrow('daemon is not running');
+    await expect(none('pause', { run_id: 'r1' }, () => {})).rejects.toThrow('daemon is not running');
   });
 });
 
@@ -894,10 +914,434 @@ describe('for scripts', () => {
     expect(await t.b.call('select_next')).toEqual({ selected: 'r1/coder@2' });
     expect((await t.b.error('select', { key: 'r1/a@1' })).code).toBe('not_found');
     expect((await t.b.error('select')).code).toBe('bad_request');
-    expect(await t.b.call('refresh')).toEqual({ link: 'live', items: 2 });
+    expect(await t.b.call('refresh')).toEqual({ link: 'live', items: 2, refreshing: true });
     expect(await t.b.call('open_selected')).toEqual({ status: 'opening', key: 'r1/coder@2' });
     await settle();
     expect(t.rexCalls).toEqual(['jump b block:coder']);
     expect((await t.b.list()).last).toEqual({ status: 'focused', message: 'focused Coder' });
+  });
+});
+
+/** What an independent review of the block found: each of these went wrong before. */
+describe('what a person did not do changes nothing', () => {
+  const controls = (o: { wait?: () => Promise<void> } = {}) => {
+    const sent: string[] = [];
+    return { sent, connect: async () => {
+      await o.wait?.();
+      return { call: (async (m: string, p: any) => (sent.push(`${m} ${p.run_id}${p.action ? ` ${p.action}` : ''}`), { ok: true, detail: 'done' })) as never, close: () => {} };
+    } };
+  };
+  const stuck = (over: Partial<NodeView> = {}): Partial<NodeView> => ({ ...CODER, slot: 'main', status: 'needs you', holds: [{ id: 'h', reason: 'dead_agent', detail: 'gone' }] as never, ...over });
+  const PANES = { sessions: async () => [{ session_id: 'session:s', name: 's' }], listAgents: async () => [] };
+
+  it('a click on "p resume" says which key to press', async () => {
+    const c = controls();
+    const t = await canvas([working([CODER], { state: 'paused', detail: 'you paused' })], { control: c.connect });
+    await t.b.clickOn('p resume');
+    expect(c.sent).toEqual([]);
+    expect(t.b.screen()).toContain('Press p to resume');
+    await t.keys('p');
+    expect(c.sent).toEqual(['resume r1']);
+  });
+
+  it('a click on "r recover" opens no menu, and a raw r neither', async () => {
+    const c = controls();
+    const t = await canvas([working([stuck()])], { control: c.connect });
+    await t.b.call('select', { key: 'coder' });
+    await t.b.type('r');
+    expect(t.app().mode.kind).toBe('normal');
+    expect(t.b.screen()).toContain('only a key press changes the run');
+    await t.keys('r');
+    expect(t.app().mode.kind).toBe('menu');
+    expect(c.sent).toEqual([]);
+  });
+
+  it('a click in the panes to rebind to only picks one: Enter, as a key, takes it', async () => {
+    const c = controls();
+    const t = await canvas([working([stuck()])], { control: c.connect });
+    const a = t.app();
+    const of = a.subject(a.node('coder'));
+    const pane = { block_id: 'block:other' };
+    const said: string[] = [];
+    const picker = { key: async () => ({ kind: 'pick', pane }), mouse: async () => ({ kind: 'pick', pane }), fail: (m: string) => void said.push(m), refresh: async () => {}, draw() {}, close() {} };
+    a.mode = { kind: 'panes', node: 'coder', iter: 2, slot: 'main', picker, of };
+    await t.b.click(20, 10);
+    expect(c.sent).toEqual([]);
+    expect(new Set(said)).toEqual(new Set(['Press Enter to pick this pane']));
+    await t.b.type('\r');
+    expect(c.sent).toEqual([]);
+    later();
+    await t.b.press('\r', []);
+    expect(c.sent).toEqual(['recover r1 rebind']);
+  });
+
+  it('one announcement is for one key', async () => {
+    const c = controls();
+    const t = await canvas([working([stuck()])], { control: c.connect });
+    later();
+    t.b.stream.frame(5, '{}');
+    t.b.stream.frame(1, 'Sy');
+    await settle();
+    expect(c.sent).toEqual([]);
+    await t.keys(ESC);
+    // What comes after it, in a chunk of its own, has none either.
+    later();
+    t.b.stream.frame(5, '{}');
+    t.b.stream.frame(1, 'S');
+    t.b.stream.frame(1, 'y');
+    await settle();
+    expect(c.sent).toEqual([]);
+    expect(t.app().mode.kind).toBe('stop');
+  });
+
+  it('a key that is held down pauses once, stops nothing and recovers nothing', async () => {
+    const c = controls();
+    const t = await canvas([working([stuck()])], { control: c.connect });
+    /** Down, and down again without a release: as a terminal without release events has it. */
+    const hold = async (k: string, n = 4) => {
+      later();
+      for (let i = 0; i < n; i++) {
+        t.b.stream.frame(5, '{}');
+        t.b.stream.frame(1, k);
+        await settle();
+      }
+    };
+    await hold('p');
+    expect(c.sent.splice(0)).toEqual(['pause r1']);
+    await t.b.call('select', { key: 'coder' });
+    await t.keys('r');
+    later();
+    t.b.stream.frame(5, '{}');
+    t.b.stream.frame(1, '\x1b[50;1:2u'); // a repeat of 2
+    await settle();
+    expect(c.sent).toEqual([]);
+    await t.keys(ESC, 'S');
+    t.b.stream.frame(5, '{}');
+    t.b.stream.frame(1, '\x1b[121;1:2u'); // a repeat of y
+    await settle();
+    expect(c.sent).toEqual([]);
+    expect(t.app().mode.kind).toBe('stop');
+  });
+
+  it.each(['p', 'S', 'r'])('%s, bound to what only the lists can do, is no key of the canvas', async (k) => {
+    const c = controls();
+    const t = await canvas([working([stuck()])], { control: c.connect });
+    await t.b.call('select', { key: 'coder' });
+    for (const method of ['toggle_filter', 'edit_selected', 'focus_selected']) {
+      later();
+      await t.b.press(k, [{ method }]);
+      expect(t.app().mode.kind, method).toBe('normal');
+    }
+    expect(c.sent).toEqual([]);
+    // Also without a word from Rex, by the bindings of now.
+    t.wire.event('b', 'keys_changed', { keys: [{ key: k, action: 'toggle_filter' }] });
+    await settle();
+    await t.b.type(k);
+    expect(t.app().mode.kind).toBe('normal');
+    expect(t.b.screen()).not.toContain('only a key press');
+  });
+
+  it('a run that is gone, or replaced by another with its id, ends what is asked about it', async () => {
+    const c = controls();
+    for (const how of ['gone', 'replaced', 'other repo'] as const) for (const [open, kind] of [['S', 'stop'], ['r', 'menu']] as const) {
+      const t = await canvas([working([stuck()])], { control: c.connect });
+      await t.b.call('select', { key: 'coder' });
+      await t.keys(open);
+      expect(t.app().mode.kind).toBe(kind);
+      if (how === 'gone') t.daemon.remove('r1');
+      else t.daemon.push(working([stuck()], how === 'replaced' ? { started_at: '2026-12-28T09:59:59.000Z' } : { repo: '/elsewhere' }));
+      await settle();
+      expect(t.app().mode.kind, `${how} ${kind}`).toBe('normal');
+      await t.keys(open === 'S' ? 'y' : '2');
+      if (how === 'gone') await t.keys('p', 'S', 'y');
+    }
+    expect(c.sent).toEqual([]);
+  });
+
+  it('a run that changes while the daemon is being called gets nothing', async () => {
+    for (const how of ['gone', 'replaced', 'offline'] as const) for (const all of [['p'], ['S', 'y'], ['r', '2']]) {
+      let go!: () => void;
+      const gate = new Promise<void>((r) => (go = r));
+      const c = controls({ wait: () => gate });
+      const t = await canvas([working([stuck()])], { control: c.connect });
+      await t.b.call('select', { key: 'coder' });
+      await t.keys(...all);
+      if (how === 'gone') t.daemon.remove('r1');
+      else if (how === 'replaced') t.daemon.push(working([stuck()], { started_at: '2026-12-28T09:59:59.000Z' }));
+      else { t.daemon.up = false; t.daemon.conns.at(-1)!.drop(); }
+      await settle();
+      go();
+      await settle();
+      expect(c.sent, `${how} ${all.join(' ')}`).toEqual([]);
+    }
+  });
+
+  it('text that goes on after somebody else led the user away is no command', async () => {
+    for (const size of [[140, 40], [90, 28]] as [number, number][]) for (const choice of ['t', 'n']) {
+      const c = controls();
+      const s = landing();
+      const two = { ...s, nodes: [...s.nodes, stuck({ id: 'other', label: 'Other', iter: 1 }) as NodeView] };
+      const t = await canvas([two], { control: c.connect, size });
+      await t.keys('d', choice, choice);
+      for (const k of 'my ') await t.b.press(k);
+      expect(await t.link.focus(two, { node_id: 'other', iter: 1 })).toBe(true);
+      for (const k of 'pSyr2p') await t.b.press(k);
+      expect(c.sent, `${size} ${choice}`).toEqual([]);
+      expect(t.app().mode.kind).toBe('normal');
+      expect(t.b.screen()).toContain('Press Esc first');
+      // Esc is deliberate, and what was written is there still.
+      await t.keys(ESC, 'p');
+      expect(c.sent).toEqual(['pause r1']);
+      await t.b.call('select', { key: 'land_gate' });
+      await t.keys('d', choice, choice);
+      expect(t.b.screen()).toContain('my');
+    }
+  });
+
+  it('the panes to rebind to come from the menu, by keys alone', async () => {
+    const c = controls();
+    const t = await canvas([working([stuck()])], { control: c.connect, rex: { ...viewerRex(), ...PANES } });
+    await t.b.call('select', { key: 'coder' });
+    await t.keys('r');
+    expect(t.app().mode.items.some((i: { label: string }) => /pane/i.test(i.label))).toBe(true);
+  });
+});
+
+describe('the right run', () => {
+  it('is refused where the daemon keeps its runs in another folder, before there is a block', async () => {
+    const t = await setupBlocks([working()]);
+    const no = await t.rex.create('x', 'canvas', { run: 'r1', repo, state_id: 'f'.repeat(32) });
+    expect(no.error).toMatchObject({ code: 'bad_request', message: expect.stringContaining('another rex-wf state folder') });
+    expect((await t.rex.create('y', 'canvas', { run: 'r1', repo, state_id: stateId() })).error).toBeUndefined();
+    const b = await t.attach('y');
+    const said = await b.list();
+    expect(said).toMatchObject({ state_id: stateId(), run: { run_id: 'r1', repo } });
+    expect(said.state_id).toMatch(/^[0-9a-f]{32}$/);
+    expect(JSON.stringify(said.state_id)).not.toContain(repo);
+  });
+
+  it('is not one of another repository with the same id', async () => {
+    const t = await canvas([working([CODER], { repo: '/elsewhere' })], { options: { run: 'r1', repo } });
+    expect((await t.b.list()).run).toBeNull();
+    expect(t.b.screen()).toContain('There is no run r1');
+    expect(t.link.conns).toEqual([]); // so the daemon cannot take it for a canvas of that run
+    t.daemon.push(working());
+    await settle();
+    expect((await t.b.list()).run).toMatchObject({ run_id: 'r1', repo });
+    expect(await t.link.focus(working([CODER], { repo: '/elsewhere' }), { node_id: 'coder', iter: 2 })).toBe(false);
+    expect((await t.b.list()).run).toMatchObject({ repo });
+  });
+
+  it('that it took by itself is saved at once, also when it was there before the block', async () => {
+    const t = await canvas([working()], { options: {} });
+    await t.rex.create('second', 'canvas', {});
+    const mine = t.wire.sent.filter((m) => m.block_id === 'second' && m.action?.type === 'checkpoint');
+    expect(mine.length).toBeGreaterThan(0);
+    expect((await t.attach('second')).block.save()).toMatchObject({ run: 'r1', repo });
+  });
+});
+
+describe('canvas_focus and what is known already', () => {
+  it('an older word of a run brings back no gate that is decided', async () => {
+    const t = await canvas([landing()]);
+    const old = landing();
+    t.daemon.push(landing({ status: 'approved', finished_at: started_at }));
+    await settle();
+    expect(await t.link.focus(old, { node_id: 'land_gate', iter: 1, pending_gate: true })).toBe(false);
+    expect((await t.b.list())).toMatchObject({ deciding: null });
+    expect(t.app().snapshot.nodes.find((n: NodeView) => n.id === 'land_gate').status).toBe('approved');
+  });
+
+  it('a newer one counts before the feed has it, and the feed does not take it back', async () => {
+    const before = working([{ ...CODER, iter: 1 }]);
+    const t = await canvas([before]);
+    const next = working([CODER, { id: 'g', type: 'gate', label: 'G', status: 'waiting on you', iter: 1, choices: landing().nodes.at(-1)!.choices! }], { generation: 2 } as never);
+    expect(await t.link.focus(next, { node_id: 'g', iter: 1, pending_gate: true })).toBe(true);
+    t.daemon.push({ ...before, generation: 1 } as RunSnapshot);
+    await settle();
+    expect((await t.b.list()).deciding).toBe('r1/g@1');
+  });
+
+  it('of a run that was removed meanwhile finds nothing', async () => {
+    const t = await canvas([landing()]);
+    t.daemon.remove('r1');
+    await settle();
+    expect(await t.link.focus(landing(), { node_id: 'land_gate', iter: 1, pending_gate: true })).not.toBe(true);
+    expect((await t.b.list()).deciding).toBeNull();
+  });
+
+  it.each([['in the Inspector', [140, 40]], ['on the card', [90, 28]]] as [string, [number, number]][])('to the decision that is open %s guards it again, and keeps all that is in it', async (_n, size) => {
+    const submit = vi.fn(async () => needs() as never);
+    const t = await canvas([landing()], { submit, size });
+    await t.keys('d', 'y');
+    expect(submit).toHaveBeenCalledTimes(1);
+    const { model } = t.app().card();
+    expect(model.phase.kind).toBe('confirming');
+    for (const again of [() => t.link.focus(landing(), { node_id: 'land_gate', iter: 1, pending_gate: true }), () => t.b.call('decide_selected'), () => t.b.call('focus_node', { node: 'land_gate', pending_gate: true })]) {
+      later();
+      await again();
+      expect(t.app().card().model).toBe(model);
+      await t.b.press('y');
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(t.b.screen().replace(/\s+/g, ' ')).toContain('This card opened by itself');
+    }
+    expect(model.phase.kind).toBe('confirming');
+  });
+
+  it('one that fails is one answer, and the other blocks go on', async () => {
+    const t = await canvas([working()]);
+    const other = await t.open('two', 'canvas', { run: 'r1' }, 140, 40);
+    t.app().focusTarget = () => { throw new Error('a bug'); };
+    const [mine] = t.link.conns;
+    mine!.push({ event: 'canvas_focus', request_id: 7, run_id: 'r1', canvas_id: 'b', snapshot: working(), node_id: 'coder', iter: 2 } as CanvasFocusEvent);
+    await settle();
+    expect(t.link.calls.find((c) => c.method === 'canvas_focus_ack')?.params).toMatchObject({ request_id: 7, selected: false });
+    expect(t.said.join('\n')).toContain('a bug');
+    expect(t.wire.exits).toEqual([]);
+    await other.press('L', [{ method: 'toggle_view' }]);
+    expect((await other.list()).view).toBe('list');
+  });
+});
+
+describe('files that are not what they were', () => {
+  const step = (id: string, label: string) => ({ ...CODER, id, label, status: 'done', block_id: null, finished_at: started_at, artifact: put(`nodes/${id}/iter-2/output.md`) });
+
+  it('a saved viewer that is the pane of an agent, or no viewer, is never used', async () => {
+    for (const kept of ['block:coder', 'block:shell', 'b']) {
+      const rex = viewerRex();
+      rex.open.add('block:shell');
+      rex.flavors['block:shell'] = 'com.superlogical.terminal.shell';
+      const t = await setupBlocks([working([{ ...step('coder', 'Coder'), block_id: 'block:coder' }])], { rex });
+      fs.writeFileSync(path.join(t.rex.dir, 'state.json'), JSON.stringify({ run: 'r1', selected: 'coder', viewerBlockId: kept }));
+      await t.rex.request({ type: 'block.restore', session_id: 'session:s', block_id: 'b', creator: 'com.rexwf', flavor: 'canvas', options: { run: 'r1' }, dir: t.rex.dir });
+      const b = await t.attach('b', 140, 40);
+      await settle();
+      await b.call('view_files');
+      await settle();
+      expect(rex.calls, kept).toEqual(['new b', 'open block:v1 output.md']);
+      expect(b.block.save().viewerBlockId).toBe('block:v1');
+      expect(b.checkpoints()).toBeGreaterThan(0);
+    }
+  });
+
+  it('a pick that is refused is the last word, also after a slow one', async () => {
+    let go!: () => void;
+    const rex = viewerRex({ wait: new Promise<void>((r) => (go = r)) });
+    const t = await canvas([working([step('coder', 'Coder')])], { rex });
+    await t.b.call('select', { key: 'coder' });
+    expect(await t.b.call('open_file', { index: 0 })).toMatchObject({ status: 'opening' });
+    await settle();
+    expect(await t.b.call('open_file', { file: '/etc/passwd' })).toMatchObject({ status: 'refused' });
+    const said = (await t.b.list()).last;
+    expect(said).toMatchObject({ status: 'refused' });
+    expect(t.b.screen()).toContain('Cannot show passwd of Coder');
+    go();
+    await settle();
+    expect((await t.b.list()).last).toEqual(said);
+    expect((await t.b.list()).opening).toBeNull();
+    expect(t.b.screen()).toContain('Cannot show passwd of Coder');
+  });
+
+  it('a name that several files have is no answer to which one', async () => {
+    const s = { ...step('coder', 'Coder'), artifacts: [put('nodes/coder/iter-2/a/report.md'), put('nodes/coder/iter-2/b/report.md')] };
+    const t = await canvas([working([s])]);
+    await t.b.call('select', { key: 'coder' });
+    const { files } = await t.b.list();
+    expect(files.filter((f: { file: string }) => path.basename(f.file) === 'report.md')).toHaveLength(2);
+    expect(await t.b.call('open_file', { file: 'report.md' })).toMatchObject({ status: 'refused', message: expect.stringContaining('the name of 2 files') });
+    expect(t.b.screen()).toContain('report.md is the name of 2 files');
+    expect(await t.b.call('open_file', { file: s.artifacts[1] })).toMatchObject({ status: 'opening' });
+    await settle();
+    expect(t.rexCalls.at(-1)).toBe('open block:v1 report.md (iter-2/b)');
+  });
+});
+
+describe('Return to the canvas', () => {
+  it('still leads here after the plugin was restarted, and not once the block is closed', async () => {
+    for (const permanent of [false, true]) {
+      const t = await canvas([working()]);
+      await t.b.call('select', { key: 'coder' });
+      await t.b.call('open_selected');
+      await settle();
+      expect(readReturns()).toMatchObject([{ target: 'block:coder', block_id: 'b' }]);
+      if (permanent) await t.wire.request({ type: 'block.close', block_id: 'b' });
+      else {
+        t.wire.send({ type: 'shutdown' });
+        await vi.waitFor(() => expect(t.wire.exits).toEqual([0]), { timeout: 3000 });
+      }
+      expect(readReturns()).toHaveLength(permanent ? 0 : 1);
+    }
+  });
+});
+
+describe('what the block says of itself', () => {
+  it('refresh is begun, not waited for, and one at a time', async () => {
+    const t = await canvas([working()]);
+    let done!: () => void;
+    const refresh = vi.spyOn(t.feed, 'refresh').mockImplementation(() => new Promise<void>((r) => (done = r)));
+    expect(await t.b.call('refresh')).toEqual({ link: 'live', items: 1, refreshing: true });
+    expect(await t.b.call('refresh')).toMatchObject({ refreshing: true });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect((await t.b.list()).refreshing).toBe(true);
+    done();
+    await settle();
+    expect((await t.b.list()).refreshing).toBe(false);
+    refresh.mockRejectedValueOnce(new Error('too slow'));
+    await t.b.call('refresh');
+    await settle();
+    expect(t.b.screen()).toContain('could not be read again: too slow');
+  });
+
+  it('the help has the keys of now, and none that means something else', async () => {
+    const t = await canvas([working()]);
+    t.wire.event('b', 'keys_changed', { keys: [{ key: 'p', action: 'toggle_view' }, { key: 'n', action: 'select_next' }, { key: 'l', action: 'toggle_filter' }] });
+    await settle();
+    await t.b.call('toggle_help');
+    const said = t.b.screen();
+    expect(said).toMatch(/\(no key\) +pause or resume/);
+    expect(said).toMatch(/\bp +switch between graph and list/);
+    expect(said).toMatch(/\bS +stop the run/);
+    expect(said).toMatch(/\bn .*select a step/);
+    expect(said).not.toMatch(/hjkl/);
+  });
+
+  it('a shortcut takes no more than a call does', async () => {
+    const t = await canvas([working()]);
+    const before = await t.b.list();
+    for (const [method, args, why] of [['toggle_view', { x: 1 }, 'does not take x'], ['decide_selected', { choice: 'approved' }, 'does not take choice'], ['view_files', { file: 'a' }, 'does not take file'], ['select_next', { n: 2 }, 'does not take n'], ['open_selected', { force: true }, 'does not take force']] as const) {
+      later();
+      await t.b.press('z', [{ method, args }]);
+      expect(t.b.screen(), method).toContain(why);
+    }
+    expect(await t.b.list()).toMatchObject({ view: before.view, selected: before.selected, deciding: null, last: before.last });
+  });
+
+  it('text that is too long is refused', async () => {
+    const t = await canvas([working()]);
+    expect((await t.b.error('select', { key: 'x'.repeat(513) })).message).toContain('too long');
+    expect((await t.b.error('focus_node', { node: 'x'.repeat(513) })).message).toContain('too long');
+  });
+
+  it('a step in no stage that is listed is shown among all', async () => {
+    const t = await canvas([working([{ ...CODER, id: 'a', label: 'A' }, { ...CODER, id: 'z', label: 'Zed' }])]);
+    const a = t.app();
+    a.stage = { name: 'build', members: ['a'] };
+    a.listView = true;
+    expect(await t.b.list()).toMatchObject({ view: 'list', stage: 'build' });
+    await t.b.call('focus_node', { node: 'a', any_state: true });
+    expect((await t.b.list()).stage).toBe('build');
+    await t.b.call('focus_node', { node: 'z', any_state: true });
+    expect(await t.b.list()).toMatchObject({ stage: null, selected: 'r1/z@2' });
+    expect(t.b.screen()).toContain('Zed');
+  });
+
+  it('brought back as a list, its rows take a click before there was a graph', async () => {
+    const t = await setupBlocks([working([{ ...CODER, id: 'a', label: 'Alpha' }, { ...CODER, id: 'z', label: 'Zed' }])], { rex: viewerRex() });
+    fs.writeFileSync(path.join(t.rex.dir, 'state.json'), JSON.stringify({ run: 'r1', listView: true, inspectorOn: false }));
+    await t.rex.request({ type: 'block.restore', session_id: 'session:s', block_id: 'b', creator: 'com.rexwf', flavor: 'canvas', options: { run: 'r1' }, dir: t.rex.dir });
+    const b = await t.attach('b', 140, 40);
+    await settle();
+    await b.clickOn('Zed');
+    expect(await b.list()).toMatchObject({ view: 'list', selected: 'r1/z@2' });
   });
 });

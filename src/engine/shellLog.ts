@@ -9,6 +9,7 @@ import type { RunEvent } from '../schema/events.ts';
 import { readEvents } from './eventLog.ts';
 import { pidAlive } from './fsutil.ts';
 import { ITER_FILES, type RunPaths } from './paths.ts';
+import { openChecked } from './runFiles.ts';
 import { readShellExit } from './shellRunner.ts';
 
 /** How much of a log is held: its end. */
@@ -42,6 +43,9 @@ export class LogTail {
   /** The start of the log is not held. */
   cut = false;
   exists = false;
+  /** Why the file is not read now, though there is something in its place. What was read of it before stays. */
+  refused: string | null = null;
+  private readonly root: (() => string | null) | null;
   private readonly maxBytes: number;
   private readonly maxLines: number;
   private offset = 0;
@@ -52,23 +56,24 @@ export class LogTail {
   private held = 0;
   private decoder = new StringDecoder('utf8');
 
-  constructor(file: string, o: { maxBytes?: number; maxLines?: number } = {}) {
+  /** `root`: the real folder that the file has to be in, asked each time. */
+  constructor(file: string, o: { root?: () => string | null; maxBytes?: number; maxLines?: number } = {}) {
     this.file = file;
+    this.root = o.root ?? null;
     this.maxBytes = o.maxBytes ?? LOG_TAIL_BYTES;
     this.maxLines = o.maxLines ?? LOG_TAIL_LINES;
   }
 
   /** Read what was added since the last call; true when anything changed. */
   poll(): boolean {
-    let fd: number;
-    try {
-      fd = fs.openSync(this.file, 'r');
-    } catch {
-      return false; // not created yet, or gone: keep what was read
-    }
+    const at = openChecked(this.file, this.root?.());
+    const was = this.refused;
+    this.refused = at.status === 'denied' ? at.why : null;
+    if (at.status !== 'ok') return was !== this.refused; // not created yet, gone, or not to be read: keep what was read
+    const { fd } = at;
     try {
       const st = fs.fstatSync(fd);
-      let changed = !this.exists;
+      let changed = !this.exists || was !== null;
       this.exists = true;
       if (st.ino !== this.ino || st.size < this.offset) {
         if (this.offset) changed = true;
@@ -153,7 +158,7 @@ export function shellProgress(events: readonly RunEvent[], iterDir: string, node
     else if (e.t === 'node_activated' && e.node === node && e.iter > iter) left ??= { at: e.at, why: `iter ${e.iter} replaced it` };
   }
   const started_at = started?.at ?? null;
-  const exit = done ? { exitCode: done.exit_code, timedOut: done.timed_out } : started ? readShellExit(iterDir) : null;
+  const exit = done ? { exitCode: done.exit_code, timedOut: done.timed_out } : started && isPlainFile(path.join(iterDir, ITER_FILES.shellExit)) ? readShellExit(iterDir) : null;
   if (exit) {
     const when = { started_at, finished_at: done?.at ?? mtime(path.join(iterDir, ITER_FILES.shellExit)) };
     if (exit.timedOut) return { state: 'failed', text: 'timed out', ...when };
@@ -167,9 +172,22 @@ export function shellProgress(events: readonly RunEvent[], iterDir: string, node
   return { state: 'failed', text: 'ended, no exit code', started_at, finished_at: mtime(path.join(iterDir, ITER_FILES.shellLog)) };
 }
 
+/** Neither a link nor anything that a reader could wait for. */
+function isPlainFile(file: string): boolean {
+  return !!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile();
+}
+
 function mtime(file: string): string | null {
   try {
     return fs.statSync(file).mtime.toISOString();
+  } catch {
+    return null;
+  }
+}
+
+function realDir(dir: string): string | null {
+  try {
+    return fs.realpathSync(dir);
   } catch {
     return null;
   }
@@ -191,7 +209,7 @@ export class ShellWatch {
     this.iter = iter;
     this.eventsFile = paths.eventsFile;
     this.iterDir = paths.iterDir(node, iter);
-    this.tail = new LogTail(path.join(this.iterDir, ITER_FILES.shellLog));
+    this.tail = new LogTail(path.join(this.iterDir, ITER_FILES.shellLog), { root: () => realDir(paths.runDir) });
   }
 
   /** True when the log or the state changed. */

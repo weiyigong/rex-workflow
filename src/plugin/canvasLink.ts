@@ -19,6 +19,8 @@ export interface LinkOptions {
   canvas_id: string;
   /** Select what the event names. False: it does not wait there any more. */
   focus: (e: CanvasFocusEvent) => boolean;
+  /** What went wrong in there. It is no answer to the daemon. */
+  fault?: (e: unknown) => void;
   connect?: () => Promise<CanvasDaemon>;
   /** Wait before it tries again; it doubles up to `retryMaxMs`. */
   retryMs?: number;
@@ -35,8 +37,8 @@ export class CanvasLink {
   private timer: NodeJS.Timeout | null = null;
   private wait: number;
 
-  constructor({ connect = connectCanvas, retryMs = 500, retryMaxMs = 10_000, ...o }: LinkOptions) {
-    this.o = { connect, retryMs, retryMaxMs, ...o };
+  constructor({ connect = connectCanvas, retryMs = 500, retryMaxMs = 10_000, fault = () => {}, ...o }: LinkOptions) {
+    this.o = { connect, retryMs, retryMaxMs, fault, ...o };
     this.wait = this.o.retryMs;
   }
 
@@ -74,7 +76,13 @@ export class CanvasLink {
 
   private answer(turn: object, d: CanvasDaemon, e: CanvasFocusEvent): void {
     if (turn !== this.turn) return;
-    const selected = this.o.focus(e);
+    let selected = false;
+    try {
+      selected = this.o.focus(e);
+    } catch (err) {
+      this.o.fault(err); // nobody is above this, and all blocks are in one process
+    }
+    if (turn !== this.turn) return;
     void d.call('canvas_focus_ack', { request_id: e.request_id, selected }, CALL_MS).catch(() => undefined);
   }
 

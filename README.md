@@ -253,7 +253,8 @@ status, elapsed time and live blocking reason. Use the wheel, arrow keys or `j` 
 Open a **Needs you** row in Home to jump to the exact node iteration, or use
 `rex-wf canvas --run <id> --node <id> --iter <n>`. A stale target shows a notice. After an exact
 jump to a gate its decision card is open. That card opened by itself, so it asks you to press the
-first choice key again. Pending gates and holds also appear in Rex’s Activity sidebar through OSC 7501.
+first choice key again. A canvas in a terminal also shows pending gates and holds in Rex’s Activity sidebar (OSC 7501).
+A [Canvas block](#optional-blocks-for-rex-11) cannot: see [Notifications](#notifications).
 
 ### The Inspector
 
@@ -323,7 +324,9 @@ rex-wf notify --gate rex,macos,sound --finish macos   # --hold as before
 rex-wf notify --gate rex --finish rex                 # back to the default: Rex only
 ```
 
-`rex` is the Activity sidebar and needs an open canvas. `macos` (a notification) and `sound` are off until
+`rex` is the Activity sidebar and needs an open canvas in a terminal: Rex takes no status from a Canvas block. Where runs
+open in one, you see what waits in the **Workflow: Needs You** block, agents that wait still show in the sidebar by their own
+panes, and `macos` or `sound` tells you the rest. `macos` (a notification) and `sound` are off until
 you turn them on; they come from the background process, so they also work with the canvas closed, and
 once per event however many canvases are open. Changes apply at once. macOS shows the notifications as
 coming from Script Editor and may first ask you to allow them. A notification that fails is only logged
@@ -960,7 +963,8 @@ In Home, Needs You and Monitor:
 
 The Canvas block has the keys of the canvas. Six of them can be bound to other keys as well: `L` graph or list, `a` all routes,
 `i` Inspector, `v` files, `d` decide and `?` help. `r` is recovery there, as in the terminal, unless you bind it to
-something else. `q` does nothing: close the pane instead.
+something else. `q` does nothing: close the pane instead. `?` lists the keys that you have now. A key that you bind to something
+that only the lists can do, such as `com.rexwf.toggle_filter`, does nothing in a canvas.
 
 - Click to select. Click again, or on the button, to open. The button of a decision opens its card.
 - **You decide on the card, or in the Inspector of a Canvas block, and nowhere else.** It is the card of the canvas, with the same steps: a landing
@@ -981,13 +985,18 @@ something else. `q` does nothing: close the pane instead.
 - All actions are in the Command Palette and `rex actions` as `com.rexwf.<name>`. Change a key with
   `rex.bind("x", "com.rexwf.open_selected")` or `rex.unbind("c", "com.rexwf.focus_selected")`. The
   footer and the help follow.
-- In a Canvas block, pause, stop and recovery need a key press. Text that a program writes into the block (`rex send`,
-  `rex block call … write`) changes nothing there, and no method does either. A program that presses keys
-  (`rex send-key`) is the same as you, as in any pane.
+- In a Canvas block, pause, resume, stop and recovery need a key press of its own: one that Rex reports as such, not held
+  down, and not one of several at once. Text that a program writes into the block (`rex send`, `rex block call … write`)
+  changes nothing there, a click only says which key to press, and no method does it either. This keeps out accidents. It is
+  no protection from a program that has access to your Rex: what Rex passes on as a key press counts as yours,
+  whoever made it. Text from `rex send` never does; for `rex send-key` Rex does not promise either.
+- What a Canvas block asks about a run (stop, recovery, another pane) is over when that run is removed or replaced, or when
+  the step begins another iteration.
 - A script can read a Canvas block with `list`, and point it to a step or a file: `select`, `focus_node`
   (`{"node":"<id>","iter":2}`), `open_file` (`{"file":"diff.patch"}` or `{"index":0}`), `view_files`, `toggle_view`,
-  `toggle_routes`, `toggle_inspector`. `focus_node` answers `stale` when the step does not need you any more (`"any_state":true`
-  takes it anyway). `open_file` takes only the files of the selected step that are in the folder of the run.
+  `toggle_routes`, `toggle_inspector`. `refresh` answers at once, and `refreshing` in `list` says when it is over. `focus_node` answers `stale` when the step does not need you any more (`"any_state":true`
+  takes it anyway). `open_file` takes only the files of the selected step that are in the folder of the run, and
+  refuses a name that two of them have: give the path or the index.
 - Called from a script, `open_selected`, `focus_selected` and `edit_selected` answer `opening` at once. The outcome is
   then in `last` of `list`, and in the block's `opened` event. On a decision in Home, `open_selected` opens the
   card and answers `shown` or `refused` instead.
@@ -1006,7 +1015,9 @@ something else. `q` does nothing: close the pane instead.
 Rex does not document this plugin protocol, so the plugin works with the tested API revision only
 (69, Rex 1.1.0-preview.4). With any other Rex, or when the plugin is not running, runs have their
 canvas in a terminal pane as before, you decide there, and `rex-wf` in a terminal is Home. The same goes for a run
-whose Canvas block Rex cannot make. `rex-wf canvas --run <id>` works in any terminal, also over SSH and outside Rex, and
+whose Canvas block Rex cannot make, and for one that you start with another `REX_WF_STATE_DIR` than the plugin has: the
+plugin knows only the runs of its own state folder, and says so. When the plugin is gone for more than 10 seconds, a run that has
+only a Canvas block gets a terminal canvas as well. `rex-wf canvas --run <id>` works in any terminal, also over SSH and outside Rex, and
 the editor (`rex-wf canvas --edit`) is always a terminal program.
 
 After you update rex-wf, restart the plugin. `rex config reload` keeps the old one running, and one from before 0.3.0 has no
@@ -1018,7 +1029,7 @@ rex api call server.plugin_restart '{"name":"rex-wf"}'
 
 Blocks that were open before the update keep their old list of actions until Rex restarts or you open them again.
 
-`rex-wf doctor` reports the state of the plugin once it is configured. To remove it, run
+`rex-wf doctor` reports the state of the plugin once it is configured, and whether Rex really offers its Canvas block. To remove it, run
 `rex-wf init-lua --update` without `--plugin`, and with the other options you use.
 
 ## Optional: agent skill for attached panes

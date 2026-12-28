@@ -1,9 +1,11 @@
 /** UX.3a: what a person decides at a gate, and what is sent for it, without a terminal. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { DecisionCard } from '../../src/canvas/decisionCard.ts';
 import { DecisionModel } from '../../src/canvas/decisionModel.ts';
 import { landingText } from '../../src/engine/render.ts';
+import { cardDecider } from '../../src/plugin/decider.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
 import { GATE, RUN, SHA, decision, delivery, edge, needs, node } from './helpers/decision.ts';
 
@@ -179,6 +181,57 @@ describe('a decision', () => {
     expect(m.submit()).toBeNull();
     m.acknowledge(true);
     expect(m.submit()).toEqual(params({ confirm_sha: SHA, ack_untested: SHA }));
+  });
+
+  describe('while its answer is on the way', () => {
+    /** Where "Approve" leads is another step now, or somebody accepted a failed one. */
+    const rerouted = () => decision({ edges: [edge('land_gate', 'approved', 'test'), edge('land_gate', 'rejected', 'coder', { loop: true, max: 3, traversals: 1 })] });
+    const overridden = () => ({ ...decision(), overrides: ['test_override test'] as never });
+    const sent = (ack: boolean) => {
+      const m = open();
+      m.pick('approved');
+      m.answered(needs(ack ? { test_status: 'skipped', ack_required: true } : {}));
+      if (ack) m.acknowledge(true);
+      expect(m.submit()).toMatchObject({ confirm_sha: SHA, ...(ack ? { ack_untested: SHA } : {}) });
+      return m;
+    };
+
+    it.each([['another way on', rerouted, false], ['another way on, untested', rerouted, true], ['an override', overridden, false], ['an override, untested', overridden, true]] as const)('%s takes the consent back, for the same commit', (_n, now, ack) => {
+      const m = sent(ack);
+      m.observe(now());
+      expect(m.phase).toMatchObject({ kind: 'sending', goneWhy: expect.stringContaining('review it again'), from: { acked: false } });
+      m.observe(decision()); // it was as before again, before anybody could look
+      expect(m.phase).toMatchObject({ goneWhy: expect.stringContaining('review it again') });
+      m.failed('Nothing was decided');
+      expect(m.phase).toMatchObject({ kind: 'choosing' });
+      expect(m.submit()).toBeNull();
+    });
+
+    it('nothing of that sends it, however late the connection is', async () => {
+      for (const now of [rerouted, overridden]) for (const ack of [false, true]) {
+        const m = open();
+        m.pick('approved');
+        m.answered(needs(ack ? { test_status: 'skipped', ack_required: true } : {}));
+        if (ack) m.acknowledge(true);
+        const p = m.submit()!;
+        let go!: () => void;
+        const call = vi.fn(async () => ({ ok: true }));
+        const close = vi.fn();
+        const submit = cardDecider({ live: () => true, connect: () => new Promise((r) => (go = () => r({ call: call as never, close }))) });
+        const answer = submit(p, { model: m } as DecisionCard);
+        m.observe(now());
+        go();
+        await expect(answer).rejects.toThrow('What you confirm changed: review it again');
+        expect(call).not.toHaveBeenCalled();
+        expect(close).toHaveBeenCalled();
+      }
+    });
+
+    it('a snapshot that says the same changes nothing', () => {
+      const m = sent(true);
+      m.observe(decision());
+      expect(m.phase).toMatchObject({ kind: 'sending', goneWhy: null, from: { acked: true } });
+    });
   });
 
   it('asks again, unacknowledged, when what is confirmed has changed', () => {

@@ -716,6 +716,11 @@ describe('CanvasApp', () => {
     expect(a.mode.kind).toBe('file');
     await a.onKey(ch('q'));
     expect(calls).toEqual([]);
+    // Whoever asked for it may have done so between two keys of the user: the next one that gives consent is taken twice.
+    await a.onKey(ch('s', { ctrl: true }));
+    expect(calls).toEqual([]);
+    expect(shown(a)).toContain('This card opened by itself; press');
+    later();
     await a.onKey(ch('s', { ctrl: true }));
     expect(calls).toMatchObject([{ method: 'gate_decide', params: { note: '19ynA', iter: 1 } }]);
   });
@@ -842,11 +847,37 @@ describe('CanvasApp', () => {
     a.update(snap([{ id: 'w' }]));
     await a.onKey(ch('p'));
     a.update(snap([{ id: 'w' }])); // still 'running': the snapshot cannot say it is paused
-    await a.onKey(ch('p'));
+    await a.onKey(ch('p')); // it may be held down
+    expect(calls.map((c) => c.method)).toEqual(['pause']);
+    expect(shown(a)).toContain('let go of p, wait 2 s');
+    await a.onKey({ ...ch('p'), fresh: true });
     expect(calls.map((c) => c.method)).toEqual(['pause', 'resume']);
     a.update(snap([{ id: 'w', status: 'done' }], { state: 'paused', detail: 'you paused' }));
-    await a.onKey(ch('p'));
+    await a.onKey({ ...ch('p'), fresh: true });
     expect(calls.at(-1)!.method).toBe('resume');
+  });
+
+  it('what is asked about a run ends with that run, also in a terminal', async () => {
+    const working = (over: Partial<RunSnapshot> = {}) => snap([{ id: 'w', status: 'needs you', holds: [{ id: 'h', reason: 'dead_agent', detail: '' }] as never }], { started_at: '2026-01-01T00:00:00.000Z', ...over });
+    for (const [key, kind, then] of [['S', 'stop', 'y'], ['r', 'menu', '2']] as const) for (const how of ['removed', 'other start', 'other repo'] as const) {
+      const { a, calls } = app();
+      a.update(working());
+      a.view.selected = 'w';
+      await a.onKey(ch(key));
+      expect(a.mode.kind).toBe(kind);
+      if (how === 'removed') a.lost(new Error('gone'));
+      else a.update(working(how === 'other repo' ? { repo: '/other' } : { started_at: '2027-01-01T00:00:00.000Z' }));
+      expect(a.mode.kind, `${kind}, ${how}`).toBe('normal');
+      later();
+      await a.onKey(ch(then));
+      expect(calls).toEqual([]);
+      if (how === 'removed') continue;
+      expect(shown(a)).toContain('a different run now has this id');
+      // The new one has its own say.
+      later();
+      await a.onKey(ch('p'));
+      expect(calls.map((c) => c.method)).toEqual(['pause']);
+    }
   });
 
   it('clears its OSC 7501 records on quit and never writes one afterwards', () => {

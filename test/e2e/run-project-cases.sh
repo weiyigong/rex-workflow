@@ -9,6 +9,9 @@ cd "$(dirname "$0")/../.."
 # UX.7 and UX.8 test the file viewer, which needs the file methods of the server. Each runs by itself, and no other
 # case gets a server with them.
 viewer=0 others=0 some=0
+# By the file itself, whatever it is called on the way: a link to one of the two is that one, and a copy of the name elsewhere is not.
+real() { node -p 'require("node:fs").realpathSync(process.argv[1])' "$1"; }
+ux7=$(real test/e2e/ux7.test.ts) ux8=$(real test/e2e/ux8.test.ts)
 for arg in "$@"; do
   case "$arg" in
     --testNamePattern=*) some=1 ;;
@@ -16,8 +19,8 @@ for arg in "$@"; do
     *)
       # A folder or a part of a name would bring one of the two to a server without the file methods, or another case to one with them.
       [ -f "$arg" ] || { printf 'Not a test file: %s\n' "$arg" >&2; exit 2; }
-      case "${arg##*/}" in
-        ux7.test.ts | ux8.test.ts) viewer=$((viewer + 1)) ;;
+      case "$(real "$arg")" in
+        "$ux7" | "$ux8") viewer=$((viewer + 1)) ;;
         *) others=1 ;;
       esac ;;
   esac
@@ -84,10 +87,12 @@ REXWF_E2E_INSTANCE=$(rex -S "$REXWF_E2E_SERVER" --autostart=false whoami --json 
 export REXWF_E2E_INSTANCE
 
 node_modules/.bin/vitest run --reporter=verbose --reporter=json --outputFile.json="$work/results.json" "$@"
-[ "$some" -eq 1 ] || node -e '
-  const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
-  const left = r.numPendingTests + r.numTodoTests;
+# With a pattern the other cases are left out on purpose, but one at least has to have run.
+node -e '
+  const [file, some] = process.argv.slice(1);
+  const r = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
+  const left = some === "1" ? 0 : r.numPendingTests + r.numTodoTests;
   if (left || !r.numPassedTests) {
     console.error(`${left} of ${r.numTotalTests} cases did not run, ${r.numPassedTests} passed`);
     process.exit(1);
-  }' "$work/results.json"
+  }' "$work/results.json" "$some"

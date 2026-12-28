@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import { textWidth } from './buffer.ts';
 import { clip } from './inspectorRows.ts';
-import { type FileCheck, GONE } from './runFiles.ts';
+import { type FileCheck, GONE } from '../engine/runFiles.ts';
 import { FILE_VIEWER, type RexClient, RexError, type ViewerItem, isBlockClosedError, reasonOf } from '../engine/rexClient.ts';
 
 export type ViewerRex = Pick<RexClient, 'offers' | 'newFileViewer' | 'viewerOpen' | 'viewerReload' | 'closeBlock'>;
@@ -42,6 +42,8 @@ export interface FileViewerOptions {
   check?: (file: string) => FileCheck;
   /** A viewer kept from before. */
   block?: string | null;
+  /** Whether that is a file viewer still. Asked once, before it is told anything. */
+  isViewer?: (id: string) => Promise<boolean>;
   /** The id to keep changed. */
   onBlock?: (id: string | null) => void;
   /** Something here changed that a view shows. */
@@ -69,6 +71,8 @@ const place = (p: FilePick) => ({ step: p.step, file: p.items[p.index]!.name });
 export class FileViewerCoordinator {
   private readonly o: FileViewerOptions;
   private id: string | null;
+  /** `id` was only read from somewhere: it may be anything, or nothing. */
+  private unproven: boolean;
   /** A pane that was made here and has not shown anything yet. It is closed unless a pick gets to use it. */
   private unused: string | null = null;
   /** Rex's answer to whether it has such viewers. Asked once; an error is no answer. */
@@ -94,6 +98,7 @@ export class FileViewerCoordinator {
   constructor(o: FileViewerOptions) {
     this.o = o;
     this.id = o.block ?? null;
+    this.unproven = this.id !== null;
   }
 
   get block(): string | null {
@@ -177,6 +182,13 @@ export class FileViewerCoordinator {
     this.offered ??= await this.o.rex.offers(FILE_VIEWER);
     if (this.over(life)) return merged;
     if (!this.offered) return { status: 'unavailable', why: '' };
+    if (this.unproven && this.id) {
+      const ok = await (this.o.isViewer?.(this.id) ?? true);
+      if (life !== this.life) return merged;
+      this.unproven = false;
+      if (!ok) this.keep(null);
+      if (this.over(life)) return merged;
+    }
     // It may have been closed since: then there is a new one, once.
     for (let again = false; ; again = true) {
       // The files may be others than when they were picked.
@@ -379,6 +391,7 @@ export class FileViewerCoordinator {
 
   private keep(id: string | null): void {
     this.id = id;
+    this.unproven = false; // from here on it is one that was made here, or none
     this.o.onBlock?.(id);
   }
 

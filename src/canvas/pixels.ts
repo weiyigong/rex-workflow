@@ -38,6 +38,8 @@ export class PixelTier {
   private theme: Theme = { fg: null, bg: null, dark: true };
   /** The cell size changed and no frame has been drawn since. */
   private cellChanged = false;
+  /** Goes up with each terminal that comes or goes: what an earlier one answers then is about nothing here. */
+  private turn = 0;
 
   /**
    * Probe Kitty graphics + cell size (after the theme probe). `onCellSize` runs when a later report
@@ -45,11 +47,13 @@ export class PixelTier {
    */
   async init(term: Term, theme: Theme, onCellSize?: () => void): Promise<void> {
     this.theme = theme;
+    const turn = ++this.turn;
     const g = await term.probeGraphics();
+    if (turn !== this.turn) return;
     this.supported = g.kitty;
     this.layer = new SpriteLayer({ enabled: this.chosen === null ? startsInPixels(pixelMode(), { ...g, bg: theme.bg }) : g.kitty && this.chosen, ...(g.cell ? { cell: g.cell } : {}) });
     term.on('cellsize', (c) => {
-      if (!this.layer?.setCellSize(c) || !this.layer.enabled) return;
+      if (turn !== this.turn || !this.layer?.setCellSize(c) || !this.layer.enabled) return;
       // Deferred: a mode-2048 report is followed at once by 'resize', whose render already redraws
       // at the new size; render only if no frame was drawn since.
       this.cellChanged = true;
@@ -98,6 +102,7 @@ export class PixelTier {
 
   /** The terminal is to go: what takes every image off it. In cells until the next `init`. */
   close(): string {
+    this.turn++;
     const gone = this.clear();
     this.layer = null;
     return gone;

@@ -7,7 +7,7 @@ import { DecisionDesk } from '../../src/canvas/decisionDesk.ts';
 import { FactReader, MAX_FIRST_LINE } from '../../src/canvas/inspectorFacts.ts';
 import { StepInspectorModel } from '../../src/canvas/inspectorModel.ts';
 import { DecisionModel } from '../../src/canvas/decisionModel.ts';
-import { NO_FILE, OUTSIDE, checkFile, runRoot } from '../../src/canvas/runFiles.ts';
+import { NO_FILE, OUTSIDE, checkFile, runRoot } from '../../src/engine/runFiles.ts';
 import { statesOf } from '../../src/canvas/graphModel.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';

@@ -103,6 +103,6 @@ export class Navigator {
 
   /** Files to read, in a pager over the block. The pager is the one that the pane's own environment names. */
   view(from: string, label: string, files: string[]): Promise<void> {
-    return openFloatingPane(this.rex, from, { label: `view ${label}`, argv: ['/bin/sh', '-c', '${PAGER:-less -R} "$@"', 'sh', ...files], cwd: path.dirname(files[0]!) });
+    return openFloatingPane(this.rex, from, () => ({ label: `view ${label}`, argv: ['/bin/sh', '-c', '${PAGER:-less -R} "$@"', 'sh', ...files], cwd: path.dirname(files[0]!) }));
   }
 }

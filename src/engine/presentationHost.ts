@@ -5,10 +5,11 @@
  * opt-in rex-wf plugin, the same canvas is a block of its own (`com.rexwf.canvas`) instead. The engine opens and
  * restores presentations; the plugin finds and focuses them. Both go through here.
  */
-import { CANVAS, CREATOR, PLUGIN_NAME, TESTED_API_REVISION, flavorName } from '../plugin/contract.ts';
+import { CANVAS, CREATOR, OTHER_STATE, PLUGIN_NAME, TESTED_API_REVISION, flavorName } from '../plugin/contract.ts';
 import type { CanvasFocus, CanvasFocusResult, FocusTarget } from '../schema/ipc.ts';
+import { stateId } from './paths.ts';
 import { type ProcRow, descendants, isShellName, psSnapshot } from './procs.ts';
-import { type LayoutNode, type PanePlace, type RexClient, type ServerStatus, TERMINAL, shellBlock } from './rexClient.ts';
+import { type LayoutNode, type PanePlace, type RexClient, RexError, type ServerStatus, TERMINAL, hasOnlyTerminals, shellBlock } from './rexClient.ts';
 
 /** A run that has a presentation, or had one. */
 export interface PresentedRun {
@@ -68,10 +69,20 @@ export interface HostDeps {
   log?: (msg: string) => void;
   /** How long a canvas that was just opened may take to say that it shows the target. */
   registerMs?: number;
+  /** How long the plugin has to be gone before a run gets a terminal in place of its canvas block. */
+  reviveMs?: number;
 }
+
+/** There is a canvas, so what went wrong is no reason to open another one. */
+class CanvasStays extends Error {}
 
 const REGISTER_MS = 10_000;
 const REGISTER_POLL_MS = 200;
+/** A plugin that is restarted is back in a second or two, with all its blocks. */
+const REVIVE_MS = 10_000;
+/** What was found counts this long: whoever asks twice in a row does one thing with both answers. */
+const ONE_LOOK_MS = 1000;
+const HEALTHY_MS = 10_000;
 
 const reasonOf = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split('\n')[0]!;
 
@@ -102,18 +113,21 @@ export function canvasLayout(rex: Pick<RexClient, 'server'>, run: PresentedRun, 
 /** For Rex to say whether it has a canvas block. It takes a few hundredths of a second. */
 const PROBE_MS = 2500;
 
-/** The same as a block of the plugin, which has the rest from the daemon and from its own environment. */
+/**
+ * The same as a block of the plugin, which has the rest from the daemon that it is connected to. That has to be the one
+ * of this process: a plugin with another state folder refuses to make the block (`state_id`), and so there is none.
+ */
 export function nativeLayout(run: PresentedRun, target?: FocusTarget): LayoutNode {
   const at = target && { node: target.node_id, iter: target.iter, ...(target.pending_gate ? { pending_gate: true } : {}), ...(target.any_state ? { any_state: true } : {}) };
-  return { block: { flavor: flavorName(CANVAS), label: 'rex-wf canvas', options: { run: run.run_id, ...at } } };
+  return { block: { flavor: flavorName(CANVAS), label: 'rex-wf canvas', options: { run: run.run_id, repo: run.repo, state_id: stateId(), ...at } } };
 }
 
 export class TerminalPresentationHost implements PresentationHost {
   readonly kind: PresentationHost['kind'] = 'terminal';
   protected readonly rex: HostRexClient;
-  private readonly deps: HostDeps;
-  /** Canvases being opened by `focus`, by run: a second request waits, and then finds the first one's. */
-  private readonly opening = new Map<string, Promise<unknown>>();
+  protected readonly deps: HostDeps;
+  /** What `focus` is doing, by run: a second request waits, and then finds the canvas that the first one opened. */
+  private readonly busy = new Map<string, Promise<unknown>>();
 
   constructor(deps: HostDeps) {
     this.deps = deps;
@@ -129,6 +143,9 @@ export class TerminalPresentationHost implements PresentationHost {
     return [canvasLayout(this.rex, run, target)];
   }
 
+  /** Rex could not make the best one. */
+  protected refused(_e: unknown): void {}
+
   private async first<T>(run: PresentedRun, target: FocusTarget | undefined, make: (layout: LayoutNode) => Promise<T>): Promise<T> {
     const [...left] = await this.layouts(run, target);
     for (;;) {
@@ -136,7 +153,8 @@ export class TerminalPresentationHost implements PresentationHost {
       try {
         return await make(layout);
       } catch (e) {
-        if (!left.length) throw e;
+        if (!left.length || e instanceof CanvasStays) throw e;
+        this.refused(e);
         this.deps.log?.(`[${run.run_id}] no canvas block, so a terminal: ${reasonOf(e)}`);
       }
     }
@@ -153,24 +171,29 @@ export class TerminalPresentationHost implements PresentationHost {
     return run.canvas && (await this.rex.blockExists(run.canvas).catch(() => true)) ? run.canvas : null;
   }
 
+  /** One after the other for each run: whether it has a canvas is only known until somebody opens one. */
   async focus(from: string | null, run: PresentedRun, target: FocusTarget): Promise<FocusOutcome> {
     const { navigate } = this.deps;
     if (!navigate) throw new Error('this presentation host cannot reach the daemon');
-    while (this.opening.has(run.run_id)) await this.opening.get(run.run_id);
+    const key = JSON.stringify([run.repo, run.run_id]);
+    const work = (this.busy.get(key) ?? Promise.resolve()).then(() => this.goTo(from, run, target, navigate));
+    const over = work.catch(() => undefined);
+    this.busy.set(key, over);
+    try {
+      return await work;
+    } finally {
+      if (this.busy.get(key) === over) this.busy.delete(key);
+    }
+  }
+
+  private async goTo(from: string | null, run: PresentedRun, target: FocusTarget, navigate: NonNullable<HostDeps['navigate']>): Promise<FocusOutcome> {
     const r = await navigate({ run_id: run.run_id, ...target });
     if (r.status !== 'current') return { status: 'stale' };
     for (const canvas of [...r.handled].sort((a, b) => Number(b === run.canvas) - Number(a === run.canvas))) {
       const there = await this.go(from, canvas, false);
       if (there) return there;
     }
-    if (this.opening.has(run.run_id)) return this.focus(from, run, target);
-    const work = this.first(run, target, (layout) => this.openAt(from, run, target, navigate, layout));
-    this.opening.set(run.run_id, work.catch(() => undefined));
-    try {
-      return await work;
-    } finally {
-      this.opening.delete(run.run_id);
-    }
+    return this.first(run, target, (layout) => this.openAt(from, run, target, navigate, layout));
   }
 
   private async go(from: string | null, canvas: string, opened: boolean): Promise<FocusOutcome | null> {
@@ -187,23 +210,41 @@ export class TerminalPresentationHost implements PresentationHost {
     const w = await this.rex.newWindow(session, { label: 'workflow', layout, focus: false });
     const canvas = w.block_ids[0];
     if (!canvas) throw new Error('Rex opened no canvas pane');
-    let shown = false;
-    for (const end = Date.now() + (this.deps.registerMs ?? REGISTER_MS); !shown && Date.now() < end; ) {
-      const r = await navigate({ run_id: run.run_id, canvas_id: canvas, ...target });
-      if (r.status !== 'current') {
-        await this.rex.closeBlock(canvas).catch(() => undefined); // decided meanwhile: nobody asked for this canvas
-        return { status: 'stale' };
+    try {
+      let shown = false;
+      for (const end = Date.now() + (this.deps.registerMs ?? REGISTER_MS); !shown && Date.now() < end; ) {
+        const r = await navigate({ run_id: run.run_id, canvas_id: canvas, ...target });
+        if (r.status !== 'current') {
+          await this.takeBack(run, canvas, 'the step was decided meanwhile'); // nobody asked for this canvas
+          return { status: 'stale' };
+        }
+        shown = r.handled.includes(canvas);
+        if (!shown) await new Promise((done) => setTimeout(done, REGISTER_POLL_MS));
       }
-      shown = r.handled.includes(canvas);
-      if (!shown) await new Promise((done) => setTimeout(done, REGISTER_POLL_MS));
+      if (!shown) throw new Error('the new canvas did not show the step in time');
+    } catch (e) {
+      // Each try would leave another one behind.
+      if (await this.takeBack(run, canvas, reasonOf(e))) throw e;
+      throw new CanvasStays(`${reasonOf(e)}, and it could not be closed`);
     }
-    if (!shown) {
-      await this.rex.closeBlock(canvas).catch(() => undefined); // each try would leave another one behind
-      throw new Error('the new canvas did not show the step in time');
-    }
-    const there = await this.go(from, canvas, true);
+    // From here on the run has its canvas, whether or not the user can be sent there.
+    const there = await this.go(from, canvas, true).catch((e: unknown) => {
+      throw new CanvasStays(`the canvas is open, but could not be focused: ${reasonOf(e)}`);
+    });
     if (!there) throw new Error('the canvas closed right after it was opened');
     return there;
+  }
+
+  /** Close a canvas that was just opened. False: it is still there, as far as Rex says. */
+  private async takeBack(run: PresentedRun, canvas: string, why: string): Promise<boolean> {
+    try {
+      await this.rex.closeBlock(canvas);
+      return true;
+    } catch (e) {
+      if (!(await this.rex.blockExists(canvas).catch(() => true))) return true;
+      this.deps.log?.(`[${run.run_id}] ${canvas} was not closed (${why}): ${reasonOf(e)}`);
+      return false;
+    }
   }
 
   async close(run: PresentedRun): Promise<void> {
@@ -234,11 +275,16 @@ export class TerminalPresentationHost implements PresentationHost {
     return { session: run.session, canvas: w.block_ids[0] ?? null };
   }
 
-  /** A canvas block would take what is sent to it as keys. Rex 1.0 names no types: it has only terminals. */
-  private async isTerminal(block: string): Promise<boolean> {
+  protected async infoOf(block: string) {
     const session = await this.rex.sessionOf(block);
-    const at = session && (await this.rex.listBlocks(session)).find((b) => b.block_id === block);
-    return !!at && (at.flavor ?? TERMINAL) === TERMINAL;
+    return session ? (await this.rex.listBlocks(session)).find((b) => b.block_id === block) : undefined;
+  }
+
+  /** A canvas block would take what is sent to it as keys. Rex 1.0 names no types, as it has only terminals; any other Rex has to say so. */
+  private async isTerminal(block: string): Promise<boolean> {
+    const at = await this.infoOf(block);
+    if (!at) return false;
+    return at.flavor ? at.flavor === TERMINAL : hasOnlyTerminals(this.rex);
   }
 
   private async processes(): Promise<Map<number, ProcRow> | null> {
@@ -261,6 +307,9 @@ export function pluginCapability(status: ServerStatus | null): Capability {
   return { ok: true, version: plugin.version ?? null };
 }
 
+/** The plugin of a Rex that uses another state folder, by its process. The hosts of all runs share one client. */
+const foreign = new WeakMap<object, number>();
+
 /**
  * The canvas as a block of the plugin, wherever that is there, and else what the terminal host does. Registering the
  * plugin is the opt-in. Rex is asked each time, because the daemon outlives Rex upgrades and plugin crashes, and a
@@ -268,10 +317,18 @@ export function pluginCapability(status: ServerStatus | null): Capability {
  */
 export class BlockPresentationHost extends TerminalPresentationHost {
   override readonly kind = 'block';
+  /** Whether a block is of the plugin: it stays what it was made as. */
+  private readonly native = new Map<string, boolean>();
+  /** Of canvas blocks, what was found last, and when. `since`: how long they are without their plugin (null: they are not). */
+  private readonly looked = new Map<string, { since: number | null; at: number; gone: boolean }>();
+  /** Of the plugin that Rex named last. */
+  private pid: number | null = null;
 
   override async probe(): Promise<Capability> {
     try {
-      return pluginCapability(await this.rex.serverStatus());
+      const status = await this.rex.serverStatus();
+      this.pid = status?.plugins?.find((p) => p.name === PLUGIN_NAME)?.pid ?? null;
+      return pluginCapability(status);
     } catch (e) {
       return { ok: false, why: reasonOf(e) };
     }
@@ -287,6 +344,35 @@ export class BlockPresentationHost extends TerminalPresentationHost {
 
   protected override async layouts(run: PresentedRun, target?: FocusTarget): Promise<LayoutNode[]> {
     const terminal = await super.layouts(run, target);
-    return (await this.hasCanvas()) ? [nativeLayout(run, target), ...terminal] : terminal;
+    return (await this.hasCanvas()) && foreign.get(this.rex) !== this.pid ? [nativeLayout(run, target), ...terminal] : terminal;
+  }
+
+  /** A plugin keeps its state folder as long as it runs, so what it says of that is asked once. */
+  protected override refused(e: unknown): void {
+    if (this.pid !== null && String(e instanceof RexError ? `${e.message} ${e.stderr}` : e).includes(OTHER_STATE)) foreign.set(this.rex, this.pid);
+  }
+
+  /**
+   * A canvas block without its plugin is an empty pane, however long Rex keeps it. One that stays like that is not there:
+   * then the run gets a canvas in a terminal, unless it has another one, which the engine knows (`canvases` of the daemon).
+   */
+  override async find(run: PresentedRun): Promise<string | null> {
+    const canvas = await super.find(run);
+    if (!canvas) return null;
+    // The engine asks every few seconds for as long as a gate waits, and each question to Rex is a process.
+    if (!this.native.has(canvas)) {
+      const at = await this.infoOf(canvas).catch(() => undefined);
+      if (!at) return canvas;
+      this.native.set(canvas, at.flavor === flavorName(CANVAS));
+    }
+    if (!this.native.get(canvas)) return canvas;
+    const was = this.looked.get(canvas);
+    if (was && Date.now() - was.at < (was.since === null ? HEALTHY_MS : ONE_LOOK_MS)) return was.gone ? null : canvas;
+    const healthy = await this.hasCanvas();
+    const now = Date.now();
+    const since = healthy ? null : (was?.since ?? now);
+    const gone = since !== null && now - since >= (this.deps.reviveMs ?? REVIVE_MS);
+    this.looked.set(canvas, { since, at: now, gone });
+    return gone ? null : canvas;
   }
 }

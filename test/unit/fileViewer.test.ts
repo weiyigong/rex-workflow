@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type FilePick, FileViewerCoordinator, type FileViewerOptions, RELOAD_MS, refusalLine, refusalText } from '../../src/canvas/fileViewer.ts';
 import { RexClient, RexError, type ViewerAnswer, isBlockClosedError, reasonOf } from '../../src/engine/rexClient.ts';
 import { needs } from './helpers/decision.ts';
-import { type FileCheck, NO_FILE, OUTSIDE } from '../../src/canvas/runFiles.ts';
+import { type FileCheck, NO_FILE, OUTSIDE } from '../../src/engine/runFiles.ts';
 import { NOW, Run, gatedRun, key, openRun } from './helpers/calm.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -932,6 +932,26 @@ describe('in the canvas', () => {
       await flush();
       expect(t.a.mode.kind).toBe('normal');
       expect(t.screen().at(-1)).toContain('output.md is not readable');
+    });
+
+    it.each([['in a pane of Rex', false], ['in the canvas, when Rex cannot make one', true]])('nor one that leads out of the run by the time that it would open %s', async (_n, fails) => {
+      const { t, file } = await closed('block:me', false);
+      fs.chmodSync(file, 0o600);
+      const secret = path.join(dir, 'secret.txt');
+      fs.writeFileSync(secret, 'the secret\n');
+      let go!: () => void;
+      const slow = new Promise<void>((r) => (go = r));
+      t.a.rex.sessionOf = async () => { await slow; if (fails) throw new Error('no'); return 's'; };
+      const reading = t.a.read(t.a.node('coder_1'), `file:${file}`);
+      await flush();
+      fs.rmSync(file);
+      fs.symlinkSync(secret, file);
+      go();
+      await reading;
+      await flush();
+      expect([t.floated, t.a.mode.kind]).toEqual([[], 'normal']);
+      expect(t.screen().at(-1)).toContain('output.md is outside the run: not opened');
+      expect(t.screen().join('\n')).not.toContain('the secret');
     });
 
     it('is Rex\'s to refuse where it has a viewer', async () => {

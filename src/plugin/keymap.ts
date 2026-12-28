@@ -9,6 +9,18 @@ interface Action extends MethodDef {
 
 const category = 'Workflow';
 
+/** What a saved or given text may be long: ids, keys and folders. */
+export const MAX_TEXT = 512;
+export const MAX_PATH = 4096;
+const text = (description: string) => ({ type: 'string', maxLength: MAX_TEXT, description });
+/** Which step of a run: the options of a canvas, and what `focus_node` takes. */
+export const TARGET_FIELDS = {
+  node: text('The id of the step.'),
+  iter: { type: 'integer', minimum: 1, description: 'Its iteration. Left out: the one it is in.' },
+  pending_gate: { type: 'boolean', description: 'Only while it is a decision that waits: its card opens, and nothing is decided.' },
+  any_state: { type: 'boolean', description: 'Also while the step needs nobody.' },
+} as const;
+
 /** Fixed names: a block that is open while the plugin is updated keeps the old ones until the server restarts. */
 export const ACTIONS = {
   open_selected: { hint: 'open', category, title: 'rex-wf: Open the Selected Item', description: "Go to the selected agent's pane, or to the selected decision in the run's canvas. Home: open the card of a decision, the canvas of a run, the launch of a workflow, or what else is selected. Decides nothing. Answers opening before it is there: list then has the outcome in last. A decision in Home answers at once: shown, or refused.", keywords: 'needs you inbox gate agent pane jump' },
@@ -18,7 +30,7 @@ export const ACTIONS = {
   select_next: { hint: 'next', category, title: 'rex-wf: Select the Next Step', description: 'Select the next step in the list.', repeats: true },
   select_previous: { hint: 'previous', category, title: 'rex-wf: Select the Previous Step', description: 'Select the previous step in the list.', repeats: true },
   toggle_filter: { hint: 'filter', category, title: 'rex-wf: Show More or Fewer Steps', description: 'Needs You: everything, or decisions only. Monitor: steps under way, or all steps. Home: everything, or runs only.', keywords: 'all decisions running' },
-  refresh: { hint: 'refresh', category, title: 'rex-wf: Refresh', description: 'Read all runs again, or try to reach the rex-wf daemon now. Never starts it.', keywords: 'reload reconnect' },
+  refresh: { hint: 'refresh', category, title: 'rex-wf: Refresh', description: 'Read all runs again, or try to reach the rex-wf daemon now. Never starts it. A canvas answers at once, with what it shows now.', keywords: 'reload reconnect' },
   toggle_view: { hint: 'graph / list', category, title: 'rex-wf: Switch Between Graph and List', description: 'Canvas: show the run as a graph, or as a list.', keywords: 'flowchart table' },
   toggle_routes: { hint: 'routes', category, title: 'rex-wf: Show All or Fewer Routes', description: 'Canvas: show every route of the graph, or only those that matter now.', keywords: 'edges lines retry' },
   toggle_inspector: { hint: 'inspector', category, title: 'rex-wf: Show or Hide the Step Inspector', description: 'Canvas: show or hide what there is to say about the selected step.', keywords: 'details side panel' },
@@ -27,24 +39,15 @@ export const ACTIONS = {
   list: { hint: '', category, title: 'rex-wf: List the Steps Shown', description: 'What the block shows, as data. Changes nothing.', keywords: 'needs you inbox json' },
   select: {
     hint: '', category, title: 'rex-wf: Select a Step', description: 'Select a step by its key, as list returns it.',
-    input_schema: { type: 'object', properties: { key: { type: 'string', description: 'The key of the step. A canvas also takes its id.' } }, required: ['key'], additionalProperties: false },
+    input_schema: { type: 'object', properties: { key: text('The key of the step. A canvas also takes its id.') }, required: ['key'], additionalProperties: false },
   },
   focus_node: {
     hint: '', category, title: 'rex-wf: Focus a Step of the Canvas', description: 'Canvas: select exactly this step and iteration, if it needs you there. A decision opens on its card, and is not made. Answers focused, or stale when it does not wait there any more.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        node: { type: 'string', description: 'The id of the step.' },
-        iter: { type: 'integer', minimum: 1, description: 'Its iteration. Left out: the one it is in.' },
-        pending_gate: { type: 'boolean', description: 'Only while it is a decision that waits.' },
-        any_state: { type: 'boolean', description: 'Also while it needs nobody.' },
-      },
-      required: ['node'], additionalProperties: false,
-    },
+    input_schema: { type: 'object', properties: TARGET_FIELDS, required: ['node'], additionalProperties: false },
   },
   open_file: {
     hint: '', category, title: 'rex-wf: Open a File of the Selected Step', description: 'Canvas: open one of the files that list names for the selected step. Answers opening before it is there, or refused: list then has the outcome in last.',
-    input_schema: { type: 'object', properties: { file: { type: 'string', description: 'Its path or name, as list returns it.' }, index: { type: 'integer', minimum: 0, description: 'Its place in that list, from 0 on.' } }, additionalProperties: false },
+    input_schema: { type: 'object', properties: { file: { type: 'string', maxLength: MAX_PATH, description: 'Its path or name, as list returns it. A name that several of them have needs the path or the index.' }, index: { type: 'integer', minimum: 0, description: 'Its place in that list, from 0 on.' } }, additionalProperties: false },
   },
 } satisfies Record<string, Action>;
 

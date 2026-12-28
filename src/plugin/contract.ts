@@ -13,6 +13,8 @@ export const NEEDS_YOU = 'needs_you';
 export const MONITOR = 'monitor';
 export const HOME = 'home';
 export const CANVAS = 'canvas';
+/** Why the plugin does not make a canvas for a daemon that is not its own. The engine looks for these words in what Rex passes on. */
+export const OTHER_STATE = 'the plugin uses another rex-wf state folder';
 export const flavorName = (flavor: string): string => `${CREATOR}.${flavor}`;
 
 /** `rex config reload` keeps the old code of a `command` plugin running; this does not. */

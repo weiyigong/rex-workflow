@@ -1,13 +1,13 @@
 /** The pipe protocol of Rex API revision 69, against a stand-in for Rex. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { scrubEnv } from '../../src/plugin/env.ts';
 import { Keymap, keyName } from '../../src/plugin/keymap.ts';
 import { type BoundAction, type BlockContext, type KeyBinding, MethodError, type PluginBlock, type PluginDef, type Size, defaultKeys, pluginPipes, reportedKeys, welcome } from '../../src/plugin/rexProtocol.ts';
 import { pluginDef, prepareEnv } from '../../src/plugin/index.ts';
 import { DaemonFeed } from '../../src/plugin/daemonFeed.ts';
-import { fakeRex, settle } from './helpers/plugin.ts';
+import { fakeRex, run, settle, setupBlocks } from './helpers/plugin.ts';
 
 /** Records what Rex told it. */
 class Probe implements PluginBlock {
@@ -30,7 +30,7 @@ class Probe implements PluginBlock {
     return { method, args };
   }
   save() { return { selected: 'a' }; }
-  close() { this.got.push(['close']); }
+  close(o: { permanent: boolean }): void | Promise<void> { this.got.push(['close', o.permanent]); }
 }
 
 let blocks: Probe[] = [];
@@ -83,7 +83,7 @@ describe('hello', () => {
     for (const f of creator.flavors) expect(f).toMatchObject({ ui: ['terminal'], bound_actions: true });
     expect(creator.flavors[2].options_schema.properties).toHaveProperty('repo');
     expect(creator.flavors[3]).toMatchObject({ title: 'Workflow: Canvas', options_schema: { additionalProperties: false } });
-    expect(Object.fromEntries(Object.entries<any>(creator.flavors[3].options_schema.properties).map(([k, v]) => [k, v.type]))).toEqual({ run: 'string', node: 'string', iter: 'integer', pending_gate: 'boolean', any_state: 'boolean' });
+    expect(Object.fromEntries(Object.entries<any>(creator.flavors[3].options_schema.properties).map(([k, v]) => [k, v.type]))).toEqual({ run: 'string', repo: 'string', state_id: 'string', node: 'string', iter: 'integer', pending_gate: 'boolean', any_state: 'boolean' });
     // A card is opened by a method, and used by a person: no method carries a choice.
     expect(Object.keys(creator.api.methods).filter((m) => /decide|gate|approve/.test(m))).toEqual(['decide_selected']);
     expect(creator.api.methods.decide_selected.input_schema).toEqual({ type: 'object', additionalProperties: false });
@@ -272,7 +272,7 @@ describe('the end', () => {
       { type: 'data.closed', block_id: 'b1', stream_id: 1, code: 7, count: 2, message: expect.any(String) },
       { type: 'bye', reason: 'shutdown' },
     ]);
-    expect(blocks[0]!.got.at(-1)).toEqual(['close']);
+    expect(blocks[0]!.got.at(-1)).toEqual(['close', false]); // Rex brings it back in the next process
     expect(rex.exits).toEqual([0]);
   });
 
@@ -281,6 +281,120 @@ describe('the end', () => {
     rex.input.end();
     await settle();
     expect(rex.exits).toEqual([0]);
+  });
+});
+
+describe('a block that says something while it is being made', () => {
+  const early: PluginDef = { ...def, flavors: [{ ...def.flavors[0]!, create: (c, o, s) => {
+    if ((o as { bad?: boolean }).bad) { c.checkpoint(); throw new MethodError('bad_request', 'no'); }
+    const b = new Probe(c, o, s);
+    c.checkpoint();
+    c.emit('selection_changed', { key: 'first' });
+    blocks.push(b);
+    return b;
+  } }] };
+
+  it('is heard, in that order, once it is there', async () => {
+    const rex = rexWith(early);
+    await rex.create('b1', 'probe');
+    const said = rex.sent.filter((m) => m.type === 'block.action').map((m) => [m.block_id, m.seq, m.action.type]);
+    expect(said).toEqual([['b1', 1, 'checkpoint'], ['b1', 2, 'event']]);
+    blocks[0]!.ctx.checkpoint();
+    expect(rex.sent.at(-1)).toMatchObject({ seq: 3 });
+  });
+
+  it('says nothing when it was not made', async () => {
+    const rex = rexWith(early);
+    expect((await rex.create('b1', 'probe', { bad: true })).error.code).toBe('bad_request');
+    expect(rex.sent.filter((m) => m.type === 'block.action')).toEqual([]);
+  });
+});
+
+describe('what goes to which terminal', () => {
+  /** Says goodbye to its terminal, as a canvas does. */
+  class Polite extends Probe {
+    detach() { this.ctx.write('BYE'); this.got.push(['detach']); }
+  }
+  const polite: PluginDef = { ...def, flavors: [{ ...def.flavors[0]!, create: (c, o, s) => { const b = new Polite(c, o, s); blocks.push(b); return b; } }] };
+
+  it('the end of one goes to that one, also when the next one is there already', async () => {
+    const rex = rexWith(polite);
+    await rex.create('b1', 'probe');
+    await rex.open('b1');
+    await rex.open('b1');
+    await settle();
+    expect(rex.streams.map((s) => s.text())).toEqual(['hiBYE', 'hi']);
+    expect(blocks[0]!.got.map(([k]) => k)).toEqual(['open', 'detach', 'open']);
+  });
+
+  it('a block that is made again under its id lets go of the terminal of the old one', async () => {
+    const rex = rexWith(polite);
+    await rex.create('b1', 'probe');
+    await rex.open('b1');
+    await rex.create('b1', 'probe');
+    await settle();
+    expect(blocks[0]!.got.at(-1)).toEqual(['close', false]);
+    expect(rex.streams[0]!.sock.writableEnded).toBe(true);
+    await rex.open('b1');
+    rex.streams[0]!.frame(1, 'old');
+    rex.streams[1]!.frame(1, 'new');
+    await settle();
+    expect(blocks[0]!.got.filter(([k]) => k === 'input')).toEqual([]);
+    expect(blocks[1]!.got.filter(([k]) => k === 'input')).toEqual([['input', 'new']]);
+    expect(rex.streams[0]!.text()).toBe('hi');
+  });
+
+  it('a list that has no terminal draws nothing until it has one again', async () => {
+    const t = await setupBlocks([run('r1', [{ id: 'a', label: 'Alpha', status: 'needs you' }])]);
+    const b = await t.open('m', 'monitor', { run: 'r1' });
+    b.block.detach();
+    const text = b.stream.text();
+    t.daemon.push(run('r1', [{ id: 'a', label: 'Beta', status: 'needs you' }]));
+    await new Promise((r) => setTimeout(r, 1200)); // it draws the time each second
+    expect(b.stream.text()).toBe(text);
+    expect((await t.attach('m')).screen()).toContain('Beta');
+  });
+});
+
+describe('what a closed block still puts away', () => {
+  const slow = (done: () => Promise<void>): PluginDef => ({ ...def, flavors: [{ ...def.flavors[0]!, create: (c, o, s) => {
+    const b = new Probe(c, o, s);
+    b.close = (x) => { b.got.push(['close', x.permanent]); return done(); };
+    blocks.push(b);
+    return b;
+  } }] });
+
+  it('holds up no reply, but the end of the process', async () => {
+    let done!: () => void;
+    const rex = rexWith(slow(() => new Promise((r) => (done = r))));
+    await rex.create('b1', 'probe');
+    expect((await rex.request({ type: 'block.close', block_id: 'b1' })).error).toBeUndefined();
+    expect(blocks[0]!.got).toEqual([['close', true]]);
+    rex.send({ type: 'shutdown' });
+    await settle();
+    await settle();
+    expect(rex.exits).toEqual([]);
+    done();
+    await settle();
+    expect(rex.exits).toEqual([0]);
+    expect(rex.sent.at(-1)).toEqual({ type: 'bye', reason: 'shutdown' });
+  });
+
+  it('does not hold it up for ever, nor when it fails', async () => {
+    const rex = rexWith(slow(() => new Promise(() => {})));
+    await rex.create('b1', 'probe');
+    await rex.request({ type: 'block.close', block_id: 'b1' });
+    const began = Date.now();
+    rex.send({ type: 'shutdown' });
+    await vi.waitFor(() => expect(rex.exits).toEqual([0]), { timeout: 4000 });
+    expect(Date.now() - began).toBeLessThan(3000);
+    const bad = rexWith(slow(async () => { throw new Error('Rex is gone'); }));
+    await bad.create('b1', 'probe');
+    await bad.request({ type: 'block.close', block_id: 'b1' });
+    bad.send({ type: 'shutdown' });
+    await settle();
+    expect(bad.exits).toEqual([0]);
+    expect(bad.logs.join('\n')).toContain('Rex is gone');
   });
 });
 

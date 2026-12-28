@@ -25,6 +25,8 @@ export interface PanePickerOptions {
   self?: string | null;
   /** Extra single-key choices the host handles (shown in the hint line), e.g. `{key:'t', hint:'type a name'}`. */
   actions?: readonly { key: string; hint: string }[];
+  /** Only a key picks: a click selects. */
+  byKey?: boolean;
   /** Called after an async change (list loaded, recheck done) so the host redraws. */
   onChange?: () => void;
 }
@@ -123,8 +125,8 @@ export class PanePicker {
       return null;
     }
     const hit = listClick(this.list, rows, this.listRect, m);
-    if (hit === 'activate') return this.pick();
-    if (hit === 'select') this.o.onChange?.();
+    if (hit === 'activate' && !this.o.byKey) return this.pick();
+    if (hit) this.o.onChange?.();
     return null;
   }
 

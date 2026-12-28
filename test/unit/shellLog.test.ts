@@ -1,5 +1,5 @@
 /** 3c.1: following a running command's log, in its own pane or inline in the canvas. */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,6 +45,63 @@ const iterDir = (iter = 1) => {
 const log = (text: string, iter = 1) => fs.appendFileSync(path.join(iterDir(iter), 'shell.log'), text);
 const started = (pid = LIVE, iter = 1): Ev => ({ t: 'shell_started', pid, iter });
 const done = (exit_code: number | null, timed_out = false): Ev => ({ t: 'shell_done', exit_code, timed_out });
+
+/** A step's own program writes in its folder, so what is there under the name of the log may be anything. */
+describe('a log that is no log', () => {
+  const file = () => path.join(iterDir(), 'shell.log');
+  const secret = () => (fs.writeFileSync(path.join(tmp, 'secret'), 'the secret\n'), path.join(tmp, 'secret'));
+  const fifo = (f: string) => expect(spawnSync('/usr/bin/mkfifo', [f]).status).toBe(0);
+  const text = (v: LogView) => drawn(v, 80).join('\n');
+
+  it.each([
+    ['a link out of the run', () => fs.symlinkSync(secret(), file()), 'outside the run'],
+    ['a link to a file of the run', () => (fs.writeFileSync(path.join(iterDir(), 'x'), 'the secret\n'), fs.symlinkSync(path.join(iterDir(), 'x'), file())), 'a link'],
+    ['a FIFO', () => fifo(file()), 'not a file'],
+    ['a folder', () => fs.mkdirSync(file()), 'not a file'],
+    ['in a folder that is a link', () => {
+      fs.rmSync(iterDir(), { recursive: true });
+      fs.mkdirSync(path.join(tmp, 'other'));
+      fs.writeFileSync(path.join(tmp, 'other', 'shell.log'), 'the secret\n');
+      fs.symlinkSync(path.join(tmp, 'other'), paths.iterDir('build', 1));
+    }, 'outside the run'],
+  ])('%s is not read, and waited for by nobody', (_n, make, why) => {
+    record(started());
+    file();
+    make();
+    const v = new LogView(paths, 'build', 1, 'Build');
+    v.poll();
+    expect(text(v)).toContain(`the log is ${why}`);
+    expect(text(v)).not.toContain('the secret');
+  });
+
+  it('nor one that becomes so while it is followed; what was read stays, and it goes on once it is one again', () => {
+    for (const swap of [() => fs.symlinkSync(secret(), file()), () => fifo(file())]) {
+      record(started());
+      fs.writeFileSync(file(), 'mine\n');
+      const v = new LogView(paths, 'build', 1, 'Build');
+      v.poll();
+      expect(text(v)).toContain('mine');
+      fs.rmSync(file());
+      swap();
+      expect(v.poll()).toBe(true);
+      expect(text(v)).toContain('mine');
+      expect(text(v)).toContain('the log is');
+      expect(text(v)).not.toContain('the secret');
+      fs.rmSync(file());
+      fs.writeFileSync(file(), 'mine\nmore\n');
+      v.poll();
+      expect(text(v)).toContain('more');
+      expect(text(v)).not.toContain('the log is');
+      fs.rmSync(file());
+    }
+  });
+
+  it('the exit code is not read through a link or from a FIFO either', () => {
+    record(started(dead));
+    fifo(path.join(iterDir(), 'shell.exit'));
+    expect(text(new LogView(paths, 'build', 1, 'Build'))).toContain('no exit code');
+  });
+});
 
 describe('plainLine', () => {
   it.each([
@@ -295,6 +352,24 @@ describe('the canvas', () => {
     expect(spec.env).toMatchObject({ REX_WF_STATE_DIR: path.join(tmp, 'state'), REX_WF_NODE_BIN: process.execPath });
     expect(spec.keepOpen).toBeFalsy();
     expect(a.mode.kind).toBe('normal');
+  });
+
+  it.each([['in Rex', 'b1'], ['outside Rex', '']])('a log that leads out of the run opens nothing, %s, and says so', async (_n, self) => {
+    vi.stubEnv('REX_BLOCK', self);
+    fs.writeFileSync(path.join(tmp, 'secret'), 'the secret\n');
+    const file = path.join(iterDir(2), 'shell.log');
+    fs.symlinkSync(path.join(tmp, 'secret'), file);
+    const { a, opened } = app();
+    await a.onKey(k('enter'));
+    expect([opened, a.mode.kind]).toEqual([[], 'normal']);
+    expect(a.scr.dump()).toContain('shell.log is outside the run');
+    fs.rmSync(file);
+    if (!self) return;
+    // Put there only while Rex says where the pane goes.
+    a.rex.sessionOf = async () => (fs.symlinkSync(path.join(tmp, 'secret'), file), 's1');
+    await a.onKey(k('enter'));
+    expect([opened, a.mode.kind]).toEqual([[], 'normal']);
+    expect(a.scr.dump()).not.toContain('the secret');
   });
 
   it.each(['ok', 'fail', 'needs you', 'cancelled'])('keeps the pager for a step that is %s', async (status) => {

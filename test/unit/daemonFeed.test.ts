@@ -297,7 +297,9 @@ describe('read-only', () => {
     expect([...READ_ONLY_METHODS]).toEqual(['hello', 'status', 'subscribe', 'canvas_focus']);
     for (const m of READ_ONLY_METHODS) await link.call(m, {} as never);
     expect(call).toHaveBeenCalledTimes(4);
-    for (const m of ['gate_decide', 'recover', 'start_run', 'run_start', 'stop', 'run_stop', 'pause', 'resume', 'wake', 'shutdown', 'canvas_focus_ack'])
+    const all = [...fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'src', 'schema', 'ipc.ts'), 'utf8').match(/export (?:interface|type) IpcMethods[^{]*\{([\s\S]*?)\n\}/)![1]!.matchAll(/^  (\w+): \{/gm)].map((m) => m[1]!);
+    for (const m of ['gate_decide', 'recover', 'stop', 'pause', 'resume', 'start_run', 'canvas_focus_ack']) expect(all, 'as the daemon spells it').toContain(m);
+    for (const m of all.filter((x) => !(READ_ONLY_METHODS as readonly string[]).includes(x)))
       await expect(link.call(m as never, {} as never)).rejects.toThrow('read-only');
     expect(call).toHaveBeenCalledTimes(4);
     expect(Object.isFrozen(link)).toBe(true);
@@ -309,13 +311,15 @@ describe('read-only', () => {
   // UX.8 added two: canvasLink.ts only answers whether a step was selected, and control.ts only takes what the canvas
   // sends for a person's key (test/unit/canvasBlock.test.ts).
   it('four files connect to the daemon, and only the decider and the control of the canvas can change a run', () => {
-    const may: Record<string, string[]> = { 'decider.ts': ['gate_decide'], 'control.ts': ['recover'], 'canvasLink.ts': ['canvas_focus_ack'] };
+    const may: Record<string, string[]> = { 'decider.ts': ['gate_decide'], 'control.ts': ['pause', 'resume', 'stop', 'recover'], 'canvasLink.ts': ['canvas_focus_ack'] };
     const dir = path.join(import.meta.dirname, '..', '..', 'src', 'plugin');
     const using = new Set<string>();
     for (const f of fs.readdirSync(dir)) {
       const src = fs.readFileSync(path.join(dir, f), 'utf8');
-      const named = new Set([...src.matchAll(/['"`.](gate_decide|recover|start_run|run_start|run_stop|shutdown_daemon|pause_run|startDaemonProcess|canvas_focus_ack)\b/g)].map((m) => m[1]));
+      // As an argument or in a list; as the name of a key's hint it goes nowhere.
+      const named = new Set([...src.matchAll(/(?:\(|\[|, |=> )['"`](gate_decide|recover|pause|resume|stop|start_run|canvas_focus_ack)['"`]/g)].map((m) => m[1]));
       expect([...named], f).toEqual(may[f] ?? []);
+      expect(src, f).not.toMatch(/startDaemonProcess/);
       if (/\b(IpcClient|connectDaemon|daemonSocket)\b/.test(src)) using.add(f);
       for (const m of src.matchAll(/connectDaemon\(([^)]*)\)/g)) expect(m[1], f).toBe('{ autostart: false }');
       if (/\bcardDecider\b/.test(src)) expect(['decider.ts', 'index.ts'], f).toContain(f);

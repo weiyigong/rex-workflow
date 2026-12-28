@@ -118,6 +118,20 @@ export function reasonOf(e: unknown): string {
 /** API revision of Rex 1.0.2, which creates every block on its own host. Later ones may not (`split --host`). */
 const LAST_LOCAL_ONLY_REVISION = 41;
 
+/** `types`: what `rex block types --json` says. */
+export const offersFlavor = (types: unknown, flavor: string): boolean =>
+  !!(types as { creators?: { flavors?: { flavor?: string }[] | null }[] | null } | null)?.creators?.some((c) => c.flavors?.some((f) => f.flavor === flavor));
+
+/** Does this Rex say that it is a 1.0, which has nothing but terminals and names no types of blocks? */
+export async function hasOnlyTerminals(rex: Pick<RexClient, 'serverStatus'>): Promise<boolean> {
+  try {
+    const r = await rex.serverStatus();
+    return !!r && !r.plugins && (r.api_revision ?? 0) <= LAST_LOCAL_ONLY_REVISION;
+  } catch (e) {
+    return e instanceof RexError && /method_not_found/.test(e.stderr);
+  }
+}
+
 interface RexClientInfo {
   client_id: string;
   connection_state?: string;
@@ -384,8 +398,7 @@ export class RexClient {
 
   /** Does this server make blocks of the type `flavor`? */
   async offers(flavor: string): Promise<boolean> {
-    const r = await this.json<{ creators?: { flavors?: { flavor?: string }[] | null }[] | null } | null>(['block', 'types', '--json'], undefined, VIEWER_TIMEOUT_MS);
-    return !!r?.creators?.some((c) => c.flavors?.some((f) => f.flavor === flavor));
+    return offersFlavor(await this.json(['block', 'types', '--json'], undefined, VIEWER_TIMEOUT_MS), flavor);
   }
 
   /** An empty file viewer on the right of `beside`, which keeps the focus and 60 % of the space. */

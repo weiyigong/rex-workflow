@@ -209,7 +209,7 @@ export abstract class StepListBlock implements PluginBlock {
     term.on('key', (k) => this.onKey(k));
     // A key that has no name here still does what it is bound to.
     term.on('unknown_key', () => {
-      const [b] = this.bound.take() ?? [];
+      const [b] = this.bound.take().actions ?? [];
       if (b && !this.panel.active) this.run(b.method, 'call', b.args);
     });
     term.on('mouse', (m) => this.onMouse(m));
@@ -235,6 +235,11 @@ export abstract class StepListBlock implements PluginBlock {
 
   resize(size: Size): void {
     this.setSize(size.cols, size.rows);
+  }
+
+  /** Nothing is drawn, and no timer runs, until there is another one. */
+  detach(): void {
+    this.closeTerm();
   }
 
   private setSize(w: number, h: number): void {
@@ -491,7 +496,7 @@ export abstract class StepListBlock implements PluginBlock {
   // --- input ----------------------------------------------------------------------------------------
 
   private onKey(k: Key): void {
-    const says = this.bound.take();
+    const says = this.bound.take().actions;
     if (this.panel.onKey(k)) return this.draw();
     if (this.help && k.kind === 'key' && k.name === 'esc') {
       this.help = null;

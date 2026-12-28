@@ -9,7 +9,7 @@ import { DecisionCard } from './decisionCard.ts';
 import { DecisionModel, type SeenEvidence, sameRun } from './decisionModel.ts';
 import { readHead } from './fileView.ts';
 import { HeldKeys } from './heldKeys.ts';
-import { checkFile, runRoot } from './runFiles.ts';
+import { checkFile, runRoot } from '../engine/runFiles.ts';
 import type { Key } from './term.ts';
 
 type GateDecide = IpcMethods['gate_decide'];
