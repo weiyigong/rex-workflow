@@ -36,7 +36,7 @@ export REXWF_E2E_SERVER="unix://$work/rex.sock" REXWF_E2E_DIR="$work/runs" REXWF
 # Of what the calling terminal has set for its own Rex and its own run, nothing gets in.
 unset REX_SERVER REX_SESSION REX_BLOCK REX_CONFIG REX_WF_REX_SERVER REX_WF_STATE_DIR REX_WF_NODE REX_WF_RUN
 # The server, the tests, the daemons and the panes all have this home, not that of the user.
-mkdir "$work/home"
+mkdir "$work/home" "$work/runs"
 printf '[user]\n\tname = t\n\temail = t@t\n' > "$work/home/.gitconfig" # who commits in the test repositories
 export HOME="$work/home"
 touch "$work/init.lua"
