@@ -84,6 +84,24 @@ export interface ServerStatus {
 /** The server's own `host_id`. `legacy`: it has none, and cannot run a block elsewhere. `unavailable`: it could not be told now. */
 export type LocalHost = { kind: 'known'; host_id: string } | { kind: 'legacy' } | { kind: 'unavailable'; error: string };
 
+/** Rex's own viewer of files (Rex 1.1): text, diffs, images, and a list to step through. */
+export const FILE_VIEWER = 'com.superlogical.viewer.file';
+
+export interface ViewerItem {
+  name: string;
+  path: string;
+}
+
+/** `closed`: there is no such block any more. `refused`: it cannot show the file, and what it showed before stays. */
+export type ViewerAnswer = { status: 'ok' } | { status: 'closed' } | { status: 'refused'; why: string };
+
+/** A viewer answers in milliseconds. One that does not must not hold up the next file for long. */
+const VIEWER_TIMEOUT_MS = 6000;
+
+/** `cannot open a.md: permission denied`: Rex's words without the path, which is known and long. */
+const refusalOf = (stderr: string): string =>
+  stderr.trim().split('\n')[0]!.replace(/^Error: (stream response "[^"]*" failed: )?/, '').replace(/ \(status=\d+ code=\w+\)$/, '').replace(/: (?:open|stat|lstat|read) \/.*: (?=[^:]+$)/, ': ');
+
 /** API revision of Rex 1.0.2, which creates every block on its own host. Later ones may not (`split --host`). */
 const LAST_LOCAL_ONLY_REVISION = 41;
 
@@ -360,6 +378,42 @@ export class RexClient {
     await this.focus(to);
     const origin = (await this.listBlocks(here!)).find((b) => b.block_id === from);
     return { status: 'focused', origin: { session_id: here!, window_id: origin?.window_id ?? null } };
+  }
+
+  /** Does this server make blocks of the type `flavor`? */
+  async offers(flavor: string): Promise<boolean> {
+    const r = await this.json<{ creators?: { flavors?: { flavor?: string }[] | null }[] | null } | null>(['block', 'types', '--json']);
+    return !!r?.creators?.some((c) => c.flavors?.some((f) => f.flavor === flavor));
+  }
+
+  /** An empty file viewer on the right of `beside`, which keeps the focus and 60 % of the space. */
+  async newFileViewer(beside: string): Promise<string> {
+    const out = await this.run(['block', 'new', '-s', beside, '-b', beside, '--split=right', '--ratio', '40', '--focus=false', '--json', FILE_VIEWER], undefined, VIEWER_TIMEOUT_MS);
+    const id = (JSON.parse(out) as { block_ids?: string[] }).block_ids?.[0];
+    if (!id) throw new Error('Rex made no viewer');
+    return id;
+  }
+
+  /** Show `items[index]` in a file viewer; `[` and `]` step through the others there. */
+  viewerOpen(viewer: string, items: readonly ViewerItem[], index: number): Promise<ViewerAnswer> {
+    return this.viewerCall(viewer, 'open', { items: items.map((i) => ({ kind: 'file', name: i.name, path: i.path })), index });
+  }
+
+  /** Read the file on screen again: the viewer does not notice by itself that it changed. */
+  viewerReload(viewer: string): Promise<ViewerAnswer> {
+    return this.viewerCall(viewer, 'reload', {});
+  }
+
+  private async viewerCall(viewer: string, method: 'open' | 'reload', params: Record<string, unknown>): Promise<ViewerAnswer> {
+    try {
+      const out = (await this.run(['block', 'call', '-s', viewer, '-b', viewer, method, JSON.stringify(params)], undefined, VIEWER_TIMEOUT_MS)).trim();
+      return out && (JSON.parse(out) as { declined?: boolean } | null)?.declined ? { status: 'refused', why: 'it shows no files of this kind' } : { status: 'ok' };
+    } catch (e) {
+      if (!(e instanceof RexError)) throw e;
+      if (/\bcode=refused\b/.test(e.stderr)) return { status: 'refused', why: refusalOf(e.stderr) };
+      if (/no open block has ID/i.test(e.stderr)) return { status: 'closed' };
+      throw e;
+    }
   }
 
   async closeBlock(blockId: string): Promise<void> {
