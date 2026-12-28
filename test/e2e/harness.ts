@@ -16,15 +16,23 @@ export const FAKE = path.join(ROOT, 'test', 'fixtures', 'fake-agent.mjs');
 export const SERVER = process.env.REXWF_E2E_SERVER ?? '';
 export const LIVE_INSTANCE = process.env.REXWF_LIVE_INSTANCE ?? '';
 
+/** The server that run-project-cases.sh started. Set, the tests have to run on it: another one, or none, is an error and not a reason to skip them. */
+export const INSTANCE = process.env.REXWF_E2E_INSTANCE ?? '';
+
 /** Refuse to run unless SERVER answers and is not the live server. */
 export function isolatedServerOk(): boolean {
-  if (!SERVER) return false;
+  const id = instanceOf();
+  if (INSTANCE && id !== INSTANCE) throw new Error(`the isolated Rex of this run does not answer at ${SERVER || '(no address)'}`);
+  return !!id && id !== LIVE_INSTANCE;
+}
+
+function instanceOf(): string | null {
+  if (!SERVER) return null;
   try {
     const out = execFileSync('rex', ['-S', SERVER, '--autostart=false', 'whoami', '--json'], { encoding: 'utf8', timeout: 5000 });
-    const id = (JSON.parse(out) as { instance_id?: string }).instance_id;
-    return !!id && id !== LIVE_INSTANCE;
+    return (JSON.parse(out) as { instance_id?: string }).instance_id ?? null;
   } catch {
-    return false;
+    return null;
   }
 }
 

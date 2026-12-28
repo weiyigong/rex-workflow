@@ -442,7 +442,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     expect(decided(e, run)).toEqual([]);
     p.press('y');
     await p.shows(`${head.slice(0, 10)} · `);
-    await reach(['Land changes onto main?', `Commit    ${head.slice(0, 10)}`, '2 commits over main', 'Tests     passed', '[ Integration diff ]', '[ Confirm: Approve ]'], '[ Back ]');
+    await reach(['Land changes onto main?', `Commit    ${head.slice(0, 10)}`, '2 commits over main', 'Tests     ✓ passed', '[ Integration diff ]', '[ Confirm: Approve ]'], '[ Back ]');
     expect(p.text()).toContain(head.slice(0, 10)); // in the title, wherever the rest is scrolled
     expect(decided(e, run)).toEqual([]);
     await p.click('[ Confirm: Approve ]');

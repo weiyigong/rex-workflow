@@ -13,7 +13,16 @@ import { BIN, type Env, SERVER, cli, events, git, isolatedServerOk, makeEnv, sta
 const ok = isolatedServerOk();
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
-  while (cleanups.length) await cleanups.pop()!();
+  const wrong: unknown[] = [];
+  // One that fails keeps none of the others from their work.
+  while (cleanups.length) {
+    try {
+      await cleanups.pop()!();
+    } catch (e) {
+      wrong.push(e);
+    }
+  }
+  if (wrong.length) throw new AggregateError(wrong, `cleaning up: ${wrong.map(String).join('; ')}`);
 });
 
 const rex = (args: string[], input?: string) => execFileSync('rex', ['-S', SERVER, '--autostart=false', ...args], { encoding: 'utf8', input, timeout: 15_000 });
@@ -25,9 +34,12 @@ const quiet = () => sleep(1500);
 
 type Pane = ReturnType<typeof open>;
 
+/** All that a canvas here is told by its environment. */
+const PASSED = ['PATH', 'HOME', 'SHELL', 'TERM', 'USER', 'LANG', 'REX_SERVER', 'REX_WF_REX_SERVER', 'REX_WF_STATE_DIR', 'REX_WF_WORKTREES', 'REX_WF_TICK_MS', 'REX_WF_IDLE_EXIT_MS', 'REX_WF_FAKE_AGENT', 'FAKE_LOG', 'FAKE_PLAN'];
+
 /** `rex-wf <args>` in a session of its own. `wrap` makes the command that runs it. */
 function open(e: Env, args: string[], o: { size?: { columns: number; rows: number }; wrap?: (argv: string[]) => string[]; env?: Record<string, string> } = {}) {
-  const env = { ...Object.fromEntries(Object.entries(e.env).filter(([k, v]) => v !== undefined && /^(REX_WF_|REX_SERVER|FAKE_|PATH|HOME|SHELL|TERM|USER|LANG)/.test(k))), ...o.env };
+  const env = { ...Object.fromEntries(PASSED.flatMap((k) => (e.env[k] === undefined ? [] : [[k, e.env[k]]]))), ...o.env };
   const size = o.size ?? { columns: 140, rows: 40 };
   const r = JSON.parse(rex(['api', 'call', 'session.create', '-'], JSON.stringify({
     label: `ux7 ${path.basename(e.dir)}`,
@@ -53,6 +65,8 @@ function open(e: Env, args: string[], o: { size?: { columns: number; rows: numbe
     if (y < 0) throw new Error(`${what} not on screen:\n${lines.join('\n')}`);
     return { x: [...lines[y]!.slice(0, lines[y]!.indexOf(what))].length + 1, y };
   };
+  const mouse = (action: 'press' | 'release' | 'motion', x: number, y: number) =>
+    void rex(['api', 'call', '-s', s, 'block.event', '-'], JSON.stringify({ session_id: s, block_id: b, event: { type: 'mouse', payload: { action, button: 'left', buttons: { left: action !== 'release' }, x, y } } }));
   return {
     s, b, text, find,
     shows: (what: string | RegExp) => until(`${what} on screen`, () => (typeof what === 'string' ? text().includes(what) : what.test(text()))),
@@ -64,10 +78,10 @@ function open(e: Env, args: string[], o: { size?: { columns: number; rows: numbe
     click: async (what: string) => {
       await apart(); // never a double click with the one before, nor the first moment of a card
       const { x, y } = find(what);
-      for (const action of ['press', 'release']) {
-        rex(['api', 'call', '-s', s, 'block.event', '-'], JSON.stringify({ session_id: s, block_id: b, event: { type: 'mouse', payload: { action, button: 'left', buttons: { left: action === 'press' }, x, y } } }));
-      }
+      mouse('press', x, y);
+      mouse('release', x, y);
     },
+    mouse,
     resize: (columns: number, rows: number) => void (Object.assign(size, { columns, rows }), rex(['api', 'call', '-s', s, 'com.superlogical.terminal.resize', '-'], JSON.stringify({ session_id: s, block_id: b, args: { columns, rows } }))),
     blocks: () => (JSON.parse(rex(['api', 'call', '-s', s, 'session.list_blocks', '-'], JSON.stringify({ session_id: s }))) as { blocks: { block_id: string }[] }).blocks.map((x) => x.block_id),
   };
@@ -102,12 +116,15 @@ const step = async (e: Env, run: string, id: string, state: string) =>
 type Decided = Extract<RunEvent, { t: 'gate_decided' }>;
 const decided = (e: Env, run: string) => events(e, run).filter((x): x is Decided => x.t === 'gate_decided');
 
+/** What the worker writes, and nothing else that a viewer shows here. */
+const OUTPUT = 'What the worker says of itself';
+
 /** A solo run whose tests write a line every 0.4 s, for `lines` of them. */
 async function start(name: string, lines: number) {
-  const e = makeEnv(name, template('solo'), { worker: { delay: 0.2, edit: 'greet.txt' } });
+  const e = makeEnv(name, template('solo'), { worker: { delay: 0.2, edit: 'greet.txt', output: `# Done\n\n${OUTPUT}\n\n## Handoff\n\nNothing.\n` } });
+  cleanups.push(() => teardown(e, name)); // also if the run does not start
   const r = await cli(e, ['run', 'wf', '--input', 'x', '--run-id', name, '--param', `test_cmd=for i in $(seq 1 ${lines}); do echo "line $i of the tests"; sleep 0.4; done; test -f greet.txt`]);
   expect(r.code, r.stderr).toBe(0);
-  cleanups.push(() => teardown(e, name));
   return { e, run: name };
 }
 
@@ -141,32 +158,43 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     p.key('down');
     await p.shows(/❯ diff\.patch +\+\d+ −\d+/);
     p.key('enter');
-    await shows(v, 'greet.txt');
-    expect(shown(v)).not.toContain('of the tests');
-    expect([viewers(p), focus(p)]).toEqual([[v], p.b]);
+    /** Only this one of the three files is on screen, in the same viewer, with the keyboard in the canvas and nothing decided. */
+    const only = async (what: 'log' | 'output' | 'diff') => {
+      const has = { log: /line \d+ of the tests/, output: OUTPUT, diff: 'greet.txt' };
+      await shows(v, has[what]);
+      const now = shown(v);
+      expect(Object.entries(has).filter(([, x]) => (typeof x === 'string' ? now.includes(x) : x.test(now))).map(([k]) => k)).toEqual([what]);
+      expect([viewers(p), focus(p), decided(e, run)]).toEqual([[v], p.b, []]);
+    };
+    await only('diff');
 
-    // Fast picks: the last one stays.
-    for (const k of ['up', 'enter', 'down', 'enter', 'up', 'enter', 'down', 'enter']) p.key(k);
-    await sleep(2500);
-    expect(shown(v)).toContain('greet.txt');
-    expect(viewers(p)).toEqual([v]);
+    // Fast picks: the last one stays. It is never the one that was there before them.
+    for (const last of ['output', 'diff'] as const) {
+      const there = last === 'output' ? 'up' : 'down';
+      const back = last === 'output' ? 'down' : 'up';
+      for (const k of [there, 'enter', back, 'enter', there, 'enter', back, 'enter', there, 'enter']) p.key(k);
+      await only(last);
+      await sleep(2000);
+      await only(last); // and no slow answer brings back another
+    }
 
     // Another size and another place are nothing to it.
     p.resize(84, 40);
     await p.gone('Routes');
     rex(['block', 'move', '-s', p.s, v, 'below', p.b]);
     p.resize(140, 40);
-    await p.shows('Routes');
+    await p.shows('❯ diff.patch'); // the keyboard is back where it was
+    p.key('esc');
+    await p.gone('❯');
     p.key('v'); // the step in use, worker, whose files it shows from the first
-    await waitFor('v shows there too', () => !shown(v).includes('diff --git'), 15_000, 150);
-    expect(viewers(p)).toEqual([v]);
+    await only('output');
 
     // Closed by the user, while the log is on screen and goes on.
     p.key('right');
     p.key('right');
     await p.shows(/test +(working|✓ done)/);
     p.key('v');
-    await shows(v, /line \d+ of the tests/);
+    await only('log');
     rex(['block', 'close', '-s', p.s, v]);
     await sleep(4000);
     expect(viewers(p)).toEqual([]);
@@ -195,16 +223,19 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     expect([focus(p), decided(e, run)]).toEqual([p.b, []]);
 
     // Each file of the evidence, in the same viewer.
-    for (const [file, what] of [['output.md', /\S/], ['integration.diff', 'greet.txt'], ['shell.log', 'line 3 of the tests']] as const) {
+    const has = { 'gate.md': 'Integration', 'output.md': OUTPUT, 'integration.diff': '+++ b/greet.txt', 'shell.log': 'line 3 of the tests' };
+    for (const file of ['output.md', 'integration.diff', 'shell.log', 'gate.md', 'integration.diff'] as const) {
       await p.click(file);
-      await shows(v, what);
-      expect(viewers(p)).toEqual([v]);
+      await shows(v, has[file]);
+      const others = Object.entries(has).filter(([f]) => f !== file && f !== 'gate.md').map(([, x]) => x);
+      for (const x of others) expect(shown(v), `${file} is there, not ${x}`).not.toContain(x);
+      expect([viewers(p), focus(p), decided(e, run)]).toEqual([[v], p.b, []]);
     }
 
     p.press('y');
     await p.shows('step 2 of 2');
     const said = inspector(p);
-    for (const s of ['Land changes onto main?', 'Branch main', `Commit ${head.slice(0, 10)}`, 'Tests passed']) expect(said).toContain(s);
+    for (const s of ['Land changes onto main?', 'Branch main', `Commit ${head.slice(0, 10)}`, 'Tests ✓ passed']) expect(said).toContain(s);
     expect(said.replace(/ /g, '')).toContain(head);
     await quiet();
     expect(decided(e, run)).toEqual([]);
@@ -235,10 +266,60 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     fs.chmodSync(log, 0);
     cleanups.push(() => fs.chmodSync(log, 0o600));
     await p.click('shell.log');
-    await p.shows(/Cannot show shell\.log of land_gate · still shown: gate\.md of land_gate/);
+    await p.shows(/Cannot show shell\.log of land_gate · last opened: gate\.md of land_gate/);
     expect(inspector(p)).toContain('Rex cannot show shell.log of land_gate');
-    expect(inspector(p)).toContain('Still shown: gate.md of land_gate');
+    expect(inspector(p)).toContain('Last opened from here: gate.md of land_gate');
     expect(shown(v)).toContain('Integration');
     expect([viewers(p), decided(e, run)]).toEqual([[v], []]);
+  }, 120_000);
+
+  it('ux7.4 · in the Inspector as on the card, no key, click or change of size that was meant for something else decides', async () => {
+    const { e, run } = await start('ux7-guards', 2);
+    await step(e, run, 'land_gate', 'waiting on you');
+    const p = open(e, ['canvas', '--run', run, '--node', 'land_gate', '--iter', '1'], { size: { columns: 100, rows: 30 } });
+    await p.shows('◇ your decision');
+    const none = async (what: string) => {
+      await quiet();
+      expect(decided(e, run), what).toEqual([]);
+    };
+
+    // It opened by itself: the first key counts for nothing, also after the pane went over to the card and back.
+    p.resize(99, 30);
+    await p.shows('Your decision · land_gate');
+    p.key('enter');
+    await none('the first key, on the card');
+    p.resize(100, 30);
+    await p.gone('Your decision · land_gate');
+    p.key('enter');
+    await none('the first key, in the Inspector');
+    expect(p.text()).not.toContain('step 2 of 2');
+
+    // A press on the choice that is dragged away.
+    await sleep(2100);
+    p.press('y');
+    await sleep(2100);
+    if (!p.text().includes('step 2 of 2')) p.press('y');
+    await p.shows('step 2 of 2');
+    await sleep(2100);
+    const at = p.find('y land');
+    p.mouse('press', at.x, at.y);
+    p.mouse('motion', at.x, at.y - 3);
+    p.mouse('release', at.x, at.y - 3);
+    await none('a press on the last key that was dragged away');
+    p.mouse('press', at.x, at.y);
+    p.resize(99, 30);
+    p.resize(100, 30);
+    await p.shows('y land');
+    p.mouse('release', at.x, at.y);
+    await none('a press from before the size changed');
+
+    // One step back at a time, and out.
+    p.key('esc');
+    await p.gone('step 2 of 2');
+    await p.shows('◇ your decision');
+    p.key('esc');
+    await p.gone('❯');
+    await none('going back');
+    expect(git(e, 'rev-parse', 'main')).not.toBe(git(e, 'rev-parse', `wf/${run}/integration`));
   }, 120_000);
 });
