@@ -230,8 +230,9 @@ for the cheat sheet:
 | arrows, `hjkl`, `Tab` / `Shift-Tab` | select a node |
 | `L` | switch between Graph and List |
 | `a` | show every route, or only those that matter now |
-| `d` | open the decision that waits |
-| `Enter` or click | agent: go to its pane (`↗` in the list, or on the line over the keys, marks an open one) · shell: open its log, [live](#live-logs) while it runs · report: open it · gate: open its [decision card](#decide-a-gate) (opening it never decides) |
+| `d` | open the decision that waits. When several wait, it always asks which: `1`–`9`, or the arrows and `Enter` |
+| `Enter` or click | agent: go to its pane (`↗` in the list, or on the line over the keys, marks an open one) · shell: open its log, [live](#live-logs) while it runs · report: open it · gate: open its [decision card](#decide-a-gate) (opening it never decides) · a stage that is one card with counts: the list of its members (`Esc` goes back) |
+| `Esc` | follow the run again, or go to the step that the bottom row names |
 | `v` | view the output, log, report or diff: in a floating pager in Rex, else in the canvas |
 | `r` | [recovery menu](#recovery) |
 | `p` / `S` | pause or resume scheduling / stop the run |
@@ -257,7 +258,8 @@ first choice key again. Pending gates and holds also appear in Rex’s Activity 
 A pending gate opens a card with a summary of the review, buttons for the files behind it, and the
 choices with where each one leads.
 
-- Pick a choice with `1`–`9`, with its letter, with the arrow keys and `Enter`, or with the mouse.
+- Pick a choice with `1`–`9`, with its letter, with the arrow keys and `Enter`, or with the mouse. A letter that
+  the canvas uses itself (`a`, `d`, `i`, `p`, `r`, `v`) is never the key of a choice: use its number.
 - Some choices take feedback. Write it on the card, on as many lines as you need, and press `Ctrl-S`
   to send it. Closing the card keeps your text until the gate is decided or moves on.
 - Landing choices show the commit, its tests and every override. Press `y` to confirm. When no tests
@@ -361,8 +363,8 @@ drawn, to suit the width of the pane, and are not saved: opening or resizing nev
   once, and the [notification hooks](#notification-hooks). `Ctrl-S` applies them as one undo step.
 - **Set up a step**: click it (or `e` / `Enter`). Its form opens, as a popup, or beside the graph from
   145 columns. See [Setting up a step](#setting-up-a-step).
-- **Insert**: click a `+` on a line to put a step there, or the `+` under a card to add a branch
-  beside it. Each change, with its connections, is one undo step.
+- **Insert**: select a step, then click a `+` on one of its lines to put a step there, or the `+` under its card to add a
+  branch beside it. Where one line leads to several steps, drop a step on the name of the branch that you mean. Each change, with its connections, is one undo step.
 - **Name a line**: click its label for the line's form: where it goes, label, loop limit, what happens
   when the loop runs out, delete (`x` lists every line of the selected node). A line without a label of
   its own shows its output's name where there is a choice.
