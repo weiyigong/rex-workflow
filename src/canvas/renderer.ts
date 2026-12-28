@@ -259,12 +259,15 @@ function stateText(s: CardState, w: number): string {
 }
 const SHORT: Record<string, string> = { 'needs you': '⚠ you', 'gone quiet': 'quiet', escalated: 'raised', 'sent back': 'back', cancelled: 'stopped', 'timed out': 'timeout' };
 
+/** Is `id` where the keyboard is? */
+export const isRaised = (g: Pick<GraphViewModel, 'selection' | 'aside'>, id: string): boolean => g.selection === id && !g.aside;
+
 /** The cells that say how a node is doing; null when nothing does. */
-export function stateBadge(g: Pick<GraphViewModel, 'selection'>, n: GraphNode, b: Box, p: Palette, pixels: boolean, soft = false): { x: number; y: number; text: string; style: Style } | null {
+export function stateBadge(g: Pick<GraphViewModel, 'selection' | 'aside'>, n: GraphNode, b: Box, p: Palette, pixels: boolean, soft = false): { x: number; y: number; text: string; style: Style } | null {
   const state = stateOf(n);
   const { state: at } = textSpots(b);
   if (!state || !at) return null;
-  return { x: b.x + at.x, y: b.y + at.y, text: stateText(state, at.w), style: { fg: soft ? p.muted : stateInk(state, p), bg: g.selection === n.id && !pixels ? p.selBg : null, bold: state.alert === 'needs' || state.alert === 'error' } };
+  return { x: b.x + at.x, y: b.y + at.y, text: stateText(state, at.w), style: { fg: soft ? p.muted : stateInk(state, p), bg: isRaised(g, n.id) && !pixels ? p.selBg : null, bold: state.alert === 'needs' || state.alert === 'error' } };
 }
 
 /**
@@ -385,10 +388,10 @@ function drawNode(pen: Pen, g: GraphViewModel, n: GraphNode, b: Box, p: Palette,
   const spots = textSpots(b);
   if (!spots.state) {
     const failed = !!g.run && state?.alert === 'error';
-    pen.put(b.x, b.y, failed && n.kind === 'end' ? '✗' : n.outcome && n.outcome !== 'completed' ? STOPPED : (ICON[n.kind] ?? '·'), { fg: failed ? p.error : sel ? p.fg : reached || n.kind === 'start' ? p.muted : p.dim, bold: failed || sel, bg: sel && !px ? p.selBg : null });
+    pen.put(b.x, b.y, failed && n.kind === 'end' ? '✗' : n.outcome && n.outcome !== 'completed' ? STOPPED : (ICON[n.kind] ?? '·'), { fg: failed ? p.error : sel ? p.fg : reached || n.kind === 'start' ? p.muted : p.dim, bold: failed || sel, bg: isRaised(g, n.id) && !px ? p.selBg : null });
     return;
   }
-  const bg = sel && !px ? p.selBg : null;
+  const bg = isRaised(g, n.id) && !px ? p.selBg : null;
   if (!px) {
     // The fill stays inside the border.
     for (let y = 0; y < b.h; y++) {
@@ -549,7 +552,7 @@ function drawSummary(pen: Pen, g: GraphViewModel, { dx, dy }: Calm, f: Frame, c:
   const [x, y, room] = [c.x + dx, c.y + dy, c.w - 4];
   const accent = by[0] && by[0].fg !== p.muted ? by[0].fg : null;
   const sel = g.selection === f.summary;
-  const bg = sel ? p.selBg : null;
+  const bg = sel && !g.aside ? p.selBg : null;
   // Its lines are always glyphs, so its fill is too.
   if (sel) for (let row = 1; row < CARD_H - 1; row++) for (let i = 1; i < c.w - 1; i++) pen.put(x + i, y + row, ' ', { bg });
   for (const o of outlineGlyphs({ w: c.w, h: CARD_H })) pen.put(x + o.x, y + o.y, o.ch, { fg: accent ?? (sel ? p.muted : p.hairline) });

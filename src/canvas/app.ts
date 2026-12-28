@@ -18,9 +18,14 @@ import { runPathsOf } from '../engine/runsIndex.ts';
 import { Screen, fit, fitTail, graphemes, textWidth, wrap } from './buffer.ts';
 import type { CardEvent, DecisionCard } from './decisionCard.ts';
 import { DecisionDesk } from './decisionDesk.ts';
-import { choiceFor } from './decisionModel.ts';
+import { DecisionModel, choiceFor } from './decisionModel.ts';
 import { openFloatingPane } from './filePane.ts';
 import { FileView } from './fileView.ts';
+import { FileViewerCoordinator, refusalText } from './fileViewer.ts';
+import { FactReader } from './inspectorFacts.ts';
+import { type ItemId, StepInspectorModel, isWritten, stageRows } from './inspectorModel.ts';
+import { type StepFile, prose } from './inspectorRows.ts';
+import { INLINE_MIN, INSPECTOR_MIN_COLS, StepInspectorView, drawDock, inspectorRect, inspectorWidth } from './inspectorView.ts';
 import type { Frame } from './calm.ts';
 import { type GraphViewModel, atWork, awaitsSignal, commandLines, duration, followOf, graphOfRun, runBadge, statesOf, waitText } from './graphModel.ts';
 import { type Palette, type Scene, SceneCache, type ViewState, clampView, drawGraph, hitTest, neighbour, offscreenAt, palette, placeOf, progressOf, stageAt, stageOf, wheelView } from './renderer.ts';
@@ -29,7 +34,7 @@ import { type RunRow, drawRunList } from './listView.ts';
 import { LogView } from './logView.ts';
 import { FRAME_MS, MotionModel } from './motion.ts';
 import { graphMotionShows, listMotionShows, paintGraphMotion, paintListMotion } from './motionView.ts';
-import { type BoxScroll, type HintAction, type HintSpot, type KeyHint, type Rect, type Seg, actionId, boxScrollKey, boxScrollWheel, clampList, drawBox, drawHeader, drawKeys, drawPrompt, hint, keysWidth, listHit, listKey, listWheel, newBoxScroll, newList, note } from './widgets.ts';
+import { type BoxScroll, type HintAction, type HintSpot, type KeyHint, type Rect, type Seg, actionId, boxScrollKey, boxScrollWheel, clampList, ctrlKey, drawBox, drawHeader, drawKeys, drawPrompt, hint, keysWidth, listHit, listKey, listWheel, newBoxScroll, newList, note } from './widgets.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
@@ -37,14 +42,16 @@ import { type Theme, ThemeProbe } from './theme.ts';
 import { inRect, screenView } from './viewport.ts';
 
 /**
- * What a mouse press landed on: a step in one iteration, a stage, a key on the last row, or the words for what is
- * off screen. A release only activates it if this is still what is there.
+ * What a mouse press landed on: a step in one iteration, a stage, a key on the last row, the words for what is
+ * off screen, or a row of the Inspector. A release only activates it if this is still what is there.
  */
 type Pressed =
   | { kind: 'step'; id: string; iter: number; block: string | null }
   | { kind: 'stage'; id: string }
   | { kind: 'key'; id: string; does: HintAction }
   | { kind: 'off'; id: string }
+  /** A row of the Inspector, about one iteration of a step; `item`: what of it can be used, if anything. */
+  | { kind: 'row'; id: string; item: ItemId | null }
   | null;
 type MenuItem = { label: string; run: () => Promise<void> | void };
 export type CanvasMethod = 'hello' | 'pause' | 'resume' | 'stop' | 'recover' | 'gate_decide';
@@ -54,6 +61,8 @@ export interface CanvasIpc extends Pick<IpcClient, 'subscribeCanvas' | 'close'> 
 
 type Mode =
   | { kind: 'normal' }
+  /** The Inspector has the keyboard. */
+  | { kind: 'inspect' }
   | { kind: 'help'; lines?: string[] }
   /** How to signal iteration `iter` of a waiting step. */
   | { kind: 'signal'; node: string; iter: number; scroll: BoxScroll }
@@ -77,6 +86,8 @@ const AUTO_SELECT_IDLE_MS = 4000;
 const RESUMABLE_HOLDS = new Set(['dead_agent', 'spawn_failed', 'startup_timeout']);
 /** A second click this soon after the first is the same click (never two actions). */
 const DOUBLE_CLICK_MS = 400;
+/** How often the file viewer is asked whether what it shows has grown. It reads it again once a second at most. */
+const VIEWER_TICK_MS = 250;
 const CLOSED = Symbol('canvas closed');
 
 /** What is wrong with the run's notifications, in one line; null when nothing is. `brief`: only that something is. */
@@ -128,6 +139,13 @@ export class CanvasApp {
   private listRows: (RunRow & { selectable: true })[] = [];
   /** The stage whose members alone the list shows, opened from its counts on the graph. */
   private stage: { id: string; name: string; members: string[] } | null = null;
+  /** `i`: the user wants the Inspector, wherever there is room for it. */
+  private inspectorOn = true;
+  private readonly inspector = new StepInspectorView();
+  private readonly facts = new FactReader();
+  /** The open decision was last drawn in the Inspector, not on the card. */
+  private inline = false;
+  private viewer: FileViewerCoordinator | null = null;
   private dirty = true;
   private closed = false;
   private fatal: unknown = null;
@@ -230,6 +248,8 @@ export class CanvasApp {
           const self = process.env.REX_BLOCK;
           if (self && !(await this.rex.blockExists(self).catch(() => true))) return this.quit();
           await this.refreshPanes();
+          const viewer = this.viewer?.block;
+          if (viewer && !(await this.rex.blockExists(viewer).catch(() => true)) && this.viewer?.block === viewer) this.viewer.closed();
           try {
             await this.ipc.call('hello', { protocol: PROTOCOL_VERSION, client: 'canvas' }, 3000);
             this.setOnline(true);
@@ -261,6 +281,7 @@ export class CanvasApp {
             if (changed || this.ticking()) this.render();
           }),
         1000),
+        setInterval(() => void this.viewer?.tick(), VIEWER_TICK_MS),
       );
       await this.closedP;
     } catch (e) {
@@ -434,13 +455,29 @@ export class CanvasApp {
     this.guard(() => this.render());
   }
 
+  /** The text area of the Inspector; null while it is not shown. */
+  private dock(): Rect | null {
+    const r = this.inspectorOn ? inspectorRect(this.scr.cols, this.scr.rows) : null;
+    return r && r.h >= 4 ? r : null;
+  }
+
+  /** The columns beside the Inspector. */
+  private mainCols(): number {
+    return this.scr.cols - (this.dock() ? inspectorWidth(this.scr.cols) : 0);
+  }
+
   /** Over it are the header and its hairline, under it the line about one step and the keys. */
   private listRect(): Rect {
-    return { x: 0, y: 2, w: this.scr.cols, h: Math.max(0, this.scr.rows - 4) };
+    return { x: 0, y: 2, w: this.mainCols(), h: Math.max(0, this.scr.rows - 4) };
   }
 
   private graphRect(): Rect {
-    return { x: 1, y: 3, w: Math.max(1, this.scr.cols - 2), h: Math.max(1, this.scr.rows - 5) };
+    return { x: 1, y: 3, w: Math.max(1, this.mainCols() - 2), h: Math.max(1, this.scr.rows - 5) };
+  }
+
+  /** The keyboard is in the Inspector: nothing else is raised. */
+  private aside(): boolean {
+    return this.mode.kind === 'inspect' || (this.mode.kind === 'card' && this.inline);
   }
 
   /** The user picked a step; null goes back to following the run. */
@@ -587,9 +624,12 @@ export class CanvasApp {
     if (!s) {
       scr.text(2, 1, `rex-wf canvas — connecting to run ${this.runId}…`, { fg: p.dim });
     } else {
+      const dock = this.dock();
+      if (this.mode.kind === 'inspect' && !dock) this.mode = { kind: 'normal' };
+      this.inline = false;
       const area = this.graphRect();
       const look = () => {
-        this.graph = graphOfRun(s, this.view.selected, now, this.unbound ? null : this.follow);
+        this.graph = { ...graphOfRun(s, this.view.selected, now, this.unbound ? null : this.follow), aside: this.aside() };
         this.scene = this.scenes.get(this.graph, area.w, area.h);
       };
       const stood = stageOf(this.scene, this.view.selected);
@@ -604,18 +644,23 @@ export class CanvasApp {
           look();
         }
       }
+      // Before the graph, which raises its card only if nothing in here has the keyboard.
+      if (dock) this.drawInspector(dock, now);
+      else this.inspector.hide();
+      this.graph = { ...this.graph!, aside: this.aside() };
       if (this.listView) {
         const r = this.listRect();
         this.list.cursor = this.listRows.findIndex((n) => n.id === this.current());
         clampList(this.list, this.listRows, r.h);
         if (this.current() === null) this.list.cursor = -1;
-        if (r.h) drawRunList(scr, p, r, this.list, this.listRows, now, this.openPanes);
+        if (r.h) drawRunList(scr, p, r, this.list, this.listRows, now, this.openPanes, this.aside());
       } else {
         clampView(this.view, this.scene!, area.w, area.h, this.graph!);
         // Under a box the sprites are hidden: the cells draw the borders and lines meanwhile.
         this.seen = drawGraph(scr, this.graph!, this.scene!, screenView(this.view, area), p, area.y + area.h, { pixels: this.pixels.on && !this.overlayOpen(), glyphEdges: this.pixels.glyphEdges(this.scene!), allRoutes: this.allRoutes, area });
       }
       this.drawHead(s);
+      if (dock) drawDock(scr, p);
       this.drawInfo();
     }
     this.drawBar();
@@ -626,7 +671,7 @@ export class CanvasApp {
     if (this.mode.kind === 'signal') this.drawSignal(this.mode);
     if (this.mode.kind === 'menu') this.drawMenu(this.mode);
     if (this.mode.kind === 'gates') this.drawGates(this.mode);
-    if (this.mode.kind === 'card') this.mode.card.draw(scr, p);
+    if (this.mode.kind === 'card' && !this.inline) this.mode.card.draw(scr, p);
     if (this.mode.kind === 'file') this.mode.view.draw(scr, p);
     if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
     if (this.mode.kind === 'log') this.mode.view.draw(scr, p, { x: 0, y: 2, w: scr.cols, h: scr.rows - 3 });
@@ -638,6 +683,48 @@ export class CanvasApp {
     if (spr) this.term.write('\x1b[?2026h' + spr + (out || '\x1b[?2026l'));
     else if (out) this.term.write(out);
     this.animate(now);
+  }
+
+  /** What the Inspector says about step `n`. `decision`: one that is being made in it. */
+  private inspect(n: NodeView, now = Date.now(), decision?: DecisionModel): StepInspectorModel {
+    const snap = this.snap!;
+    let open = decision ?? null;
+    if (!open && n.type === 'gate' && n.status === 'waiting on you') {
+      open = new DecisionModel(snap, { node_id: n.id, iter: n.iter });
+      const review = open.evidence.find((e) => path.basename(e.file) === 'gate.md');
+      open.review = review ? this.facts.text(review.file) : null;
+    }
+    const v = this.viewer;
+    const refused = v?.refused ? refusalText(v.refused) : null;
+    return new StepInspectorModel({
+      snap, node: n, state: statesOf(snap, now).get(n.id), now, decision: open, facts: this.facts.of(snap, this.simulated),
+      viewer: v && { refused, file: v.file, behind: v.behind },
+    });
+  }
+
+  /** The step in use, or the decision that is open: made in here where there is room for all of it. */
+  private drawInspector(r: Rect, now: number): void {
+    const { scr, p } = this;
+    const card = this.card();
+    if (card) {
+      const { node, iter, label } = card.model;
+      const n = this.node(node) ?? { id: node, type: 'gate', status: 'cancelled', iter, label };
+      const page = this.inspect(n, now, card.model);
+      if (this.mode.kind === 'card' && scr.cols >= INLINE_MIN.cols && scr.rows >= INLINE_MIN.rows && card.drawInline(scr, p, r, (o) => page.rows(r.w, { active: true, ...o }))) {
+        this.inline = true;
+        this.inspector.hide();
+        return;
+      }
+    }
+    const focused = this.mode.kind === 'inspect';
+    const n = card ? this.node(card.model.node) : this.selected();
+    const stage = card ? null : stageOf(this.scene, this.current());
+    if (n) this.inspector.draw(scr, p, r, this.inspect(n, now), { of: `${n.id} ${n.iter}`, focused });
+    else if (stage) {
+      const states = statesOf(this.snap!, now);
+      this.inspector.draw(scr, p, r, stageRows(stage.members.flatMap((id) => this.node(id) ?? []).map((node) => ({ node, state: states.get(node.id) })), r.w), { of: stage.summary!, focused });
+    } else this.inspector.draw(scr, p, r, prose('No step is in use. The arrow keys pick one, and Esc follows the run.', r.w), { of: '', focused });
+    if (focused && this.inspector.item === null) this.mode = { kind: 'normal' };
   }
 
   private drawHead(s: RunSnapshot): void {
@@ -666,7 +753,7 @@ export class CanvasApp {
     this.scr.clearOverlay();
     if (this.overlayOpen()) return;
     const f = this.motion.frame(now);
-    if (this.listView) paintListMotion(this.scr, f, this.p, this.listRect(), this.list, this.listRows);
+    if (this.listView) paintListMotion(this.scr, f, this.p, this.listRect(), this.list, this.listRows, this.aside());
     else if (this.graph && this.seen) paintGraphMotion(this.scr, f, this.graph, this.seen, screenView(this.view, this.graphRect()), this.p, this.graphRect(), this.pixels.on);
   }
 
@@ -697,12 +784,13 @@ export class CanvasApp {
 
   /** Does the view show a time that goes on? The list also times what waits. */
   private ticking(): boolean {
-    return !!this.snap && this.snap.state !== 'ended' && this.snap.nodes.some((n) => atWork(n) || awaitsSignal(n) || (this.listView && n.started_at && !n.finished_at));
+    const shown = this.dock() && this.current();
+    return !!this.snap && this.snap.state !== 'ended' && this.snap.nodes.some((n) => atWork(n) || awaitsSignal(n) || ((this.listView || n.id === shown) && n.started_at && !n.finished_at));
   }
 
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */
   private overlayOpen(): boolean {
-    return ['help', 'signal', 'menu', 'gates', 'panes', 'log', 'card', 'file'].includes(this.mode.kind);
+    return ['help', 'signal', 'menu', 'gates', 'panes', 'log', 'file'].includes(this.mode.kind) || (this.mode.kind === 'card' && !this.inline);
   }
 
   /** What the cards have no room for, about the step in use. */
@@ -712,6 +800,8 @@ export class CanvasApp {
     const n = this.selected();
     const y = scr.rows - 2;
     scr.fill(0, y, scr.cols, 1, ' ', {});
+    const refused = this.viewer?.refused;
+    if (refused) return void scr.text(1, y, fit(refusalText(refused).line, scr.cols - 2), { fg: p.needs, bold: true });
     // They change nothing about the run, so no step and not the run's own state can show them: beside a step, in short.
     const stage = stageOf(this.scene, this.current());
     const told = this.snap && hookTrouble(this.snap, !!n || !!stage);
@@ -750,7 +840,7 @@ export class CanvasApp {
     const m = this.mode;
     this.spots = [];
     const ask = (text: string, fg: string, keys: KeyHint[] = []) => void drawPrompt(scr, p, y, text, fg, keys);
-    if (this.message && ['normal', 'help', 'signal', 'menu', 'gates', 'log', 'card', 'file'].includes(m.kind)) return ask(this.message.text, this.message.error ? p.error : p.fg);
+    if (this.message && ['normal', 'inspect', 'help', 'signal', 'menu', 'gates', 'log', 'card', 'file'].includes(m.kind)) return ask(this.message.text, this.message.error ? p.error : p.fg);
     if (m.kind === 'input') {
       const keys = [hint('enter', 'ok', 'ok'), hint('esc', 'cancel', 'cancel')];
       const head = `${m.title}: `;
@@ -759,14 +849,19 @@ export class CanvasApp {
     if (m.kind === 'panes') return ask(`Rebind slot "${m.slot}" to the pane you pick`, p.fg);
     if (m.kind === 'stop') return ask('Stop this run? Running agents keep running; the run is marked ended (stopped).', p.needs, [hint('y', 'stop', 'stop'), hint('n', 'cancel', 'cancel')]);
     const spots = drawKeys(scr, p, y, this.keys());
-    if (m.kind === 'normal') this.spots = spots;
+    if (m.kind === 'normal' || this.aside()) this.spots = spots;
   }
 
   private keys(): KeyHint[] {
     const back = hint('esc', 'back', 'back');
     switch (this.mode.kind) {
+      case 'inspect': {
+        const n = this.selected();
+        const at = n ? { node: n.id, iter: n.iter } : {};
+        return [hint('enter', 'open', 'use-item', at), note('↑↓', 'pick'), ...(this.gates().length ? [hint('d', 'decide', 'which-decision')] : []), back, hint('i', 'hide', 'inspector'), hint('?', 'help', 'help')];
+      }
       case 'card':
-        return [back, note('', 'only the card decides')];
+        return this.inline ? this.decisionKeys(this.mode.card) : [back, note('', 'only the card decides')];
       case 'file':
         return [back, note('', 'reading files')];
       case 'signal':
@@ -792,12 +887,31 @@ export class CanvasApp {
     if (gates.length === 1) out.push(hint('d', `decide ${gates[0]!.label}`, 'decide', of(gates[0]!)));
     else if (gates.length) out.push(hint('d', `decide (${gates.length})`, 'which-decision'));
     if (stage && !this.listView) out.push(hint('enter', 'members', 'open-stage', { node: stage.summary! }));
-    if (n && n.status !== 'waiting on you') out.push(hint('enter', n.wait ? 'how to signal' : 'open', n.wait ? 'signal' : 'open', of(n)));
+    if (n && n.status !== 'waiting on you' && (!this.hasDetails(n) || this.inspector.usable)) out.push(hint('enter', n.wait ? 'how to signal' : this.hasDetails(n) ? 'details' : 'open', n.wait ? 'signal' : 'open', of(n)));
     if (n && recoverable(n)) out.push(hint('r', 'recover', 'recover', of(n)));
     if (n) out.push(hint('v', 'view', 'view', of(n)));
     if (!this.listView) out.push(this.allRoutes ? hint('a', 'fewer routes', 'fewer-routes') : hint('a', 'routes', 'all-routes'));
+    if (this.scr.cols >= INSPECTOR_MIN_COLS) out.push(hint('i', this.inspectorOn ? 'hide inspector' : 'inspector', 'inspector'));
     out.push(this.listView ? hint('L', 'graph', 'graph') : hint('L', 'list', 'list'));
-    return [...out.slice(0, 6), hint('?', 'help', 'help')];
+    return [...out.slice(0, 7), hint('?', 'help', 'help')];
+  }
+
+  /** What the keys do in a decision that is made in the Inspector. */
+  private decisionKeys({ model: { phase, choices }, using }: DecisionCard): KeyHint[] {
+    const esc = (words: string) => hint('esc', words, 'back');
+    switch (phase.kind) {
+      case 'choosing':
+        return [note(choices.length > 1 ? `1-${Math.min(9, choices.length)}` : '1', 'choose'), hint('enter', using?.startsWith('see:') ? 'open the file' : 'choose', 'use', { node: using ?? '' }), note('↑↓', 'pick'), hint('v', 'read', 'read'), esc('back to the graph')];
+      case 'writing':
+        return [hint(ctrlKey('s'), 'send', 'send'), note('enter', 'new line'), esc('back to the choices')];
+      case 'confirming': {
+        const { audit, acked, choice } = phase;
+        const does = choice.landing && audit.sha ? 'land' : 'confirm';
+        return [...(audit.ackRequired && !acked ? [hint('A', 'accept untested', 'ack'), note('y', `${does}, once accepted`)] : [hint('y', does, 'confirm', { node: audit.token })]), { ...esc('back to the choices'), label: 'n / esc' }];
+      }
+      default:
+        return [esc('back to the graph')];
+    }
   }
 
   /** The gates that wait for a decision. */
@@ -809,7 +923,10 @@ export class CanvasApp {
     const lines = [
       'rex-wf canvas',
       '',
-      '←↑↓→ / hjkl          select a step (Tab / Shift-Tab cycle) · Esc follows the run again',
+      '←↑↓→ / hjkl          select a step · Esc follows the run again',
+      'i                    show or hide the Inspector, which tells all about the step in use',
+      'Tab / click          into the Inspector: ↑↓ pick, Enter opens, Esc goes back to the graph',
+      '                     (without the Inspector, Tab / Shift-Tab go from step to step)',
       'a                    show every route, or only those that matter now',
       'd                    open the decision that waits (opening it never decides)',
       'L                    switch between graph and list',
@@ -823,7 +940,7 @@ export class CanvasApp {
       'on the card          1-9 or a letter picks a choice; landing asks to confirm the commit',
       '                     y confirms · n / Esc go back · Ctrl-S sends feedback · v reads',
       'A                    on the card: accept untested code (tests SKIPPED at that commit)',
-      'v                    view output / log / report / diff (a floating pager in Rex)',
+      'v                    view output / log / report / diff (beside the canvas in Rex)',
       'r                    recovery: resume · restart fresh · retry · complete manually · clear',
       'p / S                pause-resume scheduling / stop the run',
       this.simulated ? 'q                    leave the demo and discard its sample files' : 'q                    quit the canvas (the run keeps going)',
@@ -882,15 +999,26 @@ export class CanvasApp {
       return this.render();
     }
     if (this.mode.kind === 'card') {
-      this.gesture.abort();
       this.touch();
-      return void this.onCard(this.mode.card, this.mode.card.mouse(m));
+      const dock = this.dock();
+      const { inline } = this;
+      const inside = !inline || (!!dock && m.x >= dock.x - 2 && m.y >= dock.y && m.y < dock.y + dock.h);
+      if (inside || (m.wheel && this.listView)) {
+        this.gesture.abort();
+        return void this.onCard(this.mode.card, this.mode.card.mouse(m));
+      }
+      this.mode.card.blur();
+      // The graph beside it is in sight: a click on a step there goes back to it. What was written is kept.
+      const at = this.targetAt(m.x, m.y);
+      if (at?.kind === 'step' && at.id === this.mode.card.model.node) return void this.gesture.abort(); // it is open already
+      if (!m.wheel && !m.release && !m.drag && ['step', 'stage', 'off'].includes(at?.kind ?? '')) this.mode = { kind: 'normal' };
     }
-    if (!this.scene || this.mode.kind !== 'normal' || Date.now() - this.cardClosedAt < DOUBLE_CLICK_MS) return void this.gesture.abort();
+    if (!this.scene || (this.mode.kind !== 'normal' && !this.aside()) || Date.now() - this.cardClosedAt < DOUBLE_CLICK_MS) return void this.gesture.abort();
     if (m.wheel) {
       this.gesture.cancel();
       this.touch();
-      if (this.listView) {
+      if (this.inspector.hit(m.x, m.y) !== null) this.inspector.wheel(m.wheel * 3);
+      else if (this.listView) {
         listWheel(this.list, this.listRows, this.listRect().h, m.wheel);
         this.select(this.listRows[this.list.cursor]?.id ?? null);
       } else this.pan(m.wheel);
@@ -909,13 +1037,18 @@ export class CanvasApp {
         void this.onKey(now.does.key).catch((err: Error) => this.flash(err.message, true));
         continue;
       }
+      if (now.kind === 'row') {
+        this.useRow(now.item);
+        continue;
+      }
+      if (this.mode.kind === 'inspect') this.mode = { kind: 'normal' };
       this.select(now.id);
       if (now.kind === 'step' && e.t.kind === 'step' && (now.iter !== e.t.iter || now.block !== e.t.block)) {
         this.flash(`${this.node(now.id)?.label ?? now.id} changed while you clicked; click again`, true);
         continue;
       }
       this.render();
-      if (now.kind !== 'off') void this.open().catch((err: Error) => this.flash(err.message, true));
+      if (now.kind !== 'off') void this.open(true).catch((err: Error) => this.flash(err.message, true));
     }
   }
 
@@ -928,6 +1061,8 @@ export class CanvasApp {
   private targetAt(x: number, y: number): Pressed {
     const does = y === this.scr.rows - 1 ? this.spots.find((s) => x >= s.x && x < s.x + s.w)?.does : null;
     if (does) return { kind: 'key', id: actionId(does), does };
+    const row = this.inspector.hit(x, y);
+    if (row !== null) return { kind: 'row', id: JSON.stringify([this.current(), this.selected()?.iter, row]), item: row || null };
     const r = this.listView ? this.listRect() : this.graphRect();
     if (!this.seen || !this.scene || !inRect(r, x, y)) return null;
     let id = this.listView ? this.listRows[listHit(this.list, this.listRows, r, { x, y }) ?? -1]?.id : undefined;
@@ -1028,6 +1163,14 @@ export class CanvasApp {
       this.touch();
       return this.render();
     }
+    if (m.kind === 'inspect') {
+      this.touch();
+      const e = this.inspector.key(k);
+      if (e?.kind === 'leave') this.mode = { kind: 'normal' };
+      if (e?.kind === 'use') return this.useItem(e.item);
+      if (e !== undefined) return this.render();
+      if (k.kind === 'char' && (k.ch === 'h' || k.ch === 'l')) return; // they move on the graph
+    }
     // normal
     if (k.kind === 'key') {
       if (k.name === 'esc') {
@@ -1041,7 +1184,10 @@ export class CanvasApp {
       }
       if (k.name === 'enter') return this.open();
       if (k.name === 'up' || k.name === 'down' || k.name === 'left' || k.name === 'right') return this.move(k.name);
-      if (k.name === 'tab' || k.name === 'backtab') return this.cycle(k.name === 'tab' ? 1 : -1);
+      if (k.name === 'tab' || k.name === 'backtab') {
+        if (this.dock()) return this.enterInspector();
+        return this.cycle(k.name === 'tab' ? 1 : -1);
+      }
       return;
     }
     if (k.ctrl || k.alt) return;
@@ -1062,6 +1208,7 @@ export class CanvasApp {
       return this.render();
     }
     if (ch === 'd') return this.decideMenu();
+    if (ch === 'i') return this.toggleInspector();
     if (ch === 'r') return this.recoverMenu();
     if (ch === 'L') return this.setListView(!this.listView);
     if (ch === 'g') return this.flash(this.pixels.toggle());
@@ -1134,7 +1281,51 @@ export class CanvasApp {
     this.render();
   }
 
-  private async open(): Promise<void> {
+  private toggleInspector(): void {
+    this.touch();
+    if (this.scr.cols < INSPECTOR_MIN_COLS) return this.flash(`the Inspector needs a pane of ${INSPECTOR_MIN_COLS} columns; this one has ${this.scr.cols}`, true);
+    this.inspectorOn = !this.inspectorOn;
+    if (!this.inspectorOn && this.mode.kind === 'inspect') this.mode = { kind: 'normal' };
+    this.render();
+  }
+
+  /** The keyboard goes into the Inspector, onto `item` of it. A decision that waits there opens, which decides nothing. */
+  private enterInspector(item: ItemId | null = null): void {
+    this.touch();
+    this.message = null;
+    const n = this.selected();
+    if (n?.type === 'gate' && n.status === 'waiting on you') {
+      this.openCard(n, item === null ? {} : { on: item });
+      return this.render();
+    }
+    if (this.inspector.enter(item)) this.mode = { kind: 'inspect' };
+    else return this.flash(n ? `${n.label} has nothing to open yet` : 'pick a step first', true);
+    this.render();
+  }
+
+  /** A click on a row of the Inspector: the keyboard goes there, and a file opens. */
+  private useRow(item: ItemId | null): void {
+    const file = !!item && /^(file|see):/.test(item);
+    // Where the decision has its own card, that must not come up over a file that was asked for.
+    if (!file || (this.scr.cols >= INLINE_MIN.cols && this.scr.rows >= INLINE_MIN.rows) || this.selected()?.status !== 'waiting on you') this.enterInspector(item);
+    if (file) void this.useItem(item).catch((err: Error) => this.flash(err.message, true));
+  }
+
+  private async useItem(item: ItemId): Promise<void> {
+    const n = this.selected();
+    if (!n) return;
+    if (item === 'signal') return this.showSignal(n);
+    if (item.startsWith('pick:')) return this.enterInspector(item);
+    const { files, index } = this.inspect(n).pickOf(item);
+    await this.pickFile(n.label, files, index);
+  }
+
+  /** Does Enter on it go into the Inspector? Everywhere else it goes where the step is at work. */
+  private hasDetails(n: NodeView): boolean {
+    return !!this.dock() && !(n.type === 'agent' && n.block_id) && !n.wait && !(n.type === 'shell' && n.status === 'working' && !this.simulated);
+  }
+
+  private async open(byClick = false): Promise<void> {
     const stage = this.listView ? null : stageOf(this.scene, this.current());
     if (stage) return this.openStage(stage);
     const n = this.selected();
@@ -1146,12 +1337,16 @@ export class CanvasApp {
       return this.render();
     }
     if (n.type === 'agent' && n.block_id) return this.enterPane(n, n.block_id);
-    if (n.wait) {
-      this.mode = { kind: 'signal', node: n.id, iter: n.iter, scroll: newBoxScroll() };
-      return this.render();
-    }
+    if (n.wait) return this.showSignal(n);
     if (n.type === 'shell' && n.status === 'working' && !this.simulated) return this.openLog(n);
+    // A click selects it, and what the viewer shows stays: only picking a file changes that.
+    if (this.hasDetails(n)) return byClick ? undefined : this.enterInspector();
     return this.view_(n);
+  }
+
+  private showSignal(n: NodeView): void {
+    this.mode = { kind: 'signal', node: n.id, iter: n.iter, scroll: newBoxScroll() };
+    this.render();
   }
 
   /** What a waiting step waits for, and the command that tells it so, to be copied. Showing it sends nothing. */
@@ -1232,7 +1427,7 @@ export class CanvasApp {
     return m.kind === 'card' ? m.card : null;
   }
 
-  private openCard(n: NodeView, o: { guarded?: boolean; key?: string } = {}): void {
+  private openCard(n: NodeView, o: { guarded?: boolean; key?: string; on?: string } = {}): void {
     this.mode = { kind: 'card', card: this.desk.card(this.snap!, n, o) };
   }
 
@@ -1241,7 +1436,11 @@ export class CanvasApp {
     if (e?.kind === 'send') return this.decide(card, e.params);
     if (e?.kind === 'close') this.closeCard();
     this.render();
-    if (e?.kind === 'view') await this.openFiles(e.evidence.label, [e.evidence.file]);
+    if (e?.kind !== 'view') return;
+    const all = card.model.evidence;
+    // By the names that the Inspector has for them; where two have the same, the card's words tell them apart.
+    const names = all.map((x) => path.basename(x.file));
+    await this.pickFile(card.model.label, all.map((x, i) => ({ name: names.indexOf(names[i]!) === names.lastIndexOf(names[i]!) ? names[i]! : `${names[i]} (${x.label})`, note: '', path: x.file })), all.findIndex((x) => x.file === e.evidence.file), { label: e.evidence.label, files: [e.evidence.file] });
   }
 
   private closeCard(): void {
@@ -1268,13 +1467,38 @@ export class CanvasApp {
   // ---------------------------------------------------------------------------
 
   private async view_(n: NodeView | null): Promise<void> {
-    if (n && this.snap) await this.openFiles(n.label, [n.artifact, ...(n.artifacts ?? [])].filter((f): f is string => !!f));
+    if (n && this.snap) await this.pickFile(n.label, [n.artifact, ...(n.artifacts ?? [])].flatMap((f) => (f && fs.existsSync(f) ? [{ name: path.basename(f), note: '', path: f }] : [])), 0);
   }
 
-  private async openFiles(label: string, wanted: string[]): Promise<void> {
+  /** Rex's own file viewer, beside this canvas. The sample has none: what it shows is gone with it. */
+  private fileViewer(): FileViewerCoordinator | null {
+    const self = process.env.REX_BLOCK;
+    if (!self || !this.live) return null;
+    return (this.viewer ??= new FileViewerCoordinator({ rex: this.rex, beside: self, live: (f) => isWritten(this.snap, f), onChange: () => this.guard(() => this.render()) }));
+  }
+
+  /** The user picked `files[index]`, to read it among the others. `pager`: what to show of them where there is no viewer. */
+  private async pickFile(step: string, files: readonly StepFile[], index: number, pager?: { label: string; files: string[] }): Promise<void> {
+    const wanted = files[index]?.path;
+    const items = [...new Map(files.flatMap((f) => (f.path !== null && fs.existsSync(f.path) ? [[f.path, { name: f.name, path: f.path }]] : []))).values()];
+    const from = this.mode;
+    const at = items.findIndex((f) => f.path === wanted);
+    if (items.length && at < 0 && wanted) return this.flash(`${files[index]!.name} is not there any more`, true);
+    const viewer = items.length ? this.fileViewer() : null;
+    let why = '';
+    if (viewer) {
+      const r = await viewer.pick({ step, items, index: at });
+      if (this.closed) return;
+      if (r.status !== 'unavailable') return this.render();
+      why = r.why;
+    }
+    await this.openFiles(pager?.label ?? step, pager?.files ?? [...items.slice(Math.max(0, at)), ...items.slice(0, Math.max(0, at))].map((f) => f.path), from);
+    if (why && !this.closed && !this.message) this.flash(`no file viewer: ${why}`, true);
+  }
+
+  private async openFiles(label: string, wanted: string[], from: Mode = this.mode): Promise<void> {
     const files = wanted.filter((f) => fs.existsSync(f));
     if (!files.length) return this.flash('nothing to view yet', true);
-    const from = this.mode;
     const self = process.env.REX_BLOCK;
     let why = '';
     if (self) {

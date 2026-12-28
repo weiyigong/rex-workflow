@@ -11,7 +11,7 @@ import { textWidth } from './buffer.ts';
 import { deleteImage, deletePlacement, encodePayload, place, transmitPayload } from './kitty.ts';
 import type { GraphViewModel } from './graphModel.ts';
 import { type LineStyle, routeCells } from './layout.ts';
-import { type Palette, type Pan, type Scene, inkOf, labelParts, routeTone, strokeOf } from './renderer.ts';
+import { type Palette, type Pan, type Scene, inkOf, isRaised, labelParts, routeTone, strokeOf } from './renderer.ts';
 import { type EdgeSpriteSpec, type Pt, type Rgb, type Rgba, pixelScale, rasterEdge, rasterNode, smoothRoute, strokeWidth } from './sdf.ts';
 import { anchorPx, outlineGlyphs, shapeOf } from './shapes.ts';
 
@@ -179,7 +179,7 @@ export function sceneToSprites(g: GraphViewModel, scene: Scene, view: Pan, p: Pa
     const b = scene.boxes.get(n.id);
     if (!b || shapeOf(n.kind) === 'marker') continue;
     const sel = g.selection === n.id;
-    nodes.push({ id: n.id, type: n.kind, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(sgrToRgb(strokeOf(g, n, p), fg), 1), fill: sel ? rgba(sgrToRgb(p.selBg, fg), 1) : null, bold: sel });
+    nodes.push({ id: n.id, type: n.kind, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(sgrToRgb(strokeOf(g, n, p), fg), 1), fill: isRaised(g, n.id) ? rgba(sgrToRgb(p.selBg, fg), 1) : null, bold: sel });
   }
   // A line is cut wherever any label sits on it (lines that share a lane run under their sibling's label too).
   const labels = scene.routes.flatMap((r) => labelParts(r).map((l) => ({ x: l.x, y: l.y, w: textWidth(l.text) })));

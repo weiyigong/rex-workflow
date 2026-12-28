@@ -416,6 +416,7 @@ function app(): { a: any; calls: Call[]; out: string[] } {
   const calls: Call[] = [];
   const out: string[] = [];
   const a = new CanvasApp('r1') as any;
+  a.inspectorOn = false; // the decision card; the same decision in the Inspector is in inspector.test.ts
   a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write: (s: string) => out.push(s), off() {} } as unknown as NodeJS.WriteStream);
   a.term.active = true; // as if entered, so leave() writes the restore sequence
   a.ipc = {

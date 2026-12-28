@@ -37,6 +37,7 @@ function app(gate: Partial<NodeView> = {}, rex: Record<string, unknown> = {}) {
   const calls: Record<string, unknown>[] = [];
   const opened: any[] = [];
   const a = new CanvasApp('r1') as any;
+  a.inspectorOn = false; // the decision card; the same decision in the Inspector is in inspector.test.ts
   a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write() {}, off() {} } as unknown as NodeJS.WriteStream);
   a.ipc = { call: async (_: string, params: Record<string, unknown>) => (calls.push(params), { ok: true }), close() {} };
   a.rex = { sessionOf: async () => 's1', listBlocks: async () => [{ block_id: 'b1', window_id: 'w1' }], newFloating: async (...x: unknown[]) => void opened.push(x), openBlocks: async () => new Set(), ...rex };

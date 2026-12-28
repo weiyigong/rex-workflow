@@ -90,6 +90,8 @@ export interface GraphViewModel {
   edges: GraphEdge[];
   /** The step the user picked. */
   selection: string | null;
+  /** The keyboard is in the Inspector: the selected step is not raised, as only one place ever is. */
+  aside?: boolean;
   /** The step the run is at, which a view without a selection keeps in sight. */
   follow?: string | null;
   /** Absent for a workflow that is being edited. */

@@ -19,6 +19,15 @@ export interface ChoiceRow {
   leads: string | null;
 }
 
+/** Where a choice leads: `loop` is how far that way back is used up, and `over` that it is, so the run goes on to `to` instead, or (`stops`) nowhere. */
+export interface Way {
+  to: NodeView | undefined;
+  id: string;
+  loop: { count: number; max: number } | null;
+  over: boolean;
+  stops: boolean;
+}
+
 export interface Evidence {
   label: string;
   file: string;
@@ -120,15 +129,30 @@ export class DecisionModel {
     return c && this.choices.find((r) => r.id === c.id);
   }
 
-  private leads(port: string): string | null {
+  /** The edges that a choice takes now. `on`: where its loop goes instead, once it is `over`. */
+  private taken(port: string) {
     const out = this.lastWaiting.edges.filter((e) => e.from === this.node && e.port === port);
     // The engine takes the loops of one choice together: once one is used up, none of them is taken.
-    const over = out.some(usedUp);
-    const ways = out.filter((e) => !e.loop || !over || usedUp(e)).map((e) => {
+    const spent = out.some(usedUp);
+    return out.filter((e) => !e.loop || !spent || usedUp(e)).map((e) => {
+      const over = e.loop && spent;
+      return { e, over, on: over && e.on_exhausted && e.on_exhausted !== 'blocked' ? e.on_exhausted : null };
+    });
+  }
+
+  waysOf(port: string): Way[] {
+    return this.taken(port).map(({ e, over, on }) => {
+      const id = on ?? e.to;
+      return { id, to: this.lastWaiting.nodes.find((n) => n.id === id), loop: e.loop ? { count: e.traversals, max: e.max ?? 1 } : null, over, stops: over && !on };
+    });
+  }
+
+  private leads(port: string): string | null {
+    const back = (e: { to: string; traversals: number; max: number | null }) => `↺ ${this.labelOf(e.to)} · ${e.traversals}/${e.max ?? 1} used`;
+    const ways = this.taken(port).map(({ e, over, on }) => {
       if (!e.loop) return `→ ${this.labelOf(e.to)}`;
-      const used = `↺ ${this.labelOf(e.to)} · ${e.traversals}/${e.max ?? 1} used`;
-      if (!over) return used;
-      return e.on_exhausted && e.on_exhausted !== 'blocked' ? `→ ${this.labelOf(e.on_exhausted)} (${used})` : `${used}: the run stops here`;
+      if (!over) return back(e);
+      return on ? `→ ${this.labelOf(on)} (${back(e)})` : `${back(e)}: the run stops here`;
     });
     return ways.length ? ways.join(', ') : null;
   }
@@ -181,6 +205,19 @@ export class DecisionModel {
       ? this.before().map((n) => `${n.label}: ${[n.status, n.detail?.split('\n')[0]].filter(Boolean).join(' · ')}`)
       : excerpt(this.review);
     return detail && !this.review?.includes(detail.replace(/^discussion: /, '')) ? [detail, ...told] : told;
+  }
+
+  /** Why somebody has to decide: what the steps before the gate said, and which ways back ran out. */
+  get reasons(): { said: string[]; more: string[] } {
+    const gate = this.gate;
+    const from = this.before().filter((n) => n.detail?.trim() && !n.detail.startsWith('/'));
+    const own = gate?.detail?.trim().split('\n')[0];
+    const said = [...(own ? [own] : []), ...from.map((n) => `${from.length > 1 || n.type === 'shell' ? `${n.label}: ` : ''}${n.detail!.trim().split('\n')[0]}`)];
+    const { edges, transitions } = this.lastWaiting;
+    const last = (transitions ?? []).filter((t) => t.kind === 'exhausted');
+    const ran = (gate?.arrivals ? gate.arrivals.flatMap(sources).filter((d) => d.kind === 'exhausted') : last).map((d) => d.edgeId);
+    const more = edges.filter((e) => e.on_exhausted === this.node && ran.includes(e.id)).map((e) => `${this.labelOf(e.to)} used ${(e.max ?? 1) === 1 ? 'its only retry' : `all ${e.max} retries`}.`);
+    return said.length || more.length ? { said, more: [...new Set(more)] } : { said: [], more: this.summary.slice(0, 4) };
   }
 
   /** Whether `snap` is of the very run that this was opened on. */
@@ -264,6 +301,14 @@ export class DecisionModel {
     if (this.phase.kind !== 'confirming') return false;
     this.notice = null;
     this.phase = firstStep(this.phase.choice);
+    return true;
+  }
+
+  /** From the feedback to the choices. What was written stays for when it is picked again. */
+  unpick(): boolean {
+    if (this.phase.kind !== 'writing') return false;
+    this.notice = null;
+    this.phase = { kind: 'choosing' };
     return true;
   }
 

@@ -7,6 +7,8 @@ import { type ChoiceRow, type DecisionModel, type Evidence, type Phase, shortSha
 import { type Screen, type Style, fit, textWidth, wrap } from './buffer.ts';
 import { DOUBLE_CLICK_MS } from './interaction.ts';
 import { HeldKeys } from './heldKeys.ts';
+import { type ControlId, NOTE_X, TESTS } from './inspectorDecision.ts';
+import { type Row, drawRows, squeeze } from './inspectorRows.ts';
 import type { Palette } from './renderer.ts';
 import type { Key, Mouse } from './term.ts';
 import { type EditSize, type TextEdit, drawEdit, editClick, editKey, editWheel, newEdit, pasteText, showCursor, textRows } from './textEdit.ts';
@@ -18,12 +20,11 @@ export type CardEvent =
   | { kind: 'view'; evidence: Evidence }
   | null;
 
-type ControlId = `see:${number}` | `pick:${string}` | 'text' | 'ack' | 'send' | 'cancel' | 'confirm' | 'back' | 'close';
 interface Control extends Rect {
   id: ControlId;
   face: string[];
 }
-type Tone = 'fg' | 'dim' | 'accent' | 'needs' | 'quiet' | 'ok' | 'error';
+type Tone = 'fg' | 'muted' | 'dim' | 'working' | 'accent' | 'needs' | 'quiet' | 'ok' | 'error';
 interface Word {
   x: number;
   y: number;
@@ -69,13 +70,20 @@ export class DecisionCard {
   private body: Rect = { x: 0, y: 0, w: 1, h: 1 };
   private controls: Control[] = [];
   private foot: Control[] = [];
+  /** Drawn in the Inspector: then something always has the keyboard, and Esc goes back one step at a time. */
+  private inline = false;
+  /** Columns for the text, the cursor's included. */
+  private textW = 1;
+  /** The choice that was picked last, to go on from when the user comes back to the choices. */
+  private last: ControlId | null = null;
 
-  constructor(model: DecisionModel, o: { guarded?: boolean; key?: string; now?: () => number; keys?: HeldKeys } = {}) {
+  constructor(model: DecisionModel, o: { guarded?: boolean; key?: string; on?: string; now?: () => number; keys?: HeldKeys } = {}) {
     this.model = model;
     this.guard = o.guarded ? { key: null } : null;
     this.now = o.now ?? Date.now;
     this.keys = o.keys ?? new HeldKeys(this.now);
     this.edit = newEdit(model.draft);
+    this.last = (o.on ?? null) as ControlId | null;
     this.step = model.phase;
     this.since = this.now();
     const asked = o.key === undefined ? undefined : model.choiceFor(o.key);
@@ -103,6 +111,11 @@ export class DecisionCard {
     this.keys.press(k);
   }
 
+  /** What Enter would use now. */
+  get using(): ControlId | null {
+    return this.focus;
+  }
+
   /** Someone else brought this card back: from here on it is as one that opened by itself. */
   armGuard(): void {
     this.guard = { key: null };
@@ -115,7 +128,7 @@ export class DecisionCard {
     const key = keyId(k);
     this.held = this.keys.press(k) ? key : null;
     if (this.guard && key !== this.guard.key) this.guard.key = null;
-    if (k.kind === 'key' && k.name === 'esc') return m.back() ? null : { kind: 'close' };
+    if (k.kind === 'key' && k.name === 'esc') return m.back() || (this.inline && m.unpick()) ? null : { kind: 'close' };
     const step = m.phase.kind;
     if (!this.rect || step === 'sending' || step === 'decided') return null;
     if (!m.notice?.error) m.notice = null;
@@ -130,9 +143,9 @@ export class DecisionCard {
     if (k.kind === 'char') {
       if (save && step === 'writing') return this.first(k) ? null : this.use('send');
       if (k.ctrl || k.alt) return null;
-      return k.ch === ' ' && step !== 'writing' ? this.activate() : this.letter(k);
+      return k.ch === ' ' && step !== 'writing' ? (this.inline && this.first(k) ? null : this.activate()) : this.letter(k);
     }
-    if (k.name === 'enter') return k.alt ? null : this.activate();
+    if (k.name === 'enter') return k.alt || (this.inline && this.first(k)) ? null : this.activate();
     if (k.name === 'tab' || k.name === 'down' || k.name === 'right') this.move(1);
     else if (k.name === 'backtab' || k.name === 'up' || k.name === 'left') this.move(-1);
     else this.page(k.name);
@@ -151,6 +164,8 @@ export class DecisionCard {
   /** Enter or Space on the control in use: never on one that is out of sight. */
   private activate(): CardEvent {
     const c = this.controls.find((x) => x.id === this.focus);
+    // Nobody moved here in the Inspector: a second Enter by the way must not use what has only just come up.
+    if (this.inline && this.now() - this.since < DOUBLE_CLICK_MS) return this.say('This has only just come up: look, then press it again');
     if (c) {
       const { h } = this.body;
       const rows = Math.min(c.y + c.h, this.scroll + h) - Math.max(c.y, this.scroll);
@@ -179,7 +194,7 @@ export class DecisionCard {
       if (k.ch === 'A' && m.phase.audit.ackRequired) {
         if (this.first(k)) return null;
         this.go('ack');
-        return m.phase.acked ? null : this.use('ack');
+        return this.use('ack');
       }
     }
     if (k.ch !== 'v') return null;
@@ -242,7 +257,7 @@ export class DecisionCard {
   }
 
   private get size(): EditSize {
-    return { multiline: true, width: this.body.w - 1, page: TEXT_ROWS[0] };
+    return { multiline: true, width: this.textW - 1, page: TEXT_ROWS[0] };
   }
 
   private typed(k: Key): boolean {
@@ -261,6 +276,7 @@ export class DecisionCard {
 
   private move(d: 1 | -1): void {
     this.guard = null;
+    this.since = -Infinity;
     const ids = [...this.controls, ...this.foot].map((c) => c.id);
     const i = this.focus ? ids.indexOf(this.focus) : -1;
     const first = this.asked && ids.includes(this.asked) ? this.asked : (ids.find((id) => id.startsWith('pick:') || id === 'ack' || id === 'confirm') ?? ids[0]);
@@ -288,7 +304,10 @@ export class DecisionCard {
     // What is left gives consent, and each such step needs a key press of its own.
     if (this.held) return m.notice?.error ? null : this.say(`Let go of ${KEY_NAMES[this.held] ?? this.held}, wait 2 s, then press it again`);
     this.guard = null;
-    if (id.startsWith('pick:')) return this.sent(m.pick(id.slice(5)));
+    if (id.startsWith('pick:')) {
+      this.last = id;
+      return this.sent(m.pick(id.slice(5)));
+    }
     if (id === 'send' || id === 'confirm') return this.sent(m.submit());
     if (id === 'ack' && p.kind === 'confirming') m.acknowledge(!p.acked);
     return null;
@@ -388,7 +407,7 @@ export class DecisionCard {
       fact('Commit', a.sha ? (a.sha.length <= W - LABEL_W ? a.sha : shortSha(a.sha)) : 'none', 'fg', true);
       if (a.commits) fact('Changes', a.commits);
       const [tests, tone, more] = TESTS[a.tests] ?? [a.tests, 'quiet'];
-      fact('Tests', tests + (more ?? ''), tone, tone !== 'dim');
+      fact('Tests', tests + (more ? `${a.tests === 'skipped' ? ' ·' : ''} ${more}` : ''), tone, tone !== 'dim');
       for (const o of a.overrides) fact('Override', o, 'needs');
       const note = m.noteFor(p.choice);
       if (note) fact('Feedback', note);
@@ -444,8 +463,58 @@ export class DecisionCard {
     return { words, controls, height: y };
   }
 
+  /**
+   * Into the Inspector's text area `r`, with the rows that `page` words for it (`textRows`: how many of them it is to
+   * leave for the note). False: the commit to confirm and what goes with it do not fit whole, so the card has to show.
+   */
+  drawInline(scr: Screen, p: Palette, r: Rect, page: (o: { textRows: number }) => Row<string>[]): boolean {
+    this.sync();
+    const { phase } = this.model;
+    const from = phase.kind === 'sending' ? phase.from : phase;
+    const textW = Math.max(2, r.w - NOTE_X);
+    const textH = from.kind === 'writing' ? Math.max(2, Math.min(TEXT_ROWS[1], textRows(this.edit.text, textW - 1).length, r.h - 4)) : 0;
+    const rows = squeeze(page({ textRows: textH }), r.h);
+    if (from.kind === 'confirming' && rows.length > r.h) return false;
+    this.inline = true;
+    this.textW = textW;
+    const box = { x: r.x - 1, y: r.y, w: r.w + 2, h: r.h };
+    if (this.rect && (this.rect.x !== box.x || this.rect.y !== box.y || this.rect.w !== box.w || this.rect.h !== box.h)) this.press = null;
+    this.rect = this.body = box;
+    this.foot = [];
+    this.controls = [];
+    rows.forEach((row, y) => {
+      if (row.id === undefined) return;
+      const id = row.id as ControlId;
+      const same = this.controls.find((c) => c.id === id);
+      if (same) same.h = y + 1 - same.y;
+      else this.controls.push({ id, face: [], y, h: 1, ...(id === 'text' ? { x: 1 + NOTE_X, w: textW } : { x: 0, w: box.w }) });
+    });
+    const has = (id: ControlId | null) => id !== null && this.controls.some((c) => c.id === id);
+    const live = phase.kind !== 'sending' && phase.kind !== 'stale' && phase.kind !== 'decided';
+    if (live && !has(this.focus)) {
+      this.focus = [this.last, this.asked, 'ack' as const, 'confirm' as const].find((id) => id !== null && has(id)) ?? this.controls[0]?.id ?? null;
+      this.follow = 'step';
+    }
+    const on = this.controls.find((c) => c.id === this.focus);
+    if (on?.id === 'text') this.reveal ? showCursor(this.edit, on.h, this.size) : editWheel(this.edit, 0, on.h, this.size);
+    this.reveal = false;
+    // With the note, the choice that it is for.
+    const top = on?.id === 'text' && phase.kind === 'writing' ? (this.controls.find((c) => c.id === `pick:${phase.choice.id}`) ?? on) : on;
+    if (on && top && this.follow) this.scroll = top === this.controls[0] ? Math.max(0, on.y + on.h - r.h) : Math.max(on.y + on.h - r.h, Math.min(this.scroll, top.y));
+    this.follow = null;
+    this.scroll = this.drawn = Math.max(0, Math.min(this.scroll, rows.length - r.h));
+    const writing = from.kind === 'writing' ? `pick:${from.choice.id}` : null;
+    drawRows(scr, p, r, rows, { scroll: this.scroll, on: (id) => live && (id === this.focus || (this.focus === 'text' && id === writing)) });
+    const text = this.controls.find((c) => c.id === 'text');
+    if (text) drawEdit(scr, p, { x: box.x + text.x, y: r.y + text.y - this.scroll, w: text.w, h: text.h }, this.edit, { multiline: true, focused: live && this.focus === 'text', bg: this.focus === 'text' && live ? p.selBg : p.barBg, fg: live ? p.fg : p.dim, clip: r });
+    if (this.scroll > 0) scr.put(r.x + r.w, r.y, '↑', { fg: p.dim });
+    if (this.scroll + r.h < rows.length) scr.put(r.x + r.w, r.y + r.h - 1, '↓', { fg: p.dim });
+    return true;
+  }
+
   draw(scr: Screen, p: Palette): void {
     this.sync();
+    this.inline = false;
     if (scr.cols < MIN.cols || scr.rows < MIN.rows) {
       this.rect = this.press = null;
       scr.fill(0, 0, scr.cols, scr.rows, ' ');
@@ -456,6 +525,7 @@ export class DecisionCard {
     const tall = scr.rows >= 16;
     const w = scr.cols < 48 ? scr.cols : Math.min(scr.cols - 2, CARD_W);
     const W = w - 4;
+    this.textW = W;
     const most = scr.rows - (tall ? 2 : 1);
     const foot = this.footer(W);
     const footH = Math.max(1, ...foot.map((c) => c.y + 1));
@@ -517,14 +587,6 @@ export class DecisionCard {
     says.forEach((t, i) => scr.text(b.x, y + h - 1 - footH - says.length + i, t, { ...bg, fg: m.notice ? (m.notice.error ? p.error : p.accent) : p.dim, bold: !!m.notice }));
   }
 }
-
-const TESTS: Record<string, [word: string, tone: Tone, more?: string]> = {
-  passed: ['passed', 'ok'],
-  failed: ['FAILED', 'error'],
-  skipped: ['SKIPPED', 'needs', ' · no test command ran at this commit'],
-  'not run': ['not run', 'quiet', ' at this commit'],
-  'n/a': ['none to run', 'dim'],
-};
 
 function choiceFace(c: ChoiceRow): string {
   const place = c.keys.find((k) => /^[1-9]$/.test(k));

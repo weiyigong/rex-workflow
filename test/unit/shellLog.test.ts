@@ -271,6 +271,7 @@ describe('the canvas', () => {
     }) as RunSnapshot;
   function app(over: Partial<NodeView> = {}, rex: Record<string, unknown> = {}) {
     const a = new CanvasApp('r1') as any;
+    a.inspectorOn = false; // with it, Enter on a finished step goes into the Inspector
     const opened: any[] = [];
     const viewed: string[] = [];
     a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write() {}, off() {} } as unknown as NodeJS.WriteStream);

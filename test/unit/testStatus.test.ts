@@ -563,6 +563,7 @@ type Call = { method: string; params: Record<string, unknown> };
 function canvas() {
   const calls: Call[] = [];
   const a = new CanvasApp('r1') as any;
+  a.inspectorOn = false; // the decision card; the same decision in the Inspector is in inspector.test.ts
   a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write: () => {}, off() {} } as unknown as NodeJS.WriteStream);
   a.term.active = true;
   a.ipc = {

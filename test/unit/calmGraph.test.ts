@@ -729,10 +729,10 @@ describe('the run canvas', () => {
     expect(head).toMatch(/^ wf · r1 · paused +● live {3}4\/9 main path *$/);
     expect(rule).toMatch(/^─{140}$/);
     const foot = () => t.screen().at(-1)!.trim();
-    expect(foot()).toBe('d decide review_gate · v view · a routes · L list · ? help');
+    expect(foot()).toBe('d decide review_gate · v view · a routes · i inspector · L list · ? help');
     t.a.select('coder_1');
     t.a.render();
-    expect(foot()).toBe('d decide review_gate · enter open · v view · a routes · L list · ? help');
+    expect(foot()).toBe('d decide review_gate · enter open · v view · a routes · i inspector · L list · ? help');
     for (const line of [head!, foot()]) expect(line).not.toMatch(/[[\]]/);
     expect(open(teamRun()).screen().at(-1)).not.toContain('decide');
     t.a.online = false;

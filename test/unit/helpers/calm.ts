@@ -148,9 +148,13 @@ export interface OpenRun {
 }
 export const key = (name: 'enter' | 'esc' | 'tab' | 'up' | 'down' | 'left' | 'right'): Key => ({ kind: 'key', name, shift: false });
 
-/** The run canvas on `run`, with no terminal, daemon or Rex. The clock is the test's (`vi.useFakeTimers`, at NOW). */
-export function openRun(run: Run, cols = 140, rows = 40): OpenRun {
+/**
+ * The run canvas on `run`, with no terminal, daemon or Rex. The clock is the test's (`vi.useFakeTimers`, at NOW).
+ * `inspector`: as it starts. Without it (as after `i`) the graph has all the columns, which most tests of it are about.
+ */
+export function openRun(run: Run, cols = 140, rows = 40, { inspector = false } = {}): OpenRun {
   const a = new CanvasApp('r1') as any;
+  a.inspectorOn = inspector;
   a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write() {}, off() {} } as unknown as NodeJS.WriteStream);
   a.term.probeTheme = async () => ({});
   const calls: string[] = [];

@@ -56,7 +56,7 @@ export class DecisionDesk {
   }
 
   /** A card for exactly this iteration of a gate. One closed while its decision was under way still waits for the answer. */
-  card(run: RunSnapshot, gate: Pick<NodeView, 'id' | 'iter'>, o: { guarded?: boolean; key?: string } = {}): DecisionCard {
+  card(run: RunSnapshot, gate: Pick<NodeView, 'id' | 'iter'>, o: { guarded?: boolean; key?: string; on?: string } = {}): DecisionCard {
     const open = [...this.sending].find(({ model: m }) => m.isOf(run) && m.node === gate.id && m.iter === gate.iter);
     if (open) {
       if (o.guarded) open.armGuard(); // the answer may bring up a step that one key decides

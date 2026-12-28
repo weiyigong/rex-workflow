@@ -43,6 +43,7 @@ function app(jump: () => Promise<JumpResult> = async () => FOCUSED, nodes = NODE
   const jumps: [string | null, string][] = [];
   const viewed: string[] = [];
   const a = new CanvasApp('r1') as any;
+  a.inspectorOn = false; // as after `i`: with the Inspector a click on a finished step only selects it
   a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write() {}, off() {} } as unknown as NodeJS.WriteStream);
   a.term.probeTheme = async () => ({});
   a.ipc = { call: async (method: string, params: Record<string, unknown>) => (calls.push({ method, params }), { ok: true }), close() {} };

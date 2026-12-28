@@ -86,6 +86,7 @@ const LOOKS = {
 function monitor(first: RunSnapshot | null, o: { pixels?: boolean; reduced?: boolean; cols?: number; rows?: number; light?: boolean; list?: boolean } = {}) {
   vi.stubEnv('REX_WF_REDUCE_MOTION', o.reduced ? '1' : '');
   const a = new CanvasApp('r1') as any;
+  a.inspectorOn = false; // the motion of the graph and the list, at their full width, and under a card
   let bytes = '';
   a.term = new Term({ isTTY: false, off() {}, pause() {} } as unknown as NodeJS.ReadStream, { write: (s: string) => void (bytes += s), off() {} } as unknown as NodeJS.WriteStream);
   a.ipc = { call: vi.fn(async () => ({ ok: true })), close() {} };
