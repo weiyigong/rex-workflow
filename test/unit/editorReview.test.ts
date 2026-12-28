@@ -236,7 +236,7 @@ describe('M6 review: regression', () => {
 
   it('the default key bar is the contract text and always keeps "? help" in view', () => {
     const wide = open(undefined, { cols: 180, rows: 45 });
-    expect(barLine(wide).trim()).toBe('+ add · enter edit · c connect · a routes · r run · ? help');
+    expect(barLine(wide).trim()).toBe('+ add · enter edit · c connect · a routes · i inspector · r run · ? help');
     for (const cols of [20, 40, 60, 80, 100, 120]) {
       const h = open(undefined, { cols, rows: 24 });
       expect(barLine(h).trimEnd(), `${cols}`).toMatch(/· \? help$/);

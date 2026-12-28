@@ -268,7 +268,9 @@ describe('keyboard', () => {
   it('+ inserts after the selection, b adds a branch beside it, J / K reorder', async () => {
     const h = open();
     h.a.view.selected = 'start';
-    await h.key(ch('i')); // belongs to the details of a step (UX.7)
+    await h.key(ch('i')); // the details of the step, and no insertion
+    expect([h.a.mode.kind, h.a.form.id, undoDepth(h)]).toEqual(['form', 'start', 0]);
+    await h.key(named('esc'));
     expect(h.a.mode.kind).toBe('normal');
     await h.key(ch('+'));
     expect(h.dump()).toContain('after: into start.out → done');

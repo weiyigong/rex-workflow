@@ -129,6 +129,11 @@ export class FormView {
     return [...placed, ...foot].filter((c) => !seen.has(c.item.key) && !!seen.add(c.item.key));
   }
 
+  /** Is a letter text here, or a key of a list that is open? */
+  get typing(): boolean {
+    return !!this.picker || isText(this.item);
+  }
+
   private get item(): Placed['item'] | undefined {
     return this.stops().find((s) => s.item.key === this.focus)?.item;
   }

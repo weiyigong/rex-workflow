@@ -93,10 +93,10 @@ describe('M6 chrome', () => {
 
     it('at most seven keys, the ones that do something now: save when there is something to save, undo when there is', async () => {
       const h = open(120);
-      expect(row(h, 29)).toBe(' + add · enter edit · c connect · a routes · r run · ? help');
+      expect(row(h, 29)).toBe(' + add · enter edit · c connect · a routes · i inspector · r run · ? help');
       h.a.doc.addNode('gate', { x: 480, y: 300 });
       h.a.rebuild();
-      expect(row(h, 29)).toBe(' + add · enter edit · c connect · a routes · u undo · s save · ? help');
+      expect(row(h, 29)).toBe(' + add · enter edit · c connect · a routes · i inspector · u undo · s save · ? help');
       h.a.view.selected = null;
       h.a.followed = null;
       await h.key(ch('a'));

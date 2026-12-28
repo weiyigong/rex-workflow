@@ -712,6 +712,7 @@ export class EditorApp {
     return [
       hint('+', 'add', 'add'), ...(node ? [hint('enter', 'edit', 'edit', { node }), hint('c', 'connect', 'connect', { node })] : []),
       this.allRoutes ? hint('a', 'fewer routes', 'fewer-routes') : hint('a', 'routes', 'all-routes'),
+      ...(node ? [hint('i', 'inspector', 'edit', { node })] : []),
       ...(this.doc.canUndo ? [hint('u', 'undo', 'undo')] : []), this.doc.dirty || this.conflict ? hint('s', 'save', 'save') : hint('r', 'run', 'run'), hint('?', 'help', 'help'),
     ];
   }
@@ -1694,7 +1695,13 @@ export class EditorApp {
     if (m.kind === 'agents') return this.onAgentPick(m, m.picker.key(k)), this.render();
     if (m.kind === 'agentForm') return this.onAgentForm(m, m.form.key(k)), this.render();
     if (m.kind === 'launch') return this.onLaunchKey(m, k);
-    if (m.kind === 'form') return this.onForm(this.form!.view.key(k)), this.render();
+    if (m.kind === 'form') {
+      // `i` closes what it opened, as Esc would. In a text it is a letter.
+      const toggles = k.kind === 'char' && k.ch === 'i' && !k.ctrl && !k.alt && !k.burst && !!this.doc.node(this.form!.id) && !this.form!.view.typing;
+      if (toggles) this.closeForm();
+      else this.onForm(this.form!.view.key(k));
+      return this.render();
+    }
     if (m.kind === 'add') return this.onAddKey(m, k), this.render();
     if (m.kind === 'target') return this.onTargetKey(m, k);
     return this.onNormalKey(k);
@@ -1726,7 +1733,7 @@ export class EditorApp {
       else this.slotMenu({ kind: 'branch', beside: sel, x: 0, y: 0 });
     } else if ((k.ch === 'J' || k.ch === 'K') && sel) this.moveSibling(sel, k.ch === 'J' ? 1 : -1);
     else if (k.ch === 'd' && sel) this.askDelete(sel);
-    else if (k.ch === 'e' && sel) this.openForm(sel);
+    else if ((k.ch === 'e' || k.ch === 'i') && sel) this.openForm(sel);
     else if (k.ch === 'c' && sel) this.connectFrom(sel);
     else if (k.ch === 'x' && sel) this.linesOf(sel);
     else if (k.ch === 'g') this.flash(this.pixels.toggle());
@@ -2352,6 +2359,7 @@ const HELP = [
   'b        parallel branch · J/K reorder · d delete',
   'a        show every line, or only those of the selected step',
   'e/Enter  its settings: Tab next · ←→ change · Ctrl-S apply · Esc close',
+  'i        the same; again, outside of a text, closes them',
   'c        connect: pick a port, then the target (a cycle becomes a loop)',
   'x        its lines: where to, label, loop limit, delete',
   'L        auto-layout · 0 fits the graph in view · t toggles the toolbox',
