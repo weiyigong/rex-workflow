@@ -233,9 +233,9 @@ for the cheat sheet:
 | `L` | switch between Graph and List |
 | `a` | show every route, or only those that matter now |
 | `d` | open the decision that waits. When several wait, it always asks which: `1`–`9`, or the arrows and `Enter` |
-| `Enter` or click | agent: go to its pane (`↗` in the list, or on the line over the keys, marks an open one) · shell: open its log, [live](#live-logs) while it runs · report: open it · gate: open its [decision card](#decide-a-gate) (opening it never decides) · a stage that is one card with counts: the list of its members (`Esc` goes back). With the Inspector, `Enter` on any other step goes into its details, and a click only selects it |
+| `Enter` or click | agent: go to its pane (`↗` in the list, or on the line over the keys, marks an open one) · a running shell: its [live log](#live-logs) · gate: open its [decision card](#decide-a-gate) (opening it never decides) · a stage that is one card with counts: the list of its members (`Esc` goes back) · any other step: a click only selects it, and `Enter` goes into the Inspector or, without it, opens the files |
 | `Esc` | follow the run again, or go to the step that the bottom row names |
-| `v` | view the output, log, report or diff [beside the canvas](#files-beside-the-canvas) |
+| `v` | read the files of the step in use [beside the canvas](#files-beside-the-canvas), if it has any |
 | `r` | [recovery menu](#recovery) |
 | `p` / `S` | pause or resume scheduling / stop the run |
 | `q` | quit the canvas (the run keeps going) |
@@ -262,8 +262,9 @@ command or what comes next, its files, and every route to and from it with the r
 and shows it again; the selection stays.
 
 The keyboard is in one place at a time. `Tab`, `d` or a click on a row goes into the Inspector: `❯` is then on
-the row in use, `↑` `↓` go on and `Enter` opens it. `Esc` goes back one step: from the landing page or the
-note to the choices, to the graph, and to following the run.
+the row in use, `↑` `↓` go on and `Enter` opens it. If that row is out of sight, the first `Enter` only brings it
+back. Where there is more text than room, `↑` `↓`, `PgUp` / `PgDn` or the wheel scroll. `Esc` goes back one step:
+from the landing page or the note to the choices, to the graph, and to following the run.
 
 ### Files beside the canvas
 
@@ -273,9 +274,13 @@ card) opens in Rex's file viewer, in a split on the right. The keyboard stays in
 - There is one viewer for each canvas. The next file that you pick takes its place, together with the other files of that step
   (`[` and `]` in the viewer). Selecting another step changes nothing in it.
 - A file that a step is writing is read again about once a second, until the step ends. If it grew after that,
-  the Inspector says `changed · open again`.
-- In a narrow pane the viewer takes the place of the Inspector. `d` brings the decision back.
-- If Rex cannot show a file, the canvas and the Inspector say which one, and which one is still open.
+  or Rex could not read it again, the Inspector says `changed · open again`.
+- While the viewer is open, the Inspector needs a pane of 100 columns. In a narrower one it makes room, and comes back
+  when you close the viewer or widen the pane. `d` opens a decision in any pane.
+- If Rex cannot show a file, the canvas and the Inspector say which one, and which one was last opened from the canvas.
+  `Esc` on the graph dismisses that.
+- Only files that are in the folder of the run are opened, counted or previewed. A link that a step left there and that
+  leads somewhere else is named, and stays closed.
 - Close the viewer when you like. It opens again only with the next file that you pick.
 
 In an older Rex the files open in a floating pager, and outside Rex in the canvas. The demo always uses those.
@@ -284,7 +289,8 @@ In an older Rex the files open in a floating pager, and outside Rex in the canva
 
 In a pane of 100 × 30 or more with the Inspector on, you decide in the Inspector. Otherwise, or when the facts of
 a landing do not fit there, a card opens over the graph. Both take the same steps and keys. In the Inspector `❯` is
-on the first choice from the start, and `Esc` goes from the note back to the choices.
+on the first choice from the start. In both, `Esc` goes from the note back to the choices, and from those back to the
+graph; if the pane changes its size meanwhile, you go on in the other one, and choose with a key press of its own.
 
 A pending gate opens a card with a summary of the review, buttons for the files behind it, and the
 choices with where each one leads.
@@ -292,9 +298,11 @@ choices with where each one leads.
 - Pick a choice with `1`–`9`, with its letter, with the arrow keys and `Enter`, or with the mouse. A letter that
   the canvas uses itself (`a`, `d`, `i`, `p`, `r`, `v`) is never the key of a choice: use its number.
 - Some choices take feedback. Write it on the card, on as many lines as you need, and press `Ctrl-S`
-  to send it. Closing the card keeps your text until the gate is decided or moves on.
+  to send it. On the card, `Tab` goes to its buttons and files. Closing the card keeps your text until the gate is
+  decided or moves on.
 - Landing choices show the commit, its tests and every override. Press `y` to confirm. When no tests
-  ran at that commit, press `A` to accept that first.
+  ran at that commit, press `A` to accept that first. If the run changes what the choice leads to while you confirm it,
+  you are asked to review it again. A second click right after one that went a step further does nothing.
 - A key that you hold down takes one step only. To use the same key for the next step, let go and press
   it again. Where the terminal does not report that you let go (Rex does not for the main `Enter` key),
   wait 2 seconds first or use another way to choose, for example `1`, the arrow keys or the mouse.
