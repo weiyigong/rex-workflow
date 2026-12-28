@@ -5,17 +5,25 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Screen } from '../../src/canvas/buffer.ts';
 import type { Handle, Rect } from '../../src/canvas/interaction.ts';
-import { type Box, type Route, boxSize, exitRun, routeCells } from '../../src/canvas/layout.ts';
-import { exitLead, midRow } from '../../src/canvas/shapes.ts';
+import { type Box, type Route, boxSize, routeCells } from '../../src/canvas/layout.ts';
+import { midRow } from '../../src/canvas/shapes.ts';
 import { NO_INSERT, drawEdgeHighlight, drawGhost, drawHandles, drawRubberBand, drawTargetMark, edgeAt, edgeIndex, handleAt, handlesOf, rubberBand } from '../../src/canvas/overlay.ts';
 import { type Scene, type ViewState, buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
 import { screenView, toScreen } from '../../src/canvas/viewport.ts';
 import { GATE_NAMES, TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
 import { WorkflowNodeSchema, edgeId, nodePorts } from '../../src/schema/workflow.ts';
 import { type Raw, graphOf } from './helpers/graph.ts';
+
+/** Off: the layout by ranks, for graphs without a way to read them along. */
+const calm = vi.hoisted(() => ({ on: true }));
+vi.mock('../../src/canvas/flow.ts', async (original) => {
+  const real = await original<typeof import('../../src/canvas/flow.ts')>();
+  return { ...real, flowOf: (g: Parameters<typeof real.flowOf>[0]) => (calm.on ? real.flowOf(g) : null) };
+});
+afterEach(() => void (calm.on = true));
 
 const p = palette(true);
 
@@ -118,7 +126,7 @@ describe('handlesOf', () => {
       expect(b.h).toBe(4);
       expect(by(hs, id)).toEqual([
         { port: main, y: mid(b), connected: false },
-        { port: opt, y: b.y + 1, connected: false },
+        { port: opt, y: b.y + 2, connected: false },
       ]);
       for (const h of hs.filter((x) => x.node === id)) expect(h.x).toBe(b.x + b.w - 1);
     }
@@ -135,6 +143,7 @@ describe('handlesOf', () => {
   });
 
   it("handlesOf: connected rows equal routes' first point for every route in the layoutRouting fixtures (routes unchanged)", () => {
+    calm.on = false;
     let checked = 0;
     for (const [name, wf] of variants()) {
       const scene = buildScene(graphOf(wf));
@@ -160,6 +169,27 @@ describe('handlesOf', () => {
       }
     }
     expect(checked).toBeGreaterThan(50);
+  });
+
+  it('calm: every port without a line has one handle, on a free row of its card; one with a line says so itself', () => {
+    let [free, wired] = [0, 0];
+    for (const [name, wf] of variants()) {
+      const scene = buildScene(graphOf(wf), { cols: 200, rows: 60 });
+      if (!scene.calm) continue;
+      const from = new Set(wf.edges.map((e) => e.from));
+      const hs = handlesOf(scene, portsOf(wf), (id, port) => from.has(`${id}.${port}`));
+      expect(new Set(hs.map((h) => `${h.node}.${h.port}`)).size, name).toBe(hs.length);
+      for (const h of hs) {
+        const b = box(scene, h.node);
+        expect(h.connected, `${name}: ${h.node}.${h.port}`).toBe(from.has(`${h.node}.${h.port}`));
+        expect(h.x).toBe(b.x + b.w - 1);
+        if (b.h > 1) expect(h.y > b.y && h.y < b.y + b.h - 1, `${name}: ${h.node}.${h.port}`).toBe(true);
+        if (h.connected) wired++;
+        else free++;
+      }
+      for (const n of wf.nodes) if ((scene.boxes.get(n.id)?.h ?? 0) > 1 && !portsOf(wf)(n.id).some((port) => from.has(`${n.id}.${port}`))) expect(hs.some((h) => h.node === n.id), `${name}: ${n.id}`).toBe(true);
+    }
+    expect(Math.min(free, wired)).toBeGreaterThan(20);
   });
 
   it('handlesOf: m3b hub (verdicts a,b + error, both connected) → error gets no handle; ~exhausted rows are occupied, never handles', () => {
@@ -210,8 +240,8 @@ describe('handleAt', () => {
   });
 
   it('handlesOf/handleAt: a free port whose ─● cells hold a box or a line is blocked and hit on its border only', () => {
-    // b sits flush right of a's middle row: a.ok (mid row) has no room for ─●.
-    const tight: Raw = { nodes: [{ id: 'a', type: 'shell', cmd: 'true', ui: { x: 80, y: 80 } }, { id: 'b', type: 'end', ui: { x: 192, y: 120 } }], edges: [] };
+    // b sits flush right of a's title row: a.ok (which leaves there) has no room for ─●.
+    const tight: Raw = { nodes: [{ id: 'a', type: 'shell', cmd: 'true', ui: { x: 80, y: 80 } }, { id: 'b', type: 'end', ui: { x: 168, y: 80 } }], edges: [] };
     const scene = buildScene(graphOf(tight));
     const hs = handlesOf(scene, portsOf(tight));
     const ok = hs.find((h) => h.port === 'ok')!;
@@ -221,8 +251,8 @@ describe('handleAt', () => {
     expect(handleAt(hs, ok.x, ok.y)).toBe(ok);
     expect(handleAt(hs, ok.x + 1, ok.y)).toBeNull(); // b's border: pressing it is b, not a hidden port
     for (const dx of [0, 1, 2]) expect(handleAt(hs, fail.x + dx, fail.y)).toBe(fail);
-    // Rows stay as the contract places them: the first free port on the middle row.
-    expect(ok.y).toBe(box(scene, 'a').y + Math.floor(box(scene, 'a').h / 2));
+    // Rows stay as the contract places them: the first free port on the title row.
+    expect(ok.y).toBe(mid(box(scene, 'a')));
   });
 });
 
@@ -230,7 +260,7 @@ describe('drawHandles', () => {
   const g: Rect = { x: 13, y: 1, w: 100, h: 25 };
   const v: ViewState = { ox: 0, oy: 0, selected: null };
 
-  it('drawHandles cells: ├─● for unconnected, ├ only for connected, a gate line leaves its diamond; never overwrites a non-blank cell (a blocked one is ● on the border)', () => {
+  it('drawHandles cells: ├─● for unconnected, nothing on a connected one, whose line says it; never overwrites a non-blank cell (a blocked one is ● on the border)', () => {
     const { scr, scene, sv, hs } = paint(BASIC, g, v, false);
     const scrOf = (h: Handle) => toScreen(v, g, h.x, h.y);
     const agentErr = hs.find((h) => h.node === 'agent_1' && h.port === 'error')!;
@@ -239,11 +269,11 @@ describe('drawHandles', () => {
     drawHandles(scr, p, hs, sv, g, { pixels: false, selected: null, scene });
 
     const start = scrOf(hs.find((h) => h.node === 'start')!);
-    expect(at(scr, start.x, start.y)).toBe('├');
+    expect(at(scr, start.x, start.y)).toBe('○');
     expect(at(scr, start.x + 1, start.y)).toBe('─'); // the route itself, untouched
-    for (const [id, port, tee] of [['agent_1', 'done', '├'], ['shell_1', 'ok', '├'], ['shell_1', 'fail', '├'], ['gate_1', 'approved', '─'], ['gate_1', 'rejected', '─']] as const) {
+    for (const [id, port] of [['agent_1', 'done'], ['shell_1', 'ok'], ['shell_1', 'fail'], ['gate_1', 'approved'], ['gate_1', 'rejected']] as const) {
       const s = scrOf(hs.find((h) => h.node === id && h.port === port)!);
-      expect(row(scr, s.y).slice(s.x, s.x + 3), `${id}.${port}`).toBe(`${tee}─●`);
+      expect(row(scr, s.y).slice(s.x, s.x + 3), `${id}.${port}`).toBe('├─●');
     }
     // The blocked handle draws no ─● over the X (nor a dangling ─): its ● goes on the border, so it
     // never reads as a connected exit (├).
@@ -253,7 +283,7 @@ describe('drawHandles', () => {
     // Unselected: no port names.
     expect(scr.dump()).not.toMatch(/● (done|ok|fail|approved|rejected)/);
     // Corners are never replaced and nothing rounded or tee-like appears outside handle rows.
-    const sb = box(scene, 'start');
+    const sb = box(scene, 'shell_1');
     const tr = toScreen(v, g, sb.x + sb.w - 1, sb.y);
     expect(at(scr, tr.x, tr.y)).toBe('╮');
   });
@@ -263,26 +293,26 @@ describe('drawHandles', () => {
     drawHandles(scr, p, hs, sv, g, { pixels: false, selected: 'agent_1', scene });
     const d = toScreen(v, g, hs.find((h) => h.node === 'agent_1' && h.port === 'done')!.x, hs.find((h) => h.node === 'agent_1' && h.port === 'done')!.y);
     expect(row(scr, d.y).slice(d.x, d.x + 8)).toBe('├─● done');
-    expect(row(scr, d.y - 1).slice(d.x, d.x + 9)).toBe('├─● error');
+    expect(row(scr, d.y + 1).slice(d.x, d.x + 9)).toBe('├─● error');
 
     // A box flush against the handle's right: in the pixel tier its border cells are blank, but
     // they are inside a box, so no ● lands there; in cells its border is simply not blank.
-    const tight: Raw = { nodes: [{ id: 'a', type: 'shell', cmd: 'true', ui: { x: 80, y: 80 } }, { id: 'b', type: 'end', ui: { x: 192, y: 120 } }], edges: [] };
+    const tight: Raw = { nodes: [{ id: 'a', type: 'shell', cmd: 'true', ui: { x: 80, y: 80 } }, { id: 'b', type: 'end', ui: { x: 168, y: 80 } }], edges: [] };
     for (const pixels of [true, false]) {
       const t = paint(tight, g, v, pixels);
       const a = box(t.scene, 'a');
       const b = box(t.scene, 'b');
       expect(b.x).toBe(a.x + a.w);
-      expect(mid(a)).toBeGreaterThanOrEqual(b.y);
+      expect(mid(a)).toBe(b.y);
       drawHandles(t.scr, p, t.hs, t.sv, g, { pixels, selected: 'a', scene: t.scene });
       const ok = toScreen(v, g, a.x + a.w - 1, mid(a));
       expect(t.hs.find((h) => h.node === 'a' && h.port === 'ok')!.blocked).toBe(true);
       expect(at(t.scr, ok.x, ok.y)).toBe('●'); // on the border: no room right of it
-      expect(at(t.scr, ok.x + 1, ok.y)).toBe(pixels ? ' ' : '╭');
+      expect(at(t.scr, ok.x + 1, ok.y)).toBe('◎');
       expect([...row(t.scr, ok.y)].filter((c) => c === '●')).toHaveLength(1);
       expect(row(t.scr, ok.y)).not.toContain('ok');
-      // fail (row above, clear of b) still gets its handle.
-      expect(row(t.scr, ok.y - 1)).toContain('● fail');
+      // fail (row below, clear of b) still gets its handle.
+      expect(row(t.scr, ok.y + 1)).toContain('● fail');
     }
 
     // Clipped: a graph rect that ends before the handle rows draws nothing there.
@@ -332,6 +362,7 @@ describe('drawHandles', () => {
     const wf = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '../fixtures/templates/gated.json'), 'utf8')) as Raw;
     const graph = graphOf(wf);
     const scene = buildScene(graph, { cols: 213 });
+    expect(scene.mode).toBe('calm');
     const all: Rect = { x: 0, y: 0, w: scene.width + 5, h: scene.height + 5 };
     const line = (pixels: boolean) => {
       const scr = new Screen(all.w, all.h);
@@ -339,8 +370,8 @@ describe('drawHandles', () => {
       drawHandles(scr, p, handlesOf(scene, portsOf(wf)), v, all, { pixels, selected: null, scene });
       return row(scr, box(scene, 'resolve_conflicts').y + 1);
     };
-    expect(line(false)).toContain('◉ resolve_conflicts├●│');
-    expect(line(true)).toContain('◉ resolve_conflicts ●');
+    expect(line(false)).toContain('◉ resolve_conflicts ├─●');
+    expect(line(true)).toContain('◉ resolve_conflicts  ●');
   });
 
   it.each(['cells', 'pixels'])('the names of its ports keep off every line, whichever step is selected (%s)', (tier) => {
@@ -351,7 +382,7 @@ describe('drawHandles', () => {
       const graph = graphOf(wf);
       const scene = buildScene(graph, { cols });
       const all: Rect = { x: 0, y: 0, w: scene.width + 20, h: scene.height + 5 };
-      const lines = new Set(scene.routes.flatMap((r) => [...routeCells([...exitRun(r, scene.boxes), ...r.points]), [r.head.x, r.head.y]]).map(String));
+      const lines = new Set(scene.routes.flatMap((r) => [...routeCells(r.points), [r.head.x, r.head.y]]).map(String));
       const hs = handlesOf(scene, portsOf(wf));
       for (const selected of scene.boxes.keys()) {
         const scr = new Screen(all.w, all.h);
@@ -363,30 +394,24 @@ describe('drawHandles', () => {
           names++;
           expect(lines.has(`${x},${y}`), `${name} at ${cols}, ${selected}: ${ch} at ${x},${y}`).toBe(false);
         }));
-        if (selected === 'plan_gate') expect(scr.dump()).not.toContain('revise_plan'); // a line passes right beside its handle
       }
     }
     expect(names).toBeGreaterThan(0);
   });
 
-  it('drawHandles pixels: only ● at x+w and the dotted lead of a gate, no ─ │', () => {
+  it('drawHandles pixels: only ● at x+w, no ─ │', () => {
     for (const wf of [BASIC, HUB, LOOPED]) {
       const { scr, scene, sv, hs } = paint(wf, g, v, true);
       const before = scr.dump();
       drawHandles(scr, p, hs, sv, g, { pixels: true, selected: null, scene });
       const after = scr.dump();
       expect(after).not.toMatch(/[─│╭╮╰╯├╟]/);
-      // Every change is a ● at x+w of an unconnected handle, or the ┄ leading to it from a gate's diamond;
+      // Every change is a ● at x+w of an unconnected handle, and
       // connected handles draw nothing.
       const changed: string[] = [];
       const b = before.split('\n');
       after.split('\n').forEach((l, y) => [...l].forEach((ch, x) => ch !== ([...(b[y] ?? '')][x] ?? ' ') && changed.push(`${x},${y},${ch}`)));
       const want = hs.filter((h) => !h.connected).map((h) => toScreen(v, g, h.x + (h.blocked ? 0 : 1), h.y)).map((s) => `${s.x},${s.y},●`);
-      for (const h of hs) {
-        const b = box(scene, h.node);
-        const lead = h.connected || h.blocked ? null : exitLead(b, h.y - b.y);
-        if (lead) for (let x = b.x + lead[0]; x <= b.x + lead[1]; x++) want.push(`${toScreen(v, g, x, h.y).x},${toScreen(v, g, x, h.y).y},┄`);
-      }
       expect(changed.sort()).toEqual(want.sort());
     }
     // Selected: the port name follows the dot, still no line glyphs.
@@ -565,17 +590,17 @@ describe('ghost / highlight / target mark', () => {
     drawEdgeHighlight(s3, p, scene, sv, g, 'nope', { x: 12, y: 5 });
     expect(s3.dump()).toBe(filled().dump());
 
-    // Target mark: ▶ / ✕ left of the middle row; nothing when that cell is outside g.
+    // Target mark: ▸ / ✕ left of the title row; nothing when that cell is outside g.
     const tscene: Scene = { boxes: new Map([['t', { id: 't', x: 8, y: 2, w: 14, h: 4 }], ['far', { id: 'far', x: 40, y: 2, w: 14, h: 4 }]]), routes: [], width: 60, height: 20 };
     const s4 = filled();
     drawTargetMark(s4, p, tscene, sv, g, 't', true);
-    const m = toScreen(v, g, 7, 4);
-    expect(s4.get(m.x, m.y)).toBe('▶');
+    const m = toScreen(v, g, 7, 3);
+    expect(s4.get(m.x, m.y)).toBe('▸');
     drawTargetMark(s4, p, tscene, sv, g, 't', false);
     expect(s4.get(m.x, m.y)).toBe('✕');
     drawTargetMark(s4, p, tscene, sv, g, 'far', true);
     drawTargetMark(s4, p, tscene, sv, g, 'missing', true);
     outsideUnchanged(s4, g);
-    expect(s4.dump().match(/[▶✕]/g)).toEqual(['✕']);
+    expect(s4.dump().match(/[▸✕]/g)).toEqual(['✕']);
   });
 });

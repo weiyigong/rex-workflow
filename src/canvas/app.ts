@@ -21,21 +21,23 @@ import { DecisionDesk } from './decisionDesk.ts';
 import { choiceFor } from './decisionModel.ts';
 import { openFloatingPane } from './filePane.ts';
 import { FileView } from './fileView.ts';
-import { type GraphViewModel, atWork, awaitsSignal, commandLines, duration, graphOfRun, waitText } from './graphModel.ts';
-import { type Palette, type Scene, SceneCache, type ViewState, clampView, drawGraph, hitTest, neighbour, palette, statusStyle } from './renderer.ts';
+import { type GraphViewModel, atWork, awaitsSignal, commandLines, duration, followOf, graphOfRun, waitText } from './graphModel.ts';
+import { type Palette, type Scene, SceneCache, type ViewState, clampView, drawGraph, hitTest, neighbour, offscreenAt, palette, progressOf, statusStyle, wheelView } from './renderer.ts';
 import { GestureTracker } from './gesture.ts';
 import { drawRunList } from './listView.ts';
 import { LogView } from './logView.ts';
 import { FRAME_MS, MotionModel } from './motion.ts';
 import { graphMotionShows, listMotionShows, paintGraphMotion, paintListMotion } from './motionView.ts';
-import { type BoxScroll, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, listHit, listKey, listWheel, newBoxScroll, newList } from './widgets.ts';
+import { type BoxScroll, type KeyHint, type Rect, type Seg, boxScrollKey, boxScrollWheel, clampList, drawBox, drawHeader, drawKeys, drawPrompt, keysWidth, listHit, listKey, listWheel, newBoxScroll, newList } from './widgets.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
 import { type Theme, ThemeProbe } from './theme.ts';
+import { inRect, screenView } from './viewport.ts';
 
 /** What a mouse press landed on: a release only activates it if this is still what is there. */
-type Pressed = { id: string; iter: number; block: string | null } | null;
+/** What a click is on: a step in one iteration, or a key on the last row. */
+type Pressed = { id: string; iter: number; block: string | null; key?: Key } | null;
 type MenuItem = { label: string; run: () => Promise<void> | void };
 export type CanvasMethod = 'hello' | 'pause' | 'resume' | 'stop' | 'recover' | 'gate_decide';
 export interface CanvasIpc extends Pick<IpcClient, 'subscribeCanvas' | 'close'> {
@@ -59,11 +61,10 @@ type Mode =
 
 const b64 = (s: string) => Buffer.from(s).toString('base64');
 const URGENT = new Set(['waiting on you', 'needs you']);
-/** A newly urgent node takes the selection only after this long without a key press or click. */
+/** The view goes on to another step only after this long without a key press or click. */
 const AUTO_SELECT_IDLE_MS = 4000;
 /** Holds that mean the agent process is gone or never started: the only cases Resume is for. */
 const RESUMABLE_HOLDS = new Set(['dead_agent', 'spawn_failed', 'startup_timeout']);
-const VIEW_TOGGLE = '[ Graph | List ]';
 /** A second click this soon after the first is the same click (never two actions). */
 const DOUBLE_CLICK_MS = 400;
 const CLOSED = Symbol('canvas closed');
@@ -90,11 +91,19 @@ export class CanvasApp {
   /** As drawn last. */
   private graph: GraphViewModel | null = null;
   private scene: Scene | null = null;
+  /** What of it is on screen: hits, motion and sprites are about that alone. */
+  private seen: Scene | null = null;
   private readonly scenes = new SceneCache();
   private readonly motion = new MotionModel({ reduced: process.env.REX_WF_REDUCE_MOTION?.trim() === '1' });
   /** The next animation frame, while something moves in view. */
   private nextFrame: NodeJS.Timeout | null = null;
+  /** Without a selection the view follows the run. */
   private view: ViewState = { ox: 0, oy: 0, selected: null };
+  /** The step it then shows. */
+  private follow: string | null = null;
+  private allRoutes = false;
+  /** Does the daemon answer? */
+  private online = true;
   private mode: Mode = { kind: 'normal' };
   private message: { text: string; error: boolean; at: number } | null = null;
   private p: Palette = palette(true);
@@ -113,10 +122,12 @@ export class CanvasApp {
   private readonly closedP = new Promise<void>((r) => (this.resolveClosed = r));
   /** Last key press / click / paste (ms). 0 = never, so the first urgent node is selected at once. */
   private lastInputAt = 0;
-  /** A node that became urgent while the user was busy; selected once they are idle. */
+  /** A node that became urgent while the user was busy; followed once they are idle. */
   private pendingUrgent: string | null = null;
   /** Pause state when the snapshot cannot tell (it has no paused flag while nodes are active). */
   private pauseRequested = false;
+  /** The keys on the last row, where a click presses them. */
+  private spots: { x: number; w: number; key: Key }[] = [];
   private readonly gesture = new GestureTracker<Pressed>({ now: Date.now, doubleMs: DOUBLE_CLICK_MS, key: (t) => t?.id ?? '' });
   /** Agent panes that still exist (drawn with ↗). */
   private openPanes: ReadonlySet<string> = new Set();
@@ -159,7 +170,7 @@ export class CanvasApp {
       this.term.on('theme', (dark) => void this.onTheme(dark).catch((e: unknown) => this.crash(e)));
       this.term.enter();
       const theme = await this.untilClosed(this.term.probeTheme());
-      this.p = palette(isDark(theme.bg));
+      this.p = palette(isDark(theme.bg), theme);
       await this.untilClosed(
         this.pixels.init(this.term, { ...theme, dark: isDark(theme.bg) }, () =>
           this.guard(() => {
@@ -204,7 +215,9 @@ export class CanvasApp {
           await this.refreshPanes();
           try {
             await this.ipc.call('hello', { protocol: PROTOCOL_VERSION, client: 'canvas' }, 3000);
+            this.setOnline(true);
           } catch {
+            this.setOnline(false);
             try {
               const c = await connectDaemon();
               if (this.closed) return c.close();
@@ -212,6 +225,7 @@ export class CanvasApp {
               this.ipc = c;
               this.motion.rebase();
               await subscribe(c);
+              this.setOnline(true);
             } catch (e) {
               this.flash(e instanceof DaemonVersionError ? e.message : 'daemon not reachable; retrying…', true);
             }
@@ -221,7 +235,7 @@ export class CanvasApp {
       timers.push(
         setInterval(() =>
           this.guard(() => {
-            let changed = this.maybeAutoSelect();
+            let changed = this.maybeFollow();
             if (this.message && Date.now() - this.message.at > 6000) {
               this.message = null;
               changed = true;
@@ -311,9 +325,15 @@ export class CanvasApp {
     this.render();
   }
 
+  private setOnline(on: boolean): void {
+    if (this.online === on || this.closed) return;
+    this.online = on;
+    this.guard(() => this.render());
+  }
+
   private setTheme(t: Theme | null): void {
     if (!t) return;
-    this.p = palette(t.dark);
+    this.p = palette(t.dark, t);
     this.pixels.setTheme(t);
   }
 
@@ -325,13 +345,11 @@ export class CanvasApp {
     this.motion.observe(s, Date.now());
     if (this.live && s.nodes.some((n) => n.block_id && !this.openPanes.has(n.block_id) && prev.get(n.id) !== n.status)) void this.refreshPanes();
     this.listRows = s.nodes.map((n) => ({ ...n, selectable: true }));
-    // A node that newly needs a human is queued for the selection; maybeAutoSelect decides when.
+    // A node that newly needs a human is queued; maybeFollow decides when the view goes there.
     const urgent = s.nodes.find((n) => URGENT.has(n.status) && prev.get(n.id) !== n.status);
     if (urgent && !first) this.pendingUrgent = urgent.id;
-    if (first || (this.view.selected && !s.nodes.some((n) => n.id === this.view.selected))) {
-      const pick = s.nodes.find((n) => n.status === 'waiting on you') ?? s.nodes.find((n) => n.status === 'needs you') ?? s.nodes.find((n) => n.status === 'working') ?? s.nodes[0];
-      this.view.selected = pick?.id ?? null;
-    }
+    if (!s.nodes.some((n) => n.id === this.view.selected)) this.view.selected = null;
+    if (first || !s.nodes.some((n) => n.id === this.follow)) this.follow = followOf(s);
     // What it offers is about the iteration it was opened for, and must not be done to another one.
     if (this.mode.kind === 'menu' || this.mode.kind === 'signal') {
       const { kind, node, iter } = this.mode;
@@ -341,7 +359,7 @@ export class CanvasApp {
         this.flash(`${now?.label ?? node} ${now && now.iter !== iter ? `is in iteration ${now.iter} now` : 'waits no longer'}`, true);
       }
     }
-    if (!focus && !this.initialFocus) this.maybeAutoSelect();
+    if (!focus && !this.initialFocus) this.maybeFollow();
     // Without a paused flag: 'paused' with any reason but 'you paused' means scheduling is not paused
     // (core.derived checks the pause flag first); while nodes run the state says 'running' either way.
     if (s.state === 'paused') this.pauseRequested = s.detail === 'you paused';
@@ -371,7 +389,7 @@ export class CanvasApp {
       this.mode = { kind: 'normal' };
       if (gate) this.openCard(n, { guarded: true });
     }
-    this.view.selected = n.id;
+    this.select(n.id);
     this.away = false;
     this.pendingUrgent = null;
     this.lastInputAt = Date.now();
@@ -389,8 +407,24 @@ export class CanvasApp {
     this.guard(() => this.render());
   }
 
+  /** Over it are the header and its hairline, under it the line about one step and the keys. */
   private listRect(): Rect {
-    return { x: 0, y: 1, w: this.scr.cols, h: Math.max(0, this.scr.rows - 4) };
+    return { x: 0, y: 2, w: this.scr.cols, h: Math.max(0, this.scr.rows - 4) };
+  }
+
+  private graphRect(): Rect {
+    return { x: 1, y: 3, w: Math.max(1, this.scr.cols - 2), h: Math.max(1, this.scr.rows - 5) };
+  }
+
+  /** The user picked a step; null goes back to following the run. */
+  private select(id: string | null): void {
+    this.view.selected = id;
+    this.view.free = false;
+  }
+
+  /** The step in use: the one that was picked, else the one that is followed. */
+  private current(): string | null {
+    return this.view.selected ?? this.follow;
   }
 
   private setListView(list: boolean): void {
@@ -400,27 +434,28 @@ export class CanvasApp {
   }
 
   /**
-   * Move the selection to a newly urgent node only when the user is idle (no key/click for
-   * AUTO_SELECT_IDLE_MS), in normal mode, and not sitting on another urgent node. Until then the bar
-   * names it. It only selects: a decision needs its card, which the user opens. Returns true if moved.
+   * Go on with the run, to the step it is at now, only when the user is idle (no key or click for
+   * AUTO_SELECT_IDLE_MS) and in normal mode: a key must never act on another step than the one it was pressed for.
+   * A step that newly needs you also ends a selection, unless that is about another such step. Until then the
+   * footer names it. It only follows: a decision needs its card, which the user opens. Returns true if it moved.
    */
-  private maybeAutoSelect(): boolean {
-    const id = this.pendingUrgent;
-    if (!id || !this.snap || this.away) return false;
-    const n = this.snap.nodes.find((x) => x.id === id);
-    if (!n || !URGENT.has(n.status) || this.view.selected === id) {
-      this.pendingUrgent = null;
-      return false;
-    }
-    // Follow the single scripted hold/gate immediately so the demo's Enter hint
-    // always targets the new prompt.
+  private maybeFollow(): boolean {
+    if (!this.snap || this.away) return false;
+    const urgent = this.pendingUrgent === null ? undefined : this.node(this.pendingUrgent);
+    if (!urgent || !URGENT.has(urgent.status) || this.current() === urgent.id) this.pendingUrgent = null;
+    // The demo has one scripted prompt at a time, which its Enter hint is about.
     if (this.mode.kind !== 'normal' || (!this.simulated && Date.now() - this.lastInputAt < AUTO_SELECT_IDLE_MS)) return false;
+    const was = this.current();
     const cur = this.selected();
-    if (cur && URGENT.has(cur.status)) return false;
-    this.view.selected = id;
-    if (this.simulated) this.message = null;
-    this.pendingUrgent = null;
-    return true;
+    const held = this.follow === null ? undefined : this.node(this.follow);
+    // It stays with a step that needs you until that is done with.
+    if (!held || !URGENT.has(held.status)) this.follow = this.pendingUrgent ?? followOf(this.snap);
+    if (this.pendingUrgent !== null && (this.view.selected === null || !cur || !URGENT.has(cur.status))) {
+      this.select(null);
+      if (this.simulated) this.message = null;
+      if (this.follow === this.pendingUrgent) this.pendingUrgent = null;
+    }
+    return this.current() !== was;
   }
 
   /** OSC 7501 records only for what no agent pane reports itself (ARCHITECTURE §7). */
@@ -458,8 +493,10 @@ export class CanvasApp {
     this.render();
   }
 
+  /** The step that keys act on. */
   private selected(): NodeView | null {
-    return this.snap?.nodes.find((n) => n.id === this.view.selected) ?? null;
+    const id = this.current();
+    return this.snap?.nodes.find((n) => n.id === id) ?? null;
   }
 
   private node(id: string): NodeView | undefined {
@@ -477,33 +514,25 @@ export class CanvasApp {
     const now = Date.now();
     scr.clear();
     const s = this.snap;
-    const graphRows = this.graphRows();
     if (!s) {
       scr.text(2, 1, `rex-wf canvas — connecting to run ${this.runId}…`, { fg: p.dim });
     } else {
-      this.graph = graphOfRun(s, this.view.selected, now);
-      this.scene = this.scenes.get(this.graph, scr.cols);
+      const area = this.graphRect();
+      this.graph = graphOfRun(s, this.view.selected, now, this.follow);
+      this.scene = this.scenes.get(this.graph, area.w, area.h);
       if (this.listView) {
         const r = this.listRect();
-        this.list.cursor = this.listRows.findIndex((n) => n.id === this.view.selected);
+        this.list.cursor = this.listRows.findIndex((n) => n.id === this.current());
         clampList(this.list, this.listRows, r.h);
-        if (!this.view.selected) this.list.cursor = -1;
+        if (this.current() === null) this.list.cursor = -1;
         if (r.h) drawRunList(scr, p, r, this.list, this.listRows, now, this.openPanes);
       } else {
-        clampView(this.view, this.scene, scr.cols, graphRows);
-        // Under a box the sprites are hidden: the cells draw the shapes and lines meanwhile.
-        drawGraph(scr, this.graph, this.scene, this.view, p, graphRows, { pixels: this.pixels.on && !this.overlayOpen(), glyphEdges: this.pixels.glyphEdges(this.scene), openPanes: this.openPanes });
+        clampView(this.view, this.scene, area.w, area.h, this.graph);
+        // Under a box the sprites are hidden: the cells draw the borders and lines meanwhile.
+        this.seen = drawGraph(scr, this.graph, this.scene, screenView(this.view, area), p, area.y + area.h, { pixels: this.pixels.on && !this.overlayOpen(), glyphEdges: this.pixels.glyphEdges(this.scene), allRoutes: this.allRoutes, area });
       }
-      // Header (top-right): run state
-      const schedPaused = s.state === 'running' && this.isPaused();
-      const head = ` ${s.workflow} · ${s.run_id} · ${s.state}${s.detail ? ` (${s.detail})` : ''}${schedPaused ? ' · scheduling paused' : ''} `;
-      const hs = s.state === 'ended' ? p.ok : s.state === 'paused' ? (s.detail === 'you paused' ? p.quiet : p.needs) : schedPaused ? p.quiet : p.working;
-      const header = VIEW_TOGGLE.length + 1;
-      scr.fill(0, 0, scr.cols, 1, ' ', { bg: p.barBg });
-      scr.text(0, 0, VIEW_TOGGLE, { fg: p.dim, bg: p.barBg });
-      scr.text(this.listView ? 10 : 2, 0, this.listView ? 'List' : 'Graph', { fg: p.accent, bg: p.barBg, bold: true });
-      scr.text(header, 0, fit(head + (s.workflow_changed ? ' · workflow changed' : ''), scr.cols - header), { fg: hs, bold: true, bg: p.barBg });
-      this.drawInfo(graphRows);
+      this.drawHead(s);
+      this.drawInfo();
     }
     this.drawBar();
     if (this.mode.kind === 'help') {
@@ -515,9 +544,10 @@ export class CanvasApp {
     if (this.mode.kind === 'card') this.mode.card.draw(scr, p);
     if (this.mode.kind === 'file') this.mode.view.draw(scr, p);
     if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
-    if (this.mode.kind === 'log') this.mode.view.draw(scr, p, { x: 0, y: 1, w: scr.cols, h: scr.rows - 2 });
+    if (this.mode.kind === 'log') this.mode.view.draw(scr, p, { x: 0, y: 2, w: scr.cols, h: scr.rows - 3 });
     this.paintMotion(now);
-    const spr = this.pixels.frame(this.listView ? null : this.graph, this.scene, this.view, p, { cols: scr.cols, rows: graphRows }, this.overlayOpen(), this.openPanes);
+    const area = this.graphRect();
+    const spr = this.pixels.frame(this.listView ? null : this.graph, this.seen, this.view, p, { cols: area.w, rows: area.h, left: area.x, top: area.y }, this.overlayOpen());
     const out = scr.flush();
     // Sprites and text in one synchronized update (flush() already closes it with ?2026l).
     if (spr) this.term.write('\x1b[?2026h' + spr + (out || '\x1b[?2026l'));
@@ -525,25 +555,42 @@ export class CanvasApp {
     this.animate(now);
   }
 
-  private graphRows(): number {
-    return Math.max(1, this.scr.rows - 3);
+  private drawHead(s: RunSnapshot): void {
+    const p = this.p;
+    const held = s.state === 'running' && this.isPaused();
+    const failed = s.nodes.find((n) => n.type === 'report' && this.graph?.nodes.find((g) => g.id === n.id)?.state?.alert === 'error');
+    const tone = s.state === 'ended' ? (s.detail === 'failed' ? p.error : p.muted) : s.state === 'paused' ? (s.detail === 'you paused' ? p.muted : p.needs) : held ? p.muted : p.working;
+    const dot: Seg = { text: ' · ', fg: p.dim };
+    const left: Seg[] = [
+      { text: s.workflow, fg: p.fg, bold: true }, dot, { text: s.run_id, fg: p.muted }, dot,
+      { text: `${s.state}${s.detail ? ` (${s.detail})` : ''}`, fg: tone, bold: tone !== p.muted },
+      ...(held ? [dot, { text: 'scheduling paused', fg: p.muted }] : []),
+      ...(failed ? [dot, { text: `✗ ${failed.label} failed`, fg: p.error, bold: true }] : []),
+      ...(s.workflow_changed ? [dot, { text: 'workflow changed', fg: p.muted }] : []),
+    ];
+    const [done, all] = progressOf(this.graph!, this.scene!);
+    const right: Seg[] = [
+      this.online ? { text: '● live', fg: p.dim } : { text: '○ offline', fg: p.needs, bold: true },
+      { text: `   ${done}/${all}`, fg: p.fg }, { text: ' main path', fg: p.muted },
+    ];
+    drawHeader(this.scr, p, left, right);
   }
 
   /** Put what moves at `now` over the drawn picture. */
   private paintMotion(now: number): void {
     this.scr.clearOverlay();
-    if (!this.graph || !this.scene || this.overlayOpen()) return;
+    if (this.overlayOpen()) return;
     const f = this.motion.frame(now);
     if (this.listView) paintListMotion(this.scr, f, this.p, this.listRect(), this.list, this.listRows);
-    else paintGraphMotion(this.scr, f, this.graph, this.scene, this.view, this.p, this.graphRows(), this.pixels.on);
+    else if (this.graph && this.seen) paintGraphMotion(this.scr, f, this.graph, this.seen, screenView(this.view, this.graphRect()), this.p, this.graphRect(), this.pixels.on);
   }
 
   /** Is something in motion at `now` where it can be seen? */
   private motionShows(now: number): boolean {
-    if (!this.graph || !this.scene || this.overlayOpen()) return false;
+    if (this.overlayOpen()) return false;
     const m = this.motion.inMotion(now);
     if (this.listView) return listMotionShows(m, this.listRect(), this.list, this.listRows);
-    return graphMotionShows(this.scr, m, this.graph, this.scene, this.view, this.p, this.graphRows(), this.pixels.on);
+    return !!this.graph && !!this.seen && graphMotionShows(m, this.graph, this.seen, screenView(this.view, this.graphRect()), this.p, this.graphRect(), this.pixels.on);
   }
 
   /** Keep one frame timer while there is motion to be seen, else none; the next render() looks again. */
@@ -573,23 +620,26 @@ export class CanvasApp {
     return ['help', 'signal', 'menu', 'panes', 'log', 'card', 'file'].includes(this.mode.kind);
   }
 
-  private drawInfo(row: number): void {
+  /** What the cards have no room for, about the step in use. */
+  private drawInfo(): void {
     const scr = this.scr;
     const p = this.p;
     const n = this.selected();
-    scr.fill(0, row, scr.cols, 1, '─', { fg: p.dim });
+    const y = scr.rows - 2;
+    scr.fill(0, y, scr.cols, 1, ' ', {});
     // They change nothing about the run, so no step and not the run's own state can show them.
     const told = this.snap && hookTrouble(this.snap);
-    if (told) scr.text(1, row, fit(` ! ${told} `, scr.cols - 2), { fg: p.needs, bold: true });
+    if (told) return void scr.text(1, y, fit(`! ${told}`, scr.cols - 2), { fg: p.needs });
     if (!n) return;
     const { color, badge } = statusStyle(n, p);
-    let x = scr.text(1, row + 1, ` ${n.label} `, { bold: true });
-    x = scr.text(x, row + 1, `${badge}`, { fg: color });
-    if (n.iter) x = scr.text(x, row + 1, `  iter ${n.iter}`, { fg: p.dim });
-    if (n.provider) x = scr.text(x, row + 1, `  ${n.provider}`, { fg: p.dim });
-    if (n.usage) x = scr.text(x, row + 1, `  in ${k(n.usage.input)} · cache ${k(n.usage.cache_read)} · out ${k(n.usage.output)}`, { fg: p.dim });
+    let x = scr.text(1, y, n.label, { fg: p.fg, bold: true }) + 1;
+    x = scr.text(x, y, badge, { fg: color });
+    if (n.iter) x = scr.text(x, y, `  iter ${n.iter}`, { fg: p.dim });
+    if (n.provider) x = scr.text(x, y, `  ${n.provider}`, { fg: p.dim });
+    if (n.block_id && this.openPanes.has(n.block_id)) x = scr.text(x, y, ' ↗', { fg: p.muted });
+    if (n.usage) x = scr.text(x, y, `  in ${k(n.usage.input)} · cache ${k(n.usage.cache_read)} · out ${k(n.usage.output)}`, { fg: p.dim });
     const detail = n.holds?.[0] ? `${n.holds[0].reason.replace(/_/g, ' ')}: ${n.holds[0].detail}` : (this.waitLine(n) ?? n.detail ?? '');
-    if (detail) scr.text(x + 2, row + 1, fit(detail.split('\n')[0]!, scr.cols - x - 3), { fg: n.holds?.length ? p.needs : p.dim });
+    if (detail) scr.text(x + 2, y, fit(detail.split('\n')[0]!, scr.cols - x - 3), { fg: n.holds?.length ? p.error : p.dim });
   }
 
   /** What a waiting step waits for, since when and for how much longer; null for any other step. */
@@ -598,63 +648,73 @@ export class CanvasApp {
     return text && `${text} · waiting ${duration(n, Date.now())}`;
   }
 
+  /** What the keys do now. A message, or a question, takes their place. */
   private drawBar(): void {
     const scr = this.scr;
     const p = this.p;
     const y = scr.rows - 1;
-    const bar = { bg: p.barBg };
-    scr.fill(0, y, scr.cols, 1, ' ', bar);
     const m = this.mode;
-    const width = scr.cols - 2;
-    let text: string;
-    let style = { ...bar, fg: p.fg } as { bg: string; fg: string | null; bold?: boolean };
-    if (this.message && ['normal', 'help', 'signal', 'menu', 'log', 'card', 'file'].includes(m.kind)) {
-      text = this.message.text;
-      style = { ...bar, fg: this.message.error ? p.needs : p.ok, bold: true };
-    } else if (m.kind === 'card') {
-      text = 'Only the card decides   [Esc] back';
-      style = { ...bar, fg: p.dim };
-    } else if (m.kind === 'file') {
-      text = 'Reading files   [Esc] back';
-      style = { ...bar, fg: p.dim };
-    } else if (m.kind === 'signal') {
-      text = 'How to signal it   [↑↓] scroll  [Esc] back';
-      style = { ...bar, fg: p.dim };
-    } else if (m.kind === 'input') {
+    this.spots = [];
+    const ask = (text: string, fg: string, keys: KeyHint[] = []) => void drawPrompt(scr, p, y, text, fg, keys);
+    if (this.message && ['normal', 'help', 'signal', 'menu', 'log', 'card', 'file'].includes(m.kind)) return ask(this.message.text, this.message.error ? p.error : p.fg);
+    if (m.kind === 'input') {
+      const keys: KeyHint[] = [['enter', 'ok'], ['esc', 'cancel']];
       const head = `${m.title}: `;
-      const tail = '█   [Enter] ok  [Esc] cancel';
-      text = head + fitTail(m.buf, width - textWidth(head) - textWidth(tail)) + tail;
-      style = { ...bar, fg: p.accent, bold: true };
-    } else if (m.kind === 'panes') {
-      text = `Rebind slot "${m.slot}" to the pane you pick`;
-      style = { ...bar, fg: p.accent, bold: true };
-    } else if (m.kind === 'log') {
-      text = 'Live log · closing it does not stop the command   [Esc] back';
-      style = { ...bar, fg: p.dim };
-    } else if (m.kind === 'stop') {
-      text = 'Stop this run? Running agents keep running; the run is marked ended (stopped).   [y] stop   [n] cancel';
-      style = { ...bar, fg: p.needs, bold: true };
-    } else {
-      const n = this.selected();
-      const hints = ['L Graph/List', this.listView ? '↑↓ select' : '←↑↓→ select', n?.status === 'waiting on you' ? 'Enter decide' : n?.wait ? 'Enter how to signal' : 'Enter open', 'v view'];
-      const pending = this.pendingUrgent ? this.node(this.pendingUrgent) : undefined;
-      if (pending) hints.splice(1, 0, `new: ${pending.label} ${pending.status}`);
-      if (n && (n.holds?.length || n.status === 'needs you' || isQuiet(n) || n.status === 'working' || n.status === 'idle' || n.wait || (n.type === 'wait' && n.rerunnable))) hints.push('r recover');
-      hints.push(this.isPaused() ? 'p resume' : 'p pause', 'S stop', '? help', 'q quit');
-      text = hints.join('  ·  ');
-      style = { ...bar, fg: p.dim };
+      return ask(`${head}${fitTail(m.buf, scr.cols - 6 - textWidth(head) - keysWidth(keys))}█`, p.fg, keys);
     }
-    scr.text(1, y, fit(text, width), style);
+    if (m.kind === 'panes') return ask(`Rebind slot "${m.slot}" to the pane you pick`, p.fg);
+    if (m.kind === 'stop') return ask('Stop this run? Running agents keep running; the run is marked ended (stopped).', p.needs, [['y', 'stop'], ['n', 'cancel']]);
+    const spots = drawKeys(scr, p, y, this.keys());
+    if (m.kind === 'normal') this.spots = spots.map(({ x, w, key }) => ({ x, w, key: key.length === 1 ? { kind: 'char', ch: key, ctrl: false, alt: false } : { kind: 'key', name: key as 'enter' | 'esc', shift: false } }));
+  }
+
+  private keys(): KeyHint[] {
+    const back: KeyHint = ['esc', 'back'];
+    switch (this.mode.kind) {
+      case 'card':
+        return [back, ['', 'only the card decides']];
+      case 'file':
+        return [back, ['', 'reading files']];
+      case 'signal':
+        return [['↑↓', 'scroll'], back];
+      case 'log':
+        return [back, ['', 'closing the log does not stop the command']];
+      case 'normal':
+        break;
+      default:
+        return [back];
+    }
+    const n = this.selected();
+    const pending = this.pendingUrgent ? this.node(this.pendingUrgent) : undefined;
+    const gates = this.gates();
+    const out: KeyHint[] = [];
+    if (this.isPaused()) out.push(['p', 'resume']);
+    if (pending && !gates.includes(pending)) out.push(['esc', `${pending.label} ${pending.status}`]);
+    if (gates.length) out.push(['d', gates.length === 1 ? `decide ${gates[0]!.label}` : `decide (${gates.length})`]);
+    if (n && n.status !== 'waiting on you') out.push(['enter', n.wait ? 'how to signal' : 'open']);
+    if (n && recoverable(n)) out.push(['r', 'recover']);
+    out.push(['v', 'view']);
+    if (!this.listView) out.push(['a', this.allRoutes ? 'fewer routes' : 'routes']);
+    out.push(['L', this.listView ? 'graph' : 'list']);
+    return [...out.slice(0, 6), ['?', 'help']];
+  }
+
+  /** The gates that wait for a decision. */
+  private gates(): NodeView[] {
+    return this.snap?.nodes.filter((n) => n.type === 'gate' && n.status === 'waiting on you') ?? [];
   }
 
   private drawHelp(): void {
     const lines = [
       'rex-wf canvas',
       '',
-      '←↑↓→ / hjkl          select node (Tab / Shift-Tab cycle)',
-      'L / Graph | List     switch monitor view',
-      'g                    toggle graph graphics tier',
+      '←↑↓→ / hjkl          select a step (Tab / Shift-Tab cycle) · Esc follows the run again',
+      'a                    show every route, or only those that matter now',
+      'd                    open the decision that waits (opening it never decides)',
+      'L                    switch between graph and list',
+      'g                    pixels or characters for the lines of the graph',
       'Enter / click        agent: go to its pane (↗ = open) · report: open',
+      '                     ‹ 1 or 2 › : the next step on that side',
       '                     shell: its log, live while it runs',
       '                     gate: open its card (opening it never decides)',
       '                     wait: the command that sends its signal',
@@ -666,7 +726,7 @@ export class CanvasApp {
       'p / S                pause-resume scheduling / stop the run',
       this.simulated ? 'q                    leave the demo and discard its sample files' : 'q                    quit the canvas (the run keeps going)',
       '',
-      this.simulated ? 'The demo selects the failed test and review gate when they need you.' : 'A node that newly needs you is selected once you have not typed for a few seconds.',
+      this.simulated ? 'The demo selects the failed test and review gate when they need you.' : 'The view goes to a step that newly needs you once you have not typed for a few seconds.',
       '',
       'Esc to close',
     ];
@@ -678,23 +738,7 @@ export class CanvasApp {
   }
 
   private box(lines: string[], keepLast = false): void {
-    const scr = this.scr;
-    const w = Math.min(scr.cols - 4, Math.max(...lines.map(textWidth)) + 4);
-    const h = Math.min(scr.rows - 4, lines.length + 2);
-    if (w < 4 || h < 3) return;
-    const x = Math.floor((scr.cols - w) / 2);
-    const y = Math.floor((scr.rows - h) / 2);
-    const st = { bg: this.p.barBg, fg: this.p.fg };
-    scr.fill(x, y, w, h, ' ', st);
-    scr.text(x, y, '╭' + '─'.repeat(w - 2) + '╮', { ...st, fg: this.p.accent });
-    scr.text(x, y + h - 1, '╰' + '─'.repeat(w - 2) + '╯', { ...st, fg: this.p.accent });
-    for (let i = 1; i < h - 1; i++) {
-      scr.put(x, y + i, '│', { ...st, fg: this.p.accent });
-      scr.put(x + w - 1, y + i, '│', { ...st, fg: this.p.accent });
-    }
-    let shown = lines.slice(0, h - 2);
-    if (keepLast && lines.length > h - 2 && h - 2 >= 2) shown = [...lines.slice(0, h - 4), '…', lines.at(-1)!];
-    shown.forEach((l, i) => scr.text(x + 2, y + 1 + i, fit(l, w - 4), { ...st, bold: i === 0 }));
+    drawBox(this.scr, this.p, lines, { keepLast });
   }
 
   // ---------------------------------------------------------------------------
@@ -737,18 +781,29 @@ export class CanvasApp {
       this.touch();
       if (this.listView) {
         listWheel(this.list, this.listRows, this.listRect().h, m.wheel);
-        this.view.selected = this.listRows[this.list.cursor]?.id ?? null;
-      } else this.view.oy = Math.max(0, this.view.oy + m.wheel * 2);
+        this.select(this.listRows[this.list.cursor]?.id ?? null);
+      } else this.pan(m.wheel);
       return this.render();
     }
-    if (!m.release && !m.drag && m.button === 0 && m.y === 0 && m.x < VIEW_TOGGLE.length) return this.setListView(m.x >= 9);
+    const area = this.graphRect();
+    const hidden = !this.listView && !m.release && !m.drag && m.button === 0 && inRect(area, m.x, m.y) ? offscreenAt(this.scene, screenView(this.view, area), m.x, m.y) : null;
+    if (hidden) {
+      this.gesture.cancel();
+      this.touch();
+      this.select(hidden);
+      return this.render();
+    }
     // Nothing changes on the press: selecting could scroll the graph and move the box off the pointer.
     for (const e of this.gesture.feed(m, (x, y) => this.nodeAt(x, y))) {
       if (e.kind !== 'click' || e.button !== 0 || e.count !== 1 || !e.t) continue;
       const now = this.nodeAt(e.x, e.y);
       if (now?.id !== e.t.id) continue;
       this.touch();
-      this.view.selected = now.id;
+      if (e.t.key) {
+        void this.onKey(e.t.key).catch((err: Error) => this.flash(err.message, true));
+        continue;
+      }
+      this.select(now.id);
       if (now.iter !== e.t.iter || now.block !== e.t.block) {
         this.flash(`${this.node(now.id)?.label ?? now.id} changed while you clicked; click again`, true);
         continue;
@@ -758,12 +813,19 @@ export class CanvasApp {
     }
   }
 
-  /** The node drawn at a cell, never one hidden behind the header or the footer. */
+  private pan(d: number): void {
+    const { w, h } = this.graphRect();
+    wheelView(this.view, this.scene!, w, h, d, this.graph!);
+  }
+
+  /** The node drawn at a cell, never one hidden behind the header or the footer; or the key there. */
   private nodeAt(x: number, y: number): Pressed {
-    const r = this.listRect();
-    if (!this.scene || y < r.y || y >= r.y + r.h) return null;
+    const i = y === this.scr.rows - 1 ? this.spots.findIndex((s) => x >= s.x && x < s.x + s.w) : -1;
+    if (i >= 0) return { id: `key ${i}`, iter: 0, block: null, key: this.spots[i]!.key };
+    const r = this.listView ? this.listRect() : this.graphRect();
+    if (!this.seen || !inRect(r, x, y)) return null;
     const hit = this.listView ? listHit(this.list, this.listRows, r, { x, y }) : null;
-    const n = this.node((this.listView ? this.listRows[hit ?? -1]?.id : hitTest(this.scene, this.view, x, y)) ?? '');
+    const n = this.node((this.listView ? this.listRows[hit ?? -1]?.id : hitTest(this.seen, screenView(this.view, r), x, y)) ?? '');
     return n ? { id: n.id, iter: n.iter, block: n.block_id ?? null } : null;
   }
 
@@ -845,7 +907,12 @@ export class CanvasApp {
     }
     // normal
     if (k.kind === 'key') {
-      if (k.name === 'esc') return;
+      if (k.name === 'esc') {
+        this.select(null);
+        this.lastInputAt = 0; // to where the run is now
+        this.maybeFollow();
+        return this.render();
+      }
       if (k.name === 'enter') return this.open();
       if (k.name === 'up' || k.name === 'down' || k.name === 'left' || k.name === 'right') return this.move(k.name);
       if (k.name === 'tab' || k.name === 'backtab') return this.cycle(k.name === 'tab' ? 1 : -1);
@@ -864,6 +931,11 @@ export class CanvasApp {
     if (ch === 'k') return this.move('up');
     if (ch === 'j') return this.move('down');
     if (ch === 'v') return this.view_(this.selected());
+    if (ch === 'a' && !this.listView) {
+      this.allRoutes = !this.allRoutes;
+      return this.render();
+    }
+    if (ch === 'd') return this.decideMenu();
     if (ch === 'r') return this.recoverMenu();
     if (ch === 'L') return this.setListView(!this.listView);
     if (ch === 'g') return this.flash(this.pixels.toggle());
@@ -892,12 +964,31 @@ export class CanvasApp {
     if (this.listView) {
       if (dir === 'up' || dir === 'down') {
         listKey(this.list, this.listRows, { kind: 'key', name: dir, shift: false }, this.listRect().h);
-        this.view.selected = this.listRows[this.list.cursor]?.id ?? null;
+        this.select(this.listRows[this.list.cursor]?.id ?? null);
       }
       return this.render();
     }
-    const id = neighbour(this.scene, this.view.selected, dir);
-    if (id) this.view.selected = id;
+    const id = neighbour(this.scene, this.current(), dir);
+    if (id) this.select(id);
+    this.render();
+  }
+
+  /** The decision that waits; which one, if several do. */
+  private decideMenu(): void {
+    const open = (n: NodeView) => {
+      this.touch();
+      this.message = null;
+      this.select(n.id);
+      this.openCard(n);
+      this.render();
+    };
+    const gates = this.gates();
+    const n = this.selected();
+    if (!gates.length) return this.flash('no decision waits for you', true);
+    if (gates.length === 1) return open(gates[0]!);
+    if (n && gates.includes(n)) return open(n);
+    this.touch();
+    this.mode = { kind: 'menu', node: gates[0]!.id, iter: gates[0]!.iter, title: 'Which decision?', items: gates.slice(0, 9).map((g) => ({ label: g.label, run: () => { const now = this.node(g.id); if (now && this.gates().includes(now)) open(now); } })) };
     this.render();
   }
 
@@ -905,8 +996,8 @@ export class CanvasApp {
     const nodes = this.snap?.nodes ?? [];
     if (!nodes.length) return;
     this.touch();
-    const i = nodes.findIndex((n) => n.id === this.view.selected);
-    this.view.selected = nodes[(i + d + nodes.length) % nodes.length]!.id;
+    const i = nodes.findIndex((n) => n.id === this.current());
+    this.select(nodes[(i + d + nodes.length) % nodes.length]!.id);
     this.render();
   }
 
@@ -1169,6 +1260,9 @@ export class CanvasApp {
     this.render();
   }
 }
+
+/** Is there anything that `r` could do about it? */
+const recoverable = (n: NodeView): boolean => !!n.holds?.length || ['needs you', 'working', 'idle'].includes(n.status) || isQuiet(n) || !!n.wait || (n.type === 'wait' && !!n.rerunnable);
 
 /** The pid an attach delivery-safety hold is about (`<node>:<iter>:<reason>:unconfirmed@<block>/<pid>`), else null. */
 export function unconfirmedPid(holdId: string): number | null {

@@ -10,7 +10,9 @@ import { commandLines, graphOfRun, signalFits, waitText } from '../../src/canvas
 import { drawRunList } from '../../src/canvas/listView.ts';
 import { NodeFormModel } from '../../src/canvas/nodeFormModel.ts';
 import { buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
-import { figureSpan, outlineGlyphs } from '../../src/canvas/shapes.ts';
+import { outlineGlyphs } from '../../src/canvas/shapes.ts';
+import { sgrToRgb } from '../../src/canvas/sprites.ts';
+import { contrast as contrastOf } from '../../src/canvas/theme.ts';
 import { drawEdit, editClick, editKey, newEdit } from '../../src/canvas/textEdit.ts';
 import { commitsOver, landingText } from '../../src/engine/render.ts';
 import type { NodeView } from '../../src/schema/ipc.ts';
@@ -91,7 +93,7 @@ function dataForm(w: number, fields = FIELDS) {
 describe('the data fields of a step', () => {
   it('take one line each in the drawer of a wide editor, with their whole names', () => {
     for (const cols of [200, 214, 240, 400]) {
-      const { draw } = dataForm(editorLayout(cols, 60, { toolbox: 'open', drawer: true, head: '' }).drawer!.w);
+      const { draw } = dataForm(editorLayout(cols, 60, { toolbox: 'open', drawer: true }).drawer!.w);
       const lines = draw();
       for (const k of FIELDS) expect(lines.find((l) => l.includes(k)), `${cols} ${k}\n${lines.join('\n')}`).toMatch(ONE_LINE);
     }
@@ -99,7 +101,7 @@ describe('the data fields of a step', () => {
 
   it('never leave the ✕ on a line of its own, however wide the drawer is', () => {
     for (let cols = 145; cols <= 260; cols++) {
-      const { draw } = dataForm(editorLayout(cols, 60, { toolbox: 'open', drawer: true, head: '' }).drawer!.w);
+      const { draw } = dataForm(editorLayout(cols, 60, { toolbox: 'open', drawer: true }).drawer!.w);
       expect(draw().filter((l) => LONE_X.test(l)), `${cols}`).toEqual([]);
     }
   });
@@ -126,7 +128,7 @@ describe('the data fields of a step', () => {
     for (const [from, to] of [[200, 199], [199, 200]] as const) for (const k of fields) {
       const { v } = dataForm(90, fields);
       const lines = (cols: number, h = H) => {
-        const { w } = editorLayout(cols, 60, { toolbox: 'open', drawer: true, head: '' }).drawer!;
+        const { w } = editorLayout(cols, 60, { toolbox: 'open', drawer: true }).drawer!;
         const scr = new Screen(w, H);
         v.draw(scr, P, { drawer: { x: 0, y: 0, w, h } });
         return scr.dump();
@@ -163,18 +165,8 @@ describe('the data fields of a step', () => {
   });
 });
 
-/** WCAG contrast of two colours of the 256-colour palette. */
-function contrast(a: string, b: string): number {
-  const light = (s: string) => {
-    const n = Number(s.split(';')[2]);
-    const cube = (i: number) => (i ? 55 + 40 * i : 0);
-    const c = n >= 232 ? Array(3).fill(8 + 10 * (n - 232)) : [Math.floor((n - 16) / 36), Math.floor((n - 16) / 6) % 6, (n - 16) % 6].map(cube);
-    const [r, g, bl] = c.map((v) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4)) as [number, number, number];
-    return 0.2126 * r + 0.7152 * g + 0.0722 * bl + 0.05;
-  };
-  const [x, y] = [light(a), light(b)];
-  return Math.max(x, y) / Math.min(x, y);
-}
+/** WCAG contrast of two colours of a palette. */
+const contrast = (a: string, b: string): number => contrastOf(sgrToRgb(a, { r: 0, g: 0, b: 0 }), sgrToRgb(b, { r: 0, g: 0, b: 0 }));
 
 const COMMAND = 'rex-wf signal --run r1 --started-at 2026-01-01T00:00:00.000Z --node ci --iter 1 --signal-id w-1 --data build=<string>';
 const T0 = Date.parse('2026-01-01T00:00:00.000Z');
@@ -327,13 +319,13 @@ describe('a selected wait in cells', () => {
     }
   });
 
-  it('other shapes are filled as before', () => {
-    const g = graphOfRun({ nodes: [waiting({ type: 'agent', wait: undefined })], edges: [] }, 'ci', NOW);
+  it.each(['agent', 'shell', 'gate'])('and so is a selected %s', (type) => {
+    const g = graphOfRun({ nodes: [waiting({ type: type as never, wait: undefined })], edges: [] }, 'ci', NOW);
     const scene = buildScene(g, { cols: 60 });
     const b = scene.boxes.get('ci')!;
     const scr = new Screen(60, 10);
     drawGraph(scr, g, scene, { ox: 0, oy: 0 }, P, 10);
-    for (let y = 0; y < b.h; y++) for (let [x, end] = figureSpan(b, y)!; x <= end; x++) expect(bgAt(scr, b.x + x, b.y + y)).toBe(P.selBg);
+    for (let y = 0; y < b.h; y++) for (let x = 0; x < b.w; x++) expect(bgAt(scr, b.x + x, b.y + y), `${x},${y}`).toBe(y > 0 && y < b.h - 1 && x > 0 && x < b.w - 1 ? P.selBg : null);
   });
 });
 

@@ -6,12 +6,13 @@
 import { PX_PER_COL, PX_PER_ROW } from './autoLayout.ts';
 import { textWidth } from './buffer.ts';
 import { DOUBLE_CLICK_MS, PAN_KEEP_COLS, PAN_KEEP_ROWS, type Rect } from './interaction.ts';
-import { routeCells } from './layout.ts';
-import type { Scene, ViewState } from './renderer.ts';
+import { rowOffset, routeCells } from './layout.ts';
+import { TITLE_ROW } from './shapes.ts';
+import { type Scene, type ViewState, labelParts } from './renderer.ts';
 
 /** The view `drawGraph`/`hitTest` need to draw scene cells into the screen rect `g`. */
 export function screenView(v: ViewState, g: Rect): ViewState {
-  return { ox: v.ox - g.x, oy: v.oy - g.y, selected: v.selected };
+  return { ...v, ox: v.ox - g.x, oy: v.oy - g.y };
 }
 
 /** Screen cell → scene cell. */
@@ -45,7 +46,7 @@ export function contentBounds(scene: Scene): Rect | null {
   for (const r of scene.routes) {
     for (const [x, y] of routeCells(r.points)) add(x, y);
     add(r.head.x, r.head.y);
-    if (r.label) add(r.label.x, r.label.y, Math.max(1, textWidth(r.label.text)));
+    for (const l of labelParts(r)) add(l.x, l.y, Math.max(1, textWidth(l.text)));
   }
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
@@ -78,22 +79,21 @@ export function fitView(v: ViewState, scene: Scene, g: Rect): { fitsX: boolean; 
 }
 
 /** Scene cell → `ui` pixels (the inverse of layoutBoxes' rounding), never left of / above cell 1. */
-export function cellToPx(c: { x: number; y: number }): { x: number; y: number } {
-  return { x: Math.max(1, c.x) * PX_PER_COL, y: Math.max(1, c.y) * PX_PER_ROW };
+export function cellToPx(c: { x: number; y: number }, type?: string): { x: number; y: number } {
+  return { x: Math.max(1, c.x) * PX_PER_COL, y: (Math.max(1, c.y) - rowOffset(type)) * PX_PER_ROW };
 }
 
 /**
- * Top-left scene cell for a box dropped with the cursor at `cursor`. Off an edge the title's icon
- * lands under the cursor; onto an edge the box's middle row (where its in/out lines attach) does.
- * May be left of / above scene cell 1 (the margin Fit leaves): the editor then shifts the layout.
+ * Top-left scene cell for a box dropped with the cursor at `cursor`: its icon lands under the cursor, on the row
+ * where its lines attach, so onto a line it lies on that line. May be left of / above scene cell 1 (the margin Fit leaves): the editor then shifts the layout.
  */
-export function dropOrigin(cursor: { x: number; y: number }, size: { w: number; h: number }, onEdge: boolean): { x: number; y: number } {
-  return { x: cursor.x - 2, y: onEdge ? cursor.y - Math.floor(size.h / 2) : cursor.y - 1 };
+export function dropOrigin(cursor: { x: number; y: number }, size: { w: number; h: number }): { x: number; y: number } {
+  return size.w === 1 ? { ...cursor } : { x: cursor.x - 2, y: cursor.y - TITLE_ROW };
 }
 
 /** dropOrigin, never left of / above scene cell 1. */
-export function dropCell(cursor: { x: number; y: number }, size: { w: number; h: number }, onEdge: boolean): { x: number; y: number } {
-  const c = dropOrigin(cursor, size, onEdge);
+export function dropCell(cursor: { x: number; y: number }, size: { w: number; h: number }): { x: number; y: number } {
+  const c = dropOrigin(cursor, size);
   return { x: Math.max(1, c.x), y: Math.max(1, c.y) };
 }
 

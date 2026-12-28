@@ -217,17 +217,14 @@ describe('in the editor', () => {
   };
   const say = async (h: Harness, s: string) => { for (const c of s) await h.key(ch(c)); };
 
-  it.each([[180], [100], [80]])('`,` and the toolbar open it at %d columns; Esc leaves everything as it was', async (cols) => {
+  it.each([[180], [100], [80]])('`,` opens it at %d columns; Esc leaves everything as it was', async (cols) => {
     const h = open(WF, { cols });
     const text = h.a.doc.text();
     await h.key(ch(','));
     expect(h.formText()).toMatch(/Workflow settings.*\+ Command hook.*\+ Webhook/);
-    await h.esc();
-    expect(h.a.form).toBeNull();
-    const b = h.a.layout().buttons.find((x: { action: string }) => x.action === 'settings');
-    h.click({ x: b.x + 1, y: 0 });
     expect(h.a.form.view.model).toBeInstanceOf(WorkflowSettingsModel);
     await h.esc();
+    expect(h.a.form).toBeNull();
     expect(h.a.doc.text()).toBe(text);
   });
 

@@ -1,11 +1,11 @@
 /**
- * Pure-TS signed-distance rasterizer for the Kitty sprite tier (M3b, 3b.4). Node outlines come from
- * shapes.ts, in device pixels, so a circle is round whatever the cell's aspect. Shapes are evaluated per pixel
+ * Pure-TS signed-distance rasterizer for the Kitty sprite tier (M3b, 3b.4). A card's outline comes
+ * from shapes.ts, in device pixels. Shapes are evaluated per pixel
  * centre as signed distances (negative inside), turned into coverage with a one-pixel linear ramp
  * (box-filter anti-aliasing) and composited source-over in premultiplied alpha. Output is straight
  * (non-premultiplied) RGBA, which is what Kitty's `f=32` expects.
  */
-import { type Outline, type Pt, outlinePx, sdOutline, sdRoundRect } from './shapes.ts';
+import { type Pt, outlinePx, sdOutline } from './shapes.ts';
 
 export type { Pt } from './shapes.ts';
 
@@ -125,11 +125,7 @@ export interface ShapeStyle {
   stroke?: Rgba | null;
   /** Stroke width in pixels, centred on the outline. */
   width?: number;
-  /** Pixels where the stroke is not drawn (the fill still is). */
-  strokeHole?: RectPx | null;
 }
-
-const inRect = (r: RectPx | null | undefined, x: number, y: number): boolean => !!r && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 
 /** Fill and/or stroke a shape given by its signed distance, within `bounds` (fill first, stroke over it). */
 export function drawShape(c: Canvas, bounds: RectPx, sd: (x: number, y: number) => number, style: ShapeStyle): void {
@@ -141,27 +137,13 @@ export function drawShape(c: Canvas, bounds: RectPx, sd: (x: number, y: number) 
   const y0 = Math.max(0, Math.floor(bounds.y - pad));
   const x1 = Math.min(c.width, Math.ceil(bounds.x + bounds.w + pad));
   const y1 = Math.min(c.height, Math.ceil(bounds.y + bounds.h + pad));
-  const hole = style.strokeHole;
   for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
     const d = sd(x + 0.5, y + 0.5);
     if (fill && d < 0.5) c.blend(x, y, fill, coverage(d));
     if (stroke) {
       const ds = Math.abs(d) - half;
-      if (ds < 0.5 && !inRect(hole, x, y)) c.blend(x, y, stroke, coverage(ds));
+      if (ds < 0.5) c.blend(x, y, stroke, coverage(ds));
     }
-  }
-}
-
-/** Round-capped line segment. */
-export function strokeSegment(c: Canvas, a: Pt, b: Pt, width: number, color: Rgba): void {
-  const half = width / 2;
-  const x0 = Math.max(0, Math.floor(Math.min(a.x, b.x) - half - 1));
-  const y0 = Math.max(0, Math.floor(Math.min(a.y, b.y) - half - 1));
-  const x1 = Math.min(c.width, Math.ceil(Math.max(a.x, b.x) + half + 1));
-  const y1 = Math.min(c.height, Math.ceil(Math.max(a.y, b.y) + half + 1));
-  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
-    const d = sdSegment(x + 0.5, y + 0.5, a.x, a.y, b.x, b.y).d - half;
-    if (d < 0.5) c.blend(x, y, color, coverage(d));
   }
 }
 
@@ -170,7 +152,6 @@ export function strokeSegment(c: Canvas, a: Pt, b: Pt, width: number, color: Rgb
 // ---------------------------------------------------------------------------
 
 export interface NodeSpriteSpec {
-  type: string;
   /** Size in cells. */
   cols: number;
   rows: number;
@@ -183,44 +164,19 @@ export interface NodeSpriteSpec {
   fill: Rgba | null;
   /** Selected: heavier stroke. */
   bold?: boolean;
-  /** Cell columns [from, to) on the top border to leave open for text drawn over it (agent provider tag). */
-  notch?: [number, number] | null;
-  /** Cells left clear for text with a background of its own: at z=-1 a sprite covers the background of a cell (seen in Rex.app). */
-  window?: { x: number; y: number; w: number } | null;
 }
 
 /** Stroke width of a node outline or a connector, in device pixels. */
 export const strokeWidth = (scale: number, bold = false): number => (bold ? 2 : 1.25) * scale;
 
-function outlineBounds(o: Outline): RectPx {
-  if (o.kind === 'round') return o;
-  if (o.kind === 'circle') return { x: o.cx - o.r, y: o.cy - o.r, w: 2 * o.r, h: 2 * o.r };
-  const xs = o.pts.map((p) => p.x);
-  const ys = o.pts.map((p) => p.y);
-  return { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
-}
-
-/** Rasterize one node: its box is `cols*cellW` x `rows*cellH` pixels, clear outside the figure. */
+/** Rasterize one card: its box is `cols*cellW` x `rows*cellH` pixels, clear outside the border. */
 export function rasterNode(spec: NodeSpriteSpec): Raster {
   const W = spec.cols * spec.cellW;
   const H = spec.rows * spec.cellH;
   const c = new Canvas(W, H);
-  const o = outlinePx({ type: spec.type, w: spec.cols, h: spec.rows }, { w: spec.cellW, h: spec.cellH }, spec.scale);
-  const sw = strokeWidth(spec.scale, spec.bold);
-  const bounds = outlineBounds(o);
-  const hole = spec.notch ? { x: spec.notch[0] * spec.cellW, y: 0, w: (spec.notch[1] - spec.notch[0]) * spec.cellW, h: bounds.y + sw / 2 + 1 } : null;
-  drawShape(c, bounds, (x, y) => sdOutline(o, x, y), { fill: spec.fill, stroke: spec.stroke, width: sw, strokeHole: hole });
-  if (o.kind === 'circle' && o.inner !== null) {
-    const inner = o.inner;
-    drawShape(c, bounds, (x, y) => Math.hypot(x - o.cx, y - o.cy) - inner, { stroke: spec.stroke, width: spec.scale });
-  }
-  if (o.kind === 'poly' && o.fold) for (let i = 1; i < o.fold.length; i++) strokeSegment(c, o.fold[i - 1]!, o.fold[i]!, spec.scale, spec.stroke);
-  const rgba = c.toRGBA();
-  if (spec.window) {
-    const { x, y, w } = spec.window;
-    for (let row = y * spec.cellH; row < (y + 1) * spec.cellH; row++) rgba.fill(0, (row * W + x * spec.cellW) * 4, (row * W + (x + w) * spec.cellW) * 4);
-  }
-  return { width: W, height: H, rgba };
+  const o = outlinePx({ w: spec.cols, h: spec.rows }, { w: spec.cellW, h: spec.cellH });
+  drawShape(c, o, (x, y) => sdOutline(o, x, y), { fill: spec.fill, stroke: spec.stroke, width: strokeWidth(spec.scale, spec.bold) });
+  return { width: W, height: H, rgba: c.toRGBA() };
 }
 
 // ---------------------------------------------------------------------------
@@ -340,13 +296,9 @@ export interface EdgeSpriteSpec {
   arrow?: { length: number; halfWidth: number } | null;
   /** Rectangles cut out of the stroke (cells where a label is drawn over the line). */
   gaps?: RectPx[];
-  /** Rectangles that not even the arrow may touch (cells of a badge with a background of its own). */
-  clear?: RectPx[];
-  /** The plate its label is written on, in the gap cut for it. */
-  pill?: { rect: RectPx; color: Rgba } | null;
 }
 
-/** Rasterize an edge: line and arrow are one colour and union by max coverage; its label's plate lies clear of them. */
+/** Rasterize an edge: line and arrow are one colour and union by max coverage. */
 export function rasterEdge(spec: EdgeSpriteSpec): Raster {
   const { width: W, height: H, color } = spec;
   const mask = new Float32Array(W * H);
@@ -384,7 +336,6 @@ export function rasterEdge(spec: EdgeSpriteSpec): Raster {
       if (cov > mask[k]!) mask[k] = cov;
     }
   }
-  spec.clear?.forEach(cut);
   const rgba = new Uint8Array(W * H * 4);
   for (let k = 0; k < W * H; k++) {
     const m = mask[k]!;
@@ -394,14 +345,6 @@ export function rasterEdge(spec: EdgeSpriteSpec): Raster {
     rgba[i + 1] = color.g;
     rgba[i + 2] = color.b;
     rgba[i + 3] = Math.round(m * color.a * 255);
-  }
-  if (spec.pill) {
-    const { rect: q, color: c } = spec.pill;
-    const [hw, hh] = [q.w / 2, q.h / 2];
-    for (let y = Math.max(0, Math.floor(q.y)); y < Math.min(H, Math.ceil(q.y + q.h)); y++) for (let x = Math.max(0, Math.floor(q.x)); x < Math.min(W, Math.ceil(q.x + q.w)); x++) {
-      const m = coverage(sdRoundRect(x + 0.5, y + 0.5, q.x + hw, q.y + hh, hw, hh, hh));
-      if (m > 0) rgba.set([c.r, c.g, c.b, Math.round(m * c.a * 255)], (y * W + x) * 4);
-    }
   }
   return { width: W, height: H, rgba };
 }

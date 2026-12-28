@@ -210,13 +210,7 @@ export function drawBox(scr: Screen, p: Palette, lines: readonly string[], o: { 
   const x = Math.floor((scr.cols - w) / 2);
   const y = Math.floor((scr.rows - h) / 2);
   const st = { bg: p.barBg, fg: p.fg };
-  scr.fill(x, y, w, h, ' ', st);
-  scr.text(x, y, '╭' + '─'.repeat(w - 2) + '╮', { ...st, fg: p.accent });
-  scr.text(x, y + h - 1, '╰' + '─'.repeat(w - 2) + '╯', { ...st, fg: p.accent });
-  for (let i = 1; i < h - 1; i++) {
-    scr.put(x, y + i, '│', { ...st, fg: p.accent });
-    scr.put(x + w - 1, y + i, '│', { ...st, fg: p.accent });
-  }
+  drawFrame(scr, p, { x, y, w, h });
   for (const [mark, my] of [[marks.up, y], [marks.down, y + h - 1]] as const) {
     if (mark) scr.text(x + Math.max(1, w - 2 - textWidth(mark)), my, fit(mark, w - 2), { ...st, fg: p.dim });
   }
@@ -255,4 +249,69 @@ export function inputKey(buf: string, k: Key): { buf: string; action: 'submit' |
   // Ctrl-U clears the field, as in a shell.
   if (k.ctrl && k.ch === 'u') return { buf: '', action: null };
   return { buf, action: null };
+}
+
+/** Clear `r` and put a thin border round it. */
+export function drawFrame(scr: Screen, p: Palette, { x, y, w, h }: Rect): void {
+  const st: Style = { bg: p.barBg, fg: p.rail };
+  scr.fill(x, y, w, h, ' ', st);
+  scr.text(x, y, '╭' + '─'.repeat(w - 2) + '╮', st);
+  scr.text(x, y + h - 1, '╰' + '─'.repeat(w - 2) + '╯', st);
+  for (let i = 1; i < h - 1; i++) for (const bx of [x, x + w - 1]) scr.put(bx, y + i, '│', st);
+}
+
+/** A piece of a line of chrome, in one colour. */
+export interface Seg {
+  text: string;
+  fg: string;
+  bold?: boolean;
+}
+
+const segsWidth = (segs: readonly Seg[]) => segs.reduce((n, s) => n + textWidth(s.text), 0);
+
+/** One line over a hairline: what this is on the left, how it is doing on the right, which is never cut. Returns where the right part starts. */
+export function drawHeader(scr: Screen, p: Palette, left: readonly Seg[], right: readonly Seg[], rule = true): number {
+  scr.fill(0, 0, scr.cols, 1, ' ', {});
+  if (rule) scr.fill(0, 1, scr.cols, 1, '─', { fg: p.hairline });
+  const at = scr.cols - 1 - segsWidth(right);
+  let x = 1;
+  let room = Math.max(0, at - 3);
+  for (const s of left) {
+    if (room <= 0) break;
+    const text = fit(s.text, room);
+    x = scr.text(x, 0, text, { fg: s.fg, bold: s.bold });
+    room -= textWidth(text);
+  }
+  x = Math.max(1, at);
+  for (const s of right) x = scr.text(x, 0, s.text, { fg: s.fg, bold: s.bold });
+  return Math.max(1, at);
+}
+
+/** A key, and what it does now. */
+export type KeyHint = readonly [key: string, words: string];
+const hintWidth = ([k, w]: KeyHint) => textWidth(k) + (k && w ? 1 : 0) + textWidth(w);
+/** Columns that all of `keys` take. */
+export const keysWidth = (keys: readonly KeyHint[]): number => keys.reduce((n, k) => n + hintWidth(k) + 3, -3);
+
+/** Bold keys with quiet words on row `y` from `x` on, as many as fit whole. The last one (help) always does. Returns the columns of each. */
+export function drawKeys(scr: Screen, p: Palette, y: number, keys: readonly KeyHint[], x = 1): { x: number; w: number; key: string }[] {
+  scr.fill(x, y, scr.cols - x, 1, ' ', {});
+  const shown = [...keys];
+  while (shown.length > 1 && keysWidth(shown) > scr.cols - 1 - x) shown.splice(-2, 1);
+  const out: { x: number; w: number; key: string }[] = [];
+  shown.forEach((k, i) => {
+    if (i) x = scr.text(x, y, ' · ', { fg: p.hairline });
+    out.push({ x, w: hintWidth(k), key: k[0] });
+    if (k[0]) x = scr.text(x, y, k[0], { fg: p.fg, bold: true }) + (k[1] ? 1 : 0);
+    x = scr.text(x, y, k[1], { fg: p.dim });
+  });
+  return out;
+}
+
+/** A question or a message on row `y` with the keys that answer it, which always fit. */
+export function drawPrompt(scr: Screen, p: Palette, y: number, text: string, fg: string, keys: readonly KeyHint[] = []): { x: number; w: number; key: string }[] {
+  scr.fill(0, y, scr.cols, 1, ' ', {});
+  const room = scr.cols - 2 - (keys.length ? keysWidth(keys) + 3 : 0);
+  const x = scr.text(1, y, fit(text, Math.max(0, room)), { fg, bold: true });
+  return keys.length ? drawKeys(scr, p, y, keys, x + 3) : [];
 }

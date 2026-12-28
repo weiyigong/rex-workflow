@@ -153,7 +153,7 @@ describe('demo', () => {
     await driver.call('recover', { ...ref, node: 'test', action, ...(action === 'complete' ? { port: 'ok' } : {}) });
     vi.advanceTimersByTime(100);
     call.mockClear();
-    expect(app.view.selected).toBe('gate');
+    expect(app.current()).toBe('gate');
     const key = (k: object) => app.onKey({ ctrl: false, alt: false, ...k });
     await key({ kind: 'key', name: 'enter' });
     expect(app.scr.dump()).toContain('Your decision · Review diff · iter 1');

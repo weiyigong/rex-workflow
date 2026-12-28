@@ -6,8 +6,10 @@
 import fs from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { PX_PER_COL, PX_PER_ROW } from '../../src/canvas/autoLayout.ts';
+import { boxSize } from '../../src/canvas/layout.ts';
 import { PRESETS } from '../../src/canvas/presets.ts';
 import { clampView, neighbour } from '../../src/canvas/renderer.ts';
+import { cellToPx, freeCell } from '../../src/canvas/viewport.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { type Harness, ch, editorHarness, launchSetup, named, savedFile } from './helpers/editorHarness.ts';
 
@@ -132,26 +134,29 @@ for (const pref of ['open', 'closed'] as const) {
       expect(h.a.message).toMatchObject({ text: 'the start node cannot be deleted', error: true });
     });
 
-    it('a + its key adds each preset (1..9 and 0 as before there was a wait); in a hand-placed layout, right of the selection as before M6', async () => {
+    it('+, a place, and its key adds each preset (1..9 and 0 as before there was a wait); on its own in a hand-placed layout, right of the selection as before M6', async () => {
       const h = open();
       expect(PRESETS.filter((t) => t.id !== 'wait').map((t) => t.key).join('')).toBe('1234567890');
       for (const t of PRESETS) {
         h.a.view.selected = 'a';
         h.a.render();
         const b = h.a.scene.boxes.get('a');
-        await keys(h, ch('a'), ch(t.key));
+        const size = boxSize({ type: t.type, label: t.base });
+        // Before M6: right of the selection, (sel.x + sel.w + 6, sel.y) in cells, whatever was there. Now the nearest free place.
+        const cell = freeCell(h.a.scene.boxes.values(), { x: b.x + b.w + 6, y: b.y }, size);
+        await keys(h, ch('+'), named('backtab'), ch(t.key)); // the last place: on its own
         const n = h.a.doc.json.nodes.at(-1);
         expect(n).toMatchObject({ type: t.type, ...t.fields });
         if (t.ask) while (h.a.mode.kind !== 'normal') await h.key(named('esc')); // the agent / slot question
-        // Before M6: right of the selection, (sel.x + sel.w + 6, sel.y) in cells.
-        expect(n.ui).toEqual({ x: (b.x + b.w + 6) * PX_PER_COL, y: b.y * PX_PER_ROW });
+        expect(n.ui).toEqual(cellToPx(cell, t.type));
         expect(h.a.view.selected).toBe(n.id);
+        await h.key(ch('u')); // the next one would go beside it
       }
       // Nothing selected: toPx(4, 2) = the scene cell (ox + 4, oy + 2).
       h.a.view.selected = null;
       h.a.render();
       const { ox, oy } = h.a.view;
-      await keys(h, ch('a'), ch('4'));
+      await keys(h, ch('+'), ch('4'));
       expect(h.a.doc.json.nodes.at(-1).ui).toEqual({ x: (ox + 4) * PX_PER_COL, y: (oy + 2) * PX_PER_ROW });
     });
 
@@ -242,8 +247,8 @@ for (const pref of ['open', 'closed'] as const) {
 
     it('menu digits/Esc, form typing/Esc/Ctrl-S, confirm y/n, conflict w/r/Esc', async () => {
       const h = open();
-      await h.key(ch('a'));
-      expect(h.a.mode).toMatchObject({ kind: 'add', place: 'canvas' });
+      await h.key(ch('+'));
+      expect(h.a.mode).toMatchObject({ kind: 'add', place: 0 });
       await h.key(ch('z'));
       expect(h.a.mode.kind).toBe('add');
       await h.key(named('esc'));
@@ -327,7 +332,7 @@ for (const pref of ['open', 'closed'] as const) {
         edges: [...WF.edges, { from: 'b.done', to: 'far' }],
       };
       const h = open(wide, { cols: 100, rows: 30 });
-      const script = [named('tab'), named('tab'), named('tab'), named('right'), ch('j'), named('backtab'), ch('h'), ch('a'), ch('3'), named('tab'), ch('u'), named('tab'), named('tab'), ch('L'), ch('u'), named('enter'), named('esc'), named('left')];
+      const script = [named('tab'), named('tab'), named('tab'), named('right'), ch('j'), named('backtab'), ch('h'), ch('+'), ch('3'), named('tab'), ch('u'), named('tab'), named('tab'), ch('L'), ch('u'), named('enter'), named('esc'), named('left')];
       let maxOx = 0;
       for (const k of script) {
         const before = { ...h.a.view };

@@ -1,15 +1,23 @@
 /** Regressions from the review of UX.1: label drops, sibling order, label groups, scene size, malformed labels. */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Screen, textWidth } from '../../src/canvas/buffer.ts';
 import { type Route, routeCells } from '../../src/canvas/layout.ts';
-import { type Scene, type ViewState, buildScene, clampView, drawGraph, labelAt, labelledRoutes, palette } from '../../src/canvas/renderer.ts';
+import { type Scene, type ViewState, buildScene, clampView, drawGraph, edgesOf, labelAt, labelledRoutes, palette } from '../../src/canvas/renderer.ts';
 import { toScreen } from '../../src/canvas/viewport.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { type Cell, type Harness, ch, editorHarness, savedFile, toolCell } from './helpers/editorHarness.ts';
 import { type Raw, graphOf } from './helpers/graph.ts';
 
+/** Off: the layout by ranks, for graphs without a way to read them along. */
+const calm = vi.hoisted(() => ({ on: true }));
+vi.mock('../../src/canvas/flow.ts', async (original) => {
+  const real = await original<typeof import('../../src/canvas/flow.ts')>();
+  return { ...real, flowOf: (g: Parameters<typeof real.flowOf>[0]) => (calm.on ? real.flowOf(g) : null) };
+});
+
 let apps: Harness[] = [];
 afterEach(() => {
+  calm.on = true;
   for (const h of apps) h.close();
   apps = [];
 });
@@ -23,6 +31,8 @@ const edges = (h: Harness): string[] => h.a.doc.json.edges.map((e: { from: strin
 const shell = (id: string, ui?: object) => ({ id, type: 'shell', cmd: 'true', ...(ui ? { ui } : {}) });
 
 describe('a drop on a label', () => {
+  beforeEach(() => void (calm.on = false));
+
   /** start.out → alice, bob: two named lines that share a trunk; `spare` is not wired in. */
   const NAMES = {
     version: 1,
@@ -40,7 +50,7 @@ describe('a drop on a label', () => {
   const PLACED = { ...NAMES, nodes: NAMES.nodes.map((n) => ({ ...n, ui: { x: AT[n.id]![0], y: AT[n.id]![1] } })) };
   /** Every cell of the label of edge `id`, on screen. */
   const cellsOf = (h: Harness, id: string): Cell[] => {
-    const l = routeOf(h.a.scene, id).label!;
+    const l = routeOf(h.a.seen, id).label!;
     return Array.from({ length: textWidth(l.text) }, (_, i) => toScreen(h.a.view, h.a.layout().graph, l.x + i, l.y));
   };
 
@@ -71,19 +81,40 @@ describe('a drop on a label', () => {
       const before = edges(h);
       h.drag(toolCell(h, 'command'), cellsOf(h, 'start.out->alice')[2]!);
       expect(edges(h)).toEqual(before);
-      expect(h.a.message.text).toMatch(/not inserted: that name is on several lines/);
+      expect(h.a.message.text).toMatch(/not inserted: several lines share it/);
       h.a.doc.undo();
       h.a.rebuild();
       h.drag(h.cellOf('spare'), cellsOf(h, 'start.out->alice')[2]!);
       expect(edges(h)).toEqual(before);
-      expect(h.a.message).toMatchObject({ error: true, text: expect.stringMatching(/spare not inserted: that name is on several lines/) });
+      expect(h.a.message).toMatchObject({ error: true, text: expect.stringMatching(/spare not inserted: several lines share it/) });
     });
   }
 
-  it('the name of a loop takes nothing in either', () => {
-    const h = open(generateWorkflow('discuss', {}), 200, true);
+  it('calm: a stage is entered once, by all the names together: a drop there takes nothing in', () => {
+    calm.on = true;
+    const h = open(NAMES, 150, true);
+    const way = h.a.seen.routes.find((r: Route) => edgesOf(r).includes('start.out->bob'));
+    expect(edgesOf(way)).toEqual(['start.out->alice', 'start.out->bob']);
+    expect(way.label.text).toBe('Alice · Bob');
     const before = edges(h);
-    h.drag(toolCell(h, 'command'), cellsOf(h, 'agent_b.reply->agent_a')[3]!);
+    const g = h.a.layout().graph;
+    for (const [x, y] of [[way.label.x + 2, way.label.y], routeCells(way.points)[2]!]) {
+      h.drag(toolCell(h, 'command'), toScreen(h.a.view, g, x, y));
+      expect(edges(h)).toEqual(before);
+      expect(h.a.message.text).toMatch(/not inserted: several lines share it/);
+      h.a.doc.undo();
+      h.a.rebuild();
+      h.a.render();
+    }
+  });
+
+  it.each([true, false])('the name of a loop takes nothing in either (calm: %s)', (on) => {
+    calm.on = on;
+    const h = open(generateWorkflow('discuss', {}), 200, true);
+    h.a.allRoutes = true;
+    h.a.render();
+    const before = edges(h);
+    h.drag(toolCell(h, 'command'), cellsOf(h, 'agent_b.reply->agent_a')[1]!);
     expect(edges(h)).toEqual(before);
     expect(h.a.message.text).toMatch(/not inserted: can't insert into a loop edge/);
   });
@@ -142,6 +173,7 @@ describe('what a label names', () => {
       ...['a', 'b', 'c'].map((to) => ({ from: 'ask.retry', to, loop: true, max_traversals: to === 'b' ? 1 : 2 })),
     ],
   };
+  beforeEach(() => void (calm.on = false));
   const loops = (s: Scene) => s.routes.filter((r) => r.edge.loop);
 
   it('a loop without a label belongs only to the one its line runs under', () => {
@@ -169,8 +201,9 @@ describe('what a label names', () => {
     const scr = new Screen(s.width + 2, s.height + 2);
     const colour = (r: Route) => (scr as unknown as { back: { sgr: string }[] }).back[r.label!.y * scr.cols + r.label!.x + 2]!.sgr;
     const lit = (selection: string) => {
-      drawGraph(scr, { ...graphOf(wf as unknown as Raw), selection }, s, { ox: 0, oy: 0 }, p, s.height + 2);
-      return [one!, two!].map((r) => colour(r).includes(p.accent));
+      scr.clear();
+      drawGraph(scr, { ...graphOf(wf as unknown as Raw), selection }, s, { ox: 0, oy: 0 }, p, s.height + 2, { allRoutes: true });
+      return [one!, two!].map((r) => colour(r).includes(p.muted));
     };
     expect(lit('a')).toEqual([false, true]);
     expect(lit('b')).toEqual([true, false]);
@@ -189,11 +222,24 @@ describe('what a label names', () => {
 });
 
 describe('scene size', () => {
+  const LONG = {
+    nodes: [{ id: 'start', type: 'start' }, { id: 'w', type: 'shell', cmd: 'true' }],
+    edges: [{ from: 'start.out', to: 'w' }, { from: 'w.fail', to: 'w', loop: true, max_traversals: 12, label: 'again until it is right' }],
+  };
+
+  it('calm: a loop label longer than its line is whole on screen where the pane has room for it', () => {
+    const g = { ...graphOf(LONG as Raw), selection: 'w' };
+    for (const cols of [60, 80, 150]) {
+      const scr = new Screen(cols, 12);
+      const s = buildScene(g, { cols, rows: 12 });
+      drawGraph(scr, g, s, { ox: 0, oy: 0 }, palette(true), 12);
+      expect(scr.dump()).toContain('again until it is right ↺ 0/12');
+    }
+  });
+
   it('a loop label longer than its line can be scrolled into view, whole', () => {
-    const wf = {
-      nodes: [{ id: 'start', type: 'start' }, { id: 'w', type: 'shell', cmd: 'true' }],
-      edges: [{ from: 'start.out', to: 'w' }, { from: 'w.fail', to: 'w', loop: true, max_traversals: 12, label: 'again until it is right' }],
-    };
+    calm.on = false;
+    const wf = LONG;
     for (const g of [graphOf(wf as Raw), graphOf({ ...wf, nodes: wf.nodes.map((n, i) => ({ ...n, ui: { x: 16 + 200 * i, y: 40 } })) } as Raw)]) {
       const s = buildScene(g, { cols: 40 });
       const l = s.routes.find((r) => r.label)!.label!;
@@ -202,7 +248,7 @@ describe('scene size', () => {
       const view: ViewState = { ox: 999, oy: 999, selected: null };
       clampView(view, s, 40, 5);
       const scr = new Screen(40, 5);
-      drawGraph(scr, g, s, view, palette(true), 5);
+      drawGraph(scr, g, s, view, palette(true), 5, { allRoutes: true });
       expect(scr.dump()).toContain('again until it is right');
       expect(scr.dump()).toContain('0/12');
       expect(labelAt(s, l.x + textWidth(l.text) - 1, l.y)?.edge.id).toBe('w.fail->w');
@@ -225,7 +271,7 @@ describe('a label that is not text', () => {
       expect([row.items[0].value, row.problem?.level]).toEqual(['', 'error']);
       await h.fill('label', 'go');
       await h.use('apply');
-      expect(h.a.scene.routes[0].label.text).toBe(' go ');
+      expect(h.a.scene.routes[0].label.text.trim()).toBe('go');
       expect(h.a.doc.validate().ok).toBe(true);
     }
   });

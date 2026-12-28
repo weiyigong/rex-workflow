@@ -322,8 +322,8 @@ describe.each([['the monitor', monitor], ['the editor', editor]])('%s in a theme
       for (const [id, s] of Object.entries(sprites(o))) expect(s, id).not.toBe(sprites(look === to ? back : fresh)[id]);
       const wrote = o.t.out.slice(mark);
       expect(wrote).toMatch(/\x1b_G[^;\x1b]*a=[Tt]/); // sent, not only worked out
-      expect(wrote).toContain(palette(look === DARK).barBg);
-      expect(wrote).not.toContain(palette(look !== DARK).barBg);
+      expect(wrote).toContain(palette(look === DARK).fg);
+      expect(wrote).not.toContain(palette(look !== DARK).fg);
       expect(o.a.scr.dump()).toBe(want.a.scr.dump());
     }
     for (const x of [o, fresh, back]) x.close();

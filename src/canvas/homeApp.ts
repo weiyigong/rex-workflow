@@ -235,7 +235,7 @@ export class HomeApp {
     const onMouse = (m: Mouse) => this.guard(() => this.onMouse(m));
     const onPaste = (t: string) => this.guard(() => this.onPaste(t));
     const onResize = ({ cols, rows }: { cols: number; rows: number }) => this.guard(() => (this.scr.resize(cols, rows), this.render()));
-    const setTheme = (t: Theme | null) => t && (this.p = palette(t.dark));
+    const setTheme = (t: Theme | null) => t && (this.p = palette(t.dark, t));
     const onTheme = (dark: boolean) => void (this.closed || this.themes.read(term, dark).then((t) => this.guard(() => setTheme(t) && this.render())));
     try {
       term.on('theme', onTheme);
@@ -438,7 +438,7 @@ export class HomeApp {
       }
       for (const n of s.nodes) {
         if (!needsAttention(n)) continue;
-        const st = n.holds?.length && n.status !== 'needs you' ? { badge: '⚠ held', color: p.needs } : statusStyle(n, p);
+        const st = n.holds?.length && n.status !== 'needs you' ? { badge: '⚠ held', color: p.error } : statusStyle(n, p);
         const focus = { node_id: n.id, iter: n.iter, ...(n.type === 'gate' && n.status === 'waiting on you' ? { pending_gate: true } : {}) };
         needs.push({
           key: `needs:${s.run_id}:${n.id}:${n.iter}`, section: 'needs', text: n.label,
@@ -1170,10 +1170,10 @@ export class HomeApp {
       text = head + fitTail(m.buf, width - textWidth(head) - textWidth(tail)) + tail;
       style = { ...bar, fg: p.accent, bold: true };
       // The prompt owns the bar: an error about the typed text goes on the row above it.
-      if (this.message) scr.text(1, y - 1, fit(this.message.text, width), { fg: this.message.error ? p.needs : p.ok, bold: true });
+      if (this.message) scr.text(1, y - 1, fit(this.message.text, width), { fg: this.message.error ? p.error : p.fg, bold: true });
     } else if (this.message) {
       text = this.message.text;
-      style = { ...bar, fg: this.message.error ? p.needs : p.ok, bold: true };
+      style = { ...bar, fg: this.message.error ? p.error : p.fg, bold: true };
     } else if (m.kind === 'menu') {
       text = '↑↓ select  ·  Enter pick  ·  Esc cancel';
     } else if (m.kind === 'busy') {

@@ -8,13 +8,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
-import { type Box, type LEdge, boxSize, exitRun, routeEdges } from '../../src/canvas/layout.ts';
+import { type Box, type LEdge, boxSize, routeEdges } from '../../src/canvas/layout.ts';
 import { buildScene, palette } from '../../src/canvas/renderer.ts';
 import { sceneToSprites } from '../../src/canvas/sprites.ts';
 import { GATE_NAMES, TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
 import { type Raw, graphOf } from './helpers/graph.ts';
+
+/** The layout by ranks, which takes every graph that is no calm plan. The calm one has its tests in calmGraph.test.ts. */
+vi.mock('../../src/canvas/flow.ts', async (real) => ({ ...(await real<typeof import('../../src/canvas/flow.ts')>()), flowOf: () => null }));
 
 /** The templates as they were saved with hand-placed coordinates: legacy files must keep drawing well. */
 const MANUAL = path.join(import.meta.dirname, '../fixtures/templates-manual');
@@ -156,7 +159,7 @@ describe('template layouts and edge routes', () => {
         if (r.label) {
           const l = r.label;
           for (const o of labels) if (o.l !== l && o.l.y === l.y && o.l.x < l.x + l.text.length && l.x < o.l.x + o.l.text.length) problems.push(`label "${l.text.trim()}" overlaps "${o.l.text.trim()}"`);
-          const d = Math.min(...[...cells, ...cellsOf(exitRun(r, scene.boxes))].map(([x, y]) => Math.abs(y - l.y) + Math.max(0, l.x - x, x - (l.x + l.text.length - 1))));
+          const d = Math.min(...cells.map(([x, y]) => Math.abs(y - l.y) + Math.max(0, l.x - x, x - (l.x + l.text.length - 1))));
           if (d > 2) problems.push(`label "${l.text.trim()}" is ${d} cells from ${r.edge.id}`);
         }
       }
@@ -188,21 +191,21 @@ describe('router', () => {
     const [r] = routeEdges([edge('A', 'C')], boxes);
     const b = boxes.get('B')!;
     expect(cellsOf(r!.points).some(([x, y]) => x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h)).toBe(false);
-    expect(r!.points[0]).toEqual([16, 4]);
-    expect(r!.points.at(-1)).toEqual([55, 4]);
-    expect(r!.head).toEqual({ x: 55, y: 4, ch: '▶' });
+    expect(r!.points[0]).toEqual([13, 3]);
+    expect(r!.points.at(-1)).toEqual([55, 3]);
+    expect(r!.head).toEqual({ x: 55, y: 3, ch: '▸' });
   });
 
   it('keeps the old shapes when nothing is in the way: straight, one dog-leg, loop under both boxes', () => {
     const boxes = new Map([box('A', 2, 2), box('B', 28, 2), box('C', 28, 10)].map((b) => [b.id, b]));
     const [ab, bc, back] = routeEdges([edge('A', 'B'), edge('B', 'C'), edge('B', 'A', 'again', true, ' ↺ Again ')], boxes);
-    expect(ab!.points).toEqual([[16, 4], [27, 4]]);
+    expect(ab!.points).toEqual([[13, 3], [27, 3]]);
     expect(routeEdges([edge('A', 'C')], boxes)[0]!.points).toHaveLength(4); // right, down, right
-    expect(bc!.points[0]).toEqual([42, 4]); // B's right side, below to C (its left is behind B's right edge)
+    expect(bc!.points[0]).toEqual([39, 3]); // B's right side, below to C (its left is behind B's right edge)
     expect(back!.style).toBe('dashed');
     expect(back!.points[0]![1]).toBe(6); // leaves B's bottom
     expect(back!.points.at(-1)![1]).toBe(6); // enters A's bottom
-    expect(back!.head.ch).toBe('▲');
+    expect(back!.head.ch).toBe('▴');
     expect(back!.label?.text).toBe(' ↺ Again ');
   });
 
@@ -219,8 +222,8 @@ describe('router', () => {
     const boxes = new Map([box('a', 60, 5), box('b', 5, 5), box('c', 5, 30)].map((b) => [b.id, b]));
     const long = 'x'.repeat(40);
     const [r] = routeEdges([edge('a', 'b', long, false, long), edge('a', 'c', 'no')], boxes);
-    expect(r!.label).toMatchObject({ x: 75, y: 6, text: long });
-    expect(r!.points.slice(0, 2)).toEqual([[74, 6], [114, 6]]); // the line runs under the whole label (75..114)
+    expect(r!.label).toMatchObject({ x: 72, y: 6, text: long });
+    expect(r!.points.slice(0, 2)).toEqual([[71, 6], [111, 6]]); // the line runs under the whole label (72..111)
   });
 
   it('stays fast when a node is dragged far away or the layout is spread out', () => {

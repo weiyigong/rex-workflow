@@ -7,7 +7,6 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { boxSize } from '../../src/canvas/layout.ts';
 import { type NodeType } from '../../src/schema/workflow.ts';
-import { type ToolAction } from '../../src/canvas/interaction.ts';
 import { SpriteLayer } from '../../src/canvas/sprites.ts';
 import { cellToPx, dropCell, fitView, toScene } from '../../src/canvas/viewport.ts';
 import { launcherArgv } from '../../src/cli/launch.ts';
@@ -29,15 +28,17 @@ const open = (wf?: object, o: { cols?: number; rows?: number; toolbox?: boolean 
 };
 const tick = () => new Promise((r) => setImmediate(r));
 
-const buttonCell = (h: Harness, action: ToolAction): Cell => {
-  const b = h.a.layout().buttons.find((q: { action: string }) => q.action === action);
-  if (!b) throw new Error(`no button ${action}`);
-  return { x: b.x + 1, y: 0 };
-};
+/** A key on the last row, by its words. */
+const keyCell = (h: Harness, words: string): Cell => ({ x: barLine(h).indexOf(words), y: h.a.layout().barRow });
 const edges = (h: Harness): string[] => h.a.doc.json.edges.map((e: { from: string; to: string }) => `${e.from}->${e.to}`);
 const nodeIds = (h: Harness): string[] => h.a.doc.json.nodes.map((n: { id: string }) => n.id);
 const barLine = (h: Harness): string => h.dump().split('\n')[h.a.layout().barRow]!;
-const ruleText = (h: Harness): string => h.graphText();
+const graphRows = (h: Harness): string => {
+  const g = h.a.layout().graph;
+  return h.dump().split('\n').slice(g.y, g.y + g.h).map((l) => l.slice(g.x, g.x + g.w)).join('\n');
+};
+/** What the cells draw of the lines and the cards, on the way of a calm graph: nothing while sprites do. The frame of a stage is not theirs. */
+const cardLines = (h: Harness): string => graphRows(h).replace(/╭┄.*┄?╮|╰┄+╯|‹[^╭│\n]*─ |─ [^│\n]*›/g, '').replace(/[^─│╭╮╰╯╌╎▸▴▾◂]/g, '');
 /** An empty graph cell, well away from the fresh document's boxes. */
 const EMPTY: Cell = { x: 60, y: 20 };
 /** Add nodes with the model, then rebuild as an edit would. */
@@ -56,7 +57,7 @@ const hotspot = (h: Harness, pred: (k: any, hs: any) => boolean): Cell => {
 const isKey = (k: any, name: string) => (k.kind === 'key' ? k.name === name : k.ch === name);
 
 describe('M6 toolbox', () => {
-  it('toolbox click on ◉ Agent adds agent_1 at the same ui as a+1 in a twin app', async () => {
+  it('toolbox click on ◉ Agent adds agent_1 at the same ui as +, on its own, 1 in a twin app', async () => {
     // Right of done, where nothing is in the way (in the way, the click takes the nearest free place:
     // editorCodex, "a toolbox click never stacks").
     const h = open(undefined, { toolbox: true });
@@ -66,7 +67,8 @@ describe('M6 toolbox', () => {
       a.a.render();
     }
     h.click(toolCell(h, 'agent'));
-    await twin.key(ch('a'));
+    await twin.key(ch('+'));
+    await twin.key(named('backtab'));
     await twin.key(ch('1'));
     expect(h.a.doc.node('agent_1')).toBeTruthy();
     expect(h.a.doc.node('agent_1').ui).toEqual(twin.a.doc.node('agent_1').ui);
@@ -83,7 +85,7 @@ describe('M6 toolbox', () => {
     expect(barLine(h)).toContain('Add Agent: release on the canvas');
     const c = toScene(h.a.view, h.a.layout().graph, EMPTY.x, EMPTY.y);
     h.release(EMPTY.x, EMPTY.y);
-    expect(h.a.doc.node('agent_1').ui).toEqual(cellToPx(dropCell(c, boxSize({ id: '', type: 'agent', label: 'agent' }), false)));
+    expect(h.a.doc.node('agent_1').ui).toEqual(cellToPx(dropCell(c, boxSize({ id: '', type: 'agent', label: 'agent' }))));
     expect(h.a.view.selected).toBe('agent_1');
     expect(h.a.message.text).toBe('added agent_1 (click it to edit, drag ● to connect)');
     expect(h.dump()).not.toContain('┄');
@@ -122,11 +124,11 @@ describe('M6 toolbox', () => {
     expect(h.a.doc.text()).toBe(after);
   });
 
-  it('toolbox drag of ■ End onto a line creates without inserting and flashes the reason', () => {
+  it('toolbox drag of ◎ End onto a line creates without inserting and flashes the reason', () => {
     const h = open(undefined, { toolbox: true });
     const at = h.edgeCell('start.out->done');
     h.drag(toolCell(h, 'end'), at, { noRelease: true });
-    expect(h.dump()).toMatch(/┆.■.┆/); // the ghost's inside is not filled: the line shows through
+    expect([...h.dump().split('\n')[at.y]!][at.x]).toBe('◎'); // the ghost, on the line
     expect(barLine(h)).toContain('an end node has no outputs');
     h.release(at.x, at.y);
     expect(h.a.doc.json.nodes.filter((n: { type: string }) => n.type === 'end')).toHaveLength(2);
@@ -134,22 +136,22 @@ describe('M6 toolbox', () => {
     expect(h.a.message).toMatchObject({ error: true, text: expect.stringContaining('an end node has no outputs') });
   });
 
-  it('toolbox toggle: closed at first (graph x 0), t opens it (19), « closes it; no room under 40 cols', async () => {
+  it('toolbox toggle: closed at first (graph x 1), t opens it (20), « closes it; no room under 40 cols', async () => {
     const h = open();
     const L = () => h.a.layout();
-    expect(L().graph).toMatchObject({ x: 0, w: 180 });
+    expect(L().graph).toMatchObject({ x: 1, w: 178 });
     await h.key(ch('t'));
-    expect(L().graph.x).toBe(19);
-    expect(h.dump().split('\n')[1]).toContain('Add nodes «');
+    expect(L().graph.x).toBe(20);
+    expect(h.dump().split('\n')[2]).toContain('Add nodes «');
     h.click({ x: 5, y: L().toolbox.y });
-    expect(L().graph.x).toBe(0);
+    expect(L().graph.x).toBe(1);
     await h.key(ch('t'));
-    expect(L().graph.x).toBe(19);
+    expect(L().graph.x).toBe(20);
     await h.key(ch('t'));
-    expect(L().graph.x).toBe(0);
+    expect(L().graph.x).toBe(1);
     const small = open(undefined, { cols: 39, rows: 24 });
     await small.key(ch('t'));
-    expect(small.a.layout().graph.x).toBe(0);
+    expect(small.a.layout().graph.x).toBe(1);
     expect(small.a.message).toMatchObject({ error: true, text: expect.stringContaining('no room') });
     expect(h.a.doc.canUndo).toBe(false); // toggling is not an edit
   });
@@ -362,7 +364,7 @@ describe('M6 pan and fit', () => {
     expect(h.a.doc.text()).toBe(text);
   });
 
-  it('0 key and [ Fit ] produce the same view as fitView; oversize graph flashes the hint', async () => {
+  it('0 gives the view of fitView; oversize graph flashes the hint', async () => {
     const wf = {
       version: 1,
       name: 'mine',
@@ -373,16 +375,11 @@ describe('M6 pan and fit', () => {
       edges: [{ from: 'start.out', to: 'done' }],
     };
     const k = open(wf);
-    const m = open(wf);
     await k.key(ch('0'));
-    m.click(buttonCell(m, 'fit'));
-    await tick();
     k.a.render();
-    m.a.render();
     const v = { ...k.a.view };
     fitView(v, k.a.scene, k.a.layout().graph);
     expect([k.a.view.ox, k.a.view.oy]).toEqual([v.ox, v.oy]);
-    expect([m.a.view.ox, m.a.view.oy]).toEqual([v.ox, v.oy]);
     expect(k.a.doc.canUndo).toBe(false);
     const big = open({ ...wf, nodes: [wf.nodes[0], { ...wf.nodes[1], ui: { x: 4000, y: 300 } }] }, { cols: 100, rows: 30 });
     await big.key(ch('0'));
@@ -390,8 +387,8 @@ describe('M6 pan and fit', () => {
   });
 });
 
-describe('M6 toolbar', () => {
-  it('toolbar Undo/Redo/Layout/Validate each equal the key in a twin app (doc text, mode.kind, message)', async () => {
+describe('header and last row', () => {
+  it('a click on a key of the last row equals the key in a twin app (doc text, mode.kind, message)', async () => {
     const m = open();
     const k = open();
     for (const x of [m, k]) {
@@ -403,42 +400,35 @@ describe('M6 toolbar', () => {
       expect(m.a.doc.text()).toBe(k.a.doc.text());
       expect(m.a.mode.kind).toBe(k.a.mode.kind);
       expect(m.a.message?.text).toBe(k.a.message?.text);
+      expect(m.a.allRoutes).toBe(k.a.allRoutes);
     };
-    const steps: [ToolAction, string][] = [
-      ['layout', 'L'],
-      ['undo', 'u'],
-      ['redo', 'U'],
-      ['undo', 'u'],
-      ['undo', 'u'],
-      ['undo', 'u'], // nothing to undo
-      ['validate', 'V'],
-    ];
-    for (const [action, key] of steps) {
-      m.click(buttonCell(m, action));
+    for (const [words, key] of [['u undo', ch('u')], ['a routes', ch('a')], ['a fewer', ch('a')], ['enter edit', named('enter')], ['esc close', named('esc')], ['+ add', ch('+')], ['esc cancel', named('esc')], ['c connect', ch('c')]] as const) {
+      m.a.message = k.a.message = null;
+      m.click(keyCell(m, words));
       await tick();
-      await k.key(ch(key));
+      await k.key(key);
       same();
     }
-    expect(m.a.message.text).toMatch(/^valid ✓/);
+    expect(m.a.mode.kind).toBe('target');
   });
 
-  it('toolbar press then release on another button does nothing', async () => {
+  it('a press on one key released on another does nothing', async () => {
     const h = open();
     h.a.doc.moveNode('done', 400, 200);
     h.a.doc.seal();
     h.a.rebuild();
     const text = h.a.doc.text();
-    const u = buttonCell(h, 'undo');
-    const l = buttonCell(h, 'layout');
+    const u = keyCell(h, 'u undo');
+    const l = keyCell(h, 'c connect');
     h.press(u.x, u.y);
-    expect(h.a.pressTarget).toMatchObject({ kind: 'button', action: 'undo' });
     h.move(l.x, l.y);
     h.release(l.x, l.y);
     await tick();
     expect(h.a.doc.text()).toBe(text);
+    expect(h.a.mode.kind).toBe('normal');
     expect(h.a.message).toBeNull();
     expect(h.a.pressTarget).toBeNull();
-    // Moving within the same button still counts as releasing on it.
+    // Moving within the same key still counts as releasing on it.
     h.press(u.x, u.y);
     h.move(u.x + 2, u.y);
     h.release(u.x + 2, u.y);
@@ -446,12 +436,12 @@ describe('M6 toolbar', () => {
     expect(h.a.doc.node('done').ui).toEqual({ x: 240, y: 40 });
   });
 
-  it('[ Run ▶ ] with the R setup() fake rex reaches the same picker → task → launch box as R; clicking [Enter/S] Start records the same newSplit argv (incl. --expect-plan) as R', async () => {
+  it('r run with the R setup() fake rex reaches the same picker → task → launch box as R; clicking [Enter/S] Start records the same newSplit argv (incl. --expect-plan) as R', async () => {
     process.env.REX_BLOCK = 'b-editor';
     const { h, file, splits } = launchSetup(generateWorkflow('discuss', { attach: true, coders: ['claude', 'codex'] }));
     apps.push(h);
     const a = h.a;
-    h.click(buttonCell(h, 'run'));
+    h.click(keyCell(h, 'r run'));
     await until(() => a.mode.kind === 'panes');
     expect(a.mode.picker.title).toBe('Run discuss: the agent pane for slot "agent_a" (1 of 2)');
     const pickRow = async (label: string) => {
@@ -483,11 +473,11 @@ describe('M6 toolbar', () => {
     await until(() => a.mode.kind === 'normal');
   });
 
-  it('menu hotspots: Validate diagnostics row click selects its node; click outside a menu = Esc', async () => {
+  it('menu hotspots: a click on the issues in the header lists them, a click on a row selects its node; click outside a menu = Esc', async () => {
     const m = open();
     const k = open();
     for (const x of [m, k]) add(x, 'agent', 120, 300);
-    m.click(buttonCell(m, 'validate'));
+    m.click(m.textCell('issue'));
     await tick();
     await k.key(ch('V'));
     expect(m.a.mode.kind).toBe('menu');
@@ -499,16 +489,16 @@ describe('M6 toolbar', () => {
     expect(m.a.mode.kind).toBe('normal');
     expect(m.a.view.selected).toBe(k.a.view.selected);
     expect(m.a.view.selected).not.toBe('start');
-    m.click(buttonCell(m, 'validate'));
+    m.click(m.textCell('issue'));
     await tick();
     expect(m.a.mode.kind).toBe('menu');
     m.click({ x: 1, y: 5 });
     await tick();
     expect(m.a.mode.kind).toBe('normal');
-    m.click(buttonCell(m, 'help'));
+    m.click(keyCell(m, '? help'));
     await tick();
     expect(m.a.mode.kind).toBe('help');
-    expect(m.dump()).toContain('drag ├─● onto a node to connect');
+    expect(m.dump()).toContain('onto a node to connect');
     m.click(EMPTY);
     await tick();
     expect(m.a.mode.kind).toBe('normal');
@@ -621,7 +611,7 @@ describe('M6 gesture edges', () => {
     const t = h.a.doc.text();
     h.click(h.cellOf('start'));
     h.drag(h.cellOf('start'), { x: 70, y: 20 });
-    h.click(buttonCell(h, 'undo'));
+    h.click(h.textCell('issue'));
     await tick();
     expect(h.a.mode.kind).toBe('busy');
     expect(h.a.doc.text()).toBe(t);
@@ -644,16 +634,16 @@ describe('M6 gesture edges', () => {
     expect(r.a.view).toEqual(view);
   });
 
-  it('pixel tier (stub pixels.on/frame): area {cols:g.w, rows:g.h, left:13, top:1}; dump above the rule has no ─ │ ╭╮╰╯ at idle; handles show ●; cases 39, 41, 44 pass', () => {
+  it('pixel tier (stub pixels.on/frame): area {cols:g.w, rows:g.h, left:g.x, top:g.y}; the graph has no ─ │ ╭╮╰╯ at idle; handles show ●; cases 39, 41, 44 pass', () => {
     const h = open(undefined, { toolbox: true });
     const areas: any[] = [];
     h.a.pixels = { on: true, frame: (_s: unknown, _sc: unknown, _v: unknown, _p: unknown, area: unknown) => (areas.push(area), ''), glyphEdges: () => new Set(), invalidate() {}, clear: () => '', toggle: () => '' };
     add(h, 'agent', 120, 300);
     const g = h.a.layout().graph;
-    expect(areas.at(-1)).toEqual({ cols: g.w, rows: g.h, left: 19, top: 1 });
-    const idle = ruleText(h);
+    expect(areas.at(-1)).toEqual({ cols: g.w, rows: g.h, left: 20, top: 3 });
+    const idle = graphRows(h);
     expect(idle).not.toMatch(/[─│╭╮╰╯]/);
-    expect(idle).not.toMatch(/[─│┌┐└┘▶▲]{2,}/);
+    expect(idle).not.toMatch(/[─│┌┐└┘▸▴]{2,}/);
     expect(idle).toContain('●');
     expect(h.dump()).not.toMatch(/[╭╮╰╯]/);
     // 44: connect by a handle.
@@ -668,29 +658,40 @@ describe('M6 gesture edges', () => {
     // 39: drop an agent onto empty canvas.
     h.drag(toolCell(h, 'agent'), { x: 100, y: 30 });
     expect(h.a.doc.node('agent_2')).toBeTruthy();
-    expect(ruleText(h)).not.toMatch(/[─│╭╮╰╯]/);
+    expect(graphRows(h)).not.toMatch(/[─│╭╮╰╯]/);
   });
 });
 
 describe.each(['cells', 'pixels'])('a handle with a line close by (%s)', (tier) => {
   const gated = () => JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '../fixtures/templates/gated.json'), 'utf8'));
 
-  it.each([['resolve_conflicts', 'near', 213, 'integrate'], ['coder_2', 'blocked', 80, 'coder_1']] as const)('%s.error (%s) is pulled from its dot to a step, and the band starts there', (id, how, cols, step) => {
-    const h = open(gated(), { cols: 300, rows: 60 });
+  /** Placed by hand, `a` one column from `b`. The layouts leave more. */
+  const tight = () => ({
+    version: 1,
+    name: 'tight',
+    nodes: [{ id: 'start', type: 'start', ui: { x: 16, y: 40 } }, { id: 'a', type: 'shell', cmd: 'true', ui: { x: 80, y: 40 } }, { id: 'b', type: 'shell', cmd: 'true', ui: { x: 176, y: 40 } }, { id: 'c', type: 'shell', cmd: 'true', ui: { x: 80, y: 200 } }],
+    edges: [{ from: 'start.out', to: 'a' }],
+  });
+
+  it.each([['a', 'near', 120, 'c', false], ['coder_1', 'blocked', 213, 'coder_2', true]] as const)('a handle of %s (%s) is pulled from its dot to a step, and the band starts there', (id, how, cols, step, all) => {
+    const wf = how === 'near' ? tight() : gated();
+    const h = open(wf, { cols: 300, rows: 60 });
+    h.a.allRoutes = all;
+    const port = how === 'near' ? 'fail' : 'error';
     if (tier === 'pixels') h.a.pixels.layer = new SpriteLayer({ enabled: true, cell: { w: 8, h: 16 } });
     h.a.scr.resize(cols, 60);
     h.a.rebuild();
     h.select(id);
-    const from = h.handleCell(id, 'error');
-    const handle = h.a.handlesNow().find((q: { node: string; port: string }) => q.node === id && q.port === 'error');
+    const from = h.handleCell(id, port);
+    const handle = h.a.handlesNow().find((q: { node: string; port: string }) => q.node === id && q.port === port);
     expect(handle).toMatchObject({ connected: false, [how]: true });
     expect([...h.dump().split('\n')[from.y]!][from.x]).toBe('●');
     const view = { ...h.a.view };
     const to = h.cellOf(step);
     h.drag(from, to, { noRelease: true });
-    expect(h.a.drag).toMatchObject({ kind: 'link', from: id, port: 'error', ax: from.x, ay: from.y, to: step });
+    expect(h.a.drag).toMatchObject({ kind: 'link', from: id, port, ax: from.x, ay: from.y, to: step });
     h.release(to.x, to.y);
-    expect(edges(h)).toContain(`${id}.error->${step}`);
+    expect(edges(h)).toContain(`${id}.${port}->${step}`);
     expect(h.a.view).toMatchObject({ ox: view.ox, oy: view.oy });
   });
 });
@@ -709,10 +710,10 @@ describe('pixel tier: a box over the graph', () => {
     return { cells, px, placed, keys: async (k: Parameters<Harness['key']>[0]) => { for (const h of [cells, px]) await h.key(k); } };
   };
 
-  it.each([['the add list', 160, 'a'], ['the help', 160, '?'], ['a form with no room beside the graph', 70, 'e']])('%s hides every sprite, and the cells draw all shapes and lines around it', async (_name, cols, k) => {
+  it.each([['the add list', 160, '+'], ['the help', 160, '?'], ['a form with no room beside the graph', 70, 'e']])('%s hides every sprite, and the cells draw all shapes and lines around it', async (_name, cols, k) => {
     const { cells, px, placed, keys } = both(cols);
     const before = px.dump();
-    expect(ruleText(px)).not.toMatch(/[─│╭╮╰╯]/);
+    expect(cardLines(px)).toBe('');
     expect(placed()).toBeGreaterThan(0);
     await keys(ch(k));
     expect(px.a.overlayOpen()).toBe(true);
@@ -729,10 +730,8 @@ describe('pixel tier: a box over the graph', () => {
     expect(px.a.layout().drawer).toBeTruthy();
     expect(px.a.overlayOpen()).toBe(false);
     expect(placed()).toBeGreaterThan(0);
-    const g = px.a.layout().graph;
-    const graph = px.dump().split('\n').slice(g.y, g.y + g.h).map((l) => l.slice(g.x, g.x + g.w)).join('\n');
-    expect(graph).toContain('coder_1');
-    expect(graph).not.toMatch(/[─│╭╮╰╯]/);
+    expect(graphRows(px)).toContain('coder_1');
+    expect(cardLines(px)).toBe('');
   });
 });
 

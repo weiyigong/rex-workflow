@@ -389,7 +389,7 @@ export class FormView {
     const y = d ? d.y : under;
     this.rect = { x, y, w, h };
     const bg = { bg: p.barBg };
-    const edge: Style = { ...bg, fg: p.accent };
+    const edge: Style = { ...bg, fg: p.rail };
     scr.fill(x, y, w, h, ' ', bg);
     for (let i = 0; i < h; i++) {
       scr.put(x, y + i, '│', edge);
@@ -419,7 +419,7 @@ export class FormView {
     if (this.scroll > 0) scr.put(x + w - 2, b.y, '↑', { ...bg, fg: p.accent });
     if (this.scroll + b.h < L.height) scr.put(x + w - 2, b.y + b.h - 1, '↓', { ...bg, fg: p.accent });
     const says = this.notice ?? { text: 'Tab next · ←→ change · Ctrl-S apply · Esc close', error: false };
-    scr.text(x + 2, last - 1, fit(says.text, W), { ...bg, fg: this.notice ? (says.error ? p.needs : p.ok) : p.dim, bold: !!this.notice });
+    scr.text(x + 2, last - 1, fit(says.text, W), { ...bg, fg: this.notice ? (says.error ? p.error : p.fg) : p.dim, bold: !!this.notice });
     this.foot = [];
     let fx = x + 2;
     for (const item of [APPLY, CANCEL, ...(this.model.remove ? [{ kind: 'button' as const, key: 'delete', label: this.model.remove }] : [])]) {

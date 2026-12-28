@@ -449,7 +449,7 @@ export class DecisionCard {
     if (scr.cols < MIN.cols || scr.rows < MIN.rows) {
       this.rect = this.press = null;
       scr.fill(0, 0, scr.cols, scr.rows, ' ');
-      scr.text(0, 0, fit('pane too small to decide · Esc', scr.cols), { fg: p.needs, bold: true });
+      scr.text(0, 0, fit('pane too small to decide · Esc', scr.cols), { fg: p.error, bold: true });
       return;
     }
     const m = this.model;
@@ -476,7 +476,7 @@ export class DecisionCard {
     const b = (this.body = { x: x + 2, y: y + (tall ? 3 : 2), w: W, h: Math.min(room, L.height) });
 
     const bg = { bg: p.barBg };
-    const edge: Style = { ...bg, fg: p.accent };
+    const edge: Style = { ...bg, fg: p.rail };
     scr.fill(x, y, w, h, ' ', bg);
     scr.text(x, y, '╭' + '─'.repeat(w - 2) + '╮', edge);
     scr.text(x, y + h - 1, '╰' + '─'.repeat(w - 2) + '╯', edge);
@@ -514,7 +514,7 @@ export class DecisionCard {
     for (const c of this.foot) draw(c, { x: 0, y: 0 }, () => true);
     if (this.scroll > 0) scr.put(x + w - 2, b.y, '↑', edge);
     if (this.scroll + b.h < L.height) scr.put(x + w - 2, b.y + b.h - 1, '↓', edge);
-    says.forEach((t, i) => scr.text(b.x, y + h - 1 - footH - says.length + i, t, { ...bg, fg: m.notice ? (m.notice.error ? p.needs : p.accent) : p.dim, bold: !!m.notice }));
+    says.forEach((t, i) => scr.text(b.x, y + h - 1 - footH - says.length + i, t, { ...bg, fg: m.notice ? (m.notice.error ? p.error : p.accent) : p.dim, bold: !!m.notice }));
   }
 }
 

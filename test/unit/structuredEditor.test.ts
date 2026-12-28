@@ -99,8 +99,11 @@ describe('+ slots', () => {
   it('slots sit on free cells for every template: off boxes, labels, arrow heads and other lines', () => {
     for (const t of TEMPLATE_NAMES) {
       const h = open(generateWorkflow(t), { cols: 160, rows: 60 });
-      const scene = h.a.scene;
-      const forward = scene.routes.filter((r: any) => !r.edge.loop && !r.edge.id.includes('~'));
+      h.a.allRoutes = true;
+      h.a.render();
+      const scene = h.a.seen;
+      // An output that goes to a whole stage has one line, and what a stage says to its join is its frame.
+      const forward = scene.routes.filter((r: any) => !r.edge.loop && !r.edge.id.includes('~') && !r.also);
       const slots = h.a.slotsNow();
       expect(slots.filter((s: any) => s.kind === 'edge').map((s: any) => s.edge).sort(), t).toEqual(forward.map((r: any) => r.edge.id).sort());
       for (const s of slots) {
@@ -210,8 +213,10 @@ describe('drag and drop', () => {
     h.click(edgeSlot(h, 'all.out->done'));
     await h.key(ch(digit(h, 'report')));
     expect(order(h)).toEqual(['c', 'a', 'b']);
-    h.click(edgeSlot(h, 'start.out->a'));
-    await h.key(ch(digit(h, 'command')));
+    // Before `a`, with + and its key: the step goes first in that branch.
+    h.select('a');
+    for (const k of [ch('+'), named('tab'), ch(presetOf('command').key)]) await h.key(k);
+    expect(edges(h)).toContain('start.out->command_1');
     expect(y(h, 'c')).toBeLessThan(y(h, 'command_1'));
     expect(y(h, 'command_1')).toBeLessThan(y(h, 'b'));
     await h.key(ch('u'));

@@ -98,7 +98,7 @@ describe('Codex M6 review: dialogs and hotspots', () => {
     await h.key(named('enter'));
     expect(h.a.mode.kind).toBe('launch');
     const lines = h.dump().split('\n');
-    const y = lines.findIndex((l) => l.includes('normal-[s]'));
+    const y = lines.findIndex((l) => l.includes('Run normal-[s]'));
     expect(y).toBeGreaterThanOrEqual(0);
     expect(lines.join('\n')).not.toContain('Start');
     h.click({ x: lines[y]!.indexOf('[s]') + 1, y });
@@ -124,47 +124,38 @@ describe('Codex M6 review: dialogs and hotspots', () => {
     }
   });
 
-  it('[P1] a double-click on a toolbar button that opens a dialog leaves it open ([ Validate ], [ ? ])', async () => {
+  it('[P1] a double-click on what opens a dialog leaves it open (the issues in the header, ? on the last row)', async () => {
     const h = open(undefined, { cols: 100, rows: 30 });
-    h.a.doc.addNode('shell', { x: 480, y: 300 }); // unconnected, empty cmd: Validate opens its issue menu
+    h.a.doc.addNode('shell', { x: 480, y: 300 }); // unconnected, empty cmd: the header counts its issues
     h.a.rebuild();
-    const btn = (a: string): Cell => {
-      const b = h.a.layout().buttons.find((q: any) => q.action === a);
-      return { x: b.x + 1, y: 0 };
-    };
-    h.dblclick(btn('validate'));
+    h.dblclick(h.textCell('issue'));
     await tick();
     expect(h.a.mode).toMatchObject({ kind: 'menu' });
     expect(h.a.mode.title).toMatch(/^Invalid/);
     await h.esc();
-    h.dblclick(btn('help'));
+    h.dblclick(h.textCell('? help'));
     await tick();
     expect(h.a.mode.kind).toBe('help');
     await h.esc();
-    // A button that opens nothing still acts on each click of a double-click (two undos).
+    // A key that opens nothing still acts on each click of a double-click (two undos).
     const t0 = h.a.doc.text();
     h.a.doc.addNode('gate', { x: 480, y: 500 });
     h.a.doc.addNode('report', { x: 480, y: 700 });
     h.a.rebuild();
-    h.dblclick(btn('undo'));
+    h.dblclick(h.textCell('u undo'));
     expect(h.a.doc.text()).toBe(t0);
   });
 
-  it('[P3] the compact save status comes from the document, not from the workflow name', () => {
-    const toolbar = (h: Harness) => h.dump().split('\n')[0]!;
-    const saving = open(fresh('power_saving'), { cols: 90, rows: 24 });
+  it('[P3] the save status comes from the document, not from the workflow name', () => {
+    const head = (h: Harness) => h.dump().split('\n')[0]!.trimEnd();
+    const saving = open(fresh('unsaved'), { cols: 90, rows: 24 });
     expect(saving.a.doc.dirty).toBe(false);
-    expect(toolbar(saving)).toMatch(/ saved$/);
-    expect(toolbar(saving)).not.toContain('saving');
-    const conflicts = open(fresh('RESOLVE_CONFLICTS'), { cols: 90, rows: 24 });
-    expect(toolbar(conflicts)).not.toContain('CONFLICT');
-    expect(conflicts.a.layout().buttons[1].label).toBe('[ Undo ]');
-    // A full header naming CONFLICTS is not the clickable conflict header either.
-    const L = editorLayout(180, 45, { toolbox: 'closed', head: ' RESOLVE_CONFLICTS · editing mine.json · saved ', status: 'saved' });
-    expect(L.header!.text).toContain('RESOLVE_CONFLICTS');
+    expect(head(saving)).toMatch(/✓ saved$/);
+    // A name with CONFLICTS in it is not the clickable conflict either.
     const wide = open(fresh('RESOLVE_CONFLICTS'), { cols: 180, rows: 45 });
-    const hd = wide.a.layout().header;
-    wide.click({ x: hd.x + 3, y: 0 });
+    expect(head(wide)).toMatch(/✓ saved$/);
+    wide.click({ x: 4, y: 0 });
+    wide.click({ x: head(wide).length - 3, y: 0 });
     expect(wide.a.mode.kind).toBe('normal');
     expect(wide.a.message).toBeNull();
   });
@@ -253,7 +244,7 @@ describe('Codex M6 review: drops and drags', () => {
     const h = open(wf, { cols: 90, rows: 30 });
     const before = h.a.doc.text();
     h.dblclick({ x: 72, y: 15 });
-    expect(h.a.mode).toMatchObject({ kind: 'add', place: 'canvas' });
+    expect(h.a.mode).toMatchObject({ kind: 'add', places: [{ line: null }] });
     await h.key(ch('1'));
     expect(h.a.doc.node('agent_1').ui).toBeUndefined();
     expect(overlapping(h)).toEqual([]);
@@ -287,7 +278,7 @@ describe('Codex M6 review: drops and drags', () => {
     expect(view0.ox).toBeLessThan(0); // Fit centred the graph: the view starts in the margin
     for (const at of [{ x: 60, y: 18 }, { x: 25, y: 3 }]) {
       h.dblclick(at);
-      expect(h.a.mode).toMatchObject({ kind: 'add', place: 'canvas' });
+      expect(h.a.mode).toMatchObject({ kind: 'add', places: [{ line: null }] });
       await h.key(ch('4'));
       const id = h.a.view.selected;
       expect(h.cellOf(id)).toEqual(at);

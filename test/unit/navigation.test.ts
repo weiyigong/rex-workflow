@@ -56,9 +56,9 @@ function app(jump: () => Promise<JumpResult> = async () => FOCUSED, nodes = NODE
   const mouse = (x: number, y: number, o: Partial<Mouse> = {}) => a.onMouse({ x, y, button: 0, release: false, drag: false, wheel: 0, ...o } satisfies Mouse);
   /** A cell inside the node's box (Graph) or on its row (List). */
   const at = (id: string): [number, number] => {
-    if (a.listView) return [6, 1 + a.listRows.findIndex((n: NodeView) => n.id === id)];
-    const b = a.scene.boxes.get(id);
-    return [b.x - a.view.ox + 3, b.y - a.view.oy + 1];
+    if (a.listView) return [6, a.listRect().y + a.listRows.findIndex((n: NodeView) => n.id === id)];
+    const [b, area] = [a.seen.boxes.get(id), a.graphRect()];
+    return [b.x - a.view.ox + area.x + Math.floor(b.w / 2), b.y - a.view.oy + area.y + Math.floor(b.h / 2)];
   };
   const click = async (id: string) => {
     const [x, y] = at(id);
@@ -157,7 +157,7 @@ describe.each([false, true])('a click on the canvas (List view: %s)', (list) => 
   it('ignores the header, the footer and anything under an open box', async () => {
     const t = open();
     t.a.view.selected = null;
-    for (const y of [0, 37, 38, 39]) {
+    for (const y of [0, 1, 37, 38, 39]) {
       t.mouse(30, y);
       t.mouse(30, y, { release: true });
     }
@@ -171,7 +171,14 @@ describe.each([false, true])('a click on the canvas (List view: %s)', (list) => 
     const t = open();
     expect(t.a.scr.dump()).not.toContain('↗');
     await t.a.refreshPanes();
-    expect(t.a.scr.dump().split('↗')).toHaveLength(3);
+    // The graph says it of the step it is about, the list of every one.
+    if (list) return expect(t.a.scr.dump().split('↗')).toHaveLength(3);
+    expect(t.a.scr.dump()).not.toContain('↗'); // the gate
+    for (const id of ['live', 'done']) {
+      t.a.select(id);
+      t.a.render();
+      expect(t.a.scr.dump().split('\n').at(-2)).toMatch(new RegExp(`${id} .*↗`));
+    }
   });
 });
 
@@ -204,12 +211,12 @@ describe('entering an agent pane', () => {
     await t.click('live');
     t.a.lastInputAt = 0;
     t.a.update(snap());
-    expect(t.a.maybeAutoSelect()).toBe(false);
+    expect(t.a.maybeFollow()).toBe(false);
     expect(t.a.view.selected).toBe('live');
     await t.a.onFocus(true); // back
     t.a.lastInputAt = 0;
-    expect(t.a.maybeAutoSelect()).toBe(true);
-    expect(t.a.view.selected).toBe('gate');
+    expect(t.a.maybeFollow()).toBe(true);
+    expect(t.a.current()).toBe('gate');
   });
 
   it('forgets the way back when the canvas closes', () => {

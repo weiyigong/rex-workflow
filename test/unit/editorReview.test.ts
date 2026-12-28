@@ -4,7 +4,6 @@
  */
 import fs from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
-import { toolbarButtons } from '../../src/canvas/chrome.ts';
 import { PRESETS } from '../../src/canvas/presets.ts';
 import { PanePicker } from '../../src/canvas/panePicker.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
@@ -54,7 +53,7 @@ describe('M6 review: correctness', () => {
 
   it('pressing a partly visible node does not scroll the view (mouse selection never moves the view)', () => {
     const wf = JSON.parse(fs.readFileSync(savedFile(), 'utf8'));
-    wf.nodes.push({ id: 'far', type: 'report', ui: { x: 704, y: 40 } });
+    wf.nodes.push({ id: 'far', type: 'gate', ui: { x: 688, y: 40 } });
     const h = open(wf, { cols: 91, rows: 30 });
     const g = h.a.layout().graph;
     const b = h.a.scene.boxes.get('far');
@@ -183,12 +182,10 @@ describe('M6 review: regression', () => {
         }
       }
     }
-    // Where the toolbar has the header, clicking it is s.
+    // Clicking it is s.
     const h = open(undefined, { cols: 80, rows: 24 });
     h.a.conflict = true;
-    const L = h.a.layout();
-    expect(L.header?.text).toContain('CONFLICT');
-    h.click({ x: L.header.x + 2, y: 0 });
+    h.click(h.textCell('CONFLICT'));
     await tick();
     expect(h.a.mode.kind).toBe('conflict');
   });
@@ -223,26 +220,26 @@ describe('M6 review: regression', () => {
     const c = h.cellOf('done');
     h.press(c.x, c.y, { button: 2 });
     expect(h.a.tracker.active).toBeNull();
-    await h.key(ch('a'));
+    await h.key(ch('+'));
     expect(h.a.mode.kind).toBe('add');
     await h.esc();
     // A left press held on the inert key bar: keys wait, and the bar says so.
     const L = h.a.layout();
-    h.press(5, L.barRow);
+    h.press(90, L.barRow);
     await h.key(ch('?'));
     expect(h.a.mode.kind).toBe('normal');
-    expect(barLine(h)).toContain('mouse button held');
-    h.release(5, L.barRow);
+    expect(h.dump().split('\n')[L.infoRow]).toContain('mouse button held');
+    h.release(90, L.barRow);
     await h.key(ch('?'));
     expect(h.a.mode.kind).toBe('help');
   });
 
-  it('the default key bar is the contract text and always keeps "q quit  ? help" in view', () => {
+  it('the default key bar is the contract text and always keeps "? help" in view', () => {
     const wide = open(undefined, { cols: 180, rows: 45 });
-    expect(barLine(wide).trim()).toBe('a add  i insert  b branch  d delete  e edit  c connect  x lines  L layout  0 fit  u undo  U redo  , settings  V validate  R run  q quit  ? help');
-    for (const cols of [60, 80, 100, 110, 120]) {
+    expect(barLine(wide).trim()).toBe('+ add · enter edit · c connect · a routes · r run · ? help');
+    for (const cols of [20, 40, 60, 80, 100, 120]) {
       const h = open(undefined, { cols, rows: 24 });
-      expect(barLine(h).trimEnd(), `${cols}`).toMatch(/q quit {2}\? help$/);
+      expect(barLine(h).trimEnd(), `${cols}`).toMatch(/· \? help$/);
     }
   });
 });
@@ -259,7 +256,7 @@ describe('M6 review: UX', () => {
       const bx = (id: string) => h.a.scene.boxes.get(id);
       expect(bx('agent_1').x).toBeGreaterThan(bx('start').x + bx('start').w);
       expect(bx('done').x).toBeGreaterThan(bx('agent_1').x + bx('agent_1').w);
-      expect(h.dump()).toMatch(/║ ■ ║[^]*done/);
+      expect(h.dump().split('\n')[h.cellOf('done').y]).toMatch(/◉ agent_1.*◎/);
       expect(h.a.message.text).toContain('inserted agent_1');
       await h.key(ch('u'));
       expect(h.a.doc.text()).toBe(before);
@@ -306,19 +303,7 @@ describe('M6 review: UX', () => {
     const h = open(undefined, { cols: 80, rows: 24 });
     await h.key(ch('?'));
     const d = h.dump();
-    for (const s of ['press any key', 'q ', 'R ', 'V ', 's ', 'double-click', 'd del']) expect(d, s).toContain(s);
-  });
-
-  it('toolbar buttons: full labels only when all fit; narrower, compact ones, and Run is never dropped before Validate', () => {
-    for (let w = 10; w <= 200; w++) {
-      const bs = toolbarButtons(w);
-      const acts = bs.map((b) => b.action);
-      if (bs.some((b) => b.label === '[ Undo ]')) expect(acts, `${w}`).toHaveLength(9);
-      if (acts.includes('validate')) expect(acts, `${w}`).toContain('run');
-      for (const b of bs) expect(b.x + b.w).toBeLessThanOrEqual(w);
-    }
-    expect(toolbarButtons(79).map((b) => b.label).join(' ')).toBe('[+ Add step] [ Undo ] [ Redo ] [ Layout ] [0] [,] [ Validate ] [ Run ▶ ] [ ? ]');
-    expect(toolbarButtons(78).map((b) => b.label).join(' ')).toBe('[+ Add step] [u] [U] [L] [0] [,] [V] [R▶] [?]');
+    for (const s of ['press any key', 'q ', 'r ', 'V ', 's ', 'double-click', 'd delete']) expect(d, s).toContain(s);
   });
 
   it('hints: a toolbox click flashes like a drop; the fit flash names a real remedy; help names double-click on empty space', async () => {
@@ -341,7 +326,7 @@ describe('M6 review: UX', () => {
     const before = [...h.dump().split('\n')[route.y]!];
     h.drag(h.handleCell('command_1', 'ok'), h.cellOf('start'), { noRelease: true });
     const mid = h.dump().split('\n');
-    expect(mid.slice(0, h.a.layout().ruleRow).join('\n')).toContain('├'); // start's connected exit
+    expect(mid.slice(0, h.a.layout().infoRow).join('\n')).toContain('├'); // the exits of the step it leaves
     const row = [...mid[route.y]!];
     for (let x = 0; x < row.length; x++) if (before[x] === '─') expect(row[x], `x ${x}`).toBe('─');
     h.release(h.cellOf('start').x, h.cellOf('start').y);
@@ -350,7 +335,7 @@ describe('M6 review: UX', () => {
   it('a 15-row pane lists all ten toolbox items; t with no room for the toolbox says why', async () => {
     const h = open(undefined, { cols: 100, rows: 15, toolbox: true });
     const d = h.dump();
-    for (const { icon } of PRESETS) expect(d.split('\n').slice(0, 12).some((l) => l.startsWith(` ${icon}`)), icon).toBe(true);
+    for (const { icon } of PRESETS) expect(d.split('\n').slice(0, 13).some((l) => l.startsWith(` ${icon}`)), icon).toBe(true);
     expect(h.a.hitAt(1, toolCell(h, 'end').y)).toEqual({ kind: 'tool', preset: 'end' });
     const w = open(undefined, { cols: 39, rows: 24 });
     await w.key(ch('t'));

@@ -161,7 +161,8 @@ export async function runLogView(view: LogView, term = new Term()): Promise<void
     term.on('key', (k) => (view.key(k) === 'close' ? close() : render()));
     term.on('mouse', (m) => m.wheel && (view.wheel(m.wheel), render()));
     term.on('resize', ({ cols, rows }) => (scr.resize(cols, rows), render()));
-    p = palette(isDark((await term.probeTheme()).bg));
+    const theme = await term.probeTheme();
+    p = palette(isDark(theme.bg), theme);
     scr.resize(term.cols, term.rows);
     render();
     timer = setInterval(() => view.poll() && render(), POLL_MS);

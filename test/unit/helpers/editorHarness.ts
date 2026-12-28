@@ -89,14 +89,14 @@ export interface Harness {
   value(key: string): unknown;
   /** Select a node as the keyboard does (a click opens its form). */
   select(id: string): void;
-  /** Screen cell of a node's title (its icon), after a render. */
+  /** Screen cell of a node's icon, after a render. */
   cellOf(id: string): Cell;
   /** Screen cell to press for a handle: the `●` of an unconnected one, the border of a connected one. */
   handleCell(id: string, port: string): Cell;
   /** A screen cell on an edge's route, between the boxes. */
   edgeCell(edgeId: string): Cell;
   dump(): string;
-  /** The rows above the info rule. */
+  /** The rows above the info line. */
   graphText(): string;
   saved(): Record<string, any>;
   close(): void;
@@ -193,7 +193,7 @@ export function editorHarness(file: string, o: { cols?: number; rows?: number; r
       a.render();
       const b = a.scene.boxes.get(id);
       if (!b) throw new Error(`no box ${id}`);
-      return toScreen(a.view, a.layout().graph, b.x + 2, b.y + 1);
+      return toScreen(a.view, a.layout().graph, b.x + (b.w > 1 ? 2 : 0), b.y + (b.w > 1 ? 1 : 0));
     },
     handleCell(id, port) {
       a.render();
@@ -203,7 +203,7 @@ export function editorHarness(file: string, o: { cols?: number; rows?: number; r
     },
     edgeCell(edgeId) {
       a.render();
-      const r = a.scene.routes.find((q: { edge: { id: string } }) => q.edge.id === edgeId);
+      const r = a.seen.routes.find((q: { edge: { id: string } }) => q.edge.id === edgeId);
       if (!r) throw new Error(`no route ${edgeId}`);
       const boxes = [...a.scene.boxes.values()] as { x: number; y: number; w: number; h: number }[];
       const free = routeCells(r.points).filter(([x, y]) => !boxes.some((b) => x >= b.x - 1 && x <= b.x + b.w && y >= b.y && y < b.y + b.h));
@@ -216,7 +216,7 @@ export function editorHarness(file: string, o: { cols?: number; rows?: number; r
     },
     graphText() {
       const lines = h.dump().split('\n');
-      return lines.slice(0, a.layout().ruleRow).join('\n');
+      return lines.slice(0, a.layout().infoRow).join('\n');
     },
     saved: () => JSON.parse(fs.readFileSync(file, 'utf8')),
     close() {

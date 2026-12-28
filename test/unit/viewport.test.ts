@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { PAN_KEEP_COLS, PAN_KEEP_ROWS, type Rect } from '../../src/canvas/interaction.ts';
 import { type Box, type Route, boxSize, layoutBoxes, routeCells } from '../../src/canvas/layout.ts';
 import { type Scene, type ViewState, buildScene, hitTest } from '../../src/canvas/renderer.ts';
+import { midRow } from '../../src/canvas/shapes.ts';
 import { INSERT_GAP, cellToPx, clampPan, contentBounds, doubleClickMs, dropCell, fitView, inRect, makeRoom, screenView, toScene, toScreen } from '../../src/canvas/viewport.ts';
 import { type RawEdge, type RawNode, graphOf } from './helpers/graph.ts';
 
@@ -145,19 +146,17 @@ describe('fitView', () => {
 });
 
 describe('drop placement and pixels', () => {
-  it('dropCell: title under cursor; on-edge centres the middle row; clamps to ≥ 1', () => {
+  it('dropCell: icon under cursor, on the row its lines attach to; clamps to ≥ 1', () => {
     const agent = boxSize({ id: 'agent', type: 'agent', label: 'agent' });
     const end = boxSize({ id: 'end', type: 'end', label: 'end' });
-    // Off an edge: the title row (y+1) and the icon column (x+2) land on the cursor.
-    expect(dropCell({ x: 40, y: 10 }, agent, false)).toEqual({ x: 38, y: 9 });
-    // Onto an edge: the box's middle row (its in/out attach row) lands on the cursor row.
-    const at = dropCell({ x: 40, y: 10 }, agent, true);
-    expect(at).toEqual({ x: 38, y: 10 - Math.floor(agent.h / 2) });
-    expect(at.y + Math.floor(agent.h / 2)).toBe(10);
-    expect(dropCell({ x: 40, y: 10 }, end, true)).toEqual({ x: 38, y: 8 });
+    // The title row (y+1) and the icon column (x+2) land on the cursor: onto a line, its in and out row lies on it.
+    const at = dropCell({ x: 40, y: 10 }, agent);
+    expect(at).toEqual({ x: 38, y: 9 });
+    expect(at.y + midRow({ ...agent, type: 'agent' })).toBe(10);
+    expect(dropCell({ x: 40, y: 10 }, end)).toEqual({ x: 40, y: 10 });
     // Clamped to ≥ 1 on both axes.
-    expect(dropCell({ x: 0, y: 0 }, agent, false)).toEqual({ x: 1, y: 1 });
-    expect(dropCell({ x: -20, y: 1 }, agent, true)).toEqual({ x: 1, y: 1 });
+    expect(dropCell({ x: 0, y: 0 }, agent)).toEqual({ x: 1, y: 1 });
+    expect(dropCell({ x: -20, y: 1 }, agent)).toEqual({ x: 1, y: 1 });
 
     // cellToPx is the inverse of layoutBoxes' rounding, never left of / above cell 1.
     expect(cellToPx({ x: 38, y: 9 })).toEqual({ x: 304, y: 180 });
@@ -165,6 +164,13 @@ describe('drop placement and pixels', () => {
     const ui = cellToPx(at);
     const placed = layoutBoxes([{ id: 'n', type: 'agent', label: 'agent', ui }], []).get('n')!;
     expect({ x: placed.x, y: placed.y }).toEqual(at);
+    // Also for a marker, whose `ui.y` is that of a card on the same line: a hand-placed row runs straight.
+    for (const cell of [{ x: 40, y: 10 }, { x: 3, y: 1 }]) {
+      const m = layoutBoxes([{ id: 'n', type: 'end', label: 'end', ui: cellToPx(cell, 'end') }], []).get('n')!;
+      expect({ x: m.x, y: m.y }).toEqual(cell);
+    }
+    const row = layoutBoxes(['start', 'agent', 'end'].map((type, i) => ({ id: type, type, label: type, ui: { x: 100 + 200 * i, y: 40 } })), []);
+    expect(new Set([...row.values()].map((b) => b.y + midRow(b))).size).toBe(1);
   });
 
   it('doubleClickMs: default 400, env override, clamp 100..3000', () => {

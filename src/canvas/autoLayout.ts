@@ -6,7 +6,7 @@
  * `ui.x`/`ui.y` is a legacy manual layout and keeps its coordinates (see `layoutBoxes` in layout.ts).
  */
 import { textWidth } from './buffer.ts';
-import { type Box, boxSize, exitLead, midRow } from './shapes.ts';
+import { type Box, boxSize, shapeOf } from './shapes.ts';
 
 export { type Box, boxSize } from './shapes.ts';
 
@@ -49,18 +49,17 @@ interface Density {
   gap: number;
   /** Free rows between two stacked boxes. */
   rowGap: number;
-  /** Widest and narrowest box with a name and a badge. */
+  /** The widest card. */
   maxBox: number;
-  minBox: number;
   /** Optional labels only where they cost no column. */
   dense: boolean;
 }
 
 const DENSITY: Record<LayoutMode, Density> = {
-  wide: { gap: 4, rowGap: 2, maxBox: 22, minBox: 14, dense: false },
-  compact: { gap: 3, rowGap: 1, maxBox: 22, minBox: 14, dense: false },
-  narrow: { gap: 3, rowGap: 1, maxBox: 18, minBox: 12, dense: true },
-  tight: { gap: 2, rowGap: 1, maxBox: 16, minBox: 11, dense: true },
+  wide: { gap: 4, rowGap: 2, maxBox: 24, dense: false },
+  compact: { gap: 3, rowGap: 1, maxBox: 24, dense: false },
+  narrow: { gap: 3, rowGap: 1, maxBox: 18, dense: true },
+  tight: { gap: 2, rowGap: 1, maxBox: 16, dense: true },
 };
 
 /** Longest-path ranks over non-loop edges (stable for cycles by ignoring loop edges). */
@@ -247,9 +246,9 @@ function layoutComponent(d: Density, nodes: LNode[], edges: LEdge[]): Omit<Struc
   const items = new Map<string, Item>();
   for (const n of nodes) {
     const s = sides.get(n.id);
-    const { w, h } = boxSize(n, { above: s?.above.length ?? 0, below: s?.below.length ?? 0 }, d.maxBox, d.minBox);
+    const { w, h, mid } = boxSize(n, { above: s?.above.length ?? 0, below: s?.below.length ?? 0 }, d.maxBox);
     const order = typeof n.ui?.order === 'number' ? n.ui.order : null;
-    items.set(n.id, { id: n.id, rank: rank.get(n.id)!, w, h, type: n.type, mid: midRow({ w, h, type: n.type }), below: d.rowGap + loopRows(n.id), order, corridor: false, main: way.nodes.has(n.id), y: 0 });
+    items.set(n.id, { id: n.id, rank: rank.get(n.id)!, w, h, type: n.type, mid, below: d.rowGap + loopRows(n.id), order, corridor: false, main: way.nodes.has(n.id), y: 0 });
   }
 
   // Lines that skip ranks get a corridor in each: branches of the expected way one each, the others one per target.
@@ -283,7 +282,8 @@ function layoutComponent(d: Density, nodes: LNode[], edges: LEdge[]): Omit<Struc
   const pos = new Map(cols.flatMap((c) => c.map((it, i) => [it, i] as const)));
   const rows = new Map<string, number>();
   for (const [id, s] of sides) {
-    const { mid } = items.get(id)!;
+    const { mid, type } = items.get(id)!;
+    const row = (y: number) => (shapeOf(type) === 'marker' ? 0 : y); // a marker has the one
     const reach = (exit: string) => Math.max(...byExit.get(exit)!.map((e) => rank.get(e.to)!));
     const place = (exit: string) => {
       const to = links.filter((l) => l.from.id === id && exit === `${id}.${l.port}`).map((l) => pos.get(l.to)!);
@@ -295,8 +295,8 @@ function layoutComponent(d: Density, nodes: LNode[], edges: LEdge[]): Omit<Struc
     };
     const main = way.exit.get(id);
     if (main) rows.set(main, mid);
-    by(s.above, (x) => -reach(x)).forEach((x, i) => rows.set(x, mid - s.above.length + i));
-    by(s.below, place).forEach((x, i) => rows.set(x, mid + 1 + i));
+    by(s.above, (x) => -reach(x)).forEach((x, i) => rows.set(x, row(mid - s.above.length + i)));
+    by(s.below, place).forEach((x, i) => rows.set(x, row(mid + 1 + i)));
   }
   for (const l of links) l.row = l.from.corridor ? 0 : rows.get(`${l.from.id}.${l.port}`)!;
 
@@ -322,7 +322,9 @@ function layoutComponent(d: Density, nodes: LNode[], edges: LEdge[]): Omit<Struc
   const unlabelled = new Set<string>();
   let x = Math.min(2, d.gap - 1);
   cols.forEach((col, r) => {
-    const w = Math.max(0, ...col.map((it) => it.w));
+    // A column of markers alone still takes the words of the loops that pass under it.
+    const past = col.every((it) => it.corridor || shapeOf(it.type) === 'marker') ? loops.filter((e) => rank.get(e.to)! < r && rank.get(e.from)! > r).map((e) => textWidth(e.text ?? '') + 2 - 2 * d.gap) : [];
+    const w = Math.max(0, ...past, ...col.map((it) => it.w));
     let gap = Math.max(d.gap, turnColumns(links.filter((l) => l.from.rank === r)) + 2);
     const optional: { id: string; need: number }[] = [];
     for (const it of col) {
@@ -330,16 +332,15 @@ function layoutComponent(d: Density, nodes: LNode[], edges: LEdge[]): Omit<Struc
         corridors.push({ to: it.target!, x0: x, x1: x + w - 1, y: it.y });
         continue;
       }
-      const b: Box = { id: it.id, x: x + Math.floor((w - it.w) / 2), y: it.y, w: it.w, h: it.h, type: it.type };
+      const b: Box = { id: it.id, x: x + Math.floor((w - it.w) / 2), y: it.y, w: it.w, h: it.h, type: it.type, mid: it.mid };
       boxes.set(it.id, b);
       // A label rides its line between the figure and the next rank, a bit of line on both sides of it.
       // The lines under it turn before it. The expected way on has room further along when it goes further.
       for (const e of fwd) {
         if (e.from !== it.id || !e.text || over.has(e) || (rank.get(e.to)! > r + 1 && way.exit.get(it.id) === exitOf(e))) continue;
-        const lead = exitLead(b, it.mid);
         const fan = byExit.get(exitOf(e))!.length > 1 ? 1 : 0;
         const under = [...rows].filter(([exit, y]) => y > rows.get(exitOf(e))! && y > it.mid && byExit.get(exit)![0]!.from === it.id).length;
-        const need = textWidth(e.text) + 3 + fan + (way.exit.get(it.id) === exitOf(e) ? 0 : under) - (x + w - b.x - b.w) - (lead ? lead[1] - lead[0] + 1 : 0);
+        const need = textWidth(e.text) + 3 + fan + (way.exit.get(it.id) === exitOf(e) ? 0 : under) - (x + w - b.x - b.w);
         if (e.textOptional && d.dense) optional.push({ id: e.id, need: need - 1 });
         else gap = Math.max(gap, need);
       }
@@ -350,6 +351,30 @@ function layoutComponent(d: Density, nodes: LNode[], edges: LEdge[]): Omit<Struc
 
   const exits = new Map([...rows].map(([exit, row]) => [exit, boxes.get(byExit.get(exit)![0]!.from)!.y + row]));
   return { boxes, rank, main: new Set([...way.lines].map((e) => e.id)), side: new Set(nodes.map((n) => n.id).filter((id) => !way.nodes.has(id))), exits, corridors, bridges: bridgeRows([...over], boxes, corridors), unlabelled, loopRows: new Set(loops.map(exitOf)).size };
+}
+
+/** The part of a graph with its start, and the way through it when all goes well. */
+export interface MainWay {
+  part: LNode[];
+  /** Nodes that nothing connects to it. */
+  loose: LNode[];
+  nodes: Set<string>;
+  /** Ids of its lines. */
+  lines: Set<string>;
+  /** Every node's expected output (`<node>.<port>`), also off the way. */
+  exit: Map<string, string>;
+}
+
+export function mainWay(nodes: LNode[], edges: LEdge[]): MainWay {
+  const known = new Set(nodes.map((n) => n.id));
+  const live = edges.filter((e) => known.has(e.from) && known.has(e.to));
+  const [part = [], ...rest] = components(nodes, live);
+  const ids = new Set(part.map((n) => n.id));
+  const fwd = acyclic(live.filter((e) => !e.loop && ids.has(e.from)));
+  const rank = ranks(part, fwd);
+  settleSources(part, fwd, rank);
+  const way = expectedWay(part, fwd, rank);
+  return { part, loose: rest.flat(), nodes: way.nodes, lines: new Set([...way.lines].map((e) => e.id)), exit: way.exit };
 }
 
 /** Lines of one output leave together. */

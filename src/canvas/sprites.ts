@@ -1,7 +1,7 @@
 /**
- * Kitty sprite layer (M3b): anti-aliased node boxes and smooth edges drawn as images under the
+ * Kitty sprite layer (M3b): anti-aliased card borders and smooth edges drawn as images under the
  * cells renderer's text. Each frame produces the minimal command string: node images are shared
- * by appearance (type + size + colours + cell size) and only re-placed when a node moves; an edge
+ * by appearance (size + colours + cell size) and only re-placed when a node moves; an edge
  * is re-rasterized only when its own route changed, which for a dragged node is exactly its
  * incident edges. Terminal-side state is forgotten by invalidateAll() (call it after anything that
  * wipes images: CSI 2J, alt-screen re-entry, reconnect, resize); the next frame re-transmits
@@ -10,10 +10,10 @@
 import { textWidth } from './buffer.ts';
 import { deleteImage, deletePlacement, encodePayload, place, transmitPayload } from './kitty.ts';
 import type { GraphViewModel } from './graphModel.ts';
-import { type LineStyle, exitRun, routeCells } from './layout.ts';
-import { type Palette, type Pan, type Scene, accentOf, agentTag, routeTone, stateBadge } from './renderer.ts';
-import { type EdgeSpriteSpec, type Pt, type RectPx, type Rgb, type Rgba, pixelScale, rasterEdge, rasterNode, smoothRoute, strokeWidth } from './sdf.ts';
-import { anchorPx, figureSpan, outlineGlyphs } from './shapes.ts';
+import { type LineStyle, routeCells } from './layout.ts';
+import { type Palette, type Pan, type Scene, inkOf, labelParts, routeTone, strokeOf } from './renderer.ts';
+import { type EdgeSpriteSpec, type Pt, type Rgb, type Rgba, pixelScale, rasterEdge, rasterNode, smoothRoute, strokeWidth } from './sdf.ts';
+import { anchorPx, outlineGlyphs, shapeOf } from './shapes.ts';
 
 // ---------------------------------------------------------------------------
 // Cell pixel size reports
@@ -106,36 +106,6 @@ export function sgrToRgb(sgr: string | null | undefined, fallback: Rgb): Rgb {
   return { ...fallback };
 }
 
-const luminance = (c: Rgb): number => {
-  const lin = (v: number) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4);
-  return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
-};
-
-/** WCAG contrast ratio of two colours, 1..21. */
-export function contrast(a: Rgb, b: Rgb): number {
-  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x) as [number, number];
-  return (hi + 0.05) / (lo + 0.05);
-}
-
-const mix = (a: Rgb, b: Rgb, k: number): Rgb => ({ r: Math.round(a.r + (b.r - a.r) * k), g: Math.round(a.g + (b.g - a.g) * k), b: Math.round(a.b + (b.b - a.b) * k) });
-
-/**
- * A node's fill: its accent washed into the terminal's own background (OSC 11), only as strong as the
- * terminal's text (OSC 10) stays readable on it. When the terminal does not say its background, a faint
- * layer of the accent over whatever it is.
- */
-export function softFill(accent: Rgb, theme: SpriteTheme, strength: 'idle' | 'normal' | 'selected'): Rgba {
-  const k = { idle: 0.06, normal: theme.dark ? 0.18 : 0.14, selected: theme.dark ? 0.32 : 0.26 }[strength];
-  if (!theme.bg) return rgba(accent, k * 0.7);
-  const fg = theme.fg ?? defaultFg(theme.dark);
-  const floor = Math.min(4.5, 0.9 * contrast(fg, theme.bg));
-  for (let i = k; i > 0.02; i -= 0.02) {
-    const c = mix(theme.bg, accent, i);
-    if (contrast(fg, c) >= floor) return rgba(c, 0.94);
-  }
-  return rgba(theme.bg, 0.94);
-}
-
 const defaultFg = (dark: boolean): Rgb => (dark ? { r: 220, g: 220, b: 220 } : { r: 40, g: 40, b: 40 });
 
 const rgba = (c: Rgb, a: number): Rgba => ({ r: c.r, g: c.g, b: c.b, a });
@@ -156,10 +126,6 @@ export interface SpriteNode {
   stroke: Rgba;
   fill: Rgba | null;
   bold: boolean;
-  /** Columns [from, to) of the top border left open for text (relative to the box). */
-  notch: [number, number] | null;
-  /** Cells left clear for a badge on a plate (relative to the box). */
-  window?: { x: number; y: number; w: number } | null;
 }
 
 /** An edge route in scene cells (orthogonal polyline as from layout.routeEdges). */
@@ -171,14 +137,12 @@ export interface SpriteEdge {
   style: LineStyle;
   color: Rgba;
   bold: boolean;
-  /** Its place among the lines, 0 (under) to 3 (over): what shares an arrow head shows the heaviest. See routeTone. */
+  /** The way has no arrow heads: it is read from left to right. */
+  arrow?: boolean;
+  /** Its place among the lines, 0 (under) to 4 (over): what shares an arrow head shows the heaviest. See routeTone. */
   weight?: number;
   /** Cells where a label is drawn over the line (scene coords, one row high). */
   gaps: { x: number; y: number; w: number }[];
-  /** Cells it passes that hold a badge on a plate: neither line nor arrow may cover them (see SpriteNode.window). */
-  clear?: { x: number; y: number; w: number }[];
-  /** The plate behind its own label (scene cells, one row high). */
-  pill?: { x: number; y: number; w: number; color: Rgba } | null;
 }
 
 /** Scene-to-screen mapping: scene cell (x, y) shows at screen (x - ox + left, y - oy + top), clipped to cols x rows. */
@@ -205,45 +169,32 @@ export interface SpriteTheme {
   bg?: Rgb | null;
 }
 
-/** Build a sprite frame from the same inputs the cells renderer's drawGraph uses (`openPanes` included). */
-export function sceneToSprites(g: GraphViewModel, scene: Scene, view: Pan, p: Palette, theme: SpriteTheme, area: { cols: number; rows: number; top?: number; left?: number }, openPanes?: ReadonlySet<string>): SpriteFrame {
+/** Build a sprite frame of what drawGraph returned. A marker is its glyph, so it has no sprite. */
+export function sceneToSprites(g: GraphViewModel, scene: Scene, view: Pan, p: Palette, theme: SpriteTheme, area: { cols: number; rows: number; top?: number; left?: number }): SpriteFrame {
   const fg = theme.fg ?? defaultFg(theme.dark);
   const nodes: SpriteNode[] = [];
-  const plates: { x: number; y: number; w: number }[] = [];
   for (const n of g.nodes) {
     const b = scene.boxes.get(n.id);
-    if (!b) continue;
+    if (!b || shapeOf(n.kind) === 'marker') continue;
     const sel = g.selection === n.id;
-    const col = sgrToRgb(accentOf(n, p), fg);
-    const idle = n.muted && !sel;
-    const tag = agentTag(n, b, openPanes);
-    const notch: [number, number] | null = tag === null ? null : [Math.max(1, b.w - 1 - textWidth(tag)), b.w - 1];
-    const badge = n.badge?.calls ? stateBadge(g, n, b, p, true) : null;
-    if (badge) plates.push({ x: badge.x, y: badge.y, w: textWidth(badge.text) });
-    // Beside the figure its own sprite has nothing over the words.
-    const onFigure = badge && badge.x - b.x <= (figureSpan(b, badge.y - b.y)?.[1] ?? -1);
-    const window = onFigure ? { x: badge.x - b.x, y: badge.y - b.y, w: textWidth(badge.text) } : null;
-    nodes.push({ id: n.id, type: n.kind, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(col, idle ? 0.55 : 1), fill: softFill(col, theme, idle ? 'idle' : sel ? 'selected' : 'normal'), bold: sel, notch, window });
+    nodes.push({ id: n.id, type: n.kind, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(sgrToRgb(strokeOf(g, n, p), fg), 1), fill: sel ? rgba(sgrToRgb(p.selBg, fg), 1) : null, bold: sel });
   }
-  const pill = rgba(sgrToRgb(p.pillBg, fg), 1);
-  // A line is cut wherever any label sits on it (bundled lines run under their sibling's label too).
-  const labels = scene.routes.flatMap((r) => (r.label ? [{ x: r.label.x, y: r.label.y, w: textWidth(r.label.text) }] : []));
-  const passes = (cells: [number, number][]) => (g: { x: number; y: number; w: number }) => cells.some(([x, y]) => y === g.y && x >= g.x && x < g.x + g.w);
+  // A line is cut wherever any label sits on it (lines that share a lane run under their sibling's label too).
+  const labels = scene.routes.flatMap((r) => labelParts(r).map((l) => ({ x: l.x, y: l.y, w: textWidth(l.text) })));
   const edges: SpriteEdge[] = scene.routes.map((r) => {
-    const tone = routeTone(g, scene, r, p);
-    const crossed = passes(routeCells([...exitRun(r, scene.boxes), ...r.points]));
+    const tone = routeTone(g, scene, r);
+    const cells = routeCells(r.points);
     return {
       id: r.edge.id,
       from: r.edge.from,
       to: r.edge.to,
       points: r.points,
       style: r.style,
-      color: rgba(sgrToRgb(tone.color, fg), 1),
+      color: rgba(sgrToRgb(inkOf(tone.tone, p), fg), 1),
       bold: tone.selected,
+      arrow: r.head.ch !== '',
       weight: tone.weight,
-      gaps: labels.filter(crossed),
-      clear: plates.filter(crossed),
-      pill: r.label && { x: r.label.x, y: r.label.y, w: textWidth(r.label.text), color: pill },
+      gaps: labels.filter((l) => cells.some(([x, y]) => y === l.y && x >= l.x && x < l.x + l.w)),
     };
   });
   return { nodes, edges, view: { ox: view.ox, oy: view.oy, cols: area.cols, rows: area.rows, top: area.top ?? 0, left: area.left ?? 0 } };
@@ -298,7 +249,7 @@ export function coveredCells(scene: Scene, glyphEdges: ReadonlySet<string> = new
       const n = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
       for (let k = 0; k <= n; k++) s.add(`${x0 + Math.sign(x1 - x0) * k},${y0 + Math.sign(y1 - y0) * k}`);
     }
-    s.add(`${r.head.x},${r.head.y}`);
+    if (r.head.ch) s.add(`${r.head.x},${r.head.y}`);
   }
   return s;
 }
@@ -377,7 +328,7 @@ export interface SpriteLayerOptions {
   cacheSize?: number;
   /**
    * Draw below cells with a non-default background too (Kitty z < -1073741824), so menus and other
-   * filled overlays hide the sprites. Default false: z=-1 for nodes and -2 to -5 for edges.
+   * filled overlays hide the sprites. Default false: z=-1 for nodes and -2 to -6 for edges.
    */
   belowBackgrounds?: boolean;
 }
@@ -410,7 +361,7 @@ export class SpriteLayer {
     this.nextId = opts.idBase ?? 0x52570001;
     this.cacheSize = opts.cacheSize ?? 96;
     this.nodeZ = opts.belowBackgrounds ? BELOW_BG - 1 : -1;
-    this.edgeZ = (e) => this.nodeZ - 4 + (e.weight ?? 3); // under the nodes
+    this.edgeZ = (e) => this.nodeZ - 5 + (e.weight ?? 4); // under the nodes
   }
 
   get enabled(): boolean {
@@ -610,7 +561,7 @@ export class SpriteLayer {
   }
 
   private nodeKey(n: SpriteNode): string {
-    return `${n.type}|${n.w}x${n.h}|${this.cell.w}x${this.cell.h}@${this.scale}|${colourKey(n.stroke)}|${colourKey(n.fill)}|${n.bold ? 1 : 0}|${n.notch ? n.notch.join('-') : ''}|${n.window ? `${n.window.x},${n.window.y},${n.window.w}` : ''}`;
+    return `${n.w}x${n.h}|${this.cell.w}x${this.cell.h}@${this.scale}|${colourKey(n.stroke)}|${colourKey(n.fill)}|${n.bold ? 1 : 0}`;
   }
 
   private nodePayload(key: string, n: SpriteNode, st: FrameStats): { width: number; height: number; payload: string } {
@@ -620,7 +571,7 @@ export class SpriteLayer {
       this.payloads.set(key, hit);
       return hit;
     }
-    const r = rasterNode({ type: n.type, cols: n.w, rows: n.h, cellW: this.cell.w, cellH: this.cell.h, scale: this.scale, stroke: n.stroke, fill: n.fill, bold: n.bold, notch: n.notch, window: n.window });
+    const r = rasterNode({ cols: n.w, rows: n.h, cellW: this.cell.w, cellH: this.cell.h, scale: this.scale, stroke: n.stroke, fill: n.fill, bold: n.bold });
     const entry = { width: r.width, height: r.height, payload: encodePayload(r.rgba) };
     st.rasterNodes.push(n.id);
     this.payloads.set(key, entry);
@@ -644,23 +595,23 @@ export class SpriteLayer {
     const first = cells[0] && { ...cells[0] };
     const last = cells[0] && { ...cells[cells.length - 1]! };
     if (a && p0 && first) {
-      if (p0[0] === a.x + a.w && p0[1] >= a.y && p0[1] < a.y + a.h) first.x = a.x * cw + anchorPx(a, this.cell, s, 'right', p0[1] - a.y);
-      else if (p0[1] === a.y + a.h && p0[0] >= a.x && p0[0] < a.x + a.w) first.y = a.y * ch + anchorPx(a, this.cell, s, 'bottom', p0[0] - a.x);
+      if (p0[0] === a.x + a.w && p0[1] >= a.y && p0[1] < a.y + a.h) first.x = a.x * cw + anchorPx(a, this.cell, 'right');
+      else if (p0[1] === a.y + a.h && p0[0] >= a.x && p0[0] < a.x + a.w) first.y = a.y * ch + anchorPx(a, this.cell, 'bottom');
     }
     if (b && pn && last) {
       // The tip touches the outside of the outline's stroke.
-      if (pn[0] === b.x - 1 && pn[1] >= b.y && pn[1] < b.y + b.h) last.x = b.x * cw + anchorPx(b, this.cell, s, 'left', pn[1] - b.y) - half;
-      else if (pn[1] === b.y + b.h && pn[0] >= b.x && pn[0] < b.x + b.w) last.y = b.y * ch + anchorPx(b, this.cell, s, 'bottom', pn[0] - b.x) + half;
+      if (pn[0] === b.x - 1 && pn[1] >= b.y && pn[1] < b.y + b.h) last.x = b.x * cw + anchorPx(b, this.cell, 'left') - half;
+      else if (pn[1] === b.y + b.h && pn[0] >= b.x && pn[0] < b.x + b.w) last.y = b.y * ch + anchorPx(b, this.cell, 'bottom') + half;
     }
     const turns = (end: Pt | undefined, cell: Pt | undefined, next: Pt | undefined) => !!end && !!cell && !!next && ((end.x !== cell.x && next.y !== cell.y) || (end.y !== cell.y && next.x !== cell.x));
     const px = [first, ...cells.slice(turns(first, cells[0], cells[1]) ? 0 : 1, turns(last, cells.at(-1), cells.at(-2)) ? undefined : -1), last].filter((p) => p !== undefined);
-    const { x: ox, y: oy, cols, rows } = edgeBox([...e.points, ...[first, last].flatMap((p): [number, number][] => (p ? [[Math.floor(p.x / cw), Math.floor(p.y / ch)]] : [])), ...(e.pill ? [[e.pill.x, e.pill.y], [e.pill.x + e.pill.w - 1, e.pill.y]] as [number, number][] : [])]);
+    const { x: ox, y: oy, cols, rows } = edgeBox([...e.points, ...[first, last].flatMap((p): [number, number][] => (p ? [[Math.floor(p.x / cw), Math.floor(p.y / ch)]] : []))]);
     const path = px.map((p) => ({ x: p.x - ox * cw, y: p.y - oy * ch }));
-    const at = (gs: SpriteEdge['gaps'] = []) => gs.map((g) => `${g.x - ox},${g.y - oy},${g.w}`).join(' ');
-    const key = `${path.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}|${e.style}|${colourKey(e.color)}|${e.bold ? 1 : 0}|${e.weight ?? 3}|${at(e.gaps)}|${at(e.clear)}|${e.pill ? `${e.pill.x - ox},${e.pill.y - oy},${e.pill.w},${colourKey(e.pill.color)}` : ''}|${cw}x${ch}@${s}`;
+    const at = (gs: SpriteEdge['gaps']) => gs.map((g) => `${g.x - ox},${g.y - oy},${g.w}`).join(' ');
+    const key = `${path.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}|${e.style}|${colourKey(e.color)}|${e.bold ? 1 : 0}|${e.weight ?? 4}|${e.arrow === false ? 0 : 1}|${at(e.gaps)}|${cw}x${ch}@${s}`;
     const spec = (): EdgeSpriteSpec => {
       const dash: [number, number] | null = e.style === 'dashed' ? [5 * s, 3 * s] : e.style === 'dotted' ? [1.5 * s, 2.5 * s] : null;
-      const rects = (gs: SpriteEdge['gaps'] = []): RectPx[] => gs.map((g) => ({ x: (g.x - ox - 0.25) * cw, y: (g.y - oy) * ch, w: (g.w + 0.5) * cw, h: ch }));
+      const gaps = e.gaps.map((g) => ({ x: (g.x - ox - 0.25) * cw, y: (g.y - oy) * ch, w: (g.w + 0.5) * cw, h: ch }));
       return {
         width: cols * cw,
         height: rows * ch,
@@ -668,10 +619,8 @@ export class SpriteLayer {
         strokeWidth: strokeWidth(s, e.bold),
         color: e.color,
         dash,
-        arrow: { length: 5 * s, halfWidth: 3 * s },
-        gaps: rects(e.gaps),
-        clear: rects(e.clear),
-        pill: e.pill && { rect: { x: (e.pill.x - ox) * cw, y: (e.pill.y - oy + 0.06) * ch, w: e.pill.w * cw, h: 0.88 * ch }, color: e.pill.color },
+        arrow: e.arrow === false ? null : { length: 5 * s, halfWidth: 3 * s },
+        gaps,
       };
     };
     return { x: ox, y: oy, cols, rows, key, spec };

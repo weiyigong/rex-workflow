@@ -218,7 +218,7 @@ export abstract class StepListBlock implements PluginBlock {
     const theme = async (reported: boolean | null) => {
       const t = await themes.read(term, reported);
       if (!t || term !== this.term) return;
-      this.p = palette(t.dark);
+      this.p = palette(t.dark, t);
       this.update();
     };
     term.on('key', (k) => this.onKey(k));

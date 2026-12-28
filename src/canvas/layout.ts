@@ -4,7 +4,8 @@
  */
 import { type Box, type Corridor, type LEdge, type LNode, PX_PER_COL, PX_PER_ROW, type StructuredLayout, isManualLayout, structuredLayout } from './autoLayout.ts';
 import { textWidth } from './buffer.ts';
-import { CLEARANCE, bottomSpan, boxSize, exitLead, midRow } from './shapes.ts';
+import type { Tone } from './calm.ts';
+import { CLEARANCE, TITLE_ROW, bottomSpan, boxSize, midRow, shapeOf } from './shapes.ts';
 
 export { type Box, type LEdge, type LNode, boxSize, ranks } from './autoLayout.ts';
 
@@ -12,25 +13,34 @@ export type LineStyle = 'solid' | 'dashed' | 'dotted';
 
 export interface Route {
   edge: LEdge;
+  /** Ids of the other edges it stands for: an output that goes to a whole stage is one line. */
+  also?: string[];
+  /** How strongly it is drawn, where the calm layout says so. */
+  look?: { tone: Tone; label: Tone; strong: boolean };
   style: LineStyle;
   /** Cells as [x, y] polyline vertices (orthogonal). */
   points: [number, number][];
   /** Arrow head position and glyph. */
   head: { x: number; y: number; ch: string };
-  /** `edges`: the ids of all it names, its own route's and those that go without a label because of it. */
-  label: { x: number; y: number; text: string; edges: string[] } | null;
+  /** `rest`: more pieces of it, on rows of their own. `edges`: the ids of all it names, its own route's and those that go without a label because of it. */
+  label: { x: number; y: number; text: string; edges: string[]; rest?: { x: number; y: number; text: string }[] } | null;
 }
 
 /** What a scene is placed with: a legacy file's own coordinates (`manual`), or a structured layout. */
 export type Placement = StructuredLayout | { mode: 'manual'; boxes: Map<string, Box>; rank: Map<string, number>; main: Set<string>; side: Set<string> };
+
+/** The width that a step had where somebody placed the steps by hand: a wider card could touch the next one. */
+const manualWidth = (title: string) => Math.max(14, Math.min(22, textWidth(title) + 5));
+
+/** A marker placed by hand stands on the title row of the cards at its `ui.y`, so that their lines run straight. */
+export const rowOffset = (type?: string): number => (shapeOf(type) === 'marker' ? TITLE_ROW : 0);
 
 /** Boxes for the monitor and the editor alike. `cols`: graph columns on screen (picks the density). */
 export function placeNodes(nodes: LNode[], edges: LEdge[], cols?: number): Placement {
   if (!isManualLayout(nodes)) return structuredLayout(nodes, edges, cols);
   const boxes = new Map<string, Box>();
   for (const n of nodes) {
-    const { w, h } = boxSize(n);
-    boxes.set(n.id, { id: n.id, x: Math.max(1, Math.round(n.ui!.x! / PX_PER_COL)), y: Math.max(1, Math.round(n.ui!.y! / PX_PER_ROW)), w, h, type: n.type });
+    boxes.set(n.id, { id: n.id, x: Math.max(1, Math.round(n.ui!.x! / PX_PER_COL)), y: Math.max(1, Math.round(n.ui!.y! / PX_PER_ROW) + rowOffset(n.type)), ...boxSize(n, undefined, manualWidth(n.label)), type: n.type });
   }
   return { mode: 'manual', boxes, rank: new Map(), main: new Set(), side: new Set() };
 }
@@ -89,7 +99,7 @@ function attachLoops(loops: LEdge[], boxes: Map<string, Box>): Map<LEdge, LoopEn
     // Left to right: going left (near, far), itself (in, out), coming from the right (far, near).
     const place = (p: { left: boolean; self: boolean; far: number }) => (p.self ? (p.left ? 1e6 : 1e6 + 1) : p.left ? p.far : 1e7 - p.far);
     const keys = [...list].sort((p, q) => place(p[1]) - place(q[1]) || (p[0] < q[0] ? -1 : 1)).map(([k]) => k);
-    const [lo, hi] = bottomSpan(b, keys.length);
+    const [lo, hi] = bottomSpan(b);
     const inner = Math.max(1, hi - lo + 1);
     const step = keys.length > 1 ? Math.max(1, Math.min(3, Math.floor((inner - 1) / (keys.length - 1)))) : 0;
     const x0 = b.x + lo + Math.max(0, Math.floor((inner - step * (keys.length - 1)) / 2));
@@ -186,9 +196,7 @@ function designedRoutes(edges: LEdge[], boxes: Map<string, Box>, placed: Structu
   /** Columns the label of `e` takes outside its box, before its line may turn. */
   const labelRoom = (e: LEdge) => {
     const text = placed.unlabelled.has(e.id) ? null : exits.get(exitOf(e))!.find((o) => o.text)?.text;
-    const a = boxes.get(e.from)!;
-    const lead = exitLead(a, ends.get(e)!.y0 - a.y);
-    return text ? textWidth(text) + 1 - (lead ? lead[1] - lead[0] + 1 : 0) : 0;
+    return text ? textWidth(text) + 1 : 0;
   };
 
   const shapes = (e: LEdge): { pts: [number, number][]; extra: number }[] => {
@@ -221,7 +229,7 @@ function designedRoutes(edges: LEdge[], boxes: Map<string, Box>, placed: Structu
     const { x0, y0, x1, y1 } = ends.get(e)!;
     const pts = best(e, shapes(e)) ?? grid.route({ x: x0, y: y0, dir: R_, stub: 1 }, { x: x1, y: y1, dir: R_ }, exitOf(e), e.to, false, corridorFor(e, boxes, placed.corridors), exits.get(exitOf(e))!.length > 1) ?? fallbackForward(x0, y0, boxes.get(e.from)!, boxes.get(e.to)!);
     grid.claim(pts, exitOf(e), e.to, false);
-    out.set(e, { edge: e, style: style(e), points: pts, head: { x: x1, y: y1, ch: '▶' }, label: null });
+    out.set(e, { edge: e, style: style(e), points: pts, head: { x: x1, y: y1, ch: '▸' }, label: null });
   }
 
   const lanes = loopLanes(loops, loopEnds, boxes, placed.corridors);
@@ -243,7 +251,7 @@ function designedRoutes(edges: LEdge[], boxes: Map<string, Box>, placed: Structu
     );
     const pts = best(e, options) ?? grid.route({ x: sx, y: ay, dir: D_, stub: 1 }, { x: tx, y: by, dir: U_ }, exitOf(e), e.to, true, { lowest: lane, at: () => lane }) ?? fallbackLoop(sx, tx, a, b, boxes);
     grid.claim(pts, exitOf(e), e.to, true);
-    out.set(e, { edge: e, style: style(e), points: pts, head: { x: tx, y: by, ch: '▲' }, label: null });
+    out.set(e, { edge: e, style: style(e), points: pts, head: { x: tx, y: by, ch: '▴' }, label: null });
   }
 
   // Labels last, once every line is known.
@@ -253,7 +261,7 @@ function designedRoutes(edges: LEdge[], boxes: Map<string, Box>, placed: Structu
     const group = exits.get(exitOf(e))!;
     // The name of a split goes before the split; on a shortcut the bridge carries it.
     const where = group.length > 1 && group.filter((o) => o.text).length === 1 ? 'exit' : placed.bridges.has(e.id) ? 'longest' : 'first';
-    const at = grid.centreLabel(r, e.text, exitOf(e), where, exitRun(r, boxes)) ?? grid.placeLabel(r.points, e.text, exitOf(e), e.to, false);
+    const at = grid.centreLabel(r, e.text, exitOf(e), where) ?? grid.placeLabel(r.points, e.text, exitOf(e), e.to, false);
     r.label = { ...at, edges: namedBy(e, group) };
     grid.reserveLabel(r.label, exitOf(e));
   }
@@ -342,7 +350,7 @@ function searchRoutes(edges: LEdge[], boxes: Map<string, Box>): Route[] {
     const stub = stubs.get(f.group) ?? (grid.labelOf(f.sx + 1, f.sy) !== undefined ? 0 : 1);
     const pts = grid.route({ x: f.sx, y: f.sy, dir: R_, stub }, { x: tx, y: ty, dir: R_ }, f.group, f.e.to, false) ?? fallbackForward(f.sx, f.sy, boxes.get(f.e.from)!, b);
     grid.claim(pts, f.group, f.e.to, false);
-    out.set(f.e, { edge: f.e, style: f.e.kind === 'exhausted' ? 'dotted' : 'solid', points: pts, head: { x: tx, y: ty, ch: '▶' }, label: f.label });
+    out.set(f.e, { edge: f.e, style: f.e.kind === 'exhausted' ? 'dotted' : 'solid', points: pts, head: { x: tx, y: ty, ch: '▸' }, label: f.label });
   }
   // Port labels with no room on their stub go beside their line now, before loops are routed round them.
   for (const f of forward) if (f.text && !f.label) {
@@ -357,7 +365,7 @@ function searchRoutes(edges: LEdge[], boxes: Map<string, Box>): Route[] {
     const group = `${e.from}.${e.port}`;
     const pts = grid.route({ x: sx, y: a.y + a.h, dir: D_, stub: 1 }, { x: tx, y: b.y + b.h, dir: U_ }, group, e.to, true) ?? fallbackLoop(sx, tx, a, b, boxes);
     grid.claim(pts, group, e.to, true);
-    out.set(e, { edge: e, style: 'dashed', points: pts, head: { x: tx, y: b.y + b.h, ch: '▲' }, label: null });
+    out.set(e, { edge: e, style: 'dashed', points: pts, head: { x: tx, y: b.y + b.h, ch: '▴' }, label: null });
   }
   labelLoops(loops, out, (r, text, group) => grid.placeLabel(r.points, text, group, r.edge.to, true), grid);
   return live.map((e) => out.get(e)!);
@@ -529,19 +537,18 @@ class RouteGrid {
 
   /**
    * The middle of a stretch of `r` that only its own output uses, with line showing on both sides of the
-   * label: the first horizontal run (`lead` cells before it included), the only place for an `exit`
-   * label, or the longest. Null when there is none long enough.
+   * label: the first horizontal run, the only place for an `exit` label, or the longest. Null when there is
+   * none long enough.
    */
-  centreLabel(r: Route, text: string, group: string, where: 'exit' | 'first' | 'longest', lead: [number, number][] = []): { x: number; y: number; text: string } | null {
+  centreLabel(r: Route, text: string, group: string, where: 'exit' | 'first' | 'longest'): { x: number; y: number; text: string } | null {
     const w = textWidth(text);
-    const inBox = new Set(routeCells(lead).map(([x, y]) => this.k(x, y)));
     const free = (x: number, y: number) => {
       const key = this.k(x, y);
-      if (this.labels.has(key) || this.heads.has(key) || (this.walls.has(key) && !inBox.has(key))) return false;
+      if (this.labels.has(key) || this.heads.has(key) || this.walls.has(key)) return false;
       return (this.used.get(key) ?? []).every((u) => u.axis === 0 && u.group === group);
     };
     const runs: { x: number; y: number; len: number; first: boolean }[] = [];
-    const pts = corners([...lead, ...r.points]);
+    const pts = corners(r.points);
     for (let i = 0; i + 1 < pts.length; i++) {
       const [a, y] = pts[i]!;
       const [b, y1] = pts[i + 1]!;
@@ -741,14 +748,6 @@ export function routeCells(pts: [number, number][]): [number, number][] {
     for (let s = i === 0 ? 0 : 1; s <= n; s++) out.push([x0 + Math.sign(x1 - x0) * s, y0 + Math.sign(y1 - y0) * s]);
   }
   return out;
-}
-
-/** The visible start of a forward route inside its source's box (a gate's line leaves the diamond, not the box); [] when there is none. */
-export function exitRun(r: Route, boxes: ReadonlyMap<string, Box>): [number, number][] {
-  const b = boxes.get(r.edge.from);
-  const [x, y] = r.points[0] ?? [NaN, NaN];
-  const lead = b && !r.edge.loop && x === b.x + b.w ? exitLead(b, y - b.y) : null;
-  return b && lead ? [[b.x + lead[0], y], [x, y]] : [];
 }
 
 /** Binary min-heap of (priority, value) pairs. */

@@ -660,8 +660,8 @@ describe('EditorApp forms and $EDITOR (review fixes)', () => {
     const w = a.layout().drawer.w;
     expect(w).toBeGreaterThan(0);
     expect([areas[0], areas.at(-1)!].map((x) => [x!.cols, x!.left, x!.top])).toEqual([
-      [170, 0, 1],
-      [170 - w, 0, 1],
+      [168, 1, 3],
+      [168 - w, 1, 3],
     ]);
     a.closed = true;
   });

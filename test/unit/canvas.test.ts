@@ -546,14 +546,14 @@ describe('CanvasApp', () => {
   it('moves the selection to a newly urgent node only when idle, and only selects it', async () => {
     const { a, calls } = app();
     a.update(snap([{ id: 'w' }, gate({ status: 'not reached' })]));
-    a.view.selected = 'w';
+    a.select('w');
     a.lastInputAt = Date.now(); // the user just typed
     a.update(snap([{ id: 'w' }, gate()]));
-    expect(a.view.selected).toBe('w');
+    expect(a.current()).toBe('w');
     expect(a.pendingUrgent).toBe('g');
     a.lastInputAt = Date.now() - 10_000; // idle now
-    expect(a.maybeAutoSelect()).toBe(true);
-    expect(a.view.selected).toBe('g');
+    expect(a.maybeFollow()).toBe(true);
+    expect([a.current(), a.view.selected]).toEqual(['g', null]); // it follows: that is no selection of the user's
     expect(a.mode.kind).toBe('normal');
     await a.onKey(ch('y')); // meant for something else, perhaps
     expect(calls).toEqual([]);
@@ -571,7 +571,7 @@ describe('CanvasApp', () => {
     expect(a.view.selected).toBe('a');
   });
 
-  it('clears Graph sprites in List and restores them when the Graph header is clicked', async () => {
+  it('clears Graph sprites in List and restores them when the graph is back', async () => {
     const { a } = app();
     const layer = new SpriteLayer();
     a.pixels.layer = layer;
@@ -584,9 +584,9 @@ describe('CanvasApp', () => {
     const click = (x: number, y: number) => {
       for (const release of [false, true]) a.onMouse({ x, y, button: 0, release, drag: false, wheel: 0 } satisfies Mouse);
     };
-    click(6, 1);
+    click(6, a.listRect().y);
     expect(a.view.selected).toBe('worker');
-    click(3, 0);
+    await a.onKey(ch('L'));
     expect(layer.stats.placed.length).toBeGreaterThan(0);
     expect(a.view.selected).toBe('worker');
   });

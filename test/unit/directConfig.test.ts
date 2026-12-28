@@ -332,6 +332,7 @@ describe('outcomes and routing in the form', () => {
 
   it('a click on the name of a line opens its own small form beside it', async () => {
     const h = open(WF, { cols: 160 });
+    await h.key(ch('a')); // loops show for the selected step, or all of them
     h.click(h.textCell('Again'));
     expect(h.a.form.id).toBe('code.changes->plan');
     expect(h.a.layout().drawer).toBeFalsy();
@@ -414,31 +415,37 @@ describe('open panes in the form', () => {
 });
 
 describe('the pane belongs to the graph', () => {
-  it('no toolbox by default: the graph starts in the first column, with one button to add', () => {
+  it('no toolbox by default: the graph has the whole width, with one key to add', () => {
     for (const cols of [60, 80, 120, 200]) {
       const h = open(WF, { cols, rows: 30 });
       const L = h.a.layout();
       expect(L.toolbox.state).toBe('closed');
-      expect([L.graph.x, L.graph.w]).toEqual([0, cols]);
-      expect(h.dump().split('\n')[0]).toContain('+ Add');
+      expect([L.graph.x, L.graph.w]).toEqual([1, cols - 2]);
+      expect(h.dump().split('\n')[L.barRow]).toContain('+ add');
       expect(L.drawer).toBeFalsy();
     }
   });
 
-  it('+ Add step → a kind of step: into the line after the selected step, or unconnected', async () => {
+  it('+ → a kind of step: into the line after the selected step, or before it, or unconnected', async () => {
     const h = open();
     h.select('plan');
-    h.click(h.textCell('+ Add step'));
-    expect(h.a.mode).toMatchObject({ kind: 'add', line: 'plan.done->code', place: 'line' });
+    h.click(h.textCell('+ add'));
+    expect(h.a.mode).toMatchObject({ kind: 'add', place: 0 });
+    expect(h.a.mode.places.map((p: any) => p.line)).toEqual(['plan.done->code', 'start.out->plan', null]);
     for (const p of PRESETS) expect(h.dump(), p.label).toContain(p.label);
     h.click(h.textCell(PRESETS.find((p) => p.id === 'command')!.label, 'plan.done'));
     expect(edges(h)).toEqual(expect.arrayContaining(['plan.done->command_1', 'command_1.ok->code']));
     expect(h.a.view.selected).toBe('command_1');
     expect(undoDepth(h)).toBe(1);
-    // The key `a` starts on the canvas; Tab changes that.
-    await h.key(ch('a'));
-    expect(h.a.mode).toMatchObject({ kind: 'add', place: 'canvas' });
-    await h.key(ch(String((PRESETS.findIndex((p) => p.id === 'command') + 1) % 10)));
+    // Tab goes through the places: before it, then on its own.
+    const command = ch(String((PRESETS.findIndex((p) => p.id === 'command') + 1) % 10));
+    for (const k of [ch('+'), named('tab'), command]) await h.key(k);
+    expect(edges(h)).toEqual(expect.arrayContaining(['plan.done->command_2', 'command_2.ok->command_1']));
+    await h.key(ch('u'));
+    h.select('command_1');
+    for (const k of [ch('+'), named('tab'), named('tab')]) await h.key(k);
+    expect(h.a.mode.places[h.a.mode.place].line).toBeNull();
+    await h.key(command);
     expect(h.a.doc.node('command_2')).toBeTruthy();
     expect(edges(h).some((e) => e.includes('command_2'))).toBe(false);
   });
@@ -446,7 +453,7 @@ describe('the pane belongs to the graph', () => {
   it('a step dragged out of the open list goes onto the line it is dropped on', () => {
     const h = open();
     h.select('done');
-    h.click(h.textCell('+ Add step'));
+    h.click(h.textCell('+ add'));
     h.a.render();
     const from = h.textCell(PRESETS.find((p) => p.id === 'command')!.label);
     h.drag(from, h.edgeCell('ok.approved->done'));
@@ -459,17 +466,19 @@ describe('the pane belongs to the graph', () => {
     await h.key(ch('t'));
     const L = h.a.layout();
     expect(L.toolbox.state).toBe('open');
-    expect(L.graph.x).toBe(L.toolbox.w);
+    expect(L.graph.x).toBe(L.toolbox.w + 1);
     h.drag(toolCell(h, 'command'), h.edgeCell('ok.approved->done'));
     expect(edges(h)).toContain('ok.approved->command_1');
     await h.key(ch('t'));
-    expect(h.a.layout().graph.x).toBe(0);
+    expect(h.a.layout().graph.x).toBe(1);
   });
 
-  it('with sprites on, the idle chrome above the rule has no line glyphs', () => {
+  it('the chrome over the graph has one line: the hairline under the header', () => {
     const h = open(generateWorkflow('discuss', {}), { cols: 140 });
     const L = h.a.layout();
-    expect(h.dump().split('\n').slice(0, L.graph.y).join('')).not.toMatch(/[─│╭╮╰╯]/);
+    const over = h.dump().split('\n').slice(0, L.graph.y);
+    expect(over[1]).toBe('─'.repeat(140));
+    expect(over[0]! + over[2]!).not.toMatch(/[─│╭╮╰╯]/);
   });
 });
 

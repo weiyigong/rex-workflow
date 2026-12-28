@@ -248,7 +248,7 @@ describe('the canvas under the card', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const c = app();
     c.a.setListView(true);
-    const row = c.a.listRows.findIndex((n: NodeView) => n.id === 'land_gate') + 1;
+    const row = c.a.listRows.findIndex((n: NodeView) => n.id === 'land_gate') + c.a.listRect().y;
     await c.click(6, row);
     expect(c.a.mode.kind).toBe('card');
     vi.advanceTimersByTime(1000);

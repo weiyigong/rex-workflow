@@ -9,9 +9,8 @@ import { drawRunRow } from '../../src/canvas/listView.ts';
 import { type Item, NodeFormModel } from '../../src/canvas/nodeFormModel.ts';
 import { runSummary } from '../../src/plugin/monitor.ts';
 import { presetOf } from '../../src/canvas/presets.ts';
-import { ICON, buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
-import { boxSize, figureSpan, hits, outlinePx, sdOutline } from '../../src/canvas/shapes.ts';
-import { rasterNode } from '../../src/canvas/sdf.ts';
+import { ICON, buildScene, drawGraph, palette, statusStyle } from '../../src/canvas/renderer.ts';
+import { boxSize, outlinePx, sdOutline } from '../../src/canvas/shapes.ts';
 import type { NodeView } from '../../src/schema/ipc.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
 import { ch, editorHarness, named, opts, savedFile, toolCell } from './helpers/editorHarness.ts';
@@ -22,44 +21,29 @@ const COMMAND = 'rex-wf signal --run r1 --node w --iter 1 --signal-id w-1 --data
 const waiting = (o: Partial<NodeView> = {}, deadline: string | null = '2026-01-01T01:00:00.000Z'): NodeView =>
   ({ id: 'w', type: 'wait', label: 'CI', status: 'waiting', iter: 1, started_at: '2026-01-01T00:00:00.000Z', finished_at: null, detail: 'for signal ci.done', wait: { signal: 'ci.done', deadline, command: COMMAND }, ...o }) as NodeView;
 
-describe('the pill', () => {
-  const box = { type: 'wait', ...boxSize({ type: 'wait', label: 'Wait' }, { above: 0, below: 1 }) };
+describe('its card', () => {
+  const box = { type: 'wait', ...boxSize({ type: 'wait', label: 'Wait' }) };
 
-  it('is round at both sides, in cells and in pixels alike', () => {
-    expect(figureSpan(box, 0)).toEqual([1, box.w - 2]);
-    expect(figureSpan(box, 1)).toEqual([0, box.w - 1]);
-    expect([hits(box, 0, 0), hits(box, 0, 1)]).toEqual([false, true]);
+  it('is the card of any step, in cells and in pixels alike', () => {
+    expect(box).toEqual({ type: 'wait', ...boxSize({ type: 'agent', label: 'Wait' }) });
     for (const cell of [{ w: 8, h: 16 }, { w: 14, h: 28 }]) {
-      const o = outlinePx(box, cell, cell.h / 16);
-      expect(o).toMatchObject({ kind: 'round', r: 1.5 * cell.h });
+      const o = outlinePx(box, cell);
       expect(sdOutline(o, 2, 2)).toBeGreaterThan(0); // the corner is outside of it
       expect(sdOutline(o, (box.w * cell.w) / 2, (box.h * cell.h) / 2)).toBeLessThan(0);
+      expect(o).toEqual(outlinePx({ ...box, type: 'agent' }, cell));
     }
   });
 
-  it('the pixel tier paints it: nothing in the corner, its line half way down the side', () => {
-    const cell = { w: 10, h: 20 };
-    const r = rasterNode({ type: 'wait', cols: box.w, rows: box.h, cellW: cell.w, cellH: cell.h, scale: 1.25, stroke: { r: 76, g: 195, b: 240, a: 1 }, fill: null });
-    const at = (x: number, y: number) => r.rgba[(y * r.width + x) * 4 + 3]!;
-    const inked = (y: number) => Array.from({ length: r.width }, (_, x) => x).find((x) => at(x, y) > 128)!;
-    const mid = Math.round(r.height / 2);
-    expect(at(0, 0)).toBe(0);
-    expect(inked(mid)).toBeLessThan(inked(Math.round(r.height * 0.1)));
-  });
-
-  it('stands apart from every other type, in dark and light', () => {
-    for (const dark of [true, false]) {
-      const p = palette(dark);
-      expect(Object.entries(p.type).filter(([, c]) => c === p.type.wait)).toHaveLength(1);
-    }
+  it('stands apart from every other type by its glyph, and by no colour', () => {
     expect(Object.values(ICON).filter((i) => i === ICON.wait)).toHaveLength(1);
     const g = graphOfRun({ nodes: [waiting()], edges: [] }, { now: T0 + 65_000 } as never);
     const scr = new Screen(60, 8);
     drawGraph(scr, g, buildScene(g, { cols: 60 }), { ox: 0, oy: 0 }, palette(true), 8);
     const text = scr.dump();
     expect(text).toMatch(/╭─+╮/);
-    expect(text).toMatch(/\( ◷ CI +\)/);
-    expect(text).not.toContain('│');
+    expect(text).toMatch(/│ ◷ CI +│/);
+    const p = palette(true);
+    for (const status of ['waiting', 'received', 'timeout']) expect(Object.values({ w: p.working, n: p.needs, e: p.error }), status).not.toContain(statusStyle(waiting({ status }), p).color);
   });
 });
 
@@ -102,13 +86,13 @@ describe('how a waiting step reads', () => {
       expect(runBadge(n), `${type} ${status}`).toMatchObject({ icon: '✓', tone: 'ok' });
       expect(runSummary(run('r1', [n]), T0)).toContain('1/1 done');
       expect(progress(run('r1', [n]), palette(true))).toBe('1/1 done');
-      expect(graphOfRun({ nodes: [n], edges: [] }, null, T0 + 60_000).nodes[0]!.badge).not.toHaveProperty('elapsed');
+      expect(graphOfRun({ nodes: [n], edges: [] }, null, T0 + 60_000).nodes[0]!.state!.text).not.toMatch(/◷|left/);
     }
     for (const n of [said('timeout', 'wait'), waiting()]) {
       expect(runSummary(run('r1', [n]), T0)).toContain('0/1 done');
       expect(progress(run('r1', [n]), palette(true))).toBe('0/1 done');
     }
-    expect(graphOfRun({ nodes: [waiting()], edges: [] }, null, T0 + 60_000).nodes[0]!.badge).toMatchObject({ elapsed: '1m00s' });
+    expect(graphOfRun({ nodes: [waiting()], edges: [] }, null, T0 + 60_000).nodes[0]!.state!.text).toBe('◷ 59m left');
   });
 
   /** The live canvas of run r1 with `nodes`, its first one selected, and what it asks the daemon. */
@@ -381,7 +365,7 @@ describe('the toolbox', () => {
     const h = editorHarness(savedFile(), { rows: 45, cols: 180, toolbox: true });
     const had = h.a.doc.json.nodes.length;
     expect(toolCell(h, 'wait').y).toBeGreaterThan(0);
-    await h.key(ch('a'));
+    await h.key(ch('+'));
     await h.key(ch('w'));
     while (h.a.mode.kind !== 'normal') await h.key(named('esc'));
     expect(h.a.doc.json.nodes.at(-1)).toMatchObject({ type: 'wait' });

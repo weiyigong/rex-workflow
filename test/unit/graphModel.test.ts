@@ -1,12 +1,21 @@
 /** UX.1: the one graph model the monitor and the editor draw, and how lines get their names. */
-import { afterEach, describe, expect, it } from 'vitest';
-import { type EdgeSource, badgeText, edgeText, graphEdges, graphOfRun, runBadge, workflowEdgeId } from '../../src/canvas/graphModel.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { type EdgeSource, edgeText, graphEdges, graphOfRun, runBadge, workflowEdgeId } from '../../src/canvas/graphModel.ts';
 import { Screen } from '../../src/canvas/buffer.ts';
-import { buildScene, drawGraph, labelAt, palette } from '../../src/canvas/renderer.ts';
+import type { Route } from '../../src/canvas/layout.ts';
+import { buildScene, drawGraph, edgesOf, labelAt, palette, stateBadge } from '../../src/canvas/renderer.ts';
 import { toScreen } from '../../src/canvas/viewport.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { type Harness, editorHarness, savedFile } from './helpers/editorHarness.ts';
 import { type Raw, graphOf, runOf } from './helpers/graph.ts';
+
+/** Off: the layout by ranks, for graphs without a way to read them along. */
+const calm = vi.hoisted(() => ({ on: true }));
+vi.mock('../../src/canvas/flow.ts', async (original) => {
+  const real = await original<typeof import('../../src/canvas/flow.ts')>();
+  return { ...real, flowOf: (g: Parameters<typeof real.flowOf>[0]) => (calm.on ? real.flowOf(g) : null) };
+});
+afterEach(() => void (calm.on = true));
 
 const edge = (from: string, port: string, to: string, o: Partial<EdgeSource> = {}): EdgeSource => ({ id: `${from}.${port}->${to}`, from, port, to, loop: false, max: null, count: 0, on_exhausted: null, ...o });
 const loop = (from: string, port: string, to: string, o: Partial<EdgeSource> = {}) => edge(from, port, to, { loop: true, max: 3, ...o });
@@ -41,20 +50,19 @@ describe('edge labels', () => {
   });
 });
 
-describe('badges', () => {
-  it('say as much as there is room for', () => {
-    const b = runBadge({ type: 'agent', status: 'needs you', iter: 3 });
-    expect(badgeText(b, 20)).toBe('⚠ needs you ×3');
-    expect(badgeText(b, 11)).toBe('⚠ you ×3');
-    expect(badgeText(b, 5)).toBe('⚠ you');
+describe('what a card says', () => {
+  const at = '2026-12-21T12:00:00Z';
+  const node = (status: string, iter: number) => graphOfRun({ nodes: [{ id: 'a', type: 'agent', label: 'a', iter, status, started_at: at }], edges: [] } as never, null, Date.parse(at) + 65_000).nodes[0]!;
+  /** On cards with room for this many columns. */
+  const say = (n: ReturnType<typeof node>, ...widths: number[]) => widths.map((w) => stateBadge({ selection: null }, n, { id: 'a', x: 0, y: 0, w: w + 4, h: 4, type: 'agent' }, palette(true), false)!.text);
+
+  it('is as much as there is room for, never half a word', () => {
+    expect(say(node('needs you', 3), 20, 9, 8, 7, 5)).toEqual(['needs you', 'needs you', '⚠ you', '⚠ you', '⚠ you']);
+    expect(say(node('quiet', 2), 10, 9, 7)).toEqual(['gone quiet', 'quiet', 'quiet']);
   });
 
-  it('a node at work says for how long, also in a narrow box', () => {
-    const at = '2026-12-21T12:00:00Z';
-    const node = (status: string) => graphOfRun({ nodes: [{ id: 'a', type: 'agent', label: 'a', iter: 2, status, started_at: at }], edges: [] }, null, Date.parse(at) + 65_000).nodes[0]!.badge!;
-    const say = [20, 18, 11, 7].map((w) => badgeText(node('working'), w));
-    expect(say).toEqual(['● working 1m05s ×2', '● working 1m05s ×2', '● 1m05s ×2', '● 1m05s']);
-    expect(badgeText(node('quiet'), 20)).toBe('◌ quiet ×2');
+  it('is for how long a node has been at work, also on a narrow card, and which try it is', () => {
+    expect(say(node('working', 2), 20, 15, 14, 7, 6)).toEqual(['● 1m05s · try 2', '● 1m05s · try 2', '● 1m05s', '● 1m05s', '● 1m']);
   });
 });
 
@@ -76,8 +84,11 @@ describe('labels end to end', () => {
   let h: Harness | null = null;
   afterEach(() => h?.close());
   const open = (wf: object, cols = 150) => (h = editorHarness(savedFile(wf), { cols, rows: 45 }));
+  /** With every line shown: a label counts where it is drawn. */
   const cellOf = (t: Harness, id: string) => {
-    const l = t.a.scene.routes.find((r: { edge: { id: string } }) => r.edge.id === id).label;
+    t.a.allRoutes = true;
+    t.a.render();
+    const l = t.a.seen.routes.find((r: Route) => edgesOf(r).includes(id)).label;
     return toScreen(t.a.view, t.a.layout().graph, l.x + 2, l.y);
   };
 
@@ -85,12 +96,15 @@ describe('labels end to end', () => {
     const run = graphOfRun(runOf(NAMED as unknown as Raw));
     const scene = buildScene(run, { cols: 150 });
     const scr = new Screen(150, 30);
-    drawGraph(scr, run, scene, { ox: 0, oy: 0 }, palette(true), 30);
+    drawGraph(scr, run, scene, { ox: 0, oy: 0 }, palette(true), 30, { allRoutes: true });
     const t = open(NAMED);
-    for (const text of ['kick off', 'looks good', '↺ redo · 0/2']) {
+    t.a.allRoutes = true;
+    // Only a run has a count to tell.
+    for (const [text, inEditor] of [['kick off'], ['looks good'], ['redo ↺ 0/2', 'redo ↺ 2']] as const) {
       expect(scr.dump()).toContain(text);
-      expect(t.dump()).toContain(text);
+      expect(t.dump()).toContain(inEditor ?? text);
     }
+    expect([...t.a.scene.boxes.values()].map((b: { w: number }) => b.w)).toEqual([...scene.boxes.values()].map((b) => b.w));
     expect(t.a.graph.edges).toEqual(run.edges);
     expect(t.a.graph.nodes.map((n: { id: string; badge: unknown }) => [n.id, n.badge])).toEqual(NAMED.nodes.map((n) => [n.id, null]));
   });
@@ -111,17 +125,17 @@ describe('labels end to end', () => {
     expect(t.dump()).toContain('↺ at most 2');
     await t.fill('label', 'try harder');
     await t.use('apply');
-    expect(t.dump()).toContain(' ↺ try harder · 0/2');
+    expect(t.dump()).toContain('try harder ↺ 2');
   });
 
   it('a label that names several lines asks which one; that of an exhausted loop opens the loop', () => {
     const wf = generateWorkflow('gated', {}) as unknown as Raw;
     const t = open(wf, 300);
-    const fan = t.a.scene.routes.find((r: any) => r.edge.from === 'plan_gate' && r.label && !r.edge.loop && r.edge.port === 'approve');
+    const fan = t.a.scene.routes.find((r: Route) => r.label && edgesOf(r).length === 2 && edgesOf(r).every((id) => /->coder_\d$/.test(id)));
     t.click(cellOf(t, fan.edge.id));
     expect(t.a.mode.items).toHaveLength(2);
     t.a.mode.items[1].run();
-    expect(t.a.form.id).toMatch(/^plan_gate\.approve->coder_/);
+    expect(t.a.form.id).toBe(edgesOf(fan)[1]);
     const d = open(generateWorkflow('discuss', {}), 200);
     const gone = d.a.scene.routes.find((r: any) => r.edge.id.endsWith('~exhausted') && r.label);
     d.click(cellOf(d, gone.edge.id));
@@ -129,7 +143,8 @@ describe('labels end to end', () => {
   });
 
   it('dragging from a label pans, and changes nothing in the file', () => {
-    const t = open(NAMED);
+    // Placed by hand: a calm graph that fits stays where it is.
+    const t = open({ ...NAMED, nodes: NAMED.nodes.map((n, i) => ({ ...n, ui: { x: 40 + 240 * i, y: 100 } })) });
     const before = t.a.doc.text();
     const c = cellOf(t, 'start.out->work');
     const { ox, oy } = t.a.view;
@@ -145,6 +160,7 @@ const colourAt = (scr: Screen, x: number, y: number): string => (scr as unknown 
 
 describe('selection', () => {
   it('lights the whole way in and out of the selected node, and only that', () => {
+    calm.on = false;
     const p = palette(true);
     const base = graphOf(generateWorkflow('discuss', {}) as unknown as Raw);
     for (const selection of ['agent_a', 'agent_b', 'synthesize', 'gate']) {
@@ -160,25 +176,28 @@ describe('selection', () => {
           if (on) lit.add(k);
           if (labelAt(scene, x, y)) continue;
           const fg = colourAt(scr, x, y);
-          if (on) expect(fg, `${selection}: ${r.edge.id} at ${k}`).toContain(p.accent);
-          else if (!lit.has(k)) expect(fg, `${selection}: ${r.edge.id} at ${k}`).not.toContain(p.accent);
+          if (on) expect(fg, `${selection}: ${r.edge.id} at ${k}`).toContain(p.line);
+          else if (!lit.has(k)) expect(fg, `${selection}: ${r.edge.id} at ${k}`).not.toContain(p.line);
         }
       }
     }
   });
 
-  it('the expected way is drawn clearer than a branch, and a loop softer', () => {
+  it.each([true, false])('the expected way is drawn clearer than what leaves it, until that is selected (calm: %s)', (on) => {
+    calm.on = on;
     const p = palette(true);
-    const g = graphOf(generateWorkflow('discuss', {}) as unknown as Raw);
-    const scene = buildScene(g, { cols: 120 });
-    const scr = new Screen(scene.width + 2, scene.height + 2);
-    drawGraph(scr, g, scene, { ox: 0, oy: 0 }, p, scene.height + 2);
-    const headOf = (id: string) => {
-      const { x, y } = scene.routes.find((r) => r.edge.id === id)!.head;
+    const g = graphOfRun({ ...runOf(generateWorkflow('discuss', {}) as unknown as Raw) });
+    const toneOf = (id: string, selection: string | null) => {
+      const scene = buildScene(g, { cols: 120 });
+      const scr = new Screen(scene.width + 2, scene.height + 2);
+      const seen = drawGraph(scr, { ...g, selection }, scene, { ox: 0, oy: 0 }, p, scene.height + 2, { allRoutes: true });
+      const [x, y] = seen.routes.find((r) => edgesOf(r).includes(id))!.points[0]!;
       return colourAt(scr, x, y);
     };
-    expect(headOf('synthesize.done->gate')).toContain(p.wire);
-    expect(headOf('gate.stop->aborted')).toContain(p.dim);
-    expect(headOf('agent_b.reply->agent_a')).toContain(p.softWire);
+    expect(toneOf('synthesize.done->gate', null)).toBe(p.rail);
+    for (const id of ['gate.stop->aborted', 'agent_b.reply->agent_a']) {
+      expect(toneOf(id, null), id).toBe(p.hairline);
+      expect(toneOf(id, id.split('.')[0]!), id).toBe(p.line);
+    }
   });
 });

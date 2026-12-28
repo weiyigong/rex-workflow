@@ -4,7 +4,8 @@
  * sprites read nothing else. Everything that shapes the layout (titles, kinds, priorities, label widths)
  * is fixed by the workflow: a status, a badge or a count never moves a box or a line.
  */
-import type { DeliveryKind, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import { needsAttention } from '../schema/attention.ts';
+import type { DeliveryKind, EdgeDelivery, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 import { FAILURE_PORT, type NodeType } from '../schema/workflow.ts';
 import { fit, textWidth } from './buffer.ts';
@@ -16,14 +17,20 @@ export interface GraphBadge {
   icon: string;
   text: string;
   tone: BadgeTone;
-  /** The same in at most seven columns, for a box too narrow for `text`. */
-  short?: string;
   /** It waits for the user. */
   calls?: boolean;
-  /** Iteration, from the second on. */
-  times?: number;
-  /** How long a node at work has been at it. */
-  elapsed?: string;
+}
+
+/**
+ * A card's second line: how the step is doing, in words and one tone. Only what is under way or wants someone
+ * has a strong one (`alert`); a step that is through is quiet.
+ */
+export interface CardState {
+  text: string;
+  tone: 'ok' | 'muted' | 'working' | 'needs' | 'error';
+  alert: 'working' | 'needs' | 'error' | null;
+  /** `done`: finished, and the run went on along its way. `turned`: finished, but it went another way. */
+  phase: 'done' | 'turned' | 'active';
 }
 
 export type EndOutcome = 'completed' | 'stopped' | 'failed';
@@ -36,6 +43,8 @@ export interface GraphNode {
   subtitle: string | null;
   provider: string | null;
   badge: GraphBadge | null;
+  /** In a run, what its card says; null for a step that is not reached (in this round). */
+  state?: CardState | null;
   /** Not part of the action (yet): drawn dimmed. */
   muted: boolean;
   diagnostics: Pick<Diagnostic, 'level' | 'message'>[];
@@ -65,10 +74,24 @@ export interface GraphEdge {
   counter: { count: number; max: number | null } | null;
 }
 
+/** Where a run is, for what a calm view shows of its routes. */
+export interface RunTrace {
+  /** Drawn edges of the last transition: one step may send several on at once. */
+  latest: ReadonlySet<string>;
+  /** Of the loop that ran out just now: how the step it sends on got there. */
+  history: ReadonlySet<string>;
+  ended: boolean;
+}
+
 export interface GraphViewModel {
   nodes: GraphNode[];
   edges: GraphEdge[];
+  /** The step the user picked. */
   selection: string | null;
+  /** The step the run is at, which a view without a selection keeps in sight. */
+  follow?: string | null;
+  /** Absent for a workflow that is being edited. */
+  run?: RunTrace;
 }
 
 /** Suffix of the id of a loop's `on_exhausted` route, drawn as an edge of its own. */
@@ -160,31 +183,17 @@ export function edgeText(e: GraphEdge): string | null {
   return ` ↺ ${e.label} · ${String(count).padStart(String(max ?? '').length)}/${max ?? '∞'} `;
 }
 
-/** The longest wording of a badge that fits `w` columns, cut when none does. */
-export function badgeText(b: GraphBadge, w: number): string {
-  const times = b.times ? ` ×${b.times}` : '';
-  const full = `${b.icon} ${b.text}`;
-  const short = `${b.icon} ${b.short ?? b.text}`;
-  const timed = b.elapsed ? [`${full} ${b.elapsed}${times}`, `${b.icon} ${b.elapsed}${times}`, `${b.icon} ${b.elapsed}`] : [];
-  return [...timed, full + times, short + times, full].find((s) => textWidth(s) <= w) ?? fit(short, w);
-}
-
 /** What a node's badge is told from. */
-export type RunState = Pick<NodeView, 'type' | 'status' | 'iter' | 'finished_at'>;
+export type RunState = Pick<NodeView, 'type' | 'status' | 'iter' | 'finished_at' | 'holds'>;
 
 /** The badge of a run's node. */
 export function runBadge(n: RunState): GraphBadge {
-  const badge = statusBadge(n);
-  return n.iter > 1 ? { ...badge, times: n.iter } : badge;
-}
-
-function statusBadge(n: RunState): GraphBadge {
   const s = n.status;
   switch (s) {
     case 'needs you':
-      return { icon: '⚠', text: s, short: 'you', tone: 'needs', calls: true };
+      return { icon: '⚠', text: s, tone: n.holds?.length ? 'error' : 'needs', calls: true };
     case 'waiting on you':
-      return { icon: '◆', text: 'your call', short: 'decide', tone: 'gate', calls: true };
+      return { icon: '◆', text: 'your call', tone: 'gate', calls: true };
     case 'quiet':
       return { icon: '◌', text: s, tone: 'quiet' };
     case 'working':
@@ -192,17 +201,17 @@ function statusBadge(n: RunState): GraphBadge {
     case 'queued':
       return { icon: '…', text: s, tone: 'queued' };
     case 'not reached':
-      return { icon: '·', text: s, short: 'not yet', tone: 'dim' };
+      return { icon: '·', text: s, tone: 'dim' };
     case 'error':
     case 'fail':
       return { icon: '✗', text: s, tone: 'error' };
     case 'cancelled':
-      return { icon: '⊘', text: s, short: 'cancel', tone: 'dim' };
+      return { icon: '⊘', text: s, tone: 'dim' };
     case 'superseded':
-      return { icon: '↷', text: s, short: 'skipped', tone: 'dim' };
+      return { icon: '↷', text: s, tone: 'dim' };
   }
-  if (awaitsSignal(n)) return { icon: '◷', text: s, tone: 'working' };
-  if (n.type === 'wait' && s === 'timeout') return { icon: '◷', text: s, tone: 'quiet' };
+  if (awaitsSignal(n)) return { icon: '◷', text: s, tone: 'queued' }; // nothing works there, and nobody has to
+  if (n.type === 'wait' && s === 'timeout') return { icon: '◷', text: s, tone: 'queued' }; // over: what comes next is its other way's
   if (s === 'idle' && n.iter) return { icon: '○', text: s, tone: 'working' };
   return { icon: '✓', text: s, tone: 'ok' }; // done, with its verdicts
 }
@@ -271,9 +280,89 @@ export function duration(n: Pick<NodeView, 'started_at' | 'finished_at'>, now: n
   return `${Math.floor(seconds / 3600)}h${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}m`;
 }
 
-/** The live monitor's graph. `now`: nodes at work, and those that wait for a signal, say for how long. */
-export function graphOfRun(snap: Pick<RunSnapshot, 'nodes' | 'edges'>, selection: string | null = null, now?: number): GraphViewModel {
+type RunShape = Pick<RunSnapshot, 'nodes' | 'edges'> & Partial<Pick<RunSnapshot, 'transitions' | 'state'>>;
+
+/** Every delivery that a snapshot tells of: the latest ones, and those that activated a node. */
+function deliveriesOf(snap: RunShape): EdgeDelivery[] {
+  const flat = (list: readonly EdgeDelivery[]): EdgeDelivery[] => list.flatMap((a) => [a, ...flat(a.via ?? [])]);
+  return [...(snap.transitions ?? []), ...flat(snap.nodes.flatMap((n) => n.arrivals ?? []))];
+}
+
+/** What the card of `n` says. `sent`: the deliveries of its latest iteration. */
+function cardState(n: NodeView, sent: readonly { kind: DeliveryKind }[], now?: number): CardState | null {
+  const active = (text: string, alert: NonNullable<CardState['alert']>): CardState => ({ text, tone: alert, alert, phase: 'active' });
+  const quiet = (text: string, phase: CardState['phase'], ok = false): CardState => ({ text: ok ? `✓ ${text}` : text, tone: ok ? 'ok' : 'muted', alert: null, phase });
+  const time = now === undefined || !n.started_at ? '' : duration(n, now);
+  const tries = n.iter > 1 ? ` · try ${n.iter}` : '';
+  if (n.holds?.length) return active('on hold', 'error');
+  // To the minute, as a card has no room for more; the last one counts its seconds.
+  if (awaitsSignal(n)) return quiet(`◷ ${n.wait && now !== undefined ? timeLeft(n.wait, now).replace(/(\d+m)\d\ds /, '$1 ') : 'waiting'}`, 'active');
+  if (atWork(n)) return active(`● ${time || 'working'}${tries}`, 'working');
+  if (!n.finished_at) {
+    switch (n.status) {
+      case 'waiting on you':
+      case 'needs you':
+        return active('needs you', 'needs');
+      case 'quiet':
+        return active('gone quiet', 'needs');
+      case 'idle':
+        return n.iter && n.started_at ? active('● idle', 'working') : null;
+      case 'queued':
+        return quiet('queued', 'active');
+    }
+  }
+  switch (n.status) {
+    case 'not reached':
+    case 'idle': // a loop went back past it: it runs again when the run gets here
+    case 'queued':
+      return null;
+    case 'needs you':
+    case 'waiting on you':
+      return active('needs you', 'needs');
+    case 'cancelled':
+      return quiet('cancelled', 'turned');
+    case 'superseded':
+      return quiet('skipped', 'turned');
+  }
+  const failed = n.status === 'error' || n.status === FAILURE_PORT[n.type as NodeType];
+  const words = n.status === 'timeout' ? 'timed out' : 'failed';
+  if (sent.some((d) => d.kind === 'exhausted')) return quiet('escalated', 'turned');
+  if (sent.some((d) => d.kind === 'loop')) return quiet(failed ? words : 'sent back', 'turned');
+  // A failure with a way on is that way's to deal with; one with none is where the run stands.
+  if (failed) return sent.length ? quiet(words, 'turned') : active(words, 'error');
+  if (n.type === 'shell' && n.detail?.startsWith('skipped')) return quiet('skipped', 'done');
+  return quiet(n.type === 'gate' ? n.status.replace(/_/g, ' ') : time || 'done', 'done', true);
+}
+
+/** Where the run is: its last transition, and the loop that ran out in it. A join only hands on what came before. */
+function traceOf(snap: RunShape): RunTrace {
   const kinds = new Map(snap.nodes.map((n) => [n.id, n.type]));
+  const edges = new Map(snap.edges.map((e) => [e.id, e]));
+  // A step that is done early waits at the join: that is no transition of the run yet.
+  const seen = (snap.transitions ?? []).filter((t) => edges.has(t.edgeId) && kinds.get(edges.get(t.edgeId)!.to) !== 'join');
+  const last = seen.at(-1);
+  const from = last && edges.get(last.edgeId)!.from;
+  const latest = seen.filter((t) => edges.get(t.edgeId)!.from === from && t.fromIteration === last!.fromIteration && t.generation === last!.generation);
+  return {
+    latest: new Set(latest.map((t) => drawnEdgeId(t.edgeId, t.kind))),
+    history: new Set(latest.filter((t) => t.kind === 'exhausted' && edges.get(t.edgeId)!.traversals).map((t) => t.edgeId)),
+    ended: snap.state === 'ended',
+  };
+}
+
+/** The step a run is at: what wants someone first, then what works, then the last one that was reached. */
+export function followOf(snap: Pick<RunSnapshot, 'nodes'>): string | null {
+  const at = (f: (n: NodeView) => boolean) => snap.nodes.find(f);
+  const reached = snap.nodes.filter((n) => n.started_at && n.type !== 'start').sort((a, b) => Date.parse(a.started_at!) - Date.parse(b.started_at!)).at(-1);
+  return (at((n) => n.status === 'waiting on you') ?? at(needsAttention) ?? at((n) => atWork(n)) ?? at((n) => awaitsSignal(n)) ?? reached ?? snap.nodes[0])?.id ?? null;
+}
+
+/** The live monitor's graph. `now`: nodes at work, and those that wait for a signal, say for how long. */
+export function graphOfRun(snap: RunShape, selection: string | null = null, now?: number, follow: string | null = null): GraphViewModel {
+  const kinds = new Map(snap.nodes.map((n) => [n.id, n.type]));
+  const run = traceOf(snap);
+  const from = new Map(snap.edges.map((e) => [e.id, e]));
+  const sent = Map.groupBy(deliveriesOf(snap).filter((d) => from.has(d.edgeId)), (d) => `${from.get(d.edgeId)!.from}:${d.fromIteration}`);
   return {
     nodes: snap.nodes.map((n) => ({
       id: n.id,
@@ -281,7 +370,8 @@ export function graphOfRun(snap: Pick<RunSnapshot, 'nodes' | 'edges'>, selection
       title: n.label,
       subtitle: null,
       provider: n.provider ?? null,
-      badge: now !== undefined && (atWork(n) || awaitsSignal(n)) && n.started_at ? { ...runBadge(n), elapsed: duration(n, now) } : runBadge(n),
+      badge: runBadge(n),
+      state: cardState(n, sent.get(`${n.id}:${n.iter}`) ?? [], now),
       muted: n.status === 'not reached',
       diagnostics: [],
       outcome: n.outcome ?? null,
@@ -290,5 +380,7 @@ export function graphOfRun(snap: Pick<RunSnapshot, 'nodes' | 'edges'>, selection
     })),
     edges: graphEdges(snap.edges.map((e) => ({ ...e, count: e.traversals })), (id) => kinds.get(id)),
     selection,
+    follow,
+    run,
   };
 }

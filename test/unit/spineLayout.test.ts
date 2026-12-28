@@ -2,14 +2,17 @@
  * UX.1: does a drawn graph read well? The expected way is one straight row, whatever leaves it lies beside it,
  * loops nest without crossing, labels sit in the middle of their own line, and nothing moves while a run goes on.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { textWidth } from '../../src/canvas/buffer.ts';
 import { graphOfRun } from '../../src/canvas/graphModel.ts';
-import { type Box, type Route, exitRun, routeCells } from '../../src/canvas/layout.ts';
+import { type Box, type Route, routeCells } from '../../src/canvas/layout.ts';
 import { type Scene, buildScene } from '../../src/canvas/renderer.ts';
 import { midRow } from '../../src/canvas/shapes.ts';
 import { TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
 import { type Raw, graphOf, runOf } from './helpers/graph.ts';
+
+/** The layout by ranks, which takes every graph that is no calm plan. The calm one has its tests in calmGraph.test.ts. */
+vi.mock('../../src/canvas/flow.ts', async (real) => ({ ...(await real<typeof import('../../src/canvas/flow.ts')>()), flowOf: () => null }));
 
 const template = (name: string, o = {}) => generateWorkflow(name, o) as unknown as Raw;
 const sceneOf = (wf: Raw, cols?: number) => buildScene(graphOf(wf), { cols });
@@ -42,7 +45,7 @@ function loopCrossings(s: Scene): string[] {
 function offCentre(s: Scene, r: Route): number {
   const l = r.label!;
   const others = new Set(s.routes.filter((o) => o !== r).flatMap((o) => (o.edge.from === r.edge.from && o.edge.port === r.edge.port ? [] : cellsOf(o))));
-  const cells = [...routeCells(exitRun(r, s.boxes)), ...routeCells(r.points)];
+  const cells = routeCells(r.points);
   const mine = new Set(cells.filter(([x, y]) => y === l.y && !others.has(`${x},${y}`)).map(([x]) => x));
   let [a, b] = [l.x, l.x + textWidth(l.text) - 1];
   expect(mine.has(a) && mine.has(b), `${l.text} is on its own line`).toBe(true);

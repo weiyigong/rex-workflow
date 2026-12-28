@@ -1,19 +1,20 @@
 import { EventEmitter } from 'node:events';
 import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
-import { Screen } from '../../src/canvas/buffer.ts';
+import { Screen, textWidth } from '../../src/canvas/buffer.ts';
 import { PIXELS_SIGNED_OFF, PixelTier, pixelMode, startsInPixels } from '../../src/canvas/pixels.ts';
 import type { Term } from '../../src/canvas/term.ts';
 import { CHUNK_SIZE, apc, chunkBase64, deleteImage, deletePlacement, encodePayload, parseKittyReplies, place, probe, probeResult, transmit } from '../../src/canvas/kitty.ts';
-import { type Box, type LEdge, routeEdges } from '../../src/canvas/layout.ts';
-import { buildScene, drawGraph, palette } from '../../src/canvas/renderer.ts';
+import { type Box, type LEdge, routeCells, routeEdges } from '../../src/canvas/layout.ts';
+import { buildScene, drawGraph, labelParts, palette } from '../../src/canvas/renderer.ts';
 import { Canvas, type Raster, type RectPx, type ShapeStyle, drawShape, pixelScale, rasterEdge, rasterNode, smoothRoute } from '../../src/canvas/sdf.ts';
 import { boxSize, outlinePx, sdOutline, sdRoundRect } from '../../src/canvas/shapes.ts';
-import { MAX_SPRITE_PX, type SpriteEdge, type SpriteFrame, type SpriteNode, SpriteLayer, contrast, coveredCells, findCellSizeReports, oversizedEdges, parseCellSizeReport, parseCsiT, sceneToSprites, sgrToRgb, softFill, xterm256 } from '../../src/canvas/sprites.ts';
+import { MAX_SPRITE_PX, type SpriteEdge, type SpriteFrame, type SpriteNode, SpriteLayer, coveredCells, findCellSizeReports, oversizedEdges, parseCellSizeReport, parseCsiT, sceneToSprites, sgrToRgb, xterm256 } from '../../src/canvas/sprites.ts';
+import { contrast } from '../../src/canvas/theme.ts';
 import { graphOfRun } from '../../src/canvas/graphModel.ts';
 import { TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
-import { type Raw, graphOf } from './helpers/graph.ts';
+import { type Raw, graphOf, runOf } from './helpers/graph.ts';
 
 const WHITE = { r: 255, g: 255, b: 255, a: 1 };
 const alphaAt = (r: Raster | { width: number; rgba: Uint8Array }, x: number, y: number): number => r.rgba[(y * r.width + x) * 4 + 3]!;
@@ -83,65 +84,35 @@ describe('sdf rasterizer', () => {
     expect([...px]).toEqual([85, 0, 170, 191]);
   });
 
-  it('node shapes: every type draws its own outline, round whatever the cell aspect', () => {
-    for (const cell of [{ w: 8, h: 16 }, { w: 9, h: 21 }, { w: 16, h: 32 }]) {
+  it('a card draws its border, and what it is filled with inside of it, whatever the cell aspect', () => {
+    const fill = { r: 10, g: 20, b: 30, a: 1 };
+    for (const cell of [{ w: 8, h: 16 }, { w: 9, h: 21 }, { w: 16, h: 32 }]) for (const label of ['a', 'a rather long name']) {
+      const size = boxSize({ type: 'agent', label });
       const s = pixelScale(cell.h);
-      const raster = (type: string) => {
-        const size = boxSize({ type, label: type });
-        return { ...size, type, r: rasterNode({ type, cols: size.w, rows: size.h, cellW: cell.w, cellH: cell.h, scale: s, stroke: WHITE, fill: null }) };
-      };
-      for (const type of ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report', 'wait']) {
-        const { r, ...b } = raster(type);
-        expect([r.width, r.height]).toEqual([b.w * cell.w, b.h * cell.h]);
-        const o = outlinePx(b, cell, s);
-        // Opaque on the outline, clear away from it (the inner ring and the fold are the only other ink).
-        let on = 0;
-        for (let y = 0; y < r.height; y++) for (let x = 0; x < r.width; x++) {
-          const d = sdOutline(o, x + 0.5, y + 0.5);
-          if (Math.abs(d) < 0.3 * s) {
-            on++;
-            expect(alphaAt(r, x, y), `${type} ${x},${y}`).toBeGreaterThan(120);
-          }
-          if (d > 1.7 * s) expect(alphaAt(r, x, y), `${type} ${x},${y}`).toBe(0);
+      const spec = { cols: size.w, rows: size.h, cellW: cell.w, cellH: cell.h, scale: s, stroke: WHITE };
+      const [r, full] = [rasterNode({ ...spec, fill: null }), rasterNode({ ...spec, fill })];
+      expect([r.width, r.height]).toEqual([size.w * cell.w, size.h * cell.h]);
+      const o = outlinePx(size, cell);
+      let on = 0;
+      for (let y = 0; y < r.height; y++) for (let x = 0; x < r.width; x++) {
+        const d = sdOutline(o, x + 0.5, y + 0.5);
+        if (Math.abs(d) < 0.3 * s) {
+          on++;
+          expect(alphaAt(r, x, y), `${x},${y}`).toBeGreaterThan(120);
         }
-        expect(on, type).toBeGreaterThan(5);
+        if (Math.abs(d) > 1.7 * s) expect(alphaAt(r, x, y), `${x},${y}`).toBe(0);
+        // Nothing of the fill is outside of the border, its corners included.
+        if (d > 1.7 * s) expect(alphaAt(full, x, y), `${x},${y}`).toBe(0);
+        if (d < -1.7 * s) expect(alphaAt(full, x, y), `${x},${y}`).toBe(255);
       }
-      const start = raster('start');
-      const ink = { w: 0, h: 0 };
-      const cols = new Set<number>();
-      const rows = new Set<number>();
-      for (let y = 0; y < start.r.height; y++) for (let x = 0; x < start.r.width; x++) if (alphaAt(start.r, x, y) > 0) (cols.add(x), rows.add(y));
-      ink.w = Math.max(...cols) - Math.min(...cols);
-      ink.h = Math.max(...rows) - Math.min(...rows);
-      expect(Math.abs(ink.w - ink.h)).toBeLessThanOrEqual(1);
+      expect(on).toBeGreaterThan(5);
     }
   });
 
-  it('end has a second ring and a report a folded corner', () => {
-    const spec = { cols: 6, rows: 4, cellW: 8, cellH: 16, scale: 1, stroke: WHITE, fill: null };
-    const rings = (type: string) => {
-      const r = rasterNode({ ...spec, type });
-      let n = 0;
-      let was = false;
-      for (let x = 0; x < 5 * 8 / 2 + (type === 'start' ? 8 : 0); x++) {
-        const on = alphaAt(r, x, 24) > 100;
-        if (on && !was) n++;
-        was = on;
-      }
-      return n;
-    };
-    expect(rings('start')).toBe(1);
-    expect(rings('end')).toBe(2);
-    const doc = rasterNode({ ...spec, type: 'report', cols: 14 });
-    expect(alphaAt(doc, 14 * 8 - 5, 9)).toBe(0); // the cut corner
-    expect(alphaAt(doc, 14 * 8 - 14, 14)).toBeGreaterThan(100); // the crease
-  });
-
-  it('notch leaves the top border open where a tag is drawn', () => {
-    const spec = { type: 'agent', cols: 20, rows: 4, cellW: 8, cellH: 16, scale: 1, stroke: WHITE, fill: null };
-    const top = 8; // outline row: centre of the first cell row
-    expect(alphaAt(rasterNode(spec), 100, top)).toBeGreaterThan(150); // 1.25 px stroke straddling two pixel rows
-    expect(alphaAt(rasterNode({ ...spec, notch: [10, 19] }), 100, top)).toBe(0);
+  it('a selected card has a heavier border', () => {
+    const spec = { cols: 20, rows: 4, cellW: 8, cellH: 16, scale: 1, stroke: WHITE, fill: null };
+    const ink = (r: Raster) => r.rgba.reduce((n, v, i) => (i % 4 === 3 ? n + v : n), 0);
+    expect(ink(rasterNode({ ...spec, bold: true }))).toBeGreaterThan(1.3 * ink(rasterNode(spec)));
   });
 
   it('edges: dashed strokes alternate, arrow head is filled, gaps cut the line', () => {
@@ -189,7 +160,7 @@ describe('sdf rasterizer', () => {
   });
 
   it('rasterizes a 24x5-cell node at 2x quickly', () => {
-    const spec = { type: 'agent', cols: 24, rows: 5, cellW: 16, cellH: 32, scale: 2, stroke: WHITE, fill: { r: 80, g: 200, b: 255, a: 0.1 }, notch: [14, 23] as [number, number] };
+    const spec = { cols: 24, rows: 5, cellW: 16, cellH: 32, scale: 2, stroke: WHITE, fill: { r: 80, g: 200, b: 255, a: 0.1 } };
     rasterNode(spec); // warm-up (JIT)
     const t0 = performance.now();
     const r = rasterNode(spec);
@@ -308,7 +279,7 @@ function graph(boxes: Box[], edgeList: [string, string][], ox = 0, oy = 0): Spri
   const map = new Map(boxes.map((b) => [b.id, b]));
   const edges: LEdge[] = edgeList.map(([from, to]) => ({ id: `${from}>${to}`, from, to, port: 'next', loop: false }));
   const routes = routeEdges(edges, map);
-  const nodes: SpriteNode[] = boxes.map((b) => ({ id: b.id, type: 'agent', x: b.x, y: b.y, w: b.w, h: b.h, stroke: STROKES[b.id] ?? STROKES.A!, fill: null, bold: false, notch: null }));
+  const nodes: SpriteNode[] = boxes.map((b) => ({ id: b.id, type: 'agent', x: b.x, y: b.y, w: b.w, h: b.h, stroke: STROKES[b.id] ?? STROKES.A!, fill: null, bold: false }));
   const sEdges: SpriteEdge[] = routes.map((r) => ({ id: r.edge.id, from: r.edge.from, to: r.edge.to, points: r.points, style: r.style, color: { r: 128, g: 128, b: 128, a: 1 }, bold: false, gaps: [] }));
   return { nodes, edges: sEdges, view: { ox, oy, cols: 200, rows: 60 } };
 }
@@ -454,8 +425,8 @@ describe('SpriteLayer', () => {
     const z = (out: string) => [...new Set(commands(out).filter((c) => c.keys.has('z')).map((c) => c.keys.get('z')))].sort();
     expect(z(new SpriteLayer({ cell }).frame(graph(BOXES, EDGES4)))).toEqual(['-1', '-2']);
     const f = graph(BOXES, EDGES4);
-    f.edges.forEach((e, i) => (e.weight = i % 4));
-    expect(z(new SpriteLayer({ cell }).frame(f))).toEqual(['-1', '-2', '-3', '-4', '-5']);
+    f.edges.forEach((e, i) => (e.weight = i));
+    expect(z(new SpriteLayer({ cell }).frame(f))).toEqual(['-1', '-3', '-4', '-5', '-6']);
     expect(z(new SpriteLayer({ cell, belowBackgrounds: true }).frame(graph(BOXES, EDGES4)))).toEqual(['-1073741825', '-1073741826']);
   });
 
@@ -481,60 +452,59 @@ describe('SpriteLayer', () => {
   });
 });
 
+const SCENE_GRAPH = graphOfRun({
+  run_id: 'r1', repo: '/x', workflow: 'wf', state: 'running', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false,
+  nodes: [
+    { id: 'start', type: 'start', status: 'done', iter: 1, label: 'start' },
+    { id: 'impl', type: 'agent', status: 'working', iter: 1, label: 'implement the change', provider: 'claude' },
+    { id: 'review', type: 'gate', status: 'not reached', iter: 0, label: 'review' },
+  ],
+  edges: [
+    { id: 'e1', from: 'start', port: 'next', to: 'impl', loop: false, max: null, traversals: 0, on_exhausted: null },
+    { id: 'e2', from: 'impl', port: 'done', to: 'review', loop: false, max: null, traversals: 0, on_exhausted: null },
+    { id: 'e3', from: 'review', port: 'redo', to: 'impl', loop: true, max: 3, traversals: 1, on_exhausted: 'review' },
+  ],
+} as Pick<RunSnapshot, 'nodes' | 'edges'>);
+
 describe('scene integration helpers', () => {
-  const graph = graphOfRun({
-    run_id: 'r1', repo: '/x', workflow: 'wf', state: 'running', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false,
-    nodes: [
-      { id: 'start', type: 'start', status: 'done', iter: 1, label: 'start' },
-      { id: 'impl', type: 'agent', status: 'working', iter: 1, label: 'implement the change', provider: 'claude' },
-      { id: 'review', type: 'gate', status: 'not reached', iter: 0, label: 'review' },
-    ],
-    edges: [
-      { id: 'e1', from: 'start', port: 'next', to: 'impl', loop: false, max: null, traversals: 0, on_exhausted: null },
-      { id: 'e2', from: 'impl', port: 'done', to: 'review', loop: false, max: null, traversals: 0, on_exhausted: null },
-      { id: 'e3', from: 'review', port: 'redo', to: 'impl', loop: true, max: 3, traversals: 1, on_exhausted: 'review' },
-    ],
-  } as Pick<RunSnapshot, 'nodes' | 'edges'>);
+  const graph = SCENE_GRAPH;
+
+  const all = { allRoutes: true };
+  const spritesOf = (g: typeof graph, view = { ox: 0, oy: 0 }) => {
+    const scene = buildScene(g, { cols: 120, rows: 30 });
+    const p = palette(true);
+    const seen = drawGraph(new Screen(120, 30), g, scene, view, p, 30, { ...all, pixels: true });
+    return { p, seen, f: sceneToSprites(g, seen, view, p, { dark: true }, { cols: 120, rows: 30 }) };
+  };
 
   it('sceneToSprites mirrors drawGraph colours, selection and labels', () => {
-    const scene = buildScene(graph);
-    const p = palette(true);
-    const f = sceneToSprites({ ...graph, selection: 'impl' }, scene, { ox: 0, oy: 0 }, p, { dark: true }, { cols: 120, rows: 30 });
-    const impl = f.nodes.find((n) => n.id === 'impl')!;
-    expect(impl.stroke).toMatchObject(sgrToRgb(p.provider.claude, { r: 0, g: 0, b: 0 }));
-    expect(impl.bold).toBe(true);
-    expect(impl.notch).not.toBe(null);
-    expect(impl.stroke.a).toBe(1);
-    expect(f.nodes.find((n) => n.id === 'review')!.stroke.a).toBeLessThan(1); // not reached yet: fainter
-    expect(f.edges.filter((e) => e.bold).map((e) => e.id).sort()).toEqual(['e1', 'e2', 'e3']);
-    expect(f.edges.find((e) => e.id === 'e3')!.style).toBe('dashed');
-    const plain = { ...graph, edges: graph.edges.filter((e) => e.kind !== 'exhausted') }; // room for the label on its lane
-    expect(sceneToSprites(plain, buildScene(plain), { ox: 0, oy: 0 }, p, { dark: true }, { cols: 120, rows: 30 }).edges.find((e) => e.id === 'e3')!.gaps).toHaveLength(1);
-    expect(f.edges.find((e) => e.id === 'e3~exhausted')!.style).toBe('dotted');
+    const { p, seen, f } = spritesOf({ ...graph, selection: 'review' });
+    const rgb = (c: string) => ({ ...sgrToRgb(c, { r: 0, g: 0, b: 0 }), a: 1 });
+    expect(f.nodes.map((n) => n.id)).toEqual(['impl', 'review']); // start is a glyph
+    const [impl, review] = f.nodes;
+    expect(impl).toMatchObject({ stroke: rgb(p.working), fill: null, bold: false }); // at work: the one colour there is
+    expect(review).toMatchObject({ stroke: rgb(p.muted), fill: rgb(p.selBg), bold: true });
+    const edge = (id: string) => f.edges.find((e) => e.id === id)!;
+    expect(edge('e1')).toMatchObject({ arrow: false, style: 'solid' }); // the way has no arrow heads
+    expect(edge('e3')).toMatchObject({ arrow: true, style: 'solid', bold: true, color: rgb(p.line) }); // travelled, and of the selected step
     const L = new SpriteLayer({ cell: { w: 8, h: 16 } });
     const out = L.frame(f);
-    expect(L.stats.rasterEdges).toHaveLength(f.edges.length);
+    expect(L.stats.rasterEdges).toHaveLength(seen.routes.length);
     expect(out.length).toBeGreaterThan(0);
   });
 
-  it('a label has a plate of its own, in the gap its line leaves for it', () => {
-    const p = palette(true);
-    const scene = buildScene(graph);
-    const f = sceneToSprites(graph, scene, { ox: 0, oy: 0 }, p, { dark: true }, { cols: 120, rows: 30 });
-    const named = scene.routes.filter((r) => r.label);
-    expect(named.length).toBeGreaterThan(0);
-    for (const e of f.edges) {
-      const l = scene.routes.find((r) => r.edge.id === e.id)!.label;
-      expect(e.pill ?? null).toEqual(l && { x: l.x, y: l.y, w: l.text.length, color: { ...sgrToRgb(p.pillBg, { r: 0, g: 0, b: 0 }), a: 1 } });
-      if (l) expect(e.gaps).toContainEqual({ x: l.x, y: l.y, w: l.text.length });
+  it('a line leaves a gap for every label on it', () => {
+    let gaps = 0;
+    for (const name of TEMPLATE_NAMES) {
+      const g = graphOfRun(runOf(generateWorkflow(name, {}) as unknown as Raw));
+      const { seen, f } = spritesOf(g);
+      for (const l of seen.routes.flatMap(labelParts)) for (const e of f.edges) {
+        const on = routeCells(e.points).filter(([x, y]) => y === l.y && x >= l.x && x < l.x + textWidth(l.text));
+        if (on.length) expect(e.gaps, `${name}: ${e.id}`).toContainEqual({ x: l.x, y: l.y, w: textWidth(l.text) });
+        gaps += on.length ? 1 : 0;
+      }
     }
-    const plate = { r: 1, g: 2, b: 3, a: 1 };
-    const r = rasterEdge({ width: 160, height: 32, path: [{ x: 0, y: 16 }, { x: 160, y: 16 }], strokeWidth: 3, color: WHITE, gaps: [{ x: 40, y: 0, w: 80, h: 32 }], pill: { rect: { x: 44, y: 2, w: 72, h: 28 }, color: plate } });
-    const at = (x: number, y: number) => [...r.rgba.slice((y * r.width + x) * 4, (y * r.width + x) * 4 + 4)];
-    expect(at(80, 16)).toEqual([1, 2, 3, 255]);
-    expect(at(10, 16)).toEqual([255, 255, 255, 255]);
-    expect(at(41, 16)[3]).toBe(0); // the line stops short of the plate
-    expect(at(45, 3)[3]).toBe(0); // whose corners are round
+    expect(gaps).toBeGreaterThan(0);
   });
 
   it('coveredCells lists outline, line and arrow-head cells but not node interiors', () => {
@@ -545,7 +515,7 @@ describe('scene integration helpers', () => {
     expect(cov.has(`${b.x + b.w - 1},${b.y + 1}`)).toBe(true);
     expect(cov.has(`${b.x + 2},${b.y + 1}`)).toBe(false);
     for (const r of scene.routes) {
-      expect(cov.has(`${r.head.x},${r.head.y}`)).toBe(true);
+      if (r.head.ch) expect(cov.has(`${r.head.x},${r.head.y}`)).toBe(true);
       for (const [x, y] of r.points) expect(cov.has(`${x},${y}`)).toBe(true);
     }
   });
@@ -556,14 +526,14 @@ describe('scene integration helpers', () => {
 // ---------------------------------------------------------------------------
 
 describe('shapes and lines in pixels (3b.4)', () => {
-  it('lines end on the outline: no arrow floats before a shape or runs into it', () => {
-    for (const cell of [{ w: 8, h: 16 }, { w: 16, h: 32 }, { w: 9, h: 21 }]) for (const to of ['start', 'end', 'agent', 'shell', 'gate', 'join', 'report', 'wait'])
-      for (const loop of to === 'end' || to === 'start' ? [false] : [false, true]) {
+  it('lines end on the outline: no arrow floats before a card or runs into it', () => {
+    for (const cell of [{ w: 8, h: 16 }, { w: 16, h: 32 }, { w: 9, h: 21 }]) for (const to of ['agent', 'shell', 'gate', 'wait'])
+      for (const loop of [false, true]) {
         const s = pixelScale(cell.h);
         const size = boxSize({ type: to, label: to });
-        const a: SpriteNode = { id: 'a', type: loop ? 'agent' : 'gate', x: 2, y: 2, w: 16, h: 4, stroke: WHITE, fill: null, bold: false, notch: null };
+        const a: SpriteNode = { id: 'a', type: loop ? 'agent' : 'gate', x: 2, y: 2, w: 16, h: 4, stroke: WHITE, fill: null, bold: false };
         const b: SpriteNode = { ...a, id: 'b', type: to, ...size, x: 30, y: 2 };
-        const row = to === 'end' || to === 'start' || to === 'join' ? 1 : 2;
+        const row = 1;
         const points: [number, number][] = loop ? [[8, 6], [8, 9], [32, 9], [32, 2 + size.h]] : [[18, 4], [24, 4], [24, 2 + row], [29, 2 + row]];
         const L = new SpriteLayer({ cell });
         const specs: { x: number; y: number; spec: () => { path: { x: number; y: number }[] } }[] = [];
@@ -573,7 +543,7 @@ describe('shapes and lines in pixels (3b.4)', () => {
         expect(out).not.toBe('');
         const g = specs[0]!;
         const path = g.spec().path.map((p) => ({ x: p.x + g.x * cell.w, y: p.y + g.y * cell.h }));
-        const dist = (n: SpriteNode, p: { x: number; y: number }) => sdOutline(outlinePx(n, cell, s), p.x - n.x * cell.w, p.y - n.y * cell.h);
+        const dist = (n: SpriteNode, p: { x: number; y: number }) => sdOutline(outlinePx(n, cell), p.x - n.x * cell.w, p.y - n.y * cell.h);
         const what = `${to}${loop ? ' loop' : ''} ${cell.w}x${cell.h}`;
         expect(Math.abs(dist(a, path[0]!)), `${what}: starts on its source`).toBeLessThan(0.1);
         const tip = dist(b, path.at(-1)!);
@@ -582,28 +552,22 @@ describe('shapes and lines in pixels (3b.4)', () => {
       }
   });
 
-  it('fills are the accent washed into the terminal background, and its text stays readable on them', () => {
+  it('the one fill is that of the selected card, and its text stays readable on it in any theme', () => {
     const themes = [
       { dark: true, fg: { r: 220, g: 220, b: 220 }, bg: { r: 20, g: 20, b: 24 } },
       { dark: true, fg: { r: 131, g: 148, b: 150 }, bg: { r: 0, g: 43, b: 54 } }, // Solarized dark: little contrast to spare
       { dark: false, fg: { r: 40, g: 40, b: 40 }, bg: { r: 255, g: 255, b: 255 } },
       { dark: false, fg: { r: 101, g: 123, b: 131 }, bg: { r: 253, g: 246, b: 227 } },
     ];
+    const g = { ...SCENE_GRAPH, selection: 'impl' };
     for (const t of themes) {
-      const p = palette(t.dark);
-      for (const c of [...Object.values(p.type), ...Object.values(p.provider)]) {
-        const accent = sgrToRgb(c, WHITE);
-        for (const how of ['idle', 'normal', 'selected'] as const) {
-          const f = softFill(accent, t, how);
-          expect(contrast(t.fg, f), `${c} ${how}`).toBeGreaterThanOrEqual(Math.min(4.5, 0.9 * contrast(t.fg, t.bg)) - 0.01);
-          expect(contrast(f, t.bg)).toBeLessThan(2.5); // a wash, not a block of colour
-        }
-      }
-      const coral = sgrToRgb(p.provider.claude, WHITE);
-      expect(softFill(coral, themes[t.dark ? 0 : 2]!, 'normal')).not.toEqual(softFill(coral, themes[t.dark ? 0 : 2]!, 'selected'));
+      const p = palette(t.dark, t);
+      const f = sceneToSprites(g, buildScene(g), { ox: 0, oy: 0 }, p, t, { cols: 120, rows: 30 });
+      expect(f.nodes.filter((n) => n.fill).map((n) => n.id)).toEqual(['impl']);
+      const fill = f.nodes.find((n) => n.fill)!.fill!;
+      for (const ink of [p.fg, p.muted, p.dim, p.working, p.needs, p.error, p.ok]) expect(contrast(sgrToRgb(ink, WHITE), fill), `${ink} in ${JSON.stringify(t)}`).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(fill, t.bg)).toBeLessThan(2.5); // a shade, not a block of colour
     }
-    // No OSC 11 reply: a faint layer over whatever the background is.
-    expect(softFill(WHITE, { dark: true }, 'normal').a).toBeLessThan(0.2);
   });
 
   it('REX_WF_PIXELS: 1 and 0 decide; auto stays in cells until a person has signed the picture off', () => {
@@ -619,16 +583,13 @@ describe('shapes and lines in pixels (3b.4)', () => {
     for (const miss of [{ kitty: false }, { cell: null }, { bg: null }]) expect(startsInPixels('auto', { ...rexApp, ...miss }, true)).toBe(false);
   });
 
-  it('a new terminal background redraws the fills; an agent whose pane is open keeps room for its ↗', () => {
-    const graph = graphOfRun({ nodes: [{ id: 'a', type: 'agent', label: 'a', status: 'working', iter: 1, provider: 'claude', block_id: 'b1' }], edges: [] });
-    const scene = buildScene(graph);
-    const f = (bg: { r: number; g: number; b: number }, open?: Set<string>) => sceneToSprites(graph, scene, { ox: 0, oy: 0 }, palette(true), { dark: true, bg }, { cols: 80, rows: 20 }, open);
+  it('another theme redraws the cards', () => {
+    const g = { ...SCENE_GRAPH, selection: 'impl' };
+    const f = (dark: boolean) => sceneToSprites(g, buildScene(g), { ox: 0, oy: 0 }, palette(dark), { dark }, { cols: 80, rows: 20 });
     const L = new SpriteLayer({ cell: { w: 8, h: 16 } });
-    L.frame(f({ r: 0, g: 0, b: 0 }));
-    L.frame(f({ r: 0, g: 43, b: 54 }));
-    expect(L.stats.rasterNodes).toEqual(['a']);
-    const width = (n: [number, number] | null) => n![1] - n![0];
-    expect(width(f({ r: 0, g: 0, b: 0 }, new Set(['b1'])).nodes[0]!.notch) - width(f({ r: 0, g: 0, b: 0 }).nodes[0]!.notch)).toBe(2);
+    L.frame(f(true));
+    L.frame(f(false));
+    expect([...L.stats.rasterNodes].sort()).toEqual(['impl', 'review']);
   });
 });
 

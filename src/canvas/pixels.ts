@@ -86,10 +86,10 @@ export class PixelTier {
    * `area` is the graph rect in screen cells: `left`/`top` place (and crop) the sprites there, so they
    * never reach the editor's toolbar or toolbox (M6).
    */
-  frame(g: GraphViewModel | null, scene: Scene | null, view: Pan, p: Palette, area: { cols: number; rows: number; left?: number; top?: number }, overlay: boolean, openPanes?: ReadonlySet<string>): string {
+  frame(g: GraphViewModel | null, scene: Scene | null, view: Pan, p: Palette, area: { cols: number; rows: number; left?: number; top?: number }, overlay: boolean): string {
     if (!this.layer) return '';
     this.cellChanged = false;
-    const f = g && scene ? sceneToSprites(g, scene, view, p, this.theme, { cols: area.cols, rows: overlay ? 0 : area.rows, left: area.left, top: area.top }, openPanes) : EMPTY;
+    const f = g && scene ? sceneToSprites(g, scene, view, p, this.theme, { cols: area.cols, rows: overlay ? 0 : area.rows, left: area.left, top: area.top }) : EMPTY;
     return this.layer.frame(f);
   }
 

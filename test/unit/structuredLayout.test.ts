@@ -1,13 +1,17 @@
 /** Milestone 3b.1: the structured layout engine shared by the live monitor and the editor. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { LAYOUT_MODES, layoutIn } from '../../src/canvas/autoLayout.ts';
-import { type Box, exitRun, routeCells } from '../../src/canvas/layout.ts';
+import { type Box, routeCells } from '../../src/canvas/layout.ts';
+import { layoutInput } from '../../src/canvas/flow.ts';
 import { midRow } from '../../src/canvas/shapes.ts';
-import { type Scene, buildScene, fitScene, layoutInput } from '../../src/canvas/renderer.ts';
+import { type Scene, SceneCache, buildScene } from '../../src/canvas/renderer.ts';
 import { TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
 import { type Raw, graphOf } from './helpers/graph.ts';
+
+/** The layout by ranks, which takes every graph that is no calm plan. The calm one has its tests in calmGraph.test.ts. */
+vi.mock('../../src/canvas/flow.ts', async (real) => ({ ...(await real<typeof import('../../src/canvas/flow.ts')>()), flowOf: () => null }));
 
 const COLS = [80, 90, 100, 110, 120, 130, 140, 150, 160];
 const manual = (name: string) => JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '../fixtures/templates-manual', `${name}.json`), 'utf8')) as Raw;
@@ -28,10 +32,7 @@ function problems(s: Scene): string[] {
     const cells = routeCells(r.points);
     for (const b of boxes) if (cells.some(([x, y]) => hits({ id: '', x, y, w: 1, h: 1 }, b))) out.push(`${r.edge.id} runs through ${b.id}`);
     const l = r.label;
-    // A gate's name for an exit sits on the line between its diamond and its box's edge.
-    const [lead] = exitRun(r, s.boxes);
-    const from = l && lead && l.y === lead[1] && l.x > lead[0] ? s.boxes.get(r.edge.from) : null;
-    if (l) for (const b of boxes) if (b !== from && hits({ id: '', x: l.x, y: l.y, w: l.text.length, h: 1 }, b)) out.push(`label ${l.text} is under ${b.id}`);
+    if (l) for (const b of boxes) if (hits({ id: '', x: l.x, y: l.y, w: l.text.length, h: 1 }, b)) out.push(`label ${l.text} is under ${b.id}`);
     for (const o of s.routes) {
       if (o === r || !o.label) continue;
       const m = o.label;
@@ -138,7 +139,7 @@ describe('structured layout: rules', () => {
   });
 
   it('picks the roomiest density that fits, and changes it only when another one is due', () => {
-    const snap = graphOf(template('panel'));
+    const snap = graphOf(template('pair'));
     const input = layoutInput(snap);
     const widths = LAYOUT_MODES.map((m) => Math.max(...[...layoutIn(m, input.nodes, input.edges).boxes.values()].map((b) => b.x + b.w)));
     expect(widths[0]).toBeGreaterThan(widths[1]!);
@@ -146,11 +147,12 @@ describe('structured layout: rules', () => {
     expect(buildScene(snap, { cols: widths[0]! + 1 }).mode).toBe('wide');
     expect(buildScene(snap, { cols: widths[1]! + 1 }).mode).toBe('compact');
     expect(buildScene(snap, { cols: widths[2]! + 1 }).mode).toBe('narrow');
-    expect(buildScene(snap, { cols: 80 }).mode).toBe('tight');
+    expect(buildScene(snap, { cols: widths[2]! - 1 }).mode).toBe('tight');
     expect(buildScene(graphOf(template('gated')), { cols: 160 }).mode).toBe('compact'); // it scrolls anyway
-    const s = buildScene(snap, { cols: 160 });
-    expect(fitScene(snap, s, 158)).toBe(s);
-    expect(fitScene(snap, s, 80).mode).toBe('tight');
+    const scenes = new SceneCache();
+    const s = scenes.get(snap, widths[0]! + 3);
+    expect(scenes.get(snap, widths[0]! + 1)).toBe(s);
+    expect(scenes.get(snap, 80).mode).toBe('tight');
   });
 
   it('editing one branch leaves the order of its siblings alone', () => {

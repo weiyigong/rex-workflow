@@ -9,7 +9,7 @@ import { AgentForm } from '../../src/canvas/agentForm.ts';
 import { agentProblem } from '../../src/canvas/agentLibrary.ts';
 import { Screen } from '../../src/canvas/buffer.ts';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
-import { exitRun, routeCells } from '../../src/canvas/layout.ts';
+import { routeCells } from '../../src/canvas/layout.ts';
 import { edgeAt, edgeIndex } from '../../src/canvas/overlay.ts';
 import { PRESETS } from '../../src/canvas/presets.ts';
 import { palette } from '../../src/canvas/renderer.ts';
@@ -247,12 +247,12 @@ describe('8 · the line out of a gate', () => {
     edges: [{ from: 'start.out', to: 'review_gate' }, { from: 'review_gate.approved', to: 'done' }, { from: 'review_gate.rejected', to: 'fix' }, { from: 'fix.ok', to: 'done' }],
   };
 
-  it('a drop anywhere on it, from the diamond on, inserts into that edge', () => {
+  it('a drop anywhere on it, from the border on, inserts into that edge', () => {
     for (const id of ['review_gate.approved->done', 'review_gate.rejected->fix']) {
       const { a } = open(GATED, { toolbox: true });
       const r = a.scene.routes.find((q: any) => q.edge.id === id);
-      const cells = routeCells(exitRun(r, a.scene.boxes));
-      expect(cells.length).toBeGreaterThan(4);
+      const cells = routeCells(r.points);
+      expect(cells.length).toBeGreaterThan(1);
       for (const [i, [x, y]] of cells.entries()) {
         const h = open(GATED, { toolbox: true });
         const at = toScreen(h.a.view, h.a.layout().graph, x, y);
@@ -271,7 +271,7 @@ describe('8 · the line out of a gate', () => {
     const { a } = open(generateWorkflow('gated'), { cols: 200, rows: 60 });
     const idx = edgeIndex(a.scene);
     for (const r of a.scene.routes)
-      for (const [x, y] of routeCells(exitRun(r, a.scene.boxes))) {
+      for (const [x, y] of routeCells(r.points)) {
         seen++;
         expect(idx.has(`${x},${y}`)).toBe(true);
       }
@@ -513,24 +513,25 @@ describe('2.4 · next to the line out of a gate', () => {
     const { a } = open(HALF);
     const b = a.scene.boxes.get('review_gate');
     const r = a.scene.routes.find((q: any) => q.edge.id === 'review_gate.approved->done');
-    const [[x0, line]] = exitRun(r, a.scene.boxes) as [[number, number]];
+    const [[x0, line]] = r.points as [[number, number]];
     expect(portRows(b).length).toBeGreaterThan(1);
     for (let y = b.y; y < b.y + b.h; y++)
-      for (const x of [x0, x0 + 3, b.x + b.w - 1]) {
+      for (const x of [b.x + b.w - 2, b.x + b.w - 1, x0]) {
+        if (x === x0 && y !== line) continue; // outside a near miss counts
         const h = open(HALF, { toolbox: true });
         h.drag(toolCell(h, 'command'), toScreen(h.a.view, h.a.layout().graph, x, y));
         const inserted = edges(h).includes('review_gate.approved->command_1');
-        expect(inserted, `${x},${y}`).toBe(y === line);
-        if (y !== line) expect(edges(h)).toEqual(HALF.edges.map((e) => `${e.from}->${e.to}`));
+        expect(inserted, `${x},${y}`).toBe(x === x0);
+        if (x !== x0) expect(edges(h)).toEqual(HALF.edges.map((e) => `${e.from}->${e.to}`));
       }
   });
 
   it('an excluded exit never gives way to the one beside it; outside the gate a near miss still counts', () => {
-    const both = { ...HALF, edges: [...HALF.edges, { from: 'review_gate.rejected', to: 'done' }] };
+    const both = { ...HALF, nodes: HALF.nodes.map((n, i) => ({ ...n, ui: { x: 40 + 200 * i, y: 100 } })), edges: [...HALF.edges, { from: 'review_gate.rejected', to: 'done' }] };
     const { a } = open(both);
     const idx = edgeIndex(a.scene);
     const r = a.scene.routes.find((q: any) => q.edge.id === 'review_gate.approved->done');
-    const [[x, y]] = exitRun(r, a.scene.boxes) as [[number, number]];
+    const [[x, y]] = r.points as [[number, number]];
     expect(edgeAt(idx, x, y)).toBe('review_gate.approved->done');
     expect(edgeAt(idx, x, y, (e) => e === 'review_gate.approved->done')).toBeNull();
     const into = a.scene.routes.find((q: any) => q.edge.id === 'start.out->review_gate').points;
