@@ -1,6 +1,7 @@
 /** A run that waits at its land gate, and what the daemon answers when a choice needs a confirm. */
 import { vi } from 'vitest';
-import type { ConfirmInfo, EdgeDelivery, NodeView, RunSnapshot } from '../../../src/schema/ipc.ts';
+import type { RunHost } from '../../../src/engine/reconciler.ts';
+import type { ConfirmInfo, EdgeDelivery, GateAnswer, NodeView, RunSnapshot } from '../../../src/schema/ipc.ts';
 import { landingText } from '../../../src/engine/render.ts';
 
 /** Later on a fake clock: the same key is then pressed again, not held down. */
@@ -46,7 +47,23 @@ export function decision(o: { gate?: Partial<NodeView>; nodes?: NodeView[]; edge
   };
 }
 
-export function needs(over: Partial<ConfirmInfo> = {}): { ok: false; needs_confirm: ConfirmInfo } {
-  const info = { choice: 'approved', label: 'Approve', approved_sha: SHA, commit_count: 3, tests: 'passed', test_status: 'passed' as const, overrides: [], ...over };
-  return { ok: false, needs_confirm: { ...info, text: over.text ?? landingText('Land changes onto main?', info.approved_sha, info.commit_count, 'main', info.tests, info.overrides, !!info.ack_required) } };
+/** Asks, then sends what a client sends that was shown the answer and said yes: `sha` and `ack` for it to say something else than it was shown. */
+export async function agree(host: Pick<RunHost, 'gateDecide'>, gate: string, iter: number, choice: string, note: string | null = null, sha?: string, ack?: string): Promise<GateAnswer> {
+  const first = await host.gateDecide(gate, iter, choice, note);
+  if (first.ok) return first;
+  const { audit_version, integration_sha } = first.needs_confirm;
+  return host.gateDecide(gate, iter, choice, note, { confirm_sha: sha ?? integration_sha ?? 'none', audit_version, ack_untested: ack ?? null });
+}
+
+export const AUDIT = 'audit-1';
+export const BASE = 'ba5e000000000000000000000000000000000000';
+
+/** The daemon's question. `test_status` and `ack_required` for short. */
+export function needs({ test_status = 'passed', ack_required = false, ...over }: Partial<ConfirmInfo> & { test_status?: ConfirmInfo['tests']['status']; ack_required?: boolean } = {}): { ok: false; needs_confirm: ConfirmInfo } {
+  const info = {
+    audit_version: AUDIT, choice: 'approved', label: 'Approve', question: 'Land changes onto main?', branch: 'main', base_sha: BASE, integration_sha: SHA as string | null, commit_count: 3,
+    diff_status: { status: 'ok' as const, base_sha: BASE, head_sha: over.integration_sha ?? SHA, empty: false }, routes: [{ edge: 'land_gate.approved->land', to: 'land', kind: 'forward' as const }],
+    tests: { status: test_status, outcomes: [] }, overrides: [], requires_ack: ack_required, ...over,
+  };
+  return { ok: false, needs_confirm: { ...info, text: over.text ?? landingText(info.question, info.integration_sha, info.commit_count, 'main', info.tests.status, info.overrides, info.requires_ack) } };
 }

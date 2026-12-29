@@ -715,8 +715,8 @@ end
 local PRESETS = {
   { id = "solo", title = "Solo", subtitle = "one agent in a new worktree; you approve the merge" },
   { id = "pair", title = "Pair", subtitle = "a coder and a reviewer; you approve the merge" },
-  { id = "discuss", title = "Discuss", subtitle = "two agents talk it through; report only" },
-  { id = "panel", title = "Panel", subtitle = "several agents answer, one synthesizes; report only" },
+  { id = "discuss", title = "Discuss", subtitle = "two agents talk it through; no managed merge" },
+  { id = "panel", title = "Panel", subtitle = "several agents answer, one synthesizes; no managed merge" },
 }
 local MORE_TEMPLATES = {
   { id = "team", title = "Team", subtitle = "planner, parallel coders, reviewer; you approve the merge" },
@@ -1610,7 +1610,7 @@ local function start_run(ctx, args)
       local last = last_launch(repo)
       local items = {
         { id = "panel", title = "Ask open agents", subtitle = "agents open in Rex answer; one of them writes the report" },
-        { id = "discuss", title = "Discuss between open agents", subtitle = "two agents open in Rex talk it through; report only" },
+        { id = "discuss", title = "Discuss between open agents", subtitle = "two agents open in Rex talk it through; no managed merge" },
         sample,
       }
       if last ~= nil then table.insert(items, 1, { id = "last", title = "Last: " .. launch_label(last), subtitle = table.concat(launch_args(last), " ") }) end

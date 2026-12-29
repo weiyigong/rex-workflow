@@ -2,11 +2,12 @@
  * Takes the user from a block to an agent's pane, to an exact step in a run's canvas, or to a rex-wf program
  * in a new tab. It decides nothing. All of it asks Rex, so no method of a block may wait for it.
  */
-import path from 'node:path';
+import fs from 'node:fs';
 import { openFloatingPane } from '../canvas/filePane.ts';
 import { needsAttention } from '../schema/attention.ts';
 import type { FocusTarget, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type PresentationHost, paneEnv } from '../engine/presentationHost.ts';
+import { PAGER_COPY_SH, type PagerCopy, copyForPager } from '../engine/runFiles.ts';
 import { type PanePlace, type RexClient, shellBlock } from '../engine/rexClient.ts';
 
 /** A step of a run, as a list shows it. */
@@ -101,8 +102,20 @@ export class Navigator {
     return { status: 'focused', message: `opened ${p.label}`, ...(w.block_ids[0] ? { block_id: w.block_ids[0] } : {}) };
   }
 
-  /** Files to read, in a pager over the block. The pager is the one that the pane's own environment names. */
-  view(from: string, label: string, files: string[]): Promise<void> {
-    return openFloatingPane(this.rex, from, () => ({ label: `view ${label}`, argv: ['/bin/sh', '-c', '${PAGER:-less -R} "$@"', 'sh', ...files], cwd: path.dirname(files[0]!) }));
+  /**
+   * Files of a run to read, in a pager over the block. The pager is the one that the pane's own environment names, and
+   * what it gets are copies of what was checked once Rex had said where the pane goes. `root`: of `runRoot`.
+   */
+  async view(from: string, label: string, files: string[], root: string | null): Promise<void> {
+    let copy: PagerCopy | null = null;
+    try {
+      await openFloatingPane(this.rex, from, () => {
+        copy = copyForPager(files, root);
+        return { label: `view ${label}`, argv: ['/bin/sh', '-c', PAGER_COPY_SH, 'sh', copy.dir, ...copy.names], cwd: copy.dir };
+      });
+    } catch (e) {
+      if (copy) fs.rmSync((copy as PagerCopy).dir, { recursive: true, force: true }); // no pane does it
+      throw e;
+    }
   }
 }

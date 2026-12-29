@@ -13,6 +13,9 @@ export const SIGNAL_USAGE = 'usage: rex-wf signal --run <id> [--started-at <iso>
 const MANY = { type: 'string', multiple: true } as const;
 const ISO_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/;
 
+/** When a run began, as `--started-at` says it: the same moment as its snapshot writes it. Null: that is no such time. */
+export const startOption = (at: string): string | null => (ISO_RE.test(at) ? isoTime(Date.parse(at)) : null);
+
 export interface SignalRequest {
   run_id: string;
   node: string;
@@ -54,7 +57,7 @@ export function parseSignalArgs(args: readonly string[]): SignalRequest & { json
   const id = signalIdProblem(v['signal-id']);
   if (id) throw bad(`--signal-id: ${id}`);
   const at = v['started-at'];
-  const started = at === undefined ? null : ISO_RE.test(at) ? isoTime(Date.parse(at)) : null;
+  const started = at === undefined ? null : startOption(at);
   if (at !== undefined && !started) throw bad(`--started-at must be the time at which the run began, as rex-wf status shows it (got "${at}")`);
   const data = new Map<string, string>();
   for (const kv of given.data ?? []) {

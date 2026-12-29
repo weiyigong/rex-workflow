@@ -1,4 +1,5 @@
 /** The Home block: what it lists, what it opens, and that looking at it starts and writes nothing. */
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -428,9 +429,19 @@ describe('the way to a new tab', () => {
   it('opens files over the tab of the block, and says when that tab is gone', async () => {
     const rex = rexOf();
     const nav = new Navigator(rex as never, {} as never, { bin: 'rex-wf' });
-    await nav.view('h', 'Review file', ['/run/gate.md']);
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-nav-')));
+    const file = path.join(root, 'nodes', 'gate.md');
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, 'review');
+    await nav.view('h', 'Review file', [file], root);
     expect(rex.newFloating.mock.calls[0]!.slice(0, 2)).toEqual(['s1', 'w1']);
-    expect(rex.newFloating.mock.calls[0]![2]).toMatchObject({ label: 'view Review file', argv: ['/bin/sh', '-c', '${PAGER:-less -R} "$@"', 'sh', '/run/gate.md'], cwd: '/run' });
-    await expect(nav.view('gone', 'x', ['/run/gate.md'])).rejects.toThrow('gone');
+    const { label, argv, cwd } = rex.newFloating.mock.calls[0]![2];
+    expect([label, argv.slice(3)]).toEqual(['view Review file', ['sh', cwd, 'nodes/gate.md']]);
+    // The pager gets a copy, which nothing in the run can change any more, and which goes with it.
+    fs.writeFileSync(file, 'changed');
+    expect(execFileSync(argv[0], argv.slice(1), { cwd, env: { PATH: process.env.PATH, PAGER: 'cat' }, encoding: 'utf8' })).toBe('review');
+    expect(fs.existsSync(cwd)).toBe(false);
+    await expect(nav.view('gone', 'x', [file], root)).rejects.toThrow('gone');
+    fs.rmSync(root, { recursive: true });
   });
 });

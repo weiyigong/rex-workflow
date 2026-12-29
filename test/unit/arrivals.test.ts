@@ -249,7 +249,7 @@ describe('discussion termination', () => {
     const line = 'round limit reached; consensus: unresolved; completed exchanges: 4';
     expect(fs.readFileSync(r.file('gate', 1, 'gate.md'), 'utf8')).toContain(`Discussion: ${line}`);
     expect(r.host.snapshot().nodes.find((n) => n.id === 'gate')!.detail).toBe(`discussion: ${line}`);
-    await r.host.gateDecide('gate', 1, 'approve', null, null, null);
+    await r.host.gateDecide('gate', 1, 'approve', null);
     for (let i = 0; i < 50 && !r.host.ended; i++) await r.host.kick();
     const report = fs.readFileSync(r.file('report', 1, 'report.md'), 'utf8');
     expect(report).toContain('- **Ended:** round limit reached\n- **Consensus:** unresolved\n- **Completed exchanges:** 4\n');

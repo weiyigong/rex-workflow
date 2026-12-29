@@ -48,6 +48,8 @@ export interface PresentationHost {
   open(run: PresentedRun, o: { title: string; key: string }): Promise<Presentation>;
   /** The run's canvas pane, if it is still there. */
   find(run: PresentedRun): Promise<string | null>;
+  /** The canvas pane is there and stays empty: what draws it has been gone for a while. Not so for one that was closed. */
+  lost(run: PresentedRun): Promise<boolean>;
   /** Select exactly `(node, iter)` in a canvas of the run and take the user there from their pane `from`. */
   focus(from: string | null, run: PresentedRun, target: FocusTarget): Promise<FocusOutcome>;
   close(run: PresentedRun): Promise<void>;
@@ -169,6 +171,11 @@ export class TerminalPresentationHost implements PresentationHost {
   async find(run: PresentedRun): Promise<string | null> {
     // When Rex cannot say, the pane counts as there: a second canvas is worse than a late one.
     return run.canvas && (await this.rex.blockExists(run.canvas).catch(() => true)) ? run.canvas : null;
+  }
+
+  /** A canvas in a terminal draws itself: when that ends, there is a shell. */
+  async lost(_run: PresentedRun): Promise<boolean> {
+    return false;
   }
 
   /** One after the other for each run: whether it has a canvas is only known until somebody opens one. */
@@ -350,6 +357,14 @@ export class BlockPresentationHost extends TerminalPresentationHost {
   /** A plugin keeps its state folder as long as it runs, so what it says of that is asked once. */
   protected override refused(e: unknown): void {
     if (this.pid !== null && String(e instanceof RexError ? `${e.message} ${e.stderr}` : e).includes(OTHER_STATE)) foreign.set(this.rex, this.pid);
+  }
+
+  override async lost(run: PresentedRun): Promise<boolean> {
+    if (!run.canvas || this.native.get(run.canvas) === false) return false;
+    const was = this.looked.get(run.canvas);
+    if (was?.since === null && Date.now() - was.at < HEALTHY_MS) return false; // a run works for hours: Rex is not asked each time
+    // `find` says null of both: only what is still there can be lost.
+    return !(await this.find(run)) && !!(await super.find(run));
   }
 
   /**

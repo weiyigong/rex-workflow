@@ -19,7 +19,7 @@ import type { RunEvent } from '../../src/schema/events.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
 import { isNoopTestCmd, renderParamsOnly } from '../../src/schema/template.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
-import { later } from './helpers/decision.ts';
+import { AUDIT, agree, later, needs } from './helpers/decision.ts';
 
 let tmp = '';
 const savedState = process.env.REX_WF_STATE_DIR;
@@ -177,7 +177,7 @@ describe('isNoopTestCmd / renderParamsOnly', () => {
   it('a comment-only test command records SKIPPED end to end', async () => {
     const { host, head } = await atGate(pipeline('{{params.test_cmd}}'), { test_cmd: '# TODO' });
     expect(host.core.state.tests.get(head)).toBe('skipped');
-    expect(needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null)).ack_required).toBe(true);
+    expect(needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null)).requires_ack).toBe(true);
   });
 
   it('renders params-only commands, and refuses anything else (an unresolved ref is not "unset")', () => {
@@ -223,21 +223,21 @@ describe('a no-op test command records SKIPPED', () => {
 describe('landing untested code needs a commit-pinned acknowledgment', () => {
   it('asks for the ack, refuses a plain confirm and a wrong-SHA ack, lands with the right ack', async () => {
     const { repo, host, head } = await atGate(pipeline('{{params.test_cmd}}'));
-    const first = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null));
-    expect(first).toMatchObject({ approved_sha: head, ack_required: true, test_status: 'skipped', tests: 'SKIPPED' });
+    const first = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null));
+    expect(first).toMatchObject({ integration_sha: head, requires_ack: true, tests: { status: 'skipped', outcomes: [{ node: 'test', status: 'skipped' }] } });
     expect(first.text).toMatch(/^Approve: [0-9a-f]{10} \(1 commit over main\); tests: SKIPPED \(no test command ran\); press A to land untested code$/);
     // Plain confirm (the old `y`): refused again with the same question.
-    const plain = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, head));
+    const plain = needsConfirm(await agree(host, 'land_gate', 1, 'approved', null, head));
     expect(plain).toEqual(first);
     // An ack for another SHA does not count.
-    const wrong = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, head, 'deadbeef'));
-    expect(wrong.ack_required).toBe(true);
+    const wrong = needsConfirm(await agree(host, 'land_gate', 1, 'approved', null, head, 'deadbeef'));
+    expect(wrong.requires_ack).toBe(true);
     // An ack without the confirm is not enough either.
-    expect(needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null, head)).ack_required).toBe(true);
+    expect(needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, { confirm_sha: null, audit_version: first.audit_version, ack_untested: head })).requires_ack).toBe(true);
     expect(host.core.state.overrides).toEqual([]);
     expect(pending(host, 'land_gate')).toBe(true);
 
-    expect((await host.gateDecide('land_gate', 1, 'approved', null, head, head)).ok).toBe(true);
+    expect((await agree(host, 'land_gate', 1, 'approved', null, head, head)).ok).toBe(true);
     expect(host.core.state.overrides).toMatchObject([{ kind: 'untested_ack', node: 'land_gate', sha: head, note: 'landed without tests: no test command ran' }]);
     await until(host, 'end', () => host.ended);
     expect(host.core.state.ended?.outcome).toBe('completed');
@@ -268,42 +268,42 @@ describe('landing untested code needs a commit-pinned acknowledgment', () => {
     const done = events(host).find((e) => e.t === 'node_completed' && e.node === 'test');
     expect(done).toMatchObject({ test_status: 'skipped', test_sha: head });
     const again = RunHost.open(repo, host.paths.runId, { rex: fakeRex });
-    for (const h of [host, again]) expect(needsConfirm(await h.gateDecide('land_gate', 1, 'approved', null, null))).toMatchObject({ approved_sha: head, ack_required: true, test_status: 'skipped' });
-    expect(needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, head)).ack_required).toBe(true);
+    for (const h of [host, again]) expect(needsConfirm(await h.gateDecide('land_gate', 1, 'approved', null))).toMatchObject({ integration_sha: head, requires_ack: true, tests: { status: 'skipped' } });
+    expect(needsConfirm(await agree(host, 'land_gate', 1, 'approved', null, head)).requires_ack).toBe(true);
   });
   it('the same forms with a real test need no ack', async () => {
     for (const argv of [['sh', '-c', 'test -f "$1"', '_', '{{run.input}}'], ['env', 'A={{run.input}}', 'test', '-f', 'f.txt']]) {
       const { host } = await atGate(withArgv({ argv }), {}, 'f.txt');
-      const c = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null));
-      expect([c.test_status, c.ack_required]).toEqual(['passed', undefined]);
+      const c = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null));
+      expect([c.tests.status, c.requires_ack]).toEqual(['passed', false]);
     }
   });
 
   it('a user note on the ack is recorded as the override note', async () => {
     const { host, head } = await atGate(pipeline('true'));
-    expect((await host.gateDecide('land_gate', 1, 'approved', 'docs only', head, head)).ok).toBe(true);
+    expect((await agree(host, 'land_gate', 1, 'approved', 'docs only', head, head)).ok).toBe(true);
     expect(host.core.state.overrides).toMatchObject([{ kind: 'untested_ack', sha: head, note: 'docs only' }]);
   });
 
   it('the ack is pinned: a new commit afterwards hits the hard refusal', async () => {
     const { host, head, integ } = await atGate(pipeline('true'));
-    needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null));
+    const { audit_version } = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null));
     sh(integ, 'commit', '--allow-empty', '-qm', 'later');
-    await expect(host.gateDecide('land_gate', 1, 'approved', null, head, head)).rejects.toThrow(/moved since this gate opened/);
-    await expect(host.gateDecide('land_gate', 1, 'approved', null, null)).rejects.toThrow(/was never tested/);
+    await expect(host.gateDecide('land_gate', 1, 'approved', null, { confirm_sha: head, audit_version, ack_untested: head })).rejects.toThrow(/moved since this gate opened/);
+    await expect(host.gateDecide('land_gate', 1, 'approved', null)).rejects.toThrow(/was never tested/);
     const now = sh(integ, 'rev-parse', 'HEAD');
-    await expect(host.gateDecide('land_gate', 1, 'approved', null, now, now)).rejects.toThrow(/was never tested/);
+    await expect(host.gateDecide('land_gate', 1, 'approved', null, { confirm_sha: now, audit_version, ack_untested: now })).rejects.toThrow(/was never tested/);
     expect(host.core.state.overrides).toEqual([]);
     expect(fs.readFileSync(path.join(host.paths.iterDir('land_gate', 1), 'gate.md'), 'utf8')).toContain('Tests at this SHA: not run');
   });
 
   it('workflows without a test node are unchanged: plain confirm, no ack, no override', async () => {
     const { repo, host, head } = await atGate(pipeline(null));
-    const c = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null));
-    expect(c.ack_required).toBeUndefined();
-    expect(c.test_status).toBe('n/a');
+    const c = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null));
+    expect(c.requires_ack).toBe(false);
+    expect(c.tests.status).toBe('n/a');
     expect(c.text).toMatch(/; tests: not run$/);
-    expect((await host.gateDecide('land_gate', 1, 'approved', null, head)).ok).toBe(true);
+    expect((await agree(host, 'land_gate', 1, 'approved', null, head)).ok).toBe(true);
     await until(host, 'end', () => host.ended);
     expect(sh(repo, 'rev-parse', 'main')).toBe(head);
     expect(host.core.state.overrides).toEqual([]);
@@ -312,10 +312,10 @@ describe('landing untested code needs a commit-pinned acknowledgment', () => {
 
   it('a passed test needs no ack', async () => {
     const { host, head } = await atGate(pipeline('test -f f.txt'));
-    const c = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null));
-    expect(c).toMatchObject({ tests: 'passed', test_status: 'passed' });
-    expect(c.ack_required).toBeUndefined();
-    expect((await host.gateDecide('land_gate', 1, 'approved', null, head)).ok).toBe(true);
+    const c = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null));
+    expect(c).toMatchObject({ tests: { status: 'passed' } });
+    expect(c.requires_ack).toBe(false);
+    expect((await agree(host, 'land_gate', 1, 'approved', null, head)).ok).toBe(true);
   });
 
   // Review finding: gate → test → land decides before the tests ran, so the gate cannot ask for the ack;
@@ -337,10 +337,10 @@ describe('landing untested code needs a commit-pinned acknowledgment', () => {
   it('a skipped test after the landing gate holds the land step instead of landing unacknowledged', async () => {
     const { repo, host, head } = await atGate(testAfterGate('{{params.test_cmd}}'));
     const base = sh(repo, 'rev-parse', 'main');
-    const c = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null));
-    expect(c.test_status).toBe('not run');
-    expect(c.ack_required).toBeUndefined();
-    expect((await host.gateDecide('land_gate', 1, 'approved', null, head)).ok).toBe(true);
+    const c = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null));
+    expect(c.tests.status).toBe('not run');
+    expect(c.requires_ack).toBe(false);
+    expect((await agree(host, 'land_gate', 1, 'approved', null, head)).ok).toBe(true);
     await until(host, 'land hold', () => [...host.core.state.holds.values()].some((h) => h.node === 'land'));
     expect(host.core.state.tests.get(head)).toBe('skipped');
     const hold = [...host.core.state.holds.values()].find((h) => h.node === 'land')!;
@@ -405,8 +405,8 @@ describe('landing untested code needs a commit-pinned acknowledgment', () => {
 
   async function ackedThenFailed(after: 'land' | 'gate') {
     const ctx = await atGate(ackThenFail(after));
-    expect(needsConfirm(await ctx.host.gateDecide('land_gate', 1, 'approved', null, null)).ack_required).toBe(true);
-    expect((await ctx.host.gateDecide('land_gate', 1, 'approved', null, ctx.head, ctx.head)).ok).toBe(true);
+    expect(needsConfirm(await ctx.host.gateDecide('land_gate', 1, 'approved', null)).requires_ack).toBe(true);
+    expect((await agree(ctx.host, 'land_gate', 1, 'approved', null, ctx.head, ctx.head)).ok).toBe(true);
     expect(ctx.host.core.state.overrides).toMatchObject([{ kind: 'untested_ack', sha: ctx.head }]);
     await until(ctx.host, 'real test failed', () => ctx.host.core.state.tests.get(ctx.head) === 'failed');
     return { ...ctx, base: sh(ctx.repo, 'rev-parse', 'main') };
@@ -424,16 +424,16 @@ describe('landing untested code needs a commit-pinned acknowledgment', () => {
   it('nor lets a later landing gate approve it (landingPrecheck)', async () => {
     const { repo, host, head, base } = await ackedThenFailed('gate');
     await until(host, 'final gate', () => pending(host, 'final_gate'));
-    await expect(host.gateDecide('final_gate', 1, 'approved', null, null)).rejects.toThrow(new RegExp(`integration ${head.slice(0, 10)} failed its tests and no override path was taken`));
-    await expect(host.gateDecide('final_gate', 1, 'approved', null, head, head)).rejects.toThrow(/failed its tests/);
+    await expect(host.gateDecide('final_gate', 1, 'approved', null)).rejects.toThrow(new RegExp(`integration ${head.slice(0, 10)} failed its tests and no override path was taken`));
+    await expect(agree(host, 'final_gate', 1, 'approved', null, head, head)).rejects.toThrow(/failed its tests/);
     expect(pending(host, 'final_gate')).toBe(true);
     expect(sh(repo, 'rev-parse', 'main')).toBe(base);
   });
 
   it('a real test after the landing gate still lands', async () => {
     const { repo, host, head } = await atGate(testAfterGate('test -f f.txt'));
-    needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null));
-    expect((await host.gateDecide('land_gate', 1, 'approved', null, head)).ok).toBe(true);
+    needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null));
+    expect((await agree(host, 'land_gate', 1, 'approved', null, head)).ok).toBe(true);
     await until(host, 'end', () => host.ended);
     expect(host.core.state.ended?.outcome).toBe('completed');
     expect(sh(repo, 'rev-parse', 'main')).toBe(head);
@@ -458,9 +458,9 @@ describe('several test nodes at one SHA', () => {
   it('a no-op test finishing last does not turn a real pass into SKIPPED', async () => {
     const { host, head } = await atGate(twoTests('test -f f.txt', '{{params.test_cmd}}'));
     expect(host.core.state.tests.get(head)).toBe('passed');
-    const c = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null, null));
-    expect(c).toMatchObject({ tests: 'passed', test_status: 'passed' });
-    expect(c.ack_required).toBeUndefined();
+    const c = needsConfirm(await host.gateDecide('land_gate', 1, 'approved', null));
+    expect(c).toMatchObject({ tests: { status: 'passed' } });
+    expect(c.requires_ack).toBe(false);
   });
 
   it('nor hides a failure', async () => {
@@ -518,7 +518,7 @@ describe('legacy event logs (no test_status)', () => {
     await until(again, 'land gate', () => pending(again, 'land_gate'));
     expect(events(again).find((e) => e.t === 'node_completed' && e.node === 'test')).toMatchObject({ test_status: 'skipped', test_sha: head, summary: 'skipped: no test command' });
     expect(again.core.state.tests.get(head)).toBe('skipped');
-    expect(needsConfirm(await again.gateDecide('land_gate', 1, 'approved', null, null)).ack_required).toBe(true);
+    expect(needsConfirm(await again.gateDecide('land_gate', 1, 'approved', null)).requires_ack).toBe(true);
   });
 
   it('derive passed / failed from the verdict for a real command', async () => {
@@ -598,9 +598,9 @@ const ch = (c: string): Key => ({ kind: 'char', ch: c, ctrl: false, alt: false }
 const SHA = '1a2b3c4d5e6f';
 
 /** Opens the card and picks Approve; the daemon answers that it needs this confirm. */
-async function confirm(a: any, info: Partial<ConfirmInfo>): Promise<void> {
+async function confirm(a: any, info: Parameters<typeof needs>[0]): Promise<void> {
   const call = a.ipc.call;
-  a.ipc.call = async () => ({ ok: false, needs_confirm: { choice: 'approved', label: 'Approve', approved_sha: SHA, commit_count: 1, tests: 'passed', overrides: [], text: 'Approve: 1a2b3c4d5e (1 commit over main); tests: passed', ...info } });
+  a.ipc.call = async () => ({ ok: false, needs_confirm: needs({ question: 'Approve', integration_sha: SHA, commit_count: 1, ...info }).needs_confirm });
   await a.onKey(ch('1'));
   later();
   await a.onKey(ch('1'));
@@ -611,10 +611,10 @@ describe('canvas confirm with skipped tests', () => {
   beforeEach(() => void vi.useFakeTimers({ toFake: ['Date'] })); // for later()
   afterEach(() => vi.useRealTimers());
 
-  it('ack_required: shows the tests SKIPPED, refuses y until A, and sends ack_untested for the shown SHA', async () => {
+  it('requires_ack: shows the tests SKIPPED, refuses y until A, and sends ack_untested for the shown SHA', async () => {
     const { a, calls } = canvas();
     const text = 'Approve: 1a2b3c4d5e (1 commit over main); tests: SKIPPED (no test command ran); press A to land untested code';
-    await confirm(a, { tests: 'SKIPPED', test_status: 'skipped', ack_required: true, text });
+    await confirm(a, { test_status: 'skipped', ack_required: true, text });
     for (const s of ['Confirm 1a2b3c4d5e · tests SKIPPED', 'SKIPPED · no test command ran at this commit', '1 commit over main', '[ ] Land untested code at 1a2b3c4d5e']) expect(a.scr.dump()).toContain(s);
     await a.onKey(ch('y'));
     expect(calls).toEqual([]);
@@ -627,7 +627,7 @@ describe('canvas confirm with skipped tests', () => {
     expect(calls).toEqual([]);
     later();
     await a.onKey(ch('y'));
-    expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: SHA, ack_untested: SHA, expected_repo: '/repo' } }]);
+    expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: SHA, audit_version: AUDIT, ack_untested: SHA, expected_repo: '/repo' } }]);
     expect(a.mode.kind).toBe('normal');
   });
 
@@ -639,7 +639,7 @@ describe('canvas confirm with skipped tests', () => {
     await a.onKey(ch('A'));
     expect(calls).toEqual([]);
     await a.onKey(ch('y'));
-    expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: SHA, expected_repo: '/repo' } }]);
+    expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: SHA, audit_version: AUDIT, expected_repo: '/repo' } }]);
   });
 
   it('the help mentions A', () => {

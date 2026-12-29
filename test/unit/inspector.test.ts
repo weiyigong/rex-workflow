@@ -231,14 +231,14 @@ describe('a decision in a pane of 100 × 30', () => {
   });
 
   it('says one commit as one, and failed tests as FAILED', async () => {
-    const t = await start(ask({ commit_count: 1, tests: 'failed', test_status: 'failed' }));
+    const t = await start(ask({ commit_count: 1, test_status: 'failed' }));
     await t.press('2');
     expect(words(t)).toContain('1 commit over main');
     expect(words(t)).toContain('Tests FAILED');
   });
 
   it('lands untested code only after `A`', async () => {
-    const t = await start(ask({ ack_required: true, test_status: 'skipped', tests: 'skipped' }));
+    const t = await start(ask({ ack_required: true, test_status: 'skipped' }));
     await t.press('2');
     expect(words(t)).toContain('Tests SKIPPED');
     expect(words(t)).toContain('[ ] Land untested code at');
@@ -282,7 +282,7 @@ describe('a decision in a pane of 100 × 30', () => {
   });
 
   it('another commit, or another result of its tests, has to be confirmed anew', async () => {
-    for (const next of [ask({ approved_sha: 'f'.repeat(40) }), ask({ test_status: 'failed', tests: 'failed' })]) {
+    for (const next of [ask({ integration_sha: 'f'.repeat(40) }), ask({ test_status: 'failed' })]) {
       const t = await start();
       await t.press('2');
       // The daemon refuses what was confirmed, and says what holds now.
@@ -291,8 +291,8 @@ describe('a decision in a pane of 100 × 30', () => {
       await t.press('y');
       expect(t.a.mode.card.model.phase.kind).toBe('confirming');
       expect(t.a.mode.card.model.phase.acked).toBe(false);
-      const { approved_sha, test_status } = next.needs_confirm;
-      expect(words(t)).toContain(approved_sha!.slice(0, 10));
+      const { integration_sha, tests: { status: test_status } } = next.needs_confirm;
+      expect(words(t)).toContain(integration_sha!.slice(0, 10));
       expect(words(t)).toContain(test_status === 'failed' ? 'Tests FAILED' : 'Tests ✓ passed');
       const n = t.sent.length;
       await t.press('y'); // still held
@@ -504,7 +504,7 @@ describe('it can be read', () => {
       look(o);
     }
     const o = open(waiting(), 100, 30);
-    o.a.ipc.call = async () => needs({ choice: 'accept', ack_required: true, test_status: 'skipped', tests: 'skipped' });
+    o.a.ipc.call = async () => needs({ choice: 'accept', ack_required: true, test_status: 'skipped' });
     await o.press('d');
     later();
     await o.press('1', ...'words');

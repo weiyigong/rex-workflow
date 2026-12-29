@@ -18,6 +18,7 @@ import type { ProviderProbe } from '../engine/providers/detect.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { type Capture, type ReplyRex, captureReply, dropDraft, newDraftDir, saveReplies } from '../engine/replies.ts';
 import { RexClient } from '../engine/rexClient.ts';
+import { copyForPager } from '../engine/runFiles.ts';
 import { MAX_REPLIES } from '../engine/runInputs.ts';
 import { type RunIndexEntry, entryPaths, readRunsIndex, sameDir } from '../engine/runsIndex.ts';
 import { type AgentDefinitionInput, PROVIDERS } from '../schema/agents.ts';
@@ -42,7 +43,7 @@ export type HomeExit =
   | { kind: 'quit' }
   | { kind: 'canvas'; runId: string; focus?: FocusTarget }
   | { kind: 'edit'; file: string }
-  | { kind: 'pager'; files: string[] }
+  | { kind: 'pager'; files: string[]; root: string | null }
   /** `runId`: the id passed to `rex-wf run --run-id`, so `then: 'canvas'` knows which canvas to open. */
   | { kind: 'exec'; argv: string[]; cwd: string; then?: 'canvas'; runId?: string };
 
@@ -1083,9 +1084,9 @@ export class HomeApp {
 
   private viewRecent(e: RunIndexEntry): HomeExit | void {
     const paths = entryPaths(e);
-    const files = runFiles(e);
+    const { files, root } = runFiles(e);
     if (!files.length) return this.flash(`${e.run_id}: no summary yet (${e.artifacts_dir ? paths.summaryFile : path.relative(e.repo, paths.summaryFile)})`, true);
-    return { kind: 'pager', files };
+    return { kind: 'pager', files, root };
   }
 
   private async act(a: Act | undefined): Promise<void> {
@@ -1390,7 +1391,8 @@ function launchKeys(l: Launch): string {
 export interface HomeSteps {
   canvas(runId: string, focus?: FocusTarget): Promise<void>;
   edit(file: string): Promise<void>;
-  pager(files: string[]): Promise<void> | void;
+  /** `root`: the folder of the run that they are files of. */
+  pager(files: string[], root: string | null): Promise<void> | void;
   /** Runs argv with the terminal; returns its exit status. */
   exec(argv: string[], cwd: string): Promise<number> | number;
   /** Print `text` and wait for a key (so the output of exec can be read); `stop` ends the wait early. */
@@ -1433,7 +1435,7 @@ export async function runHome(app: Pick<HomeApp, 'run' | 'notify'>, steps: HomeS
           else await steps.canvas(exit.runId);
         }
         else if (exit.kind === 'edit') await steps.edit(exit.file);
-        else if (exit.kind === 'pager') await steps.pager(exit.files);
+        else if (exit.kind === 'pager') await steps.pager(exit.files, exit.root);
         else {
           const code = await steps.exec(exit.argv, exit.cwd);
           if (stopped) return stopped;
@@ -1485,9 +1487,14 @@ export function defaultHomeSteps(o: { repo: string | null; bin: string; stdin?: 
       const vopts = { repoAgents: loadRepoAgents(repo), forkProviders: FORK_PROVIDERS };
       await new EditorApp({ file, name: path.basename(file, '.json'), repo, bin: o.bin, vopts }).run();
     },
-    pager(files) {
+    pager(files, root) {
       const pager = process.env.PAGER || 'less -R';
-      foreground(() => spawnSync('/bin/sh', ['-c', `${pager} "$@"`, 'sh', ...files], { stdio: 'inherit' }));
+      const { dir, names } = copyForPager(files, root);
+      try {
+        foreground(() => spawnSync('/bin/sh', ['-c', `${pager} "$@"`, 'sh', ...names], { stdio: 'inherit', cwd: dir }));
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     },
     exec(argv, cwd) {
       // REX_WF_NODE stays: `rex-wf run` refuses inside a workflow node pane (no nested runs).

@@ -28,6 +28,8 @@ export interface ProviderAdapter {
   readonly id: Provider;
   /** CLI binary name. */
   readonly binary: string;
+  /** What `mode: "auto"` adds to its command line. Without it the agent asks as the user's own settings of it say. */
+  readonly autoArgs: readonly string[];
   /** argv (no shell) for a fresh launch / resume / fork. Prompt pointer travels in argv (zero race). */
   launchArgv(ctx: LaunchContext): string[];
   /** Whether resume / fork are supported by this adapter (M0-S1/S2/S4/S5). */

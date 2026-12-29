@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasApp, hookTrouble } from '../../src/canvas/app.ts';
+import { targetOf } from '../../src/schema/ipc.ts';
 import { previewLines } from '../../src/canvas/launchBox.ts';
 import { runHooks } from '../../src/cli/hooks.ts';
 import { buildPreview, formatPreview, planSha, runPreviewCli } from '../../src/cli/preview.ts';
@@ -137,7 +138,7 @@ describe('what others may see of it', () => {
       const paths = await create(repo, secret, { source });
       expect([mode(paths.frozenWorkflow), mode(paths.runDir)]).toEqual([0o600, 0o700]);
       const plain = await create(repoWith(), [hook(['true'])], { runId: 'r2' });
-      expect([mode(plain.frozenWorkflow), mode(plain.runDir)]).toEqual([0o600, 0o755]);
+      expect([mode(plain.frozenWorkflow), mode(plain.runDir)]).toEqual([0o600, 0o700]);
     } finally {
       process.umask(was);
     }
@@ -216,7 +217,7 @@ describe('the daemon', () => {
     const ds = readDeliveries(paths.hookDeliveriesFile)!;
     expect(ds.map((x) => [x.hook_id, x.event, x.state, x.attempts]).sort()).toEqual([['bad', 'finish', 'failed', 1], ['bad', 'gate', 'failed', 1], ['slow', 'finish', 'delivered', 1], ['slow', 'gate', 'delivered', 1]]);
     const log = readEvents(paths.eventsFile);
-    expect(log.map((e) => e.t)).toEqual(['run_started', 'rex_session', 'node_activated', 'gate_decided', 'node_completed', 'run_ended']);
+    expect(log.map((e) => e.t)).toEqual(['run_started', 'rex_session', 'node_activated', 'gate_decided', 'run_ended']);
     expect(JSON.stringify(log)).not.toMatch(/dlv_|"slow"|"bad"/);
   }, 20_000);
 
@@ -231,7 +232,7 @@ describe('the daemon', () => {
     return { got, url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}/`, close: () => new Promise((done) => (srv.closeAllConnections(), srv.close(done))) };
   }
 
-  it.each([['is stopped', (d: any) => d.handle('stop', { run_id: 'r1' }, null)], ['completes', decide]])('a run that %s while the daemon exits: the next one tells the end', async (_how, end) => {
+  it.each([['is stopped', (d: any) => d.handle('stop', targetOf(d.hosts.get('r1').snapshot()), null)], ['completes', decide]])('a run that %s while the daemon exits: the next one tells the end', async (_how, end) => {
     const repo = repoWith();
     const { got, url, close } = await receiver();
     const paths = await create(repo, [hook(['sleep', '0.5'], { id: 'slow', events: ['gate'] }), { id: 'web', events: ['finish'], target: { type: 'webhook', url } }]);
@@ -355,7 +356,7 @@ describe('the daemon', () => {
           d.evict('r1', h);
           fs.appendFileSync(paths.eventsFile, `${JSON.stringify({ t: 'hold_cleared', id: hold.id, action: 'retry', at: new Date().toISOString() })}\n`);
           daemon().attach(repo, 'r1');
-        } else await d.handle('recover', { run_id: 'r1', node: 'a', action: 'retry' }, null);
+        } else await d.handle('recover', { ...targetOf(d.hosts.get('r1').snapshot()), node: 'a', action: 'retry' }, null);
         await until('it is told what came of it', () => heard().length === 2);
         expect(heard()).toEqual(['hold', works ? 'finish' : 'hold']);
         logs.push(kinds(paths.eventsFile));

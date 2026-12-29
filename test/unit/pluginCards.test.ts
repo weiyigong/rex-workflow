@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecisionCard } from '../../src/canvas/decisionCard.ts';
 import { cardDecider } from '../../src/plugin/decider.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
-import { SHA, decision, needs } from './helpers/decision.ts';
+import { AUDIT, SHA, decision, needs } from './helpers/decision.ts';
 import { type BlockSetup, setupBlocks, settle } from './helpers/plugin.ts';
 
 const KEY = 'r1/land_gate@1';
@@ -47,7 +47,7 @@ describe.each(FLAVORS)('a landing decided in %s', (flavor) => {
     await b.press('\r', [{ method: 'open_selected' }]); // consents to nothing while no button is in use
     expect(sent).toHaveLength(1);
     await b.press('y');
-    expect(sent).toEqual([asks(), asks({ confirm_sha: SHA })]);
+    expect(sent).toEqual([asks(), asks({ audit_version: AUDIT, confirm_sha: SHA })]);
     expect((await b.list()).deciding).toBeNull();
     expect(b.screen()).toContain('Land gate: Approve');
     expect(t.went).toEqual([]);
@@ -57,7 +57,7 @@ describe.each(FLAVORS)('a landing decided in %s', (flavor) => {
 
 describe('the card', () => {
   it('wants untested code accepted for exactly that commit', async () => {
-    const { b, sent } = await desk([needs({ ack_required: true, tests: 'skipped', test_status: 'skipped' })]);
+    const { b, sent } = await desk([needs({ ack_required: true, test_status: 'skipped' })]);
     await b.press('d', D);
     await b.press('y');
     await b.press('y');
@@ -66,12 +66,12 @@ describe('the card', () => {
     await b.press('A', [], 97);
     expect(sent).toHaveLength(1);
     await b.press('y');
-    expect(sent[1]).toEqual(asks({ confirm_sha: SHA, ack_untested: SHA }));
+    expect(sent[1]).toEqual(asks({ audit_version: AUDIT, confirm_sha: SHA, ack_untested: SHA }));
   });
 
   it('asks again when what it confirms has changed', async () => {
     const other = 'f'.repeat(40);
-    const { b, sent } = await desk([needs(), needs({ approved_sha: other })]);
+    const { b, sent } = await desk([needs(), needs({ integration_sha: other })]);
     await b.press('d', D);
     for (let i = 0; i < 3; i++) await b.press('y');
     expect(sent.map((s: any) => s.confirm_sha)).toEqual([null, SHA, other]);
@@ -277,8 +277,10 @@ describe('keys', () => {
     });
 
     it('nor after a file was read', async () => {
-      const { b, sent } = await desk([needs()], { view: async () => { throw new Error('no tab'); }, run: waiting({ artifact: path.join(tmp, 'gate.md'), artifacts: [] }) });
-      fs.writeFileSync(path.join(tmp, 'gate.md'), 'READ ME\n');
+      const file = path.join(tmp, '.rex-wf', 'runs', 'r1', 'gate.md');
+      const { b, sent } = await desk([needs()], { view: async () => { throw new Error('no tab'); }, run: { ...waiting({ artifact: file, artifacts: [] }), repo: tmp } });
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'READ ME\n');
       await b.press('d', D);
       await b.press('v');
       expect(b.screen()).toContain('READ ME');
@@ -300,7 +302,7 @@ describe('keys', () => {
       expect(sent).toHaveLength(1);
       await b.type('\x1b[121;1:3u');
       await b.type('y');
-      expect(sent[1]).toEqual(asks({ confirm_sha: SHA, ack_untested: SHA }));
+      expect(sent[1]).toEqual(asks({ audit_version: AUDIT, confirm_sha: SHA, ack_untested: SHA }));
     });
   });
 
@@ -698,7 +700,7 @@ describe('the decider', () => {
 
   it('sends one gate_decide, unchanged, and closes the connection', async () => {
     const d = daemon();
-    const params = asks({ confirm_sha: SHA, ack_untested: SHA }) as never;
+    const params = asks({ audit_version: AUDIT, confirm_sha: SHA, ack_untested: SHA }) as never;
     expect(await cardDecider({ live: () => true, connect: async () => d as never })(params, sending)).toEqual({ ok: true });
     expect(d.call.mock.calls).toEqual([['gate_decide', params]]);
     expect(d.close).toHaveBeenCalledTimes(1);

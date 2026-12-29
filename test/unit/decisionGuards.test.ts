@@ -24,7 +24,7 @@ function waiting(choices: Choices = [STOP, RETRY, ACCEPT, NOTED] as Choices): Ru
   Object.assign(run.node('review_gate'), { choices });
   return run;
 }
-const UNTESTED = needs({ choice: 'accept', ack_required: true, test_status: 'skipped', tests: 'skipped' });
+const UNTESTED = needs({ choice: 'accept', ack_required: true, test_status: 'skipped' });
 
 function open(cols: number, rows: number, o: { answer?: unknown; choices?: Choices } = {}): OpenRun {
   const t = openRun(waiting(o.choices), cols, rows, { inspector: true });
@@ -432,7 +432,7 @@ describe('what a confirm is about', () => {
     const m = new DecisionModel(at0(), { node_id: 'land_gate', iter: 1 });
     m.pick(id);
     if (m.phase.kind === 'writing') m.submit();
-    m.answered(needs({ choice: id, ack_required: true, test_status: 'skipped', tests: 'skipped' }));
+    m.answered(needs({ choice: id, ack_required: true, test_status: 'skipped' }));
     m.acknowledge(true);
     expect(m.phase).toMatchObject({ kind: 'confirming', acked: true });
     return m;
@@ -462,7 +462,7 @@ describe('what a confirm is about', () => {
     expect(m.submit()).toBeNull();
     // Picked again, it asks again, with nothing accepted.
     expect(m.pick('approved')).toMatchObject({ confirm_sha: null });
-    m.answered(needs({ ack_required: true, test_status: 'skipped', tests: 'skipped' }));
+    m.answered(needs({ ack_required: true, test_status: 'skipped' }));
     expect(m.phase).toMatchObject({ kind: 'confirming', acked: false });
   });
 
@@ -502,7 +502,7 @@ describe('what a confirm is about', () => {
   it('the changes are said whole for a branch with brackets in its name', () => {
     const m = new DecisionModel(at0(), { node_id: 'land_gate', iter: 1 });
     m.pick('approved');
-    m.answered(needs({ text: `Land it?: ${SHA.slice(0, 10)} (3 commits over fix(ui)-2); tests: passed` }));
+    m.answered(needs({ question: 'Land it?', branch: 'fix(ui)-2' }));
     expect(m.phase).toMatchObject({ audit: { question: 'Land it?', commits: '3 commits over fix(ui)-2' } });
   });
 });

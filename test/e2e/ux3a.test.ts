@@ -304,7 +304,9 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await waitFor('decided', () => decided(e, run).length === 1, 10_000);
     const note = '1. yes\nsecond line\n- third: y\nlast';
     expect(decided(e, run)[0]).toMatchObject({ iter: 1, choice: 'rejected', note });
-    expect(fs.readFileSync(path.join(runDir(e, run), 'nodes', 'sign', 'iter-1', 'feedback.md'), 'utf8')).toContain(`\n${note}\n`);
+    const feedback = path.join(runDir(e, run), 'nodes', 'sign', 'iter-1', 'feedback.md');
+    await waitFor('feedback.md, which is written after the log', () => fs.existsSync(feedback), 10_000);
+    expect(fs.readFileSync(feedback, 'utf8')).toContain(`\n${note}\n`);
   }, 120_000);
 
   it('ux3a.6 · a landing takes two steps, and lands the commit that the card shows', async () => {
@@ -368,8 +370,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     expect(events(e, run).filter((x) => x.t === 'gate_decided' || x.t === 'override')).toEqual([]);
     p.press('y');
     await ended(e, run);
-    expect(events(e, run).filter((x) => x.t === 'override')).toMatchObject([{ kind: 'untested_ack', node: 'land_gate', sha: head }]);
-    expect(decided(e, run)).toMatchObject([{ choice: 'approved', approved_sha: head, confirmed: true }]);
+    expect(decided(e, run)).toMatchObject([{ choice: 'approved', approved_sha: head, confirmed: true, overrides: [{ kind: 'untested_ack', node: 'land_gate', sha: head }] }]);
     expect(git(e, 'rev-parse', 'main')).toBe(head);
   }, 120_000);
 

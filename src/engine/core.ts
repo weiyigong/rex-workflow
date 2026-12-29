@@ -5,8 +5,8 @@
  * loop traversal accounting, partial invalidation and superseding are derived here, so replaying
  * `events.jsonl` always reproduces identical state. No I/O happens in this module.
  */
-import type { Arrival, EventOf, HoldReason, RunEvent, RunMeta, TestStatus, Usage } from '../schema/events.ts';
-import { type EdgeDelivery, type EdgeTransition, MAX_TRANSITIONS } from '../schema/ipc.ts';
+import type { Arrival, EventOf, HoldReason, OverrideRecord, RunEvent, RunMeta, TestStatus, Usage } from '../schema/events.ts';
+import { type AuditRoute, type EdgeDelivery, type EdgeTransition, MAX_TRANSITIONS } from '../schema/ipc.ts';
 import { testCommand } from '../schema/shell.ts';
 import { Graph, type GraphEdge } from '../schema/graph.ts';
 import { type Workflow, type WorkflowNode, gateChoices, nodePorts, parseCwd, parseSession } from '../schema/workflow.ts';
@@ -99,11 +99,7 @@ export interface JoinInput {
   fresh: boolean;
 }
 
-export interface Override {
-  kind: 'test_override' | 'manual_complete' | 'gate_override' | 'untested_ack';
-  node: string;
-  sha: string | null;
-  note: string | null;
+export interface Override extends OverrideRecord {
   at: string;
 }
 
@@ -134,7 +130,7 @@ export interface RunState {
   transitions: EdgeTransition[];
   /** Every signal a wait step took, by its id: which iteration it was for, and what it brought. */
   signals: Map<string, { node: string; iter: number; data: Record<string, string>; summary: string | null }>;
-  gateDecisions: { node: string; iter: number; choice: string; note: string | null; at: string; approvedSha: string | null }[];
+  gateDecisions: { node: string; iter: number; choice: string; note: string | null; at: string; approvedSha: string | null; feedback?: { source: string; note: string | null } }[];
   paused: boolean;
   stopped: boolean;
   endReached: { node: string; outcome: 'completed' | 'stopped' | 'failed' } | null;
@@ -217,6 +213,8 @@ export class RunCore {
   private stalled = false;
   /** Timestamp of the event being applied (for derived records). */
   private now = '';
+  /** Of each gate that waits: what somebody who decides it now relies on, and how often that changed so far. */
+  private readonly consent = new Map<string, { basis: string; generation: number }>();
 
   constructor(wf: Workflow) {
     this.wf = wf;
@@ -278,7 +276,31 @@ export class RunCore {
     const { holds, ended } = this.state;
     const held = new Set(holds.keys());
     this.advance(ev);
+    this.countChanges();
     this.tell(ev, held, !!ended);
+  }
+
+  /**
+   * How often what a decision at gate `id` relies on has changed: the test results, the overrides, the base and the
+   * approved commit, and how far its own loops are used up. It only grows, so a change that is undone later still tells
+   * itself from none, and it comes from the log alone, so an engine that is started anew counts the same. What other
+   * steps do meanwhile does not count.
+   */
+  consentGeneration(id: string): number {
+    return this.consent.get(id)?.generation ?? 0;
+  }
+
+  private countChanges(): void {
+    const gates = this.pendingGates();
+    if (!gates.length) return;
+    const s = this.state;
+    const shared = JSON.stringify([s.overrides, [...s.testsByNode].map(([sha, by]) => [sha, ...by]), s.baseSha, s.approvedSha]);
+    for (const { id } of gates) {
+      const loops = this.graph.outEdges(id).flatMap((e) => (e.loop ? [[e.id, s.traversals.get(e.id) ?? 0]] : []));
+      const basis = `${shared} ${JSON.stringify(loops)}`;
+      const was = this.consent.get(id);
+      if (was?.basis !== basis) this.consent.set(id, { basis, generation: (was?.generation ?? 0) + 1 });
+    }
   }
 
   /** Notes what this event brought about that is worth telling, holds that routing raised included. */
@@ -412,58 +434,22 @@ export class RunCore {
         n.shellExit = { exitCode: ev.exit_code, timedOut: ev.timed_out };
         return;
       }
-      case 'node_completed': {
-        const n = this.node(ev.node);
-        if (n.phase !== 'active' || n.iter !== ev.iter || n.activeGen !== ev.generation) return; // stale (superseded)
-        if (s.halfway?.node === ev.node) s.halfway = null;
-        const rec = n.history.find((h) => h.iter === ev.iter);
-        if (rec) {
-          rec.completedAt = ev.at;
-          rec.verdicts = ev.verdicts;
-          rec.summary = ev.summary ?? null;
-          rec.manual = !!ev.manual;
-          rec.status = ev.status;
-          rec.usage = ev.usage ?? null;
-        }
-        if (ev.session_id) {
-          n.sessionId = ev.session_id;
-          n.sessionIter = n.iter;
-          this.syncChainRoot(n);
-        }
-        this.dropHolds(n.id); // resolved in the pane: the agent finished after all
-        const def = this.def(ev.node);
-        if (def.type === 'shell' && def.role === 'test' && ev.test_sha) {
-          // Logs from before test_status existed: derive it from the frozen params (deterministic), and
-          // by outcome as the live path does (a no-op that was killed or timed out failed).
-          const ok = ev.verdicts.includes('ok');
-          const derived: TestStatus = !ok ? 'failed' : testCommand(def, s.meta?.params ?? {})?.noop ? 'skipped' : 'passed';
-          // A SHA's status merges every test node's latest run there: a no-op test finishing last must not
-          // turn another node's pass into SKIPPED, nor hide its failure. A node's re-run replaces its own result.
-          const byNode = s.testsByNode.get(ev.test_sha) ?? new Map<string, TestStatus>();
-          byNode.set(ev.node, ev.test_status ?? derived);
-          s.testsByNode.set(ev.test_sha, byNode);
-          s.tests.set(ev.test_sha, mergeTestStatus([...byNode.values()]));
-        }
-        this.complete(ev.node, {
-          iter: ev.iter,
-          generation: ev.generation,
-          status: ev.status,
-          verdicts: ev.verdicts,
-          data: ev.data,
-          summary: ev.summary ?? null,
-          at: ev.at,
-          manual: !!ev.manual,
-          snapshot: ev.snapshot ?? null,
-        });
-        return;
-      }
+      case 'node_completed':
+        return this.completed(ev);
       case 'signal_received':
         s.signals.set(ev.signal_id, { node: ev.node, iter: ev.iter, data: ev.data, summary: ev.summary ?? null });
         return;
       case 'gate_decided': {
-        s.gateDecisions.push({ node: ev.node, iter: ev.iter, choice: ev.choice, note: ev.note, at: ev.at, approvedSha: ev.approved_sha });
+        const n = this.node(ev.node);
+        const { completion } = ev;
+        // The gate went on without it, or this is the same decision once more: it counts for nothing, not in part either.
+        if (completion && (n.phase !== 'active' || n.iter !== ev.iter || n.activeGen !== completion.generation)) return;
+        for (const o of ev.overrides ?? []) s.overrides.push({ ...o, at: ev.at });
+        s.gateDecisions.push({ node: ev.node, iter: ev.iter, choice: ev.choice, note: ev.note, at: ev.at, approvedSha: ev.approved_sha, ...(ev.feedback ? { feedback: ev.feedback } : {}) });
         if (ev.approved_sha) s.approvedSha = ev.approved_sha;
-        this.node(ev.node).gateNote = ev.note;
+        n.gateNote = ev.note;
+        // In a log from before 0.3.2 a `node_completed` of its own follows.
+        if (completion) this.completed({ t: 'node_completed', at: ev.at, node: ev.node, iter: ev.iter, generation: completion.generation, status: 'ok', verdicts: completion.verdicts, data: {}, summary: ev.note });
         return;
       }
       case 'hold':
@@ -524,6 +510,7 @@ export class RunCore {
         return;
       }
       case 'override':
+        if (ev.orphan) return;
         s.overrides.push({ kind: ev.kind, node: ev.node, sha: ev.sha, note: ev.note, at: ev.at });
         return;
       case 'session_changed': {
@@ -551,6 +538,52 @@ export class RunCore {
         s.ended = { outcome: ev.outcome, node: ev.end_node, at: ev.at };
         return;
     }
+  }
+
+  private completed(ev: EventOf<'node_completed'>): void {
+    const s = this.state;
+    const n = this.node(ev.node);
+    if (n.phase !== 'active' || n.iter !== ev.iter || n.activeGen !== ev.generation) return; // stale (superseded)
+    if (s.halfway?.node === ev.node) s.halfway = null;
+    const rec = n.history.find((h) => h.iter === ev.iter);
+    if (rec) {
+      rec.completedAt = ev.at;
+      rec.verdicts = ev.verdicts;
+      rec.summary = ev.summary ?? null;
+      rec.manual = !!ev.manual;
+      rec.status = ev.status;
+      rec.usage = ev.usage ?? null;
+    }
+    if (ev.session_id) {
+      n.sessionId = ev.session_id;
+      n.sessionIter = n.iter;
+      this.syncChainRoot(n);
+    }
+    this.dropHolds(n.id); // resolved in the pane: the agent finished after all
+    const def = this.def(ev.node);
+    if (def.type === 'shell' && def.role === 'test' && ev.test_sha) {
+      // Logs from before test_status existed: derive it from the frozen params (deterministic), and
+      // by outcome as the live path does (a no-op that was killed or timed out failed).
+      const ok = ev.verdicts.includes('ok');
+      const derived: TestStatus = !ok ? 'failed' : testCommand(def, s.meta?.params ?? {})?.noop ? 'skipped' : 'passed';
+      // A SHA's status merges every test node's latest run there: a no-op test finishing last must not
+      // turn another node's pass into SKIPPED, nor hide its failure. A node's re-run replaces its own result.
+      const byNode = s.testsByNode.get(ev.test_sha) ?? new Map<string, TestStatus>();
+      byNode.set(ev.node, ev.test_status ?? derived);
+      s.testsByNode.set(ev.test_sha, byNode);
+      s.tests.set(ev.test_sha, mergeTestStatus([...byNode.values()]));
+    }
+    this.complete(ev.node, {
+      iter: ev.iter,
+      generation: ev.generation,
+      status: ev.status,
+      verdicts: ev.verdicts,
+      data: ev.data,
+      summary: ev.summary ?? null,
+      at: ev.at,
+      manual: !!ev.manual,
+      snapshot: ev.snapshot ?? null,
+    });
   }
 
   /** Route a completion: loops (with invalidation) first, then all forward deliveries. */
@@ -643,6 +676,21 @@ export class RunCore {
       if (s.transitions.length > MAX_TRANSITIONS) s.transitions.shift();
       this.deliver(d.to, arrival);
     }
+  }
+
+  /** Where the edges of `port` lead if the node completes with it now: by the rule of `complete`, a used-up loop stops the others. */
+  routesOf(nodeId: string, port: string): AuditRoute[] {
+    const used = (e: GraphEdge) => this.state.traversals.get(e.id) ?? 0;
+    const max = (e: GraphEdge) => e.maxTraversals ?? 1;
+    const edges = this.graph.outEdges(nodeId, port);
+    const spent = edges.some((e) => e.loop && used(e) >= max(e));
+    return edges.flatMap((e): AuditRoute[] => {
+      if (!e.loop) return [{ edge: e.id, to: e.to, kind: 'forward' }];
+      const loop = { edge: e.id, traversals: used(e), max: max(e) };
+      if (!spent) return [{ ...loop, to: e.to, kind: 'loop' }];
+      if (used(e) < max(e)) return [];
+      return [{ ...loop, to: e.onExhausted && e.onExhausted !== 'blocked' && this.graph.nodes.has(e.onExhausted) ? e.onExhausted : null, kind: 'exhausted' }];
+    });
   }
 
   /** Back-edge u → v fired: new generation, supersede R(v), reset inner loops, invalidate joins. */
@@ -964,9 +1012,22 @@ export function deliveryOf(a: Arrival): EdgeDelivery {
   };
 }
 
+/**
+ * A log as it counts. An engine from before 0.3.2 wrote what a decision overrides right before the decision; if it died
+ * in between, nobody decided anything, and the override must not vouch for whatever is decided later. The event stays in
+ * its place (the numbers of all later ones are in the ids of holds and notifications), but does nothing.
+ */
+export function settleLog(events: readonly RunEvent[]): RunEvent[] {
+  return events.map((e, i) => {
+    if (e.t !== 'override' || (e.kind !== 'test_override' && e.kind !== 'untested_ack')) return e;
+    const next = events.slice(i + 1, i + 3).find((x) => x.t !== 'override');
+    return next?.t === 'gate_decided' && next.node === e.node ? e : { ...e, orphan: true };
+  });
+}
+
 /** Build a core and replay a log. */
 export function replay(wf: Workflow, events: Iterable<RunEvent>): RunCore {
   const core = new RunCore(wf);
-  for (const ev of events) core.apply(ev);
+  for (const ev of settleLog([...events])) core.apply(ev);
   return core;
 }

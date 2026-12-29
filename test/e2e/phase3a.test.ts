@@ -213,7 +213,7 @@ describe.skipIf(!ok)('Phase 3a acceptance (isolated Rex)', () => {
     await home.shows('Who writes the synthesis?');
     home.key('2');
     await home.shows('non-Git directory');
-    expect(home.screen().join('\n')).toContain('3 open agents + synthesis (Claude, reuses panel_2) · report only');
+    expect(home.screen().join('\n')).toContain('3 open agents + synthesis (Claude, reuses panel_2) · no managed merge');
     home.key('enter');
     await home.shows('Task for panel');
     home.type('Which parser?');

@@ -251,8 +251,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     expect(git(e, 'rev-parse', 'main')).toBe(main);
     await press(b, s, letter('y'));
     await ended('landing');
-    expect(decided('landing')).toMatchObject([{ node: 'land_gate', iter: 1, choice: 'approved', approved_sha: head, confirmed: true }]);
-    expect(events(e, 'landing').filter((x) => x.t === 'override')).toMatchObject([{ kind: 'untested_ack', node: 'land_gate', sha: head }]);
+    expect(decided('landing')).toMatchObject([{ node: 'land_gate', iter: 1, choice: 'approved', approved_sha: head, confirmed: true, overrides: [{ kind: 'untested_ack', node: 'land_gate', sha: head }] }]);
     expect(git(e, 'rev-parse', 'main')).toBe(head);
     expect((await list(b)).deciding).toBeNull();
     await closeBlock(s, b);

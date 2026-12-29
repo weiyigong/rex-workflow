@@ -189,8 +189,8 @@ export class HomeBlock extends StepListBlock {
       key: `recent:${e.run_id}`, name: e.run_id, button: ' read ',
       ways: {
         open: async () => {
-          const files = runFiles(e);
-          return files.length ? this.showFiles(`the summary of ${e.run_id}`, files) : { status: 'failed', message: `${e.run_id} left no summary` };
+          const { files, root } = runFiles(e);
+          return files.length ? this.showFiles(`the summary of ${e.run_id}`, files, root) : { status: 'failed', message: `${e.run_id} left no summary` };
         },
       },
       data: { kind: 'recent', run_id: e.run_id, workflow: e.workflow, repo: e.repo, started_at: e.started_at },

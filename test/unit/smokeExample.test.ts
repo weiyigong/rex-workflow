@@ -102,7 +102,7 @@ describe('a run of it, by the engine', () => {
     expect(gate).toMatchObject({ status: 'waiting on you', artifacts: expect.arrayContaining([path.join(dir, 'output.md'), path.join(dir, 'shell.log')]) });
     expect(fs.readFileSync(gate.artifact!, 'utf8')).toContain(`smoke output: ${path.join(dir, 'output.md')}`);
 
-    expect(await h.gateDecide('review', 1, 'finish', null, null, null)).toEqual({ ok: true }); // nothing to land, so nothing to confirm
+    expect(await h.gateDecide('review', 1, 'finish', null)).toEqual({ ok: true }); // nothing to land, so nothing to confirm
     await until(h, 'the end', () => !!h.core.state.ended);
     expect(h.core.state.ended).toMatchObject({ outcome: 'completed' });
     expect(fs.readFileSync(path.join(h.paths.iterDir('report', 1), 'report.md'), 'utf8')).toContain(`Result: output.md beside it (${lines} lines)`);

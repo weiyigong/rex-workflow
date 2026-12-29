@@ -63,6 +63,7 @@ export function parseClaudeUsage(text: string, sinceIso?: string | null): Usage 
 export const claudeAdapter: ProviderAdapter = {
   id: 'claude',
   binary: 'claude',
+  autoArgs: ['--permission-mode', 'auto'],
   supportsResume: true,
   supportsFork: true, // M0-S2 passed
   preassignsSessionId: true,
@@ -90,7 +91,7 @@ export const claudeAdapter: ProviderAdapter = {
     } else if (ctx.sessionId) {
       argv.push('--session-id', ctx.sessionId);
     }
-    if (a.mode === 'auto') argv.push('--permission-mode', 'auto');
+    if (a.mode === 'auto') argv.push(...this.autoArgs);
     if (a.native) argv.push('--agent', a.native);
     if (a.model) argv.push('--model', a.model);
     if (a.effort) argv.push('--effort', a.effort);

@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { validateWorkflow } from '../../src/schema/validate.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -600,6 +601,63 @@ describe('workspace', () => {
     expect(fs.readFileSync(counter, 'utf8')).toBe('run\n');
     expect(fs.readFileSync(path.join(dir, 'ignored.env'), 'utf8')).toBe('SECRET=1\n');
     expect(fs.readFileSync(path.join(dir, 'secrets/a/key'), 'utf8')).toBe('K\n');
+  });
+
+  describe('copy_untracked stays in the two checkouts', () => {
+    const checkout = async () => {
+      const { repo, c1 } = makeRepo();
+      const side = tmp();
+      write(side, 'outside/key', 'NOT YOURS');
+      const paths = new RunPaths(repo, 'r1', path.join(side, 'wts'));
+      const dir = paths.checkoutDir('worker');
+      await ensureBranchWorktree(repo, dir, paths.branch('worker'), c1);
+      return { repo, dir, outside: path.join(side, 'outside'), copy: (...copy_untracked: string[]) => setupCheckout(wfWith({ copy_untracked }), paths, dir) };
+    };
+
+    it.each(['/etc/hosts', '../outside/key', 'a/../../outside/key', '.', './', 'a\0b', '.git/config'])('refuses %j, in the run and when the workflow is validated', async (rel) => {
+      const { copy } = await checkout();
+      await expect(copy(rel)).rejects.toThrow('is not copied: it must');
+      const found = validateWorkflow(wfWith({ copy_untracked: [rel] }));
+      expect(found.diagnostics.filter((d) => d.code === 'copy_untracked_path')).toMatchObject([{ level: 'error' }]);
+    });
+
+    it('takes ordinary names, also odd ones', async () => {
+      const { repo, dir, copy } = await checkout();
+      for (const f of ['.env', 'a/b.key', '..x', 'c d']) write(repo, f, f);
+      await copy('.env', './a/b.key', '..x', 'c d');
+      for (const f of ['.env', 'a/b.key', '..x', 'c d']) expect(fs.readFileSync(path.join(dir, f), 'utf8')).toBe(f);
+    });
+
+    it('refuses a link in the checkout that leads out of it, also on the way', async () => {
+      const { repo, dir, outside, copy } = await checkout();
+      fs.symlinkSync(path.join(outside, 'key'), path.join(repo, 'leak'));
+      fs.symlinkSync(outside, path.join(repo, 'way'));
+      for (const rel of ['leak', 'way/key', 'way']) {
+        await expect(copy(rel), rel).rejects.toThrow('leads out of the main checkout');
+        expect(fs.lstatSync(path.join(dir, rel), { throwIfNoEntry: false })).toBeUndefined();
+      }
+    });
+
+    it('leaves such a link out of a folder, and says so', async () => {
+      const { repo, dir, outside, copy } = await checkout();
+      write(repo, 'conf/own', 'mine');
+      fs.symlinkSync('own', path.join(repo, 'conf', 'same'));
+      fs.symlinkSync(path.join(outside, 'key'), path.join(repo, 'conf', 'leak'));
+      expect((await copy('conf')).join()).toContain('was copied without conf/leak');
+      expect(fs.readdirSync(path.join(dir, 'conf')).sort()).toEqual(['own', 'same']);
+      expect(fs.readFileSync(path.join(dir, 'conf', 'same'), 'utf8')).toBe('mine');
+    });
+
+    it('never writes through a link of the new checkout', async () => {
+      const { repo, dir, outside, copy } = await checkout();
+      write(repo, 'sub/key', 'copied');
+      fs.symlinkSync(outside, path.join(dir, 'sub'));
+      await expect(copy('sub/key')).rejects.toThrow('leads out of it');
+      write(repo, 'one', 'copied');
+      fs.symlinkSync(path.join(outside, 'gone'), path.join(dir, 'one'));
+      await copy('one');
+      expect([fs.readFileSync(path.join(outside, 'key'), 'utf8'), fs.readdirSync(outside), fs.readFileSync(path.join(dir, 'one'), 'utf8')]).toEqual(['NOT YOURS', ['key'], 'copied']);
+    });
   });
 
   it('setupCheckout warns on missing and non-gitignored copy_untracked paths (still copying the latter)', async () => {

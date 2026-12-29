@@ -69,6 +69,22 @@ describe('one viewer', () => {
     expect(blocks).toEqual([]);
   });
 
+  it('does not know what one that was kept shows: a first pick that is refused says so, and leaves it open', async () => {
+    const r = rex({ answer: (_, file) => (file === 'gone.md' ? { status: 'refused', why: 'no' } : { status: 'ok' }) });
+    r.open.add('block:old');
+    const { v } = viewer(r, { block: 'block:old' });
+    expect(await v.pick(pick('coder', 'gone.md'))).toEqual({ status: 'refused' });
+    expect(refusalText(v.refused!)).toEqual({ asked: 'Cannot show gone.md of coder: no', stays: 'Previous viewer contents unknown; kept open' });
+    expect(refusalLine(v.refused!, 200)).toBe('Cannot show gone.md of coder · previous viewer contents unknown; kept open · no');
+    expect([v.block, r.open.has('block:old')]).toEqual(['block:old', true]);
+    // The same of what the canvas refuses itself.
+    v.refuse({ step: 'b', file: 'b.md' }, OUTSIDE);
+    expect(refusalText(v.refused!).stays).toBe('Previous viewer contents unknown; kept open');
+    await v.pick(pick('coder', 'output.md'));
+    await v.pick(pick('coder', 'gone.md'));
+    expect(refusalText(v.refused!).stays).toBe('Last opened from here: output.md of coder');
+  });
+
   it('merges picks that come fast: the last one is what stays, whatever Rex answers when', async () => {
     const { r, v } = viewer();
     r.hold();

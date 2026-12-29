@@ -8,6 +8,7 @@ import type { IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { CliError } from './workflowFiles.ts';
 
 const SHA = 'deca7ed123456789012345678901234567890abc';
+const BASE_SHA = 'ba5eba11123456789012345678901234567890ab';
 const now = () => new Date().toISOString();
 
 function node(id: string, type: string, label: string): NodeView {
@@ -144,15 +145,18 @@ export class DemoDriver implements CanvasIpc {
     return { ok: true, detail: action === 'complete' ? 'Override recorded · Enter to decide' : 'Retrying Test' } as const;
   }
 
-  private decide({ node, iter, choice, confirm_sha }: IpcMethods['gate_decide']['params']): IpcMethods['gate_decide']['result'] {
+  private decide({ node, iter, choice, confirm_sha, audit_version }: IpcMethods['gate_decide']['params']): IpcMethods['gate_decide']['result'] {
     const { gate, snap } = this;
     if (node !== gate.id || iter !== gate.iter || gate.status !== 'waiting on you') throw new Error('Review is no longer waiting');
     if (choice === 'approved') {
-      if (!this.confirming || confirm_sha !== SHA) {
+      const version = `demo:${iter}:${snap.overrides.length}`;
+      if (!this.confirming || confirm_sha !== SHA || audit_version !== version) {
         this.confirming = true;
         const tests = snap.overrides.length ? 'failed' : 'passed';
         return { ok: false, needs_confirm: {
-          choice, label: 'Approve', approved_sha: SHA, commit_count: 2, tests, test_status: tests, overrides: [...snap.overrides],
+          audit_version: version, choice, label: 'Approve', question: 'Approve', branch: 'main', base_sha: BASE_SHA, integration_sha: SHA, commit_count: 2,
+          diff_status: { status: 'ok', base_sha: BASE_SHA, head_sha: SHA, empty: false }, routes: [{ edge: 'gate.approved->land', to: 'land', kind: 'forward' }],
+          tests: { status: tests, outcomes: [{ node: 'test', status: tests }] }, overrides: [...snap.overrides], requires_ack: false,
           text: landingText('Approve', SHA, 2, 'main', tests, snap.overrides),
         } };
       }

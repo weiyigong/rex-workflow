@@ -5,7 +5,7 @@
  * (node, iter) it was opened on, of the one run: another run may get the same id once the first is deleted.
  */
 import { attentionNode } from '../schema/attention.ts';
-import type { ConfirmInfo, EdgeDelivery, FocusTarget, IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import type { ConfirmInfo, DiffStatus, EdgeDelivery, FocusTarget, IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
 
 type GateDecide = IpcMethods['gate_decide'];
 type RawChoice = NonNullable<NodeView['choices']>[number];
@@ -33,12 +33,17 @@ export interface Evidence {
   file: string;
 }
 
-/** What the daemon wants confirmed. `token` goes back as `confirm_sha`: the commit shown, or 'none'. */
+/** What the daemon wants confirmed. `version` and `token` (as `confirm_sha`: the commit shown, or 'none') go back to it. */
 export interface LandingAudit {
+  version: string;
   question: string;
+  branch: string | null;
   sha: string | null;
   commits: string | null;
-  tests: string;
+  diff: DiffStatus | null;
+  tests: ConfirmInfo['tests']['status'];
+  /** Of each test step at this commit. */
+  outcomes: ConfirmInfo['tests']['outcomes'];
   overrides: string[];
   ackRequired: boolean;
   token: string;
@@ -213,12 +218,14 @@ export class DecisionModel {
   /** Every file that the gate was about in this iteration, in its place, also if it is not there any more. */
   get seen(): SeenEvidence {
     const g = this.gate;
-    const own = g?.artifacts ?? [];
+    // They are named too, and say why when they are opened. One that could be opened before keeps its place (`withSeen`).
+    const refused = (n: NodeView | undefined) => (n?.refused_artifacts ?? []).map((r) => r.file).filter((f) => !this.known.files.some((x) => x.file === f));
+    const own = [...refused(g), ...(g?.artifacts ?? [])];
     // Where the workflow picks nothing to show, the changes of the agents before the gate are part of what it is about.
     const picked = own.some((f) => f !== g?.artifact && baseName(f) !== 'gate.md' && baseName(f) !== 'prompt.md');
-    const diffs = (n: NodeView) => (n.artifacts ?? []).filter((f) => baseName(f) === 'diff.patch').map((file) => ({ file, extra: true }));
+    const diffs = (n: NodeView) => [...(n.artifacts ?? []), ...refused(n)].filter((f) => baseName(f) === 'diff.patch').map((file) => ({ file, extra: true }));
     const shown = (file: string | null | undefined) => (file ? [{ file, extra: false }] : []);
-    const all = [...[g?.artifact, ...own].flatMap(shown), ...this.before().flatMap((n) => [...shown(n.artifact), ...diffs(n)])];
+    const all = [...[g?.artifact, ...own].flatMap(shown), ...this.before().flatMap((n) => [...shown(n.artifact), ...refused(n).filter((f) => baseName(f) !== 'diff.patch').flatMap(shown), ...diffs(n)])];
     const files = all.filter((f, i) => baseName(f.file) !== 'prompt.md' && all.findIndex((x) => x.file === f.file) === i);
     return withSeen(this.known, { picked, files });
   }
@@ -346,7 +353,7 @@ export class DecisionModel {
     const audit = from.kind === 'confirming' ? from.audit : null;
     return {
       run_id: this.runId, node: this.node, iter: this.iter, choice: choice.id, note: this.noteFor(choice),
-      confirm_sha: audit?.token ?? null, ...(audit?.ackRequired ? { ack_untested: audit.token } : {}),
+      confirm_sha: audit?.token ?? null, ...(audit ? { audit_version: audit.version } : {}), ...(audit?.ackRequired ? { ack_untested: audit.token } : {}),
       expected_repo: this.repo, ...(this.startedAt ? { expected_started_at: this.startedAt } : {}),
     };
   }
@@ -398,17 +405,26 @@ export class DecisionModel {
 const firstStep = (choice: ChoiceRow): Choosing | Writing => (choice.feedback === 'none' ? { kind: 'choosing' } : { kind: 'writing', choice });
 
 function auditOf(info: ConfirmInfo): LandingAudit {
-  // The daemon's text: "<question>: <sha> (<n> commits over <branch>); tests: …", or "<question>? overrides: …".
-  const m = /^([\s\S]*?): (?:[0-9a-f]+ \((.*?)\)|no integration branch); tests: /.exec(info.text) ?? /^([\s\S]*?\?)(?: overrides: |$)/.exec(info.text);
+  const { integration_sha: sha, branch, commit_count: n } = info;
   return {
-    question: m?.[1] ?? info.text,
-    sha: info.approved_sha,
-    commits: m?.[2]?.replace(/^1 commits /, '1 commit ') ?? null,
-    tests: (info.test_status ?? info.tests).toLowerCase(),
+    version: info.audit_version,
+    question: info.question,
+    branch: sha && branch,
+    sha,
+    commits: sha && branch ? `${n ?? '?'} ${n === 1 ? 'commit' : 'commits'} over ${branch}` : null,
+    diff: info.diff_status,
+    tests: info.tests.status,
+    outcomes: info.tests.outcomes.map((o) => ({ ...o })),
     overrides: info.overrides,
-    ackRequired: !!info.ack_required,
-    token: info.approved_sha ?? 'none',
+    ackRequired: info.requires_ack,
+    token: sha ?? 'none',
   };
+}
+
+/** What there is to say of the diff to review; null: it is as one expects it. */
+export function diffWord(d: DiffStatus | null): string | null {
+  if (d?.status === 'failed') return `could not be generated: ${d.error}`;
+  return d?.empty ? 'empty: nothing changed' : null;
 }
 
 function excerpt(review: string): string[] {

@@ -3,8 +3,9 @@
  * plus the small rules both share: which errors stop a launch before any pane is picked and which
  * attach slots still need a pane. The run flags come from previewArgs (src/cli/preview.ts).
  */
-import { type LaunchPreview, hookPreviewLines, scriptLines, testCmdParam } from '../cli/preview.ts';
+import { type LaunchPreview, PLAN_NOTE, effectLines, hookPreviewLines, scriptLines, testCmdParam } from '../cli/preview.ts';
 import { inputLine } from '../engine/runInputs.ts';
+import { redactSecrets } from '../schema/redact.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 
 const NAMES: Record<string, string> = { claude: 'Claude', agy: 'Agy', codex: 'Codex' };
@@ -92,6 +93,7 @@ export function previewLines(p: LaunchPreview, labels: Readonly<Record<string, s
       lines.push(`  ${r.node.padEnd(w)}  ${where}`);
     }
   }
+  for (const s of effectLines(p)) lines.push(`${s.title}:`, ...s.lines.map((x) => `  ${x}`));
   const scripts = scriptLines(p);
   if (scripts.length) lines.push('Scripts:', ...scripts.map((x) => `  ${x}`));
   const hooks = hookPreviewLines(p);
@@ -99,10 +101,11 @@ export function previewLines(p: LaunchPreview, labels: Readonly<Record<string, s
   if (p.inputs?.length) lines.push('Given to the run:', ...p.inputs.map((x) => `  ${inputLine(x)}`));
   if (p.tests.status === 'none') lines.push('Tests: none (no test step)');
   else if (p.tests.status === 'skipped') lines.push(`Tests: SKIPPED, ${p.tests.reason}; landing asks you to acknowledge untested code`);
-  else lines.push(`Tests: ${p.tests.nodes.length > 1 ? p.tests.reason : p.tests.cmd}`);
+  else lines.push(`Tests: ${p.tests.nodes.length > 1 ? p.tests.reason : redactSecrets(p.tests.cmd ?? '')}`);
   // Several steps: each on its own line, so no command hides behind the first (or the summary's cut).
-  if (p.tests.nodes.length > 1) for (const t of p.tests.nodes) lines.push(`  ${t.node}: ${t.status === 'planned' ? t.cmd : `skipped (no-op ${JSON.stringify(t.cmd)})`}`);
+  if (p.tests.nodes.length > 1) for (const t of p.tests.nodes) lines.push(`  ${t.node}: ${t.status === 'planned' ? redactSecrets(t.cmd) : `skipped (no-op ${JSON.stringify(t.cmd)})`}`);
   if (p.location) lines.push(`Runs in: ${p.location}`);
+  if (p.effects) lines.push(PLAN_NOTE);
   const diags = p.diagnostics.filter((d) => d.code !== 'tests_skipped');
   if (diags.length) lines.push('', ...diags.map(diagnosticLine));
   return lines;

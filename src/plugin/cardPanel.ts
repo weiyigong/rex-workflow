@@ -3,7 +3,7 @@
  * are the canvas's own; this gives them the block's runs, keys and pointer. It lives in memory only: when
  * Rex or the plugin restarts, an open card and what was written on it are gone.
  */
-import fs from 'node:fs';
+import path from 'node:path';
 import type { Screen } from '../canvas/buffer.ts';
 import type { CardEvent, DecisionCard } from '../canvas/decisionCard.ts';
 import { DecisionDesk, type Submit } from '../canvas/decisionDesk.ts';
@@ -12,14 +12,15 @@ import { physicalKey } from '../canvas/heldKeys.ts';
 import { DOUBLE_CLICK_MS } from '../canvas/interaction.ts';
 import type { Palette } from '../canvas/renderer.ts';
 import type { Key, Mouse } from '../canvas/term.ts';
+import { checkFile, runRoot } from '../engine/runFiles.ts';
 import type { DaemonFeed } from './daemonFeed.ts';
 import type { Step } from './navigator.ts';
 
 export interface PanelHost {
   feed: DaemonFeed;
   submit: Submit;
-  /** Opens a pager. Not waited for: it asks Rex. */
-  view(label: string, files: string[]): Promise<void>;
+  /** Opens a pager. Not waited for: it asks Rex. `root`: the folder of the run that they are files of. */
+  view(label: string, files: string[], root: string | null): Promise<void>;
   now(): number;
   /** Something changed that no key or click of the caller did. */
   changed(): void;
@@ -64,8 +65,8 @@ export class CardPanel {
   }
 
   /** Where no pane can: over the card, or over the list. */
-  showFile(label: string, files: string[]): void {
-    this.file = new FileView(label, files);
+  showFile(label: string, files: string[], root: string | null): void {
+    this.file = new FileView(label, files, root);
     this.host.changed();
   }
 
@@ -140,11 +141,20 @@ export class CardPanel {
   }
 
   private read(card: DecisionCard, label: string, file: string): void {
-    if (!fs.existsSync(file)) return void (card.model.notice = { text: 'Nothing to read yet', error: false });
-    void this.host.view(label, [file]).catch((e: Error) => {
+    const root = () => runRoot({ repo: card.model.repo, run_id: card.model.runId });
+    /** True: it was refused, and the card says why. */
+    const refused = (): boolean => {
+      const at = checkFile(file, root());
+      if (at.status === 'denied') card.model.notice = { text: `${path.basename(file)} is ${at.why}`, error: true };
+      if (at.status === 'gone') card.model.notice = { text: 'Nothing to read yet', error: false };
+      return at.status !== 'ok';
+    };
+    if (refused()) return;
+    void this.host.view(label, [file], root()).catch((e: Error) => {
       if (this.card !== card || this.file) return;
+      if (refused()) return this.host.changed(); // it is another file by now
       card.model.notice = { text: `No pane for the file: ${e.message.split('\n')[0]}`, error: false };
-      this.showFile(label, [file]);
+      this.showFile(label, [file], root());
     });
   }
 }

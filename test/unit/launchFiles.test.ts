@@ -61,7 +61,7 @@ describe('discuss --max-rounds', () => {
 
   it('shows in the preview and is remembered for --last, where a new value wins', async () => {
     const p = await buildPreview({ repo, detect, source: discuss({ maxRounds: 6 }) });
-    expect(p.summary).toBe('Claude + Agy talk in new panes, at most 6 rounds · report only');
+    expect(p.summary).toBe('Claude + Agy talk in new panes, at most 6 rounds · no managed merge');
     expect(p.args).toEqual(['template:discuss', '--max-rounds=6']);
     rememberChoice(repo, choiceFor(repo, discuss({ maxRounds: 6 })));
     expect(choiceArgs(lastChoice(repo)!)).toEqual(['template:discuss', '--max-rounds=6']);

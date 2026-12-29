@@ -294,7 +294,7 @@ describe('template:synthesize', () => {
     const dir = await copied();
     const see = () => buildPreview({ repo, detect, source: source(), files: { replies: dir } });
     const p = await see();
-    expect(p).toMatchObject({ ok: true, summary: '2 copied replies + synthesis (Claude, a new agent) · report only' });
+    expect(p).toMatchObject({ ok: true, summary: '2 copied replies + synthesis (Claude, a new agent) · no managed merge' });
     expect(JSON.stringify(p)).not.toContain('Use a lexer');
     expect(p.diagnostics.map((d) => [d.level, d.code])).toEqual([['warning', 'reply_cut']]);
     expect(formatPreview(p)).toContain('given to the run:\n  reply from "Ada" (claude) · 12 B\n');

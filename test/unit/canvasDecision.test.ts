@@ -18,7 +18,7 @@ const put = (name: string, text: string) => {
   return file;
 };
 beforeEach(() => {
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rex-wf-card-'));
+  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rex-wf-card-')));
   gateDir = path.join(tmp, '.rex-wf', 'runs', 'r1', 'nodes', 'land_gate', 'iter-1');
   fs.mkdirSync(gateDir, { recursive: true });
   vi.stubEnv('REX_WF_STATE_DIR', tmp);
@@ -159,8 +159,8 @@ describe('files read from the card', () => {
     expect(c.text()).toContain('line 1999');
     expect(c.text()).not.toContain('line 2000');
     expect(c.text()).toContain('… cut here. The whole file:');
-    expect(readHead(put('wide.txt', 'é'.repeat(100)), { maxBytes: 11 })).toEqual({ lines: ['é'.repeat(5)], cut: true });
-    expect(() => readHead(gateDir)).toThrow('not a file');
+    expect(readHead(put('wide.txt', 'é'.repeat(100)), tmp, { maxBytes: 11 })).toEqual({ lines: ['é'.repeat(5)], cut: true });
+    expect(() => readHead(gateDir, tmp)).toThrow('not a file');
   });
 });
 
@@ -187,7 +187,7 @@ it.each([100, 24, 12, 9])('a file full of tabs can be read to its end in a pane 
 
 it('a line full of backspaces is cut before it is cleaned up, and says so', () => {
   const at = performance.now();
-  const { lines, cut } = readHead(put('bs.log', 'x'.repeat(120_000) + '\b'.repeat(120_000)), { log: true });
+  const { lines, cut } = readHead(put('bs.log', 'x'.repeat(120_000) + '\b'.repeat(120_000)), tmp, { log: true });
   expect([lines.length, cut]).toEqual([1, true]);
   expect(performance.now() - at).toBeLessThan(2000); // 11 s without the cut
 });

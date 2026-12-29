@@ -9,7 +9,7 @@ import type { RunEvent } from '../schema/events.ts';
 import { readEvents } from './eventLog.ts';
 import { pidAlive } from './fsutil.ts';
 import { ITER_FILES, type RunPaths } from './paths.ts';
-import { openChecked } from './runFiles.ts';
+import { openChecked, realDir } from './runFiles.ts';
 import { readShellExit } from './shellRunner.ts';
 
 /** How much of a log is held: its end. */
@@ -180,14 +180,6 @@ function isPlainFile(file: string): boolean {
 function mtime(file: string): string | null {
   try {
     return fs.statSync(file).mtime.toISOString();
-  } catch {
-    return null;
-  }
-}
-
-function realDir(dir: string): string | null {
-  try {
-    return fs.realpathSync(dir);
   } catch {
     return null;
   }

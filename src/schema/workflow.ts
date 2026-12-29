@@ -208,6 +208,19 @@ export const WorkflowEdgeSchema = z.strictObject({
   ui: Ui,
 });
 
+/**
+ * Why `rel` cannot be under `workspace_setup.copy_untracked`, or null: it names a file or folder of the checkout, by its
+ * path from there. Whether it really leads there is looked at when it is copied (`setupCheckout`).
+ */
+export function checkoutPathProblem(rel: string): string | null {
+  const parts = rel.split('/').filter((p) => p !== '' && p !== '.');
+  if (!noNul(rel)) return 'must not contain NUL';
+  if (rel.startsWith('/') || /^[a-z]:[\\/]/i.test(rel)) return 'must be a path in the checkout, not an absolute one';
+  if (parts.includes('..')) return 'must not contain ".."';
+  if (!parts.length || !rel.trim()) return 'must name a file or folder in the checkout, not all of it';
+  return parts[0]!.toLowerCase() === '.git' ? 'must not be in .git: a checkout has its own' : null;
+}
+
 export const WorkspaceSetupSchema = z.strictObject({
   commands: z.array(z.string().min(1)).default([]),
   copy_untracked: z.array(z.string().min(1)).default([]),

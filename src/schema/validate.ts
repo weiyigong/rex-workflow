@@ -13,7 +13,7 @@ import {
 import { Graph } from './graph.ts';
 import { argvOf, nodeArg, shellTexts, testCmdParam } from './shell.ts';
 import { type NodeField, SHELL_RESULT_VAR, type TemplateRef, parseTemplate } from './template.ts';
-import {
+import { checkoutPathProblem,
   type AgentNode,
   type DataField,
   type ShellNode,
@@ -88,6 +88,12 @@ export function validateWorkflow(input: unknown, opts: ValidateOptions = {}): Va
   if (!wf.nodes.some((n) => n.type === 'end' && n.outcome === 'completed')) {
     err('no_completed_end', 'workflow needs at least one end node with outcome "completed"');
   }
+
+  // Not in the schema: a run that was begun with such a path has to be read again, and does not copy it.
+  wf.workspace_setup.copy_untracked.forEach((rel, i) => {
+    const bad = checkoutPathProblem(rel);
+    if (bad) err('copy_untracked_path', `copy_untracked ${JSON.stringify(rel)} ${bad}`, `workspace_setup.copy_untracked.${i}`);
+  });
 
   // ---- notification hooks (no part of the graph) ------------------------------
   const hooks = new Set<string>();

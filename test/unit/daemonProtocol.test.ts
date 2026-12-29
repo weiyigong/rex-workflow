@@ -180,11 +180,11 @@ describe('daemon protocol negotiation', () => {
     expect(asked).toHaveLength(2);
   });
 
-  it('refuses daemons that cannot find runs outside Git (protocol 3)', async ({ skip }) => {
+  it('refuses daemons that would drop what a landing or a control is pinned to (protocol 4)', async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
-    expect(PROTOCOL_VERSION).toBe(4);
-    await fakeDaemon(3);
-    await expect(connectDaemon()).rejects.toThrow(/older version.*protocol 3.*needs 4/);
+    expect(PROTOCOL_VERSION).toBe(5);
+    await fakeDaemon(4);
+    await expect(connectDaemon()).rejects.toThrow(/older version.*protocol 4.*needs 5/);
     expect(fs.existsSync(daemonLogFile())).toBe(false);
   });
 
@@ -226,15 +226,17 @@ describe('daemon protocol negotiation', () => {
     }
   }, 30_000);
 
+  const PINS = { run_id: 'r', expected_repo: '/r', expected_started_at: '2026-01-01T00:00:00.000Z' };
+
   it('a rebind is not sent to a daemon that does not check the host of a pane; other recoveries are', async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
     const sent: unknown[] = [];
     await fakeDaemon(PROTOCOL_VERSION, 4242, (m, p) => (m === 'hello' ? null : (sent.push((p as { action: string }).action), { ok: true })), ['notify', 'reply_sources']);
     const c = await connectDaemon();
-    const err = await c.call('recover', { run_id: 'r', node: 'helper', action: 'rebind', block_id: 'b' }).catch((e: unknown) => e);
+    const err = await c.call('recover', { ...PINS, node: 'helper', action: 'rebind', block_id: 'b' }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DaemonVersionError);
     expect((err as Error).message).toMatch(/older version.*kill 4242 .*restarts on demand/);
-    await c.call('recover', { run_id: 'r', node: 'helper', action: 'clear' });
+    await c.call('recover', { ...PINS, node: 'helper', action: 'clear' });
     c.close();
     expect(sent).toEqual(['clear']);
   });
@@ -245,7 +247,7 @@ describe('daemon protocol negotiation', () => {
     expect(features).toContain('same_host');
     await fakeDaemon(PROTOCOL_VERSION, 4242, () => ({ ok: true, detail: 'rebound' }), features);
     const c = await connectDaemon();
-    await expect(c.call('recover', { run_id: 'r', node: 'helper', action: 'rebind', block_id: 'b' })).resolves.toMatchObject({ detail: 'rebound' });
+    await expect(c.call('recover', { ...PINS, node: 'helper', action: 'rebind', block_id: 'b' })).resolves.toMatchObject({ detail: 'rebound' });
     c.close();
   });
 

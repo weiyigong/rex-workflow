@@ -590,7 +590,7 @@ describe('colours', () => {
 
   it.each((['dark', 'light'] as const).flatMap((theme) => (['passed', 'failed', 'skipped'] as const).flatMap((tests) => [140, 90].map((cols) => [theme, tests, cols] as const))))('%s: the tests that %s can be read in %i columns, as can the title', async (theme, tests, cols) => {
     const tokens = TOKENS[theme];
-    const t = open(waiting(), cols, 40, needs({ choice: 'accept', tests, test_status: tests, ack_required: tests === 'skipped' }));
+    const t = open(waiting(), cols, 40, needs({ choice: 'accept', test_status: tests, ack_required: tests === 'skipped' }));
     t.a.setTheme({ dark: theme === 'dark', fg: hexRgb(tokens.text), bg: hexRgb(tokens.canvas) });
     await t.press('d', '2');
     expect(t.a.inline).toBe(cols === 140);

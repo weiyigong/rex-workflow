@@ -9,6 +9,7 @@ import { Daemon } from '../../src/engine/daemon.ts';
 import { type Notice, Notifier, macosArgv, noticesOf, notifyFile, readNotifyPrefs, writeNotifyPrefs } from '../../src/engine/notify.ts';
 import { createRun } from '../../src/engine/reconciler.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { needsAttention } from '../../src/schema/attention.ts';
 import { parseWorkflowOrThrow } from '../../src/schema/validate.ts';
 
 let tmp: string;
@@ -145,7 +146,7 @@ describe('Notifier', () => {
     let i = 0;
     new Notifier({ send: () => how[i++ % 3]!(), log: (m) => log.push(m) }).update(engine(), snap([gate(), held('a', 'b')]));
     await new Promise((r) => setTimeout(r, 10));
-    expect(log).toEqual(['macos notification failed: sync', 'sound notification failed: sync', 'macos notification failed: async']);
+    expect(log).toEqual([...[['macos', 'sync'], ['sound', 'sync'], ['macos', 'async']].map(([c, why]) => `${c} notification failed (what waits is still in Needs You and the canvas): ${why}`)]);
     const file = path.join(tmp, 'file');
     fs.writeFileSync(file, '');
     const blocked = notifier();
@@ -212,6 +213,47 @@ describe('the daemon', () => {
     fs.rmSync(path.join(paths.engineDir, 'notified.json'));
     stop((await look()).d);
     expect(sent).toHaveLength(2);
+  });
+
+  it.each(['held', 'ended'])('tells of a run that is %s once, with nobody looking and with two canvases open, and never what the task is', async (how) => {
+    writeNotifyPrefs({ gate: ['macos'], hold: ['macos'], finish: ['macos'] });
+    for (const canvases of [0, 2]) {
+      const repo = path.join(tmp, `${how}-${canvases}`);
+      const runId = `r-${how}-${canvases}`;
+      fs.mkdirSync(repo);
+      const { workflow } = parseWorkflowOrThrow({ version: 1, name: 'bg', nodes: [{ id: 'start', type: 'start' }, { id: 'step', type: 'shell', cwd: 'repo', cmd: how === 'held' ? 'sleep 0.5; exit 3' : 'sleep 0.5' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'step' }, { from: 'step.ok', to: 'done' }] }, {});
+      await createRun({ repo, workspaceKind: 'non-git', runId, workflow, agents: {}, source: null, input: 'PRIVATE TASK', params: {}, bindings: {}, worktreesRoot: tmp });
+      const sent: string[] = [];
+      const d = new Daemon({ idleExitMs: 0, startTimeoutMs: 5000, notify: (c, x) => void sent.push(`${c} ${x.event} ${x.title} ${x.body}`) }) as any;
+      d.rex = new Proxy({ server: null, createSession: async () => ({ session_id: 's', block_ids: ['c'], window_id: 'w' }), blockExists: async () => true, process: async () => ({ foreground: { pid: 1, name: 'node' } }), programStatus: async () => [] } as Record<string | symbol, unknown>, { get: (t, k) => (k in t ? t[k] : k === 'then' ? undefined : async () => null) });
+      await d.handle('start_run', { repo, run_id: runId }, null);
+      const got: string[][] = [];
+      for (let i = 0; i < canvases; i++) {
+        const lines: string[] = [];
+        got.push(lines);
+        await d.handle('subscribe', { run_id: runId, canvas_id: `canvas:${i}` }, { writable: true, write: (l: string) => lines.push(l) });
+      }
+      const h = d.hosts.get(runId);
+      for (let i = 0; i < 200 && !sent.length; i++) await new Promise((r) => setTimeout(r, 50));
+      for (let i = 0; i < 3; i++) (h.publish(), await h.kick());
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatch(how === 'held' ? /^macos hold rex-wf · bg step: / : /^macos finish rex-wf · bg Run .*completed/);
+      expect(sent.join()).not.toContain('PRIVATE TASK');
+      for (const lines of got) expect(lines.length).toBeGreaterThan(0);
+      for (const [id, x] of [...d.hosts]) d.evict(id, x);
+    }
+  });
+
+  it('macOS that does not allow it changes nothing for the run: it waits as before, and the log says where to look', async () => {
+    writeNotifyPrefs({ gate: ['macos'], hold: ['rex'], finish: ['rex'] });
+    const log: string[] = [];
+    const n = new Notifier({ send: () => Promise.reject(new Error('osascript exited with 1')), log: (m) => log.push(m) });
+    n.follow(engine());
+    const s = snap([gate()]);
+    for (let i = 0; i < 3; i++) n.update(engine(), s);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(log).toEqual(['macos notification failed (what waits is still in Needs You and the canvas): osascript exited with 1']);
+    expect(needsAttention(s.nodes[0]!)).toBe(true);
   });
 
   it('says in hello that it can', async () => {

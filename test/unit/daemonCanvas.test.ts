@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Daemon } from '../../src/engine/daemon.ts';
 import { type RunHost, createRun } from '../../src/engine/reconciler.ts';
-import type { CanvasFocusResult, IpcEvent } from '../../src/schema/ipc.ts';
+import { type CanvasFocusResult, type IpcEvent, targetOf } from '../../src/schema/ipc.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
 import { Screen } from '../../src/canvas/buffer.ts';
 
@@ -190,7 +190,7 @@ it('tells clients that a run is gone when its folder is deleted, and nothing aft
 
 it('a run that ended is not reported as removed', async () => {
   const all = await connect();
-  await d.handle('stop', { run_id: 'r1' }, null);
+  await d.handle('stop', targetOf(host().snapshot()), null);
   d.onTick();
   expect(d.hosts.size).toBe(0);
   expect(all.got.some((e) => e.event === 'run_removed')).toBe(false);

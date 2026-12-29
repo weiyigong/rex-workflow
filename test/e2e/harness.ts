@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { RunEvent } from '../../src/schema/events.ts';
-import type { RunSnapshot } from '../../src/schema/ipc.ts';
+import type { ConfirmInfo, GateAnswer, RunSnapshot } from '../../src/schema/ipc.ts';
 import { equalSplit } from '../../src/engine/rexClient.ts';
 import { withoutGit } from '../../src/version.ts';
 
@@ -255,18 +255,20 @@ export function template(name: string): Record<string, unknown> {
   return JSON.parse(fs.readFileSync(path.join(ROOT, 'test', 'fixtures', 'templates', `${name}.json`), 'utf8'));
 }
 
-/**
- * Two-step landing decision: first call must ask for confirmation, second (with the SHA) decides.
- * Skipped tests (`ack_required`) are acknowledged for that SHA, as the canvas `A` key does.
- */
-export function decideLanding(e: Env, runId: string, node: string, choice: string): { approved_sha: string; text: string; ack_required?: boolean } {
-  const r1 = ipc<{ ok: boolean; needs_confirm?: { approved_sha: string; text: string; ack_required?: boolean } }>(e, 'gate_decide', { run_id: runId, node, iter: 1, choice, note: null, confirm_sha: null });
-  if (r1.ok || !r1.needs_confirm) throw new Error('landing choice did not ask for confirmation');
-  // A confirm with no integration SHA yet is acknowledged with the token "none" (as the canvas does).
-  const ack = r1.needs_confirm.ack_required ? { ack_untested: r1.needs_confirm.approved_sha } : {};
-  const r2 = ipc<{ ok: boolean }>(e, 'gate_decide', { run_id: runId, node, iter: 1, choice, note: null, confirm_sha: r1.needs_confirm.approved_sha ?? 'none', ...ack });
-  if (!r2.ok) throw new Error('confirmation was refused');
-  return r1.needs_confirm;
+/** What the canvas sends once a person said yes to `page`, the acknowledgment of skipped tests (its `A` key) included. */
+export const consentTo = (page: ConfirmInfo) => ({
+  confirm_sha: page.integration_sha ?? 'none', audit_version: page.audit_version, // no integration commit yet: the token "none"
+  ...(page.requires_ack ? { ack_untested: page.integration_sha } : {}),
+});
+
+/** Two-step landing decision: the first call must ask for confirmation, the second (with the audit that it gave) decides. */
+export function decideLanding(e: Env, runId: string, node: string, choice: string, note: string | null = null): ConfirmInfo & { sha: string } {
+  const ask = { run_id: runId, node, iter: 1, choice, note };
+  const r1 = ipc<GateAnswer>(e, 'gate_decide', { ...ask, confirm_sha: null });
+  if (r1.ok) throw new Error('landing choice did not ask for confirmation');
+  const r2 = ipc<GateAnswer>(e, 'gate_decide', { ...ask, ...consentTo(r1.needs_confirm) });
+  if (!r2.ok) throw new Error(`confirmation was refused: ${r2.stale_audit?.why ?? r2.needs_confirm.text}`);
+  return { ...r1.needs_confirm, sha: r1.needs_confirm.integration_sha! };
 }
 
 /** Panes the user "already has open": fake agents in their own Rex session (for attach slots). */

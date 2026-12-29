@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { attentionNode } from '../schema/attention.ts';
-import { type CanvasFocus, type CanvasFocusEvent, type CanvasFocusResult, DAEMON_FEATURES, type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
+import { type CanvasFocus, type CanvasFocusEvent, type CanvasFocusResult, DAEMON_FEATURES, type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION, type RunSnapshot, type RunTarget } from '../schema/ipc.ts';
 import { tryLock } from './fsutil.ts';
 import { hooksUnsettled } from './hooks.ts';
 import { Notifier, type NotifySender } from './notify.ts';
@@ -66,6 +66,11 @@ function disposeHost(h: RunHost): void {
 function isStale(h: RunHost): boolean {
   const current = (h as RunHost & HostLifecycle).isCurrent;
   return typeof current === 'function' && !current.call(h);
+}
+
+/** Whether `h` is another run than the one that a client saw. When a run began is what its log says first, not when runs.json reserved its id. */
+function isOther(h: RunHost, seen: { expected_repo?: string | null; expected_started_at?: string | null }): boolean {
+  return (!!seen.expected_repo && !sameDir(seen.expected_repo, h.paths.repo)) || (!!seen.expected_started_at && seen.expected_started_at !== h.core.state.startedAt);
 }
 
 export class Daemon {
@@ -320,6 +325,17 @@ export class Daemon {
     return h;
   }
 
+  /**
+   * The run that a control is meant for, and no other one that has its id by now. What a client leaves out is not taken
+   * for "whatever run that is": it has to say.
+   */
+  private target(p: RunTarget): RunHost {
+    if (!p.expected_repo || !p.expected_started_at) throw new Error(`which run "${p.run_id}" is meant was not said (expected_repo and expected_started_at): nothing was done`);
+    const h = this.host(p.run_id);
+    if (isOther(h, p)) throw new Error(`a different run now has the id ${p.run_id} (in ${h.paths.repo}, started at ${h.core.state.startedAt}): nothing was done`);
+    return h;
+  }
+
   private async handle<M extends IpcMethod>(method: M, params: IpcMethods[M]['params'], sock: net.Socket): Promise<unknown> {
     // A look at it is no work: who asks again and again whether it has gone would keep it from going.
     if (!(method === 'hello' && (params as IpcMethods['hello']['params'] | undefined)?.client === 'doctor')) this.lastBusy = Date.now();
@@ -361,29 +377,26 @@ export class Daemon {
         }
         return { runs };
       }
+      // From `target` to the first event nothing is waited for: it is that very run which is paused or stopped.
       case 'pause':
-        this.host((params as { run_id: string }).run_id).pause();
+        this.target(params as RunTarget).pause();
         return { ok: true };
       case 'resume':
-        this.host((params as { run_id: string }).run_id).resume();
+        this.target(params as RunTarget).resume();
         return { ok: true };
       case 'stop':
-        await this.host((params as { run_id: string }).run_id).stop();
+        await this.target(params as RunTarget).stop();
         return { ok: true };
       case 'gate_decide': {
         const p = params as IpcMethods['gate_decide']['params'];
         const h = this.host(p.run_id);
-        if (p.expected_repo || p.expected_started_at) {
-          const now = h.snapshot();
-          if ((p.expected_repo && p.expected_repo !== now.repo) || (p.expected_started_at && p.expected_started_at !== now.started_at)) {
-            throw new Error(`a different run now has the id ${p.run_id}: nothing was decided`);
-          }
-        }
-        return h.gateDecide(p.node, p.iter, p.choice, p.note ?? null, p.confirm_sha ?? null, p.ack_untested ?? null);
+        if (isOther(h, p)) throw new Error(`a different run now has the id ${p.run_id}: nothing was decided`);
+        return h.gateDecide(p.node, p.iter, p.choice, p.note ?? null, { confirm_sha: p.confirm_sha ?? null, audit_version: p.audit_version ?? null, ack_untested: p.ack_untested ?? null });
       }
       case 'recover': {
         const p = params as IpcMethods['recover']['params'];
-        const detail = await this.host(p.run_id).recover(p.node, p.action, { port: p.port, hold: p.hold, block_id: p.block_id, expected_iter: p.expected_iter });
+        // It asks again after everything that takes time (`pinned`).
+        const detail = await this.target(p).recover(p.node, p.action, { port: p.port, hold: p.hold, block_id: p.block_id, expected_iter: p.expected_iter, expected_hold: p.expected_hold });
         return { ok: true, detail };
       }
       case 'signal': {

@@ -10,17 +10,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { type AgentDefinition, resolveAgent } from '../schema/agents.ts';
-import type { Arrival, HoldReason, NewEvent, RunEvent, TestStatus, Usage, WorkspaceKind } from '../schema/events.ts';
+import type { Arrival, HoldReason, NewEvent, OverrideRecord, RunEvent, TestStatus, Usage, WorkspaceKind } from '../schema/events.ts';
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, checkSignalData, formatTicket } from '../schema/io.ts';
-import type { ConfirmInfo, IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import type { ConfirmInfo, DiffStatus, GateAnswer, IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { commandText, runsNothing, testCommand } from '../schema/shell.ts';
 import { isoTime, signalCommand, signalIdProblem, waitDeadline } from '../schema/signal.ts';
 import { SHELL_RESULT_VAR, type ShellRunVar, parseTemplate } from '../schema/template.ts';
-import { type AgentNode, type GateNode, type NotificationHook, type ShellNode, type WaitNode, type Workflow, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, isJsonShell, parseCwd, parseSession, portPriority } from '../schema/workflow.ts';
+import { type AgentNode, type GateNode, type ShellNode, type WaitNode, type Workflow, type WorkflowNode, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, isJsonShell, parseCwd, parseSession, portPriority } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
-import { ROUTING_HOLDS, RunCore, deliveryOf } from './core.ts';
+import { ROUTING_HOLDS, RunCore, deliveryOf, settleLog } from './core.ts';
 import { discussionText } from './discussion.ts';
 import { EventLog, readEvents } from './eventLog.ts';
 import { exists, nowIso, readJson, sha256, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
@@ -37,8 +37,9 @@ import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
 import { approvedTestStatus, commitsOver, landingText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
+import { checkFile, realDir } from './runFiles.ts';
 import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
-import { reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
+import { type RunIndexEntry, entryPaths, readRunsIndex, reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { type HostCheck, checkHost } from './sameHost.ts';
 import { type ScriptDigest, hookKey, hookOfKey, hookScriptsAsync, scriptDigests, scriptDrift, stepScripts } from './scriptFiles.ts';
 import { readShellResult } from './shellResult.ts';
@@ -106,7 +107,35 @@ interface Live {
   transcriptSig: string;
 }
 
+/** The commit whose diff the gate shows. Not there when there is no such diff. */
 const GATE_SHA_FILE = '.gate-sha';
+/** All of what the gate shows for review (`GateReview`). Runs from before 0.3.2 have only the file above. */
+const GATE_REVIEW_FILE = '.gate-review.json';
+
+/** What a gate was opened on. */
+interface GateReview {
+  sha: string | null;
+  /** Null: not known, and neither is whether there is a diff (from before 0.3.2). */
+  base_sha: string | null;
+  /** How often it was made: what was read of an earlier one is not consent to this one, even where both say the same. */
+  revision: number;
+  diff: DiffStatus | null;
+}
+
+/** What somebody who confirms a choice says they have read. */
+export interface GateConsent {
+  confirm_sha: string | null;
+  audit_version: string | null;
+  ack_untested?: string | null;
+}
+
+/** Why `consent` is not to `now`; null: it is, or nobody confirmed anything yet. */
+function staleConsent(consent: GateConsent | null, now: ConfirmInfo): string | null {
+  if (!consent || (consent.audit_version === null && consent.confirm_sha === null)) return null;
+  if (consent.audit_version === null) return 'the confirm does not say which audit was read (audit_version)';
+  if (consent.audit_version !== now.audit_version) return 'the commit, its tests, the overrides or the route of this choice changed since that was read';
+  return consent.confirm_sha === (now.integration_sha ?? 'none') ? null : 'the confirm names another commit than the audit';
+}
 /** The longest that a timer is set for: past 2^31 ms Node would let it go off at once. */
 const MAX_TIMER_MS = 2_000_000_000;
 /**
@@ -183,7 +212,7 @@ export class RunHost {
     this.workflowChanged = workflowChanged;
     this.core = new RunCore(wf);
     this.firstEventAt = (events[0] as { at?: string } | undefined)?.at ?? null;
-    for (const ev of events) this.applyLocal(ev);
+    for (const ev of settleLog(events)) this.applyLocal(ev);
   }
 
   private firstEventAt: string | null;
@@ -216,6 +245,9 @@ export class RunHost {
     if (opts.hooks && wf.notifications.length) host.startHooks(opts.hooks.retryMs);
     // Before anybody can ask it something, and before any pass: see there.
     host.takeReceipts();
+    host.finishDecisions();
+    host.restoreFeedback();
+    host.settleEnd();
     return host;
   }
 
@@ -414,7 +446,7 @@ export class RunHost {
   }
 
   private async pass(): Promise<void> {
-    if (this.core.state.ended) return;
+    if (this.core.state.ended) return this.settleEnd();
     await this.ensureSession();
     await this.finishHalfway();
     for (let guard = 0; guard < 200; guard++) {
@@ -443,7 +475,7 @@ export class RunHost {
       if (def.type === 'agent') await this.driveAgent(def, n.iter);
       else if (def.type === 'shell') await this.driveShell(def, n.iter);
       else if (def.type === 'report') this.driveReport(n.id, n.iter);
-      else if (def.type === 'gate' && !exists(path.join(this.paths.iterDir(n.id, n.iter), GATE_SHA_FILE))) {
+      else if (def.type === 'gate' && !this.reviewOf(n.id, n.iter)) {
         // Crash between activation and gate.md: write it now (never show a previous round's review).
         await this.prepareGate(def, n.iter, n.arrivals).catch((e: Error) => this.say(`gate ${n.id}: ${e.message}`));
       }
@@ -2097,18 +2129,54 @@ export class RunHost {
     return out;
   }
 
+  private readonly reviews = new Map<string, GateReview>();
+
+  /** What iteration `iter` of a gate was opened on; null: that is not written yet. */
+  private reviewOf(id: string, iter: number): GateReview | null {
+    const key = `${id}:${iter}`;
+    const known = this.reviews.get(key);
+    if (known) return known;
+    const dir = this.paths.iterDir(id, iter);
+    let review = readJson<GateReview>(path.join(dir, GATE_REVIEW_FILE));
+    if (!review) {
+      try {
+        const sha = fs.readFileSync(path.join(dir, GATE_SHA_FILE), 'utf8').trim();
+        review = { sha: sha === 'none' ? null : sha, base_sha: null, revision: 0, diff: null };
+      } catch {
+        return null;
+      }
+    }
+    this.reviews.set(key, review);
+    return review;
+  }
+
+  /** Make integration.diff. Whatever Git has to say instead of a diff never gets into it, and none of an earlier commit stays there. */
+  private async makeDiff(base_sha: string, head_sha: string): Promise<DiffStatus> {
+    try {
+      const diff = await diffRange(this.paths.repo, base_sha, head_sha);
+      writeFileAtomic(this.paths.integrationDiff, diff);
+      return { status: 'ok', base_sha, head_sha, empty: diff === '' };
+    } catch (e) {
+      fs.rmSync(this.paths.integrationDiff, { force: true });
+      return { status: 'failed', base_sha, head_sha, error: (e as Error).message.trim().split('\n').slice(0, 3).join(' ') };
+    }
+  }
+
   /** Write gate.md (and the pinned integration diff) for a pending gate. */
   private async prepareGate(node: GateNode, iter: number, arrivals: Arrival[]): Promise<void> {
     const iterDir = this.paths.iterDir(node.id, iter);
     fs.mkdirSync(iterDir, { recursive: true });
     const lines = [`# Gate ${node.label ?? node.id} (iter ${iter})`, ''];
     const sha = await revParse(this.paths.repo, this.paths.integrationBranch).catch(() => null);
+    const base = this.baseSha();
     const landing = this.core.graph.landingChoices(node).length > 0;
+    let diff: DiffStatus | null = null;
     if (sha && (landing || node.show.includes('integration_diff'))) {
-      const diff = await diffRange(this.paths.repo, this.baseSha(), sha).catch((e: Error) => `(diff failed: ${e.message})\n`);
-      writeFileAtomic(this.paths.integrationDiff, diff);
-      const count = await commitCount(this.paths.repo, this.baseSha(), sha).catch(() => null);
+      diff = await this.makeDiff(base, sha);
+      const count = await commitCount(this.paths.repo, base, sha).catch(() => null);
       lines.push(`Integration: \`${sha}\` (${commitsOver(count, this.meta().base_branch)})`);
+      if (diff.status === 'failed') lines.push(`Integration diff: FAILED, ${diff.error}`, `  ${diffRefusal(diff)}`);
+      else if (diff.empty) lines.push('Integration diff: empty, nothing changed');
       const t = this.core.state.tests.get(sha);
       lines.push(`Tests at this SHA: ${t === 'skipped' ? 'SKIPPED (no test command ran at this commit)' : (t ?? 'not run')}`);
       for (const o of this.core.state.overrides) lines.push(`Override: ${o.kind} ${o.node}${o.sha ? ` @ ${o.sha.slice(0, 10)}` : ''}${o.note ? ` (${o.note})` : ''}`);
@@ -2121,27 +2189,40 @@ export class RunHost {
     lines.push('## Arrivals', '', formatArrivals(this.core, this.paths, arrivals), '');
     lines.push('## Choices', '', ...gateChoices(node).map((c, i) => `${i + 1}. ${c.label} (\`${c.id}\`)${c.note !== 'none' ? `, note ${c.note}` : ''}`), '');
     writeFileAtomic(path.join(iterDir, 'gate.md'), lines.join('\n'));
-    writeFileAtomic(path.join(iterDir, GATE_SHA_FILE), `${sha ?? 'none'}\n`);
+    if (diff?.status === 'failed') fs.rmSync(path.join(iterDir, GATE_SHA_FILE), { force: true });
+    else writeFileAtomic(path.join(iterDir, GATE_SHA_FILE), `${sha ?? 'none'}\n`);
+    const review: GateReview = { sha, base_sha: base, revision: (this.reviewOf(node.id, iter)?.revision ?? 0) + 1, diff };
+    writeJsonAtomic(path.join(iterDir, GATE_REVIEW_FILE), review);
+    this.reviews.set(`${node.id}:${iter}`, review);
   }
 
   /**
    * A landing choice is refused (ARCH §5.4) when the integration moved since the gate opened (the
-   * human reviewed another diff: it is regenerated) or, when it routes to landing now (`landsNow`), when
-   * HEAD was never tested and nobody took an override path for it (only in workflows that have a
+   * human reviewed another diff: it is regenerated), when it would land something whose diff could not be
+   * made (it is tried again each time) or, when it routes to landing now (`landsNow`), when HEAD was never tested and nobody took an override path for it (only in workflows that have a
    * `role: test` step).
    */
-  private async landingPrecheck(def: GateNode, iter: number, sha: string | null, overrideSha: string | null, landsNow: boolean): Promise<void> {
-    const iterDir = this.paths.iterDir(def.id, iter);
-    let opened: string | null = null;
-    try {
-      opened = fs.readFileSync(path.join(iterDir, GATE_SHA_FILE), 'utf8').trim();
-    } catch {
-      opened = null;
-    }
-    if (opened !== (sha ?? 'none')) {
-      await this.prepareGate(def, iter, this.core.node(def.id).arrivals);
+  private async landingPrecheck(def: GateNode, iter: number, choice: string, sha: string | null, overrideSha: string | null, landsNow: boolean): Promise<void> {
+    const was = this.reviewOf(def.id, iter);
+    const again = () => this.prepareGate(def, iter, this.core.node(def.id).arrivals);
+    if (!was || was.sha !== sha) {
+      await again();
       throw new Error(`the integration branch moved since this gate opened (now ${sha?.slice(0, 10) ?? 'none'}): gate.md and the integration diff were regenerated; review them, then decide again`);
     }
+    if (was.base_sha !== null && was.base_sha !== this.baseSha()) {
+      await again();
+      throw new Error(`the base moved since this gate opened (now ${this.baseSha().slice(0, 10)}): gate.md and the integration diff were regenerated; review them, then decide again`);
+    }
+    // Where the choice only repairs something, or somebody decides once more before the end, the diff can still be missing.
+    const unseen = this.landsUnseen(def.id, choice);
+    const lost = was.diff?.status === 'ok' && !exists(this.paths.integrationDiff);
+    if (was.base_sha === null || lost || (unseen && was.diff?.status === 'failed')) {
+      await again();
+      const now = this.reviewOf(def.id, iter)?.diff;
+      if (now?.status === 'ok' && was.base_sha !== null) throw new Error(`the integration diff ${lost ? 'was gone' : 'could not be generated before'}, and is there now: review it, then decide again`);
+    }
+    const diff = this.reviewOf(def.id, iter)?.diff;
+    if (unseen && diff?.status === 'failed') throw new Error(`the integration diff could not be generated (${diff.error}). ${diffRefusal(diff)}`);
     // The tested check is about what lands now: a landing-capable choice whose firing route re-runs the
     // tests (or meets another gate) first, e.g. a retest loop with traversals left, is not refused for it.
     if (!sha || !landsNow) return;
@@ -2190,13 +2271,18 @@ export class RunHost {
    * conservatively decides which choices need the landing confirm.
    */
   private routesToLandNow(nodeId: string, choice: string, stopAtGates: boolean): boolean {
+    const seeds = this.core.routesOf(nodeId, choice).flatMap((r) => (r.kind !== 'loop' && r.to ? [r.to] : []));
+    return this.reachesLand(seeds, (x) => (x.type === 'shell' && x.role === 'test') || (stopAtGates && x.type === 'gate'));
+  }
+
+  /** Whether what the gate shows now may land by this choice without another gate, also after a new test run or a way back. */
+  private landsUnseen(nodeId: string, choice: string): boolean {
+    return this.reachesLand(this.core.routesOf(nodeId, choice).flatMap((r) => r.to ?? []), (x) => x.type === 'gate');
+  }
+
+  private reachesLand(seeds: string[], stops: (n: WorkflowNode) => boolean): boolean {
     const g = this.core.graph;
-    const seeds: string[] = [];
-    for (const e of g.outEdges(nodeId, choice)) {
-      if (!e.loop) seeds.push(e.to);
-      else if ((this.core.state.traversals.get(e.id) ?? 0) >= (e.maxTraversals ?? 1) && e.onExhausted && e.onExhausted !== 'blocked' && g.nodes.has(e.onExhausted)) seeds.push(e.onExhausted);
-    }
-    const stop = new Set([...g.nodes.values()].filter((x) => (x.type === 'shell' && x.role === 'test') || (stopAtGates && x.type === 'gate')).map((x) => x.id));
+    const stop = new Set([...g.nodes.values()].filter(stops).map((x) => x.id));
     return [...g.forwardReach(seeds, stop)].some((id) => {
       const x = g.nodes.get(id);
       return x?.type === 'shell' && x.role === 'land';
@@ -2206,24 +2292,18 @@ export class RunHost {
   /** Serializes gate decisions of this run: each validates and commits against the state the previous one left. */
   private decisions: Promise<unknown> = Promise.resolve();
 
-  /** Landing choices need a 2-step confirm pinned to the integration HEAD (SPEC §2.3 gate rule). */
-  gateDecide(
-    nodeId: string,
-    iter: number,
-    choice: string,
-    note: string | null,
-    confirmSha: string | null,
-    ackUntested: string | null = null,
-  ): Promise<{ ok: true } | { ok: false; needs_confirm: ConfirmInfo }> {
-    const run = this.decisions.then(() => this.decideGate(nodeId, iter, choice, note, confirmSha, ackUntested));
+  /** Landing choices need a 2-step confirm pinned to the audit that was read (SPEC §2.3 gate rule). */
+  gateDecide(nodeId: string, iter: number, choice: string, note: string | null, consent: GateConsent | null = null): Promise<GateAnswer> {
+    const run = this.decisions.then(() => this.decideGate(nodeId, iter, choice, note, consent));
     this.decisions = run.catch(() => undefined);
     return run;
   }
 
-  private async decideGate(nodeId: string, iter: number, choice: string, note: string | null, confirmSha: string | null, ackUntested: string | null): Promise<{ ok: true } | { ok: false; needs_confirm: ConfirmInfo }> {
+  private async decideGate(nodeId: string, iter: number, choice: string, note: string | null, consent: GateConsent | null): Promise<GateAnswer> {
     const def = this.core.def(nodeId);
     if (def.type !== 'gate') throw new Error(`${nodeId} is not a gate`);
     const assertPending = () => {
+      if (!this.isCurrent()) throw new Error(`run ${this.runId} is gone: nothing was decided`);
       if (this.core.state.ended) throw new Error(`the run has ended (${this.core.state.ended.outcome})`);
       const x = this.core.node(nodeId);
       if (x.phase !== 'active' || x.iter !== iter) throw new Error(`gate ${nodeId} iter ${iter} is not pending`);
@@ -2240,71 +2320,134 @@ export class RunHost {
       const src = this.core.def(a.from);
       return src.type === 'shell' && src.role === 'test' && a.verdicts.includes('fail');
     });
-    // Does this decision send the failed integration forward toward a `role: land` shell (not back to re-test)?
-    const overriding = failed.length > 0 && this.routesToLandNow(nodeId, choice, false);
-    // Does it reach a land shell now (no test re-run or other gate first)? Only then is HEAD's test status checked.
-    const landsNow = landing && this.routesToLandNow(nodeId, choice, true);
-    const pinsHead = landing || !!c.confirm || overriding;
+    const hasTests = this.wf.nodes.some((x) => x.type === 'shell' && x.role === 'test');
+    /** What the choice does now, by the run's own log. `head` comes from Git and is asked for apart. */
+    const terms = (head: string | null) => {
+      // Does this decision send the failed integration forward toward a `role: land` shell (not back to re-test)?
+      const overriding = failed.length > 0 && this.routesToLandNow(nodeId, choice, false);
+      // Does it reach a land shell now (no test re-run or other gate first)? Only then is HEAD's test status checked.
+      const landsNow = landing && this.routesToLandNow(nodeId, choice, true);
+      // Landing a commit whose tests were skipped needs an explicit acknowledgment pinned to that SHA
+      // (a new commit has no test outcome at all, so the hard refusal applies to it).
+      const untested = landsNow && hasTests && !!head && this.core.state.tests.get(head) === 'skipped' && !overriding;
+      return { overriding, landsNow, untested };
+    };
+    const first = terms(null);
+    const confirms = landing || !!c.confirm;
+    const pinsHead = confirms || first.overriding;
     const head = pinsHead ? ((await revParse(this.paths.repo, this.paths.integrationBranch)) ?? null) : null;
     let overrideSha: string | null = null;
-    if (overriding) {
+    if (first.overriding) {
       const shas = new Set(failed.map((a) => this.testShaOf.get(`${a.from}:${a.iter}`) ?? null));
       const pinned = shas.size === 1 ? [...shas][0]! : null;
       if (!pinned) throw new Error('the failed test outcome is not recorded for a single integration commit (the checkout changed during the run, or it was completed by hand): re-run the tests before overriding them');
       if (head !== pinned) throw new Error(`the integration branch moved since the tests failed at ${pinned.slice(0, 10)} (now ${head?.slice(0, 10) ?? 'none'}): re-run the tests on the new commit before overriding them`);
       overrideSha = pinned;
     }
-    let approved: string | null = null;
-    const hasTests = this.wf.nodes.some((x) => x.type === 'shell' && x.role === 'test');
-    // Landing a commit whose tests were skipped needs an explicit acknowledgment pinned to that SHA
-    // (a new commit has no test outcome at all, so the hard refusal applies to it).
-    let untested = false;
-    if (landing || c.confirm) {
-      const sha = head;
-      if (landing) await this.landingPrecheck(def, iter, sha, overrideSha, landsNow);
-      const status = sha ? this.core.state.tests.get(sha) : undefined;
-      untested = landsNow && hasTests && !!sha && status === 'skipped' && !overriding;
-      if (!confirmSha || confirmSha !== (sha ?? 'none') || (untested && ackUntested !== sha)) {
-        const count = sha ? await commitCount(this.paths.repo, this.baseSha(), sha).catch(() => null) : null;
-        const tests = sha ? (status === 'skipped' ? 'SKIPPED' : (status ?? 'not run')) : 'n/a';
-        const confirmLabel = def.confirm_label ? render(def.confirm_label, { core: this.core, paths: this.paths, node: def, iter, arrivals: n.arrivals }) : c.label;
-        const overrides = this.core.state.overrides.filter((o) => !o.sha || o.sha === sha).map((o) => `${o.kind} ${o.node}${o.sha ? ` @ ${o.sha.slice(0, 10)}` : ''}${o.note ? `: ${o.note}` : ''}`);
-        return {
-          ok: false,
-          needs_confirm: {
-            choice,
-            label: c.label,
-            approved_sha: sha,
-            commit_count: count,
-            tests,
-            overrides,
-            text: landing || sha
-              ? landingText(confirmLabel, sha, count, this.meta().base_branch, tests, overrides, untested)
-              : `${confirmLabel.replace(/\?$/, '')}?${overrides.length ? ` overrides: ${overrides.join('; ')}` : ''}`,
-            test_status: !sha || !hasTests ? 'n/a' : (status ?? 'not run'),
-            ...(untested ? { ack_required: true } : {}),
-          },
-        };
-      }
-      if (landing) approved = sha;
+    if (landing) await this.landingPrecheck(def, iter, choice, head, overrideSha, first.landsNow);
+    const count = confirms && head ? await commitCount(this.paths.repo, this.baseSha(), head).catch(() => null) : null;
+    /** The page to confirm, as everything is at this moment: nothing in it is waited for. */
+    const page = () => this.auditOf(def, iter, c, note, { head, count, landing, hasTests, untested: terms(head).untested });
+    if (confirms) {
+      const needs_confirm = page();
+      const why = staleConsent(consent, needs_confirm);
+      if (why) return { ok: false, needs_confirm, stale_audit: { sent: consent?.audit_version ?? null, why } };
+      if (!consent?.audit_version || (needs_confirm.requires_ack && consent.ack_untested !== head)) return { ok: false, needs_confirm };
     }
     // Commit point: re-validate against the state as it is now (the gate may have been cancelled or the
     // run stopped, and the integration may have moved while git ran), then log without awaiting.
     const now = pinsHead ? ((await revParse(this.paths.repo, this.paths.integrationBranch)) ?? null) : null;
     assertPending();
     if (now !== head) throw new Error(`the integration branch moved while deciding (now ${now?.slice(0, 10) ?? 'none'}): review it, then decide again`);
-    if ((failed.length > 0 && this.routesToLandNow(nodeId, choice, false) !== overriding) || (landing && this.routesToLandNow(nodeId, choice, true) !== landsNow)) throw new Error('the routing of this choice changed while deciding (a loop was reset or exhausted): decide again');
-    if (overriding) this.emit({ t: 'override', kind: 'test_override', node: nodeId, sha: overrideSha, note: note?.trim() || `tests failed; "${c.label}" chosen anyway` });
-    if (untested && !this.core.state.overrides.some((o) => o.kind === 'untested_ack' && o.sha === head)) {
-      this.emit({ t: 'override', kind: 'untested_ack', node: nodeId, sha: head, note: note?.trim() || 'landed without tests: no test command ran' });
+    if (confirms) {
+      const needs_confirm = page();
+      const why = staleConsent(consent, needs_confirm);
+      if (why) return { ok: false, needs_confirm, stale_audit: { sent: consent?.audit_version ?? null, why } };
     }
-    const iterDir = this.paths.iterDir(nodeId, iter);
-    fs.mkdirSync(iterDir, { recursive: true });
-    writeFileAtomic(path.join(iterDir, ITER_FILES.feedback), `# ${def.id}: ${c.label}\n\n${note?.trim() || '(no note)'}\n`);
-    this.emit({ t: 'gate_decided', node: nodeId, iter, choice, note, approved_sha: approved, confirmed: !!(landing || c.confirm) });
-    this.emit({ t: 'node_completed', node: nodeId, iter, generation: n.activeGen ?? this.core.state.generation, status: 'ok', verdicts: [choice], data: {}, summary: note });
+    const { overriding, landsNow, untested } = terms(head);
+    if (overriding !== first.overriding || landsNow !== first.landsNow) throw new Error('the routing of this choice changed while deciding (a loop was reset or exhausted): decide again');
+    const said = note?.trim() || null;
+    const overrides: OverrideRecord[] = [];
+    if (overriding) overrides.push({ kind: 'test_override', node: nodeId, sha: overrideSha, note: said ?? `tests failed; "${c.label}" chosen anyway` });
+    if (untested && !this.core.state.overrides.some((o) => o.kind === 'untested_ack' && o.sha === head)) {
+      overrides.push({ kind: 'untested_ack', node: nodeId, sha: head, note: said ?? 'landed without tests: no test command ran' });
+    }
+    // One record for all of it: there is no moment at which a part of the decision holds and the rest does not.
+    this.emit({
+      t: 'gate_decided', node: nodeId, iter, choice, note, confirmed: confirms,
+      // A diff that nobody could see is no review: what repairs the run from here on approves nothing.
+      approved_sha: landing && this.reviewOf(nodeId, iter)?.diff?.status !== 'failed' ? head : null,
+      audit_version: consent?.audit_version ?? null,
+      overrides,
+      feedback: { source: `${def.id}: ${c.label}`, note: said },
+      completion: { generation: n.activeGen ?? this.core.state.generation, verdicts: [choice] },
+    });
+    this.restoreFeedback();
     void this.kick();
     return { ok: true };
+  }
+
+  private auditOf(def: GateNode, iter: number, c: { id: string; label: string }, note: string | null, f: { head: string | null; count: number | null; landing: boolean; hasTests: boolean; untested: boolean }): ConfirmInfo {
+    const { head, count, untested } = f;
+    const s = this.core.state;
+    const label = def.confirm_label ? render(def.confirm_label, { core: this.core, paths: this.paths, node: def, iter, arrivals: this.core.node(def.id).arrivals }) : c.label;
+    const about = f.landing || !!head;
+    const base = this.meta().base_branch;
+    const overrides = s.overrides.filter((o) => !o.sha || o.sha === head).map((o) => `${o.kind} ${o.node}${o.sha ? ` @ ${o.sha.slice(0, 10)}` : ''}${o.note ? `: ${o.note}` : ''}`);
+    const ran = head ? s.tests.get(head) : undefined;
+    const review = this.reviewOf(def.id, iter);
+    const question = about ? label : `${label.replace(/\?$/, '')}?`;
+    const page: Omit<ConfirmInfo, 'audit_version' | 'text'> = {
+      choice: c.id,
+      label: c.label,
+      question,
+      branch: about ? base || null : null,
+      base_sha: about ? this.baseSha() || null : null,
+      integration_sha: head,
+      commit_count: count,
+      diff_status: review?.diff ?? null,
+      routes: this.core.routesOf(def.id, c.id),
+      tests: { status: !head || !f.hasTests ? 'n/a' : (ran ?? 'not run'), outcomes: head ? [...(s.testsByNode.get(head) ?? [])].map(([node, status]) => ({ node, status })) : [] },
+      overrides,
+      requires_ack: untested,
+    };
+    const tests = head ? (ran === 'skipped' ? 'SKIPPED' : (ran ?? 'not run')) : 'n/a';
+    return {
+      ...page,
+      // `revision` and the generation count what changed and was changed back: that was read by nobody either.
+      audit_version: sha256(JSON.stringify([this.paths.repo, this.runId, s.startedAt, def.id, iter, note?.trim() || null, page, review?.revision ?? 0, this.core.consentGeneration(def.id)])),
+      text: about ? landingText(question, head, count, base, tests, overrides, untested) : `${question}${overrides.length ? ` overrides: ${overrides.join('; ')}` : ''}`,
+    };
+  }
+
+  /**
+   * Go on with a gate whose decision was logged by an engine from before 0.3.2, which died before it logged the
+   * completion. Such a gate would wait for a second decision although the first one counts.
+   */
+  private finishDecisions(): void {
+    if (this.core.state.ended) return;
+    for (const n of this.core.pendingGates()) {
+      const d = this.core.state.gateDecisions.findLast((x) => x.node === n.id && x.iter === n.iter);
+      if (!d || !this.core.gateChoiceIds(n.id).includes(d.choice)) continue;
+      this.say(`finishing the decision of ${n.id} (${d.choice}) that was cut short`);
+      this.emit({ t: 'node_completed', node: n.id, iter: n.iter, generation: n.activeGen ?? this.core.state.generation, status: 'ok', verdicts: [d.choice], data: {}, summary: d.note });
+    }
+  }
+
+  /** The feedback.md of every decision that has none yet. The log says all that is in it, so nothing is lost with the file. */
+  private restoreFeedback(): void {
+    for (const d of this.core.state.gateDecisions) {
+      const file = path.join(this.paths.iterDir(d.node, d.iter), ITER_FILES.feedback);
+      const def = this.core.def(d.node);
+      if (def.type !== 'gate' || exists(file)) continue;
+      const label = gateChoices(def).find((x) => x.id === d.choice)?.label ?? d.choice;
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        writeFileAtomic(file, `# ${d.feedback?.source ?? `${def.id}: ${label}`}\n\n${(d.feedback?.note ?? d.note)?.trim() || '(no note)'}\n`);
+      } catch (e) {
+        this.say(`feedback of ${d.node}: ${(e as Error).message}`); // decided it is all the same
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2446,15 +2589,18 @@ export class RunHost {
     }
   }
 
-  async recover(nodeId: string, action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate', opts: { port?: string; hold?: string; block_id?: string; expected_iter?: number | null }): Promise<string> {
+  async recover(nodeId: string, action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate', opts: { port?: string; hold?: string; block_id?: string; expected_iter?: number | null; expected_hold?: string | null }): Promise<string> {
     const n = this.core.node(nodeId);
     const def = this.core.def(nodeId);
     // Every action is validated here, not only in the canvas menu: the CLI and IPC reach this directly.
     if (this.core.state.ended) throw new Error(`the run has ended (${this.core.state.ended.outcome}): nothing to recover`);
     // What was chosen for one iteration must not be done to the next one. Asked again after everything that takes time.
     const pinned = () => {
+      if (!this.isCurrent()) throw new Error(`a different run now has the id ${this.runId}, or it is gone: nothing was done`);
       const want = opts.expected_iter ?? null;
       if (want !== null && want !== n.iter) throw new Error(`${nodeId} is in iteration ${n.iter} now, not ${want}: nothing was done`);
+      const held = opts.expected_hold ?? null;
+      if (held !== null && this.core.state.holds.get(held)?.node !== nodeId) throw new Error(`${nodeId} is not held by ${held} any more: nothing was done. Look at it again`);
     };
     pinned();
     const clearHolds = (why: string) => {
@@ -2530,6 +2676,7 @@ export class RunHost {
         const snap = def.type === 'agent' && port !== 'error' ? await this.snapshotNode(def, origIter) : null; // its work must reach the integration
         const sha = isTest ? await revParse(this.paths.repo, this.paths.integrationBranch) : null;
         // No await below: what was checked is still so when it is logged.
+        pinned();
         if (this.core.state.ended) throw new Error('the run has ended meanwhile: nothing to complete');
         if (n.phase !== 'active' || n.iter !== origIter || n.activeGen !== origGen) throw new Error(`${nodeId} went on by itself meanwhile: iteration ${origIter} is no longer running`);
         if (landing) {
@@ -2567,7 +2714,9 @@ export class RunHost {
         if (!sha) throw new Error(`cannot resolve ${this.meta().base_branch}`);
         // The integration branch takes in the new base, keeping every round already integrated on it
         // (a conflict throws and leaves the run held on base_moved, nothing changed).
+        pinned();
         await this.mergeBaseIntoIntegration(sha);
+        pinned();
         if (!moved()) throw new Error('the base branch has not moved'); // a concurrent Re-integrate got here first
         this.emit({ t: 'base_rebased', sha, reason: 'reintegrate' });
         for (const h of [...this.core.state.holds.values()]) if (h.reason === 'base_moved') this.emit({ t: 'hold_cleared', id: h.id, action: 'reintegrate' });
@@ -2595,6 +2744,7 @@ export class RunHost {
         // Again with no await before the event: a concurrent rebind of another slot may have taken it meanwhile.
         assertFree();
         pinned();
+        if (this.core.state.ended) throw new Error('the run has ended meanwhile: nothing was rebound');
         this.emit({ t: 'slot_bound', slot, block_id: opts.block_id });
         // Every node of this slot follows the new pane; undelivered work is re-sent there.
         for (const d of this.wf.nodes) {
@@ -2798,10 +2948,7 @@ export class RunHost {
     const p = await this.presentation.open(this.presented(), { title: `${this.wf.name} ${this.runId}`, key: `${this.keyBase}:session` });
     this.canvasOpenedAt = Date.now();
     this.emit({ t: 'rex_session', session_id: p.session, canvas_block: p.canvas });
-    updateRunsIndex((runs) => {
-      const e = runs[this.runId];
-      if (e) e.rex_session = p.session;
-    });
+    this.updateEntry((e) => (e.rex_session = p.session));
   }
 
   private presented(): PresentedRun {
@@ -2819,19 +2966,24 @@ export class RunHost {
     return this.canvasBusy || Date.now() - this.canvasOpenedAt < 5000;
   }
 
-  /** Bring the canvas back when a gate or finished report needs it (ARCH §8). */
+  /**
+   * Bring the canvas back when a gate or finished report needs it (ARCH §8), however it went. While the run works, is held
+   * or is paused, only when it is a block that lost its plugin: that is an empty pane, which nobody asked for. A canvas
+   * that the user quit or closed stays away until then.
+   */
   private async ensureCanvas(): Promise<void> {
     const s = this.core.state;
-    if (!s.rexSession || Date.now() - this.lastCanvasCheck < 3000) return;
+    if (!s.rexSession || s.ended || Date.now() - this.lastCanvasCheck < 3000) return;
     const reportDone = this.wf.nodes.some((n) => n.type === 'report' && this.core.node(n.id).phase === 'done');
-    if (!this.core.pendingGates().length && !reportDone) return;
     this.lastCanvasCheck = Date.now();
+    const run = this.presented();
+    if (!this.core.pendingGates().length && !reportDone && !(await this.presentation.lost(run).catch(() => false))) return;
     this.canvasBusy = true;
     try {
-      const run = this.presented();
       // The recorded canvas is gone, but the user has another one. It is not recorded in its place: it may
       // run in a shell of the user's, which the engine must never type into.
       if (this.opts.hasCanvas?.() && !(await this.presentation.find(run))) return;
+      if (s.ended) return;
       const p = await this.presentation.restore(run, { key: `${this.keyBase}:canvas:${s.eventCount}:${this.reopenCount}` });
       if (!p) return;
       this.reopenCount++;
@@ -2853,12 +3005,40 @@ export class RunHost {
       const outcome = s.endReached?.outcome ?? 'stopped';
       this.emit({ t: 'run_ended', outcome, end_node: s.endReached?.node ?? null });
     }
+    this.closeBooks();
+    this.say(`ended: ${s.ended?.outcome}`);
+  }
+
+  /** What is told of a run that is over, apart from its log. All of it comes from there, so it can be done again. */
+  private closeBooks(): void {
     writeFileAtomic(this.paths.summaryFile, this.summary());
+    this.updateEntry((e) => (e.status = 'ended'));
+  }
+
+  /** An engine died between the end of the run and its summary, or before runs.json said so: then the run would stay active for good. */
+  private settleEnd(): void {
+    if (!this.core.state.ended || !this.isCurrent()) return;
+    const e = readRunsIndex()[this.runId];
+    if (exists(this.paths.summaryFile) && !(e && this.owns(e) && e.status !== 'ended')) return;
+    try {
+      this.closeBooks();
+      this.say('the run had ended without its summary, or without being marked as ended: done now');
+    } catch (err) {
+      this.say(`closing the run: ${(err as Error).message}`);
+    }
+  }
+
+  private owns(e: RunIndexEntry): boolean {
+    return sameDir(entryPaths(e).runDir, this.paths.runDir);
+  }
+
+  /** Change this run's entry in runs.json: never that of another run which has the id by now. */
+  private updateEntry(change: (e: RunIndexEntry) => void): void {
+    if (!this.isCurrent()) return;
     updateRunsIndex((runs) => {
       const e = runs[this.runId];
-      if (e) e.status = 'ended';
+      if (e && this.owns(e)) change(e);
     });
-    this.say(`ended: ${s.ended?.outcome}`);
   }
 
   summary(): string {
@@ -2943,7 +3123,9 @@ export class RunHost {
         else if (def.type === 'gate') {
           status = 'waiting on you';
           const discussion = discussionText(this.core);
-          if (discussion) detail = `discussion: ${discussion}`;
+          const diff = this.reviewOf(def.id, n.iter)?.diff;
+          const failed = diff?.status === 'failed' ? `the integration diff could not be generated (${diff.error})` : null;
+          detail = [failed, discussion && `discussion: ${discussion}`].filter(Boolean).join('; ') || null;
         }
         else if (def.type === 'agent') {
           status = l?.status === 'blocked' ? 'needs you' : l?.status === 'quiet' ? 'quiet' : l?.status === 'done' || l?.status === 'idle' ? 'idle' : 'working';
@@ -2986,6 +3168,7 @@ export class RunHost {
         ui: (def.ui as { x?: number; y?: number } | undefined) ?? null,
         ...(def.type === 'wait' && n.phase === 'active' && !s.ended ? { wait: { signal: def.signal, deadline: isoTime(this.deadlineOf(def)), command: signalCommand(this.runId, s.startedAt, def, n.iter) } } : {}),
         ...(def.type === 'end' ? { outcome: def.outcome } : {}),
+        ...(def.type === 'gate' && n.iter ? diffOf(this.reviewOf(def.id, n.iter)) : {}),
         ...this.artifactsOf(def.id),
       };
     });
@@ -3023,21 +3206,34 @@ export class RunHost {
     };
   }
 
+  private realRunDir: string | null = null;
+
   /** Viewer paths for a node's latest (or current) iteration. */
-  private artifactsOf(id: string): { artifact: string | null; artifacts: string[] } {
+  private artifactsOf(id: string): Pick<NodeView, 'artifact' | 'artifacts' | 'refused_artifacts'> {
     const n = this.core.node(id);
     const def = this.core.def(id);
     if (!n.iter) return { artifact: null, artifacts: [] };
     const dir = this.paths.iterDir(id, n.iter);
     const main =
       def.type === 'shell' ? ITER_FILES.shellLog : def.type === 'report' ? ITER_FILES.report : def.type === 'gate' ? (n.phase === 'active' ? 'gate.md' : ITER_FILES.feedback) : def.type === 'agent' ? ITER_FILES.output : null;
-    const extra = [ITER_FILES.diff, ITER_FILES.prompt, 'gate.md'].map((f) => path.join(dir, f)).filter((f) => fs.existsSync(f));
-    if (def.type === 'gate') for (const x of this.gateShowFiles(def)) if (fs.existsSync(x.file) && !extra.includes(x.file)) extra.push(x.file);
-    // Whatever the command left there: only a file can be shown.
+    const root = (this.realRunDir ??= realDir(this.paths.runDir));
+    const refused = new Map<string, string>();
+    /** Whatever a step left there: only a file of the run is named as one to open. */
+    const there = (file: string): boolean => {
+      const at = checkFile(file, root);
+      if (at.status === 'denied') refused.set(file, at.why);
+      return at.status === 'ok';
+    };
+    const extra = [ITER_FILES.diff, ITER_FILES.prompt, 'gate.md'].map((f) => path.join(dir, f)).filter(there);
+    if (def.type === 'gate') for (const x of this.gateShowFiles(def)) if (there(x.file) && !extra.includes(x.file)) extra.push(x.file);
     const report = path.join(dir, ITER_FILES.shellResult);
-    if (isJsonShell(def) && fs.lstatSync(report, { throwIfNoEntry: false })?.isFile()) extra.unshift(report);
+    if (isJsonShell(def) && there(report)) extra.unshift(report);
     const artifact = main ? path.join(dir, main) : null;
-    return { artifact: artifact && fs.existsSync(artifact) ? artifact : null, artifacts: extra };
+    return {
+      artifact: artifact && there(artifact) ? artifact : null,
+      artifacts: extra,
+      ...(refused.size ? { refused_artifacts: [...refused].map(([file, why]) => ({ file, why })) } : {}),
+    };
   }
 
   private publish(): void {
@@ -3114,6 +3310,12 @@ function subfolder(base: string, sub: string): string {
   return real;
 }
 
+const diffOf = (r: GateReview | null): { diff_status?: DiffStatus } => (r?.diff ? { diff_status: r.diff } : {});
+
+/** What to do about a diff that could not be made. */
+const diffRefusal = (d: DiffStatus): string =>
+  `So nobody can review what would land, and nothing lands. Choose to land once more to generate it again (or look for yourself: git diff ${d.base_sha.slice(0, 10)}...${d.head_sha.slice(0, 10)}), or decide something else`;
+
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
@@ -3132,9 +3334,6 @@ function frozenForm({ notifications, ...wf }: Workflow): unknown {
   const plain = ({ result_mode, ...n }: ShellNode) => (result_mode === 'json' ? { ...n, result_mode } : n);
   return { ...wf, nodes: wf.nodes.map((n) => (n.type === 'shell' ? plain(n) : n)), ...(notifications.length ? { notifications } : {}) };
 }
-
-/** Whether a hook has values that may be a password; the address of a webhook often is one. */
-const holdsSecrets = ({ target: t }: NotificationHook): boolean => t.type === 'webhook' || Object.keys(t.env ?? {}).length > 0;
 
 /** What createRun freezes into the run (`engine/workflow.json`). */
 interface FrozenWorkflow {
@@ -3196,10 +3395,9 @@ export async function createRun(o: {
   if (refusal) throw new Error(refusal);
   const place = nonGit ? { workspace_kind: 'non-git' as const, artifacts_dir: nonGitRunDir(o.runId) } : {};
   const paths = new RunPaths(o.repo, o.runId, o.worktreesRoot, place.artifacts_dir);
-  // Claims the id atomically across repos and creates paths.runDir; throws if the id is taken.
-  // What the run is given besides its task ends up in its event log, prompts and results: the folder is private.
+  // Claims the id atomically across repos and creates paths.runDir, which is private; throws if the id is taken.
   // (Synchronous, first: nothing else may write into a just-deleted folder of the same id before it is claimed.)
-  reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot, ...place }, { onlyMe: !!o.inputs?.length || o.workflow.notifications.some(holdsSecrets) });
+  reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot, ...place });
   try {
     // Read (and check) everything the run is pinned to before anything is written; drift throws,
     // and the catch below unregisters the id and removes the folder: nothing is left behind.

@@ -84,7 +84,7 @@ describe.skipIf(!ok)('M2b acceptance (isolated Rex server)', () => {
     expect(prompt(e, runId, 'coder', 2)).toContain('nodes/reviewer/iter-1/output.md');
     const c = decideLanding(e, runId, 'land_gate', 'approved');
     await ended(e, runId);
-    expect(git(e, 'rev-parse', 'main')).toBe(c.approved_sha);
+    expect(git(e, 'rev-parse', 'main')).toBe(c.sha);
     expect(fs.readFileSync(path.join(e.repo, 'a.txt'), 'utf8')).toBe('hello\nedit by pair-run:coder:1\nedit by pair-run:coder:2\nedit by pair-run:coder:3\n');
   }, 120_000);
 
@@ -197,18 +197,15 @@ describe.skipIf(!ok)('M2b acceptance (isolated Rex server)', () => {
     expect(decide(e, runId, 'review_gate', 'accept').ok).toBe(false);
     decideLanding(e, runId, 'review_gate', 'accept');
     await pending(e, runId, 'test_gate');
-    const ov1 = ipc<{ ok: boolean; needs_confirm?: { approved_sha: string } }>(e, 'gate_decide', { run_id: runId, node: 'test_gate', iter: 1, choice: 'override', note: 'flaky CI, verified by hand', confirm_sha: null });
-    expect(ov1.ok).toBe(false);
-    expect(ipc<{ ok: boolean }>(e, 'gate_decide', { run_id: runId, node: 'test_gate', iter: 1, choice: 'override', note: 'flaky CI, verified by hand', confirm_sha: ov1.needs_confirm!.approved_sha }).ok).toBe(true);
+    const ov1 = decideLanding(e, runId, 'test_gate', 'override', 'flaky CI, verified by hand');
     await pending(e, runId, 'land_gate');
-    const ov = events(e, runId).find((x) => x.t === 'override');
-    expect(ov).toMatchObject({ kind: 'test_override', node: 'test_gate', sha: ov1.needs_confirm!.approved_sha, note: 'flaky CI, verified by hand' });
+    expect(events(e, runId).find((x) => x.t === 'gate_decided' && x.node === 'test_gate')).toMatchObject({ overrides: [{ kind: 'test_override', node: 'test_gate', sha: ov1.sha, note: 'flaky CI, verified by hand' }] });
     const c = decideLanding(e, runId, 'land_gate', 'land');
     expect(c.text).toContain('tests: failed');
-    expect(c.text).toContain(`overrides: test_override test_gate @ ${ov1.needs_confirm!.approved_sha.slice(0, 10)}: flaky CI, verified by hand`);
+    expect(c.text).toContain(`overrides: test_override test_gate @ ${ov1.sha.slice(0, 10)}: flaky CI, verified by hand`);
     expect(fs.readFileSync(path.join(runDir(e, runId), 'nodes', 'land_gate', 'iter-1', 'gate.md'), 'utf8')).toMatch(/Override: test_override test_gate/);
     await ended(e, runId);
-    expect(git(e, 'rev-parse', 'main')).toBe(c.approved_sha);
+    expect(git(e, 'rev-parse', 'main')).toBe(c.sha);
     expect(fs.readFileSync(path.join(runDir(e, runId), 'engine', 'summary.md'), 'utf8')).toMatch(/test_override test_gate/);
   }, 150_000);
 
@@ -254,7 +251,7 @@ describe.skipIf(!ok)('M2b acceptance (isolated Rex server)', () => {
     await pending(e, runId, 'land_gate', 60_000);
     const c = decideLanding(e, runId, 'land_gate', 'land');
     await ended(e, runId);
-    expect(git(e, 'rev-parse', 'main')).toBe(c.approved_sha);
+    expect(git(e, 'rev-parse', 'main')).toBe(c.sha);
     for (const f of ['h1.txt', 'h1b.txt', 'h2.txt']) expect(fs.existsSync(path.join(e.repo, f)), f).toBe(true);
   }, 240_000);
 });

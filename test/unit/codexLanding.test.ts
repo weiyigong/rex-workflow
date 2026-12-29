@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { RunHost, createRun } from '../../src/engine/reconciler.ts';
 import type { RexClient } from '../../src/engine/rexClient.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
+import { agree } from './helpers/decision.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
 
 let tmp = '';
@@ -76,9 +77,7 @@ const pending = (host: RunHost, id: string) => host.core.node(id).phase === 'act
 /** Approve a landing choice through its 2-step confirm. */
 async function approve(host: RunHost, gate: string, choice = 'approved') {
   const iter = host.core.node(gate).iter;
-  const first = await host.gateDecide(gate, iter, choice, null, null);
-  if (first.ok) return first;
-  return host.gateDecide(gate, iter, choice, null, first.needs_confirm.approved_sha ?? 'none');
+  return agree(host, gate, iter, choice);
 }
 
 const COMMIT_F = 'echo v1 > f.txt && git add f.txt && git commit -qm feature';
@@ -249,8 +248,9 @@ describe('P2: gate decisions are serialized', () => {
     await until(host, 'land gate', () => pending(host, 'land_gate'));
     const ask = await host.gateDecide('land_gate', 1, 'approved', null, null);
     expect(ask.ok).toBe(false);
-    const sha = ask.ok ? null : ask.needs_confirm.approved_sha;
-    const results = await Promise.allSettled([host.gateDecide('land_gate', 1, 'approved', null, sha), host.gateDecide('land_gate', 1, 'rejected', 'no', null)]);
+    const sha = ask.ok ? null : ask.needs_confirm.integration_sha;
+    const consent = ask.ok ? null : { confirm_sha: sha, audit_version: ask.needs_confirm.audit_version };
+    const results = await Promise.allSettled([host.gateDecide('land_gate', 1, 'approved', null, consent), host.gateDecide('land_gate', 1, 'rejected', 'no')]);
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
     expect((results[1] as PromiseRejectedResult).reason.message).toMatch(/not pending/);
     expect(host.core.state.gateDecisions.map((g) => g.choice)).toEqual(['approved']);

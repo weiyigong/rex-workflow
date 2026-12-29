@@ -7,14 +7,14 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type FocusTarget, type IpcMethods, type NodeView, PROTOCOL_VERSION, type RunSnapshot } from '../schema/ipc.ts';
+import { type FocusTarget, type IpcMethods, type NodeView, PROTOCOL_VERSION, type RunSnapshot, type RunTarget, targetOf } from '../schema/ipc.ts';
 import { attentionNode, isQuiet } from '../schema/attention.ts';
 import { DaemonVersionError, type IpcClient, binPath, connectDaemon } from '../engine/ipcClient.ts';
 import { runEnv } from '../cli/launch.ts';
 import { forgetReturns, rememberReturn } from '../engine/canvasReturn.ts';
 import { ITER_FILES } from '../engine/paths.ts';
 import { FILE_VIEWER, RexClient, reasonOf } from '../engine/rexClient.ts';
-import { readNotifyPrefs } from '../engine/notify.ts';
+import { readNotifyPrefs, silentEvents } from '../engine/notify.ts';
 import { runInputInfos } from '../engine/runInputs.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
 import { Screen, fit, fitTail, graphemes, plainText, textWidth, wrap } from './buffer.ts';
@@ -1314,6 +1314,12 @@ export class CanvasApp {
     return this.snap?.nodes.filter((n) => n.type === 'gate' && n.status === 'waiting on you') ?? [];
   }
 
+  /** A block can put nothing in Rex's Activity. Said here, where it covers nothing, for as long as nothing else tells the user either. */
+  private alertNote(): string[] {
+    const silent = silentEvents(readNotifyPrefs());
+    return silent.length ? [`alerts               none from a Canvas block (${silent.join(', ')}): see Needs You${process.platform === 'darwin' ? ', or turn on macOS ones: rex-wf doctor says how' : ''}`] : [];
+  }
+
   private drawHelp(): void {
     const { host } = this;
     /** The keys that do it now. */
@@ -1345,7 +1351,7 @@ export class CanvasApp {
       row('v', 'view', 'read the files of the step in use (beside the canvas in Rex)'),
       row('r', 'recover', 'recovery: resume · restart fresh · retry · complete manually · clear'),
       ...(host ? [row('p', 'resume', 'pause or resume scheduling'), row('S', 'stop', 'stop the run')] : ['p / S                pause-resume scheduling / stop the run']),
-      ...(host ? [row('', 'refresh', 'read the run again'), 'close the pane       the run keeps going', 'keys                 change them with rex.bind and rex.unbind in init.lua'] : [this.simulated ? 'q                    leave the demo and discard its sample files' : 'q                    quit the canvas (the run keeps going)']),
+      ...(host ? [row('', 'refresh', 'read the run again'), 'close the pane       the run keeps going', 'keys                 change them with rex.bind and rex.unbind in init.lua', ...this.alertNote()] : [this.simulated ? 'q                    leave the demo and discard its sample files' : 'q                    quit the canvas (the run keeps going)']),
       '',
       this.simulated ? 'The demo selects the failed test and review gate when they need you.' : 'The view goes to a step that newly needs you once you have not typed for a few seconds.',
       '',
@@ -1582,7 +1588,7 @@ export class CanvasApp {
       if (yes && !this.consents(k, seen, held)) return;
       this.uncover();
       if (yes) {
-        await this.control('stop', { run_id: m.of.run_id }, m.of);
+        await this.control('stop', {}, m.of);
         this.flash('run stopped');
       }
       return this.render();
@@ -1656,7 +1662,7 @@ export class CanvasApp {
       if (!this.consents(k, seen, held)) return;
       const paused = this.isPaused();
       const of = this.subject();
-      await this.control(paused ? 'resume' : 'pause', { run_id: of.run_id }, of);
+      await this.control(paused ? 'resume' : 'pause', {}, of);
       this.pauseRequested = !paused;
       return this.flash(paused ? 'resumed' : 'paused: running agents continue, nothing new starts');
     }
@@ -1698,8 +1704,9 @@ export class CanvasApp {
     return now && now.iter !== of.iter ? `${now.label} is in iteration ${now.iter} now` : null;
   }
 
-  /** The only way from here to a change of the run, but for decisions. */
-  private async control<M extends ControlMethod>(method: M, params: IpcMethods[M]['params'], of: Subject): Promise<IpcMethods[M]['result']> {
+  /** The only way from here to a change of the run, but for decisions. It names the very run that was on the screen, for the daemon to check once more. */
+  private async control<M extends ControlMethod>(method: M, what: Omit<IpcMethods[M]['params'], keyof RunTarget>, of: Subject): Promise<IpcMethods[M]['result']> {
+    const params = { ...targetOf(of), ...what } as IpcMethods[M]['params'];
     const check = () => {
       const why = this.movedOn(of);
       if (why) throw new Error(`nothing was done: ${why}`);
@@ -2121,7 +2128,7 @@ export class CanvasApp {
     const late = this.denied(picked, true);
     if (late) return this.refuse(step, picked, late);
     if (this.mode !== from) return null;
-    this.cover({ kind: 'file', view: new FileView(label, wanted.filter((f) => !this.denied(f, true))), back: from });
+    this.cover({ kind: 'file', view: new FileView(label, wanted.filter((f) => !this.denied(f, true)), runRoot(this.snap!, this.simulated)), back: from });
     if (why) this.flash(`no pane for the files: ${why}`, true);
     else this.render();
     return shown;
@@ -2140,7 +2147,7 @@ export class CanvasApp {
     if (!seen) return m.picker.fail('Press Enter to pick this pane');
     let res;
     try {
-      res = await this.control('recover', { run_id: m.of.run_id, node: m.node, action: 'rebind', block_id: r.pane.block_id }, m.of);
+      res = await this.control('recover', { node: m.node, action: 'rebind', block_id: r.pane.block_id, expected_iter: m.iter }, m.of);
     } catch (e) {
       if (e instanceof DaemonVersionError) {
         if (this.mode === m) this.uncover();
@@ -2160,8 +2167,8 @@ export class CanvasApp {
     const moved = this.movedOn(of);
     if (moved) return this.flash(`nothing was done: ${moved}`, true);
     const items: MenuItem[] = [];
-    const call = (action: 'resume' | 'restart' | 'retry' | 'complete' | 'clear' | 'reintegrate' | 'rebind', port?: string, hold?: string) => async () => {
-      const r = await this.control('recover', { run_id: of.run_id, node: n.id, action, port, expected_iter: n.iter, ...(hold ? { hold } : {}) }, of);
+    const call = (action: 'resume' | 'restart' | 'retry' | 'complete' | 'clear' | 'reintegrate' | 'rebind', port?: string, hold?: string, seen?: string) => async () => {
+      const r = await this.control('recover', { node: n.id, action, port, expected_iter: n.iter, ...(hold ? { hold } : {}), ...(seen ? { expected_hold: seen } : {}) }, of);
       this.flash(r.detail ?? action);
     };
     const running = ['working', 'needs you', 'idle'].includes(n.status) || isQuiet(n) || !!n.holds?.length;
@@ -2207,8 +2214,9 @@ export class CanvasApp {
     if (n.type === 'shell' && (running || stopped)) items.push({ label: 'Retry the command', run: call('retry') });
     if (n.type === 'wait' && stopped) items.push({ label: 'Wait again (for a new signal)', run: call('retry') });
     if (n.type !== 'gate') for (const port of n.manual_ports ?? []) items.push({ label: `Complete manually → fire "${port}" (logged as an override)`, run: call('complete', port) });
-    if (n.holds?.some((h) => h.reason === 'base_moved')) {
-      items.push({ label: 'Re-integrate on the new base', run: call('reintegrate') });
+    const moveHold = n.holds?.find((h) => h.reason === 'base_moved');
+    if (moveHold) {
+      items.push({ label: 'Re-integrate on the new base', run: call('reintegrate', undefined, undefined, moveHold.id) });
       items.push({ label: 'Stop the run', run: () => this.askStop({ ...of, node: null }) });
     }
     // Clearing an attach delivery-safety hold is consent to type the task into exactly that process.
@@ -2221,7 +2229,7 @@ export class CanvasApp {
     // Next to such a hold, a plain Clear names its hold so it never doubles as that consent. A plain
     // Clear never clears a delivery-safety hold that replaced the one shown meanwhile (the daemon skips
     // those without their id), so consent is only ever given by the item naming its pid.
-    if (other.length === holds.length && other.length) items.push({ label: 'Clear the hold (I fixed it)', run: call('clear') });
+    if (other.length === holds.length && other.length) items.push({ label: 'Clear the hold (I fixed it)', run: call('clear', undefined, undefined, other.length === 1 ? other[0]!.id : undefined) });
     else for (const h of other) items.push({ label: `Clear the ${h.reason} hold (I fixed it)`, run: call('clear', undefined, h.id) });
     if (!items.length) return this.flash(n.type === 'gate' ? 'gates are decided, not recovered (Enter)' : 'nothing to recover here', true);
     this.touch();

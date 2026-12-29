@@ -143,6 +143,7 @@ export function lsofOpenFiles(pids: readonly number[]): Promise<string[]> {
 export const agyAdapter: ProviderAdapter = {
   id: 'agy',
   binary: 'agy',
+  autoArgs: ['--mode', 'auto'],
   supportsResume: true, // only in the ORIGINAL worktree path (M0-S5); the engine enforces this
   supportsFork: false,
   preassignsSessionId: false,
@@ -154,7 +155,7 @@ export const agyAdapter: ProviderAdapter = {
   launchArgv(ctx: LaunchContext): string[] {
     const a = ctx.agent;
     const argv = [this.binary];
-    if (a.mode === 'auto') argv.push('--mode', 'auto');
+    if (a.mode === 'auto') argv.push(...this.autoArgs);
     // Per-session settings, never saved: trust the fresh worktree (M0-6c) and pre-allow the finish command.
     const settings = {
       trustedWorkspaces: [ctx.cwd],

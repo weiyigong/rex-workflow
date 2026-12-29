@@ -6,7 +6,7 @@ import { detectProviders } from '../engine/providers/detect.ts';
 import { PLUGIN_NAME } from '../plugin/contract.ts';
 import { type Check, reason, record } from './checks.ts';
 import { daemonCheck } from './doctorDaemon.ts';
-import { type PluginFacts, launchCheck, pluginCheck, pluginFacts } from './doctorLaunch.ts';
+import { type PluginFacts, launchCheck, notificationCheck, pluginCheck, pluginFacts } from './doctorLaunch.ts';
 import { defaultConfigPath, findBlock } from './initLua.ts';
 import { collisions, luaBindings, type Binding, type PluginCommand } from './luaBindings.ts';
 import { checkConfig, executable, readOnlyRex, rexBinary } from './rexCheck.ts';
@@ -144,6 +144,7 @@ export async function runDoctor(args: string[]): Promise<number> {
   const daemon = await daemonCheck(checks);
   const facts = pluginFacts(rex, env);
   launchCheck(checks, daemon, facts, luaChecks(checks, rex, env, facts), env);
+  notificationCheck(checks);
   const ok = !checks.some((c) => c.status === 'fail');
   const text = checks.map((c) => `[${c.status.toUpperCase()}] ${c.name}: ${c.message}${c.hint ? '\n       ' + c.hint : ''}`).join('\n');
   process.stdout.write((values.json ? JSON.stringify({ ok, checks }, null, 2) : text) + '\n');

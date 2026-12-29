@@ -31,6 +31,7 @@ import type { ProviderProbe } from '../../src/engine/providers/detect.ts';
 import { createRun } from '../../src/engine/reconciler.ts';
 import { PROVIDERS, type Provider } from '../../src/schema/agents.ts';
 import { validateWorkflow } from '../../src/schema/validate.ts';
+import { redactSecrets, redactUrl } from '../../src/schema/redact.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
 
 const BIN = path.join(import.meta.dirname, '..', '..', 'bin', 'rex-wf');
@@ -104,6 +105,89 @@ function tree(dir: string): Record<string, string> {
 const codes = (p: { diagnostics: { code: string; level: string }[] }, level?: string) => p.diagnostics.filter((d) => !level || d.level === level).map((d) => d.code);
 const template = (name: Parameters<typeof generateWorkflow>[0], opts = {}) => ({ kind: 'template' as const, name: name as never, opts });
 
+describe('what a run executes and may change', () => {
+  const slackWebhook = ['https://hooks.slack.com/services', 'T00000000', 'B00000000', 'abcdefghijklmnopqrstuvwx'].join('/');
+  const githubToken = ['ghp', 'abcdefghijklmnopqrstuvwxyz0123456789'].join('_');
+  const wf = (over: object = {}) => ({
+    version: 1, name: 'fx', params: { cmd: 'make all' },
+    agents: { bot: { provider: 'codex', mode: 'auto' }, shy: { provider: 'claude', mode: 'manual' } },
+    workspace_setup: { commands: ['npm ci --registry https://bob:hunter2@npm.test'], copy_untracked: ['.env'] },
+    notifications: [{ id: 'web', events: ['finish'], target: { type: 'webhook', url: slackWebhook, headers: { Authorization: 'Bearer hunter2' } } }],
+    nodes: [
+      { id: 'start', type: 'start' },
+      { id: 'build', type: 'shell', cwd: 'repo', cmd: '{{params.cmd}} && rm -rf dist' },
+      { id: 'push', type: 'shell', cwd: 'integration', cmd: 'curl -H "Authorization: Bearer hunter2" -u me:hunter2 --token hunter2 https://x.test?api_key=hunter2', env: { API_TOKEN: 'hunter2' } },
+      { id: 'a', type: 'agent', agent: 'bot', prompt: 'x' }, { id: 'b', type: 'agent', agent: 'shy', prompt: 'x' },
+      { id: 'done', type: 'end' },
+    ],
+    edges: [{ from: 'start.out', to: 'build' }, { from: 'build.ok', to: 'push' }, { from: 'push.ok', to: 'a' }, { from: 'a.done', to: 'b' }, { from: 'b.done', to: 'done' }],
+    ...over,
+  });
+  const look = async (raw: object = wf()) => {
+    const r = repo();
+    fs.writeFileSync(path.join(r, 'w.json'), JSON.stringify(raw));
+    return buildPreview({ repo: r, source: { kind: 'file', path: path.join(r, 'w.json') }, detect: only('codex', 'claude'), rex: noRex });
+  };
+
+  it('is told in the CLI and in the launch box: commands and where they run, setup, permissions, hooks', async () => {
+    const p = await look();
+    expect(p.diagnostics.filter((d) => d.level === 'error')).toEqual([]);
+    expect(p.summary).toContain('no managed merge');
+    for (const text of [formatPreview(p), previewLines(p).join('\n')]) {
+      expect(text).toContain('build: make all && rm -rf dist');
+      expect(text).toMatch(/build: .* · in .*(checkout|repo)/);
+      expect(text).toMatch(/push: .*integration.*with API_TOKEN/);
+      expect(text).toContain('runs npm ci');
+      expect(text).toContain('copies .env from your checkout');
+      expect(text).toMatch(/a: auto, works without asking \(.*-/);
+      expect(text).toContain('b: manual, asks');
+      expect(text).toMatch(/web on finish/);
+      expect(text).toContain('not the text of the task');
+      expect(text).not.toMatch(/report only/i);
+      for (const secret of ['hunter2', 'abcdefghijklmnopqrstuvwx']) expect(text).not.toContain(secret);
+    }
+  });
+
+  it('is in --json by value, where a secret is only in the workflow itself', async () => {
+    const { effects } = await look();
+    expect(effects).toMatchObject({ commands: [{ node: 'build', cwd: 'repo' }, { node: 'push', cwd: 'integration', env: ['API_TOKEN'] }], setup: { copy_untracked: ['.env'] }, agents: [{ node: 'a', mode: 'auto' }, { node: 'b', mode: 'manual' }] });
+    expect(JSON.stringify(effects)).not.toContain('hunter2');
+  });
+
+  it('changes the plan that is confirmed, but the text of the task does not', async () => {
+    const r = repo();
+    const file = path.join(r, 'w.json');
+    const sha = async (raw: object) => (fs.writeFileSync(file, JSON.stringify(raw)), planSha(await buildPreview({ repo: r, source: { kind: 'file', path: file }, detect: only('codex', 'claude'), rex: noRex })));
+    const was = await sha(wf());
+    fs.writeFileSync(path.join(r, 'TASK.md'), 'other text');
+    expect(await sha(wf())).toBe(was);
+    expect(await sha(wf({ workspace_setup: { commands: ['npm ci'], copy_untracked: [] } }))).not.toBe(was);
+  });
+
+  it.each([
+    ['curl -H "Authorization: Bearer s3cretvalue" https://x.test', 'Authorization: ***'],
+    ["curl -H 'X-Api-Key: s3cretvalue' https://x.test", 'X-Api-Key: ***'],
+    ['TOKEN=s3cretvalue make', 'TOKEN=*** make'],
+    ['tool --password s3cretvalue --verbose', '--password *** --verbose'],
+    ['git push https://me:s3cretvalue@git.test/x.git', 'https://***@git.test/x.git'],
+    ['curl https://x.test/a?token=s3cretvalue&b=1', 'token=***&b=1'],
+    [`echo ${githubToken}`, 'echo ***'],
+  ])('%s is shown without its secret', (cmd, shows) => {
+    expect(redactSecrets(cmd)).toContain(shows);
+    expect(redactSecrets(cmd)).not.toMatch(/s3cretvalue|ghp_/);
+  });
+
+  it.each(['curl -H "Authorization: Bearer $TOKEN" https://x.test', 'tool --token {{params.token}}', 'npm test -- --grep author', 'make all && rm -rf dist'])('%s has none, and stays as it is', (cmd) => {
+    expect(redactSecrets(cmd)).toBe(cmd);
+  });
+
+  it('the address of a webhook shows where it is, and not what lets one in', () => {
+    expect(redactUrl(slackWebhook)).toBe('https://hooks.slack.com/services/***/***/***');
+    expect(redactUrl('https://u:p@x.test/hook?key=abc')).toBe('https://x.test/hook?key=***');
+    expect(redactUrl('no address')).toBe('***');
+  });
+});
+
 describe('buildPreview — templates', () => {
   it('solo with only codex: summary, roles, tests, landing, workflow_json', async () => {
     const r = repo();
@@ -163,8 +247,8 @@ describe('buildPreview — templates', () => {
     const s = async (name: Parameters<typeof generateWorkflow>[0], opts = {}, params = {}) =>
       (await buildPreview({ repo: r, source: template(name, opts), params, detect: only('codex'), rex: noRex })).summary;
     expect(await s('pair')).toBe('Codex coder + Codex reviewer · new worktree · tests skipped · approval before merge to main');
-    expect(await s('panel')).toBe('3 panelists + synthesis (Codex) · report only');
-    expect(await s('discuss')).toBe('Codex + Codex talk in new panes · report only');
+    expect(await s('panel')).toBe('3 panelists + synthesis (Codex) · no managed merge');
+    expect(await s('discuss')).toBe('Codex + Codex talk in new panes · no managed merge');
     expect(await s('team', {}, { test_cmd: 'pnpm test' })).toBe('planner (Codex) + 2 coders (Codex) + reviewer (Codex) · new worktrees · tests: pnpm test · approval before merge to main');
     expect(await s('race', { coders: ['codex'] })).toBe('1 coder race (Codex) + judge (Codex) · new worktree · tests skipped · approval before merge to main');
     expect(await s('lead')).toBe('lead (Codex) + researcher (Codex) + 2 helpers (Codex) · new worktrees · tests skipped · approval before merge to main');
@@ -174,7 +258,7 @@ describe('buildPreview — templates', () => {
     const r = repo();
     const p = await buildPreview({ repo: r, source: template('discuss', { attach: true }), detect: only('codex'), rex: noRex });
     expect(p.ok).toBe(false);
-    expect(p.summary).toBe('2 agents talk in open panes · report only');
+    expect(p.summary).toBe('2 agents talk in open panes · no managed merge');
     expect(p.attach).toEqual([
       { slot: 'agent_a', nodes: ['agent_a', 'synthesize'], block_id: null, status: 'unbound', foreground: null },
       { slot: 'agent_b', nodes: ['agent_b'], block_id: null, status: 'unbound', foreground: null },
@@ -335,7 +419,7 @@ describe('buildPreview — saved workflows', () => {
     const wf = generateWorkflow('panel', { coders: ['codex', 'agy'] });
     fs.writeFileSync(file, JSON.stringify({ ...wf, name: 'my review' }));
     const p = await buildPreview({ repo: r, source: { kind: 'file', path: file }, detect: only('codex', 'agy', 'claude'), rex: noRex });
-    expect(p.summary).toBe('3 agents (Codex, Agy, Claude) · report only');
+    expect(p.summary).toBe('3 agents (Codex, Agy, Claude) · no managed merge');
     fs.writeFileSync(file, '{nope');
     const bad = await buildPreview({ repo: r, source: { kind: 'file', path: file }, detect: only('codex'), rex: noRex });
     expect(codes(bad, 'error')).toEqual(['invalid_json']);
@@ -747,7 +831,7 @@ describe('rex-wf preview CLI', () => {
     expect(JSON.parse(out)).toStrictEqual(JSON.parse(JSON.stringify(await buildPreview({ repo: r, source: template('solo'), detect: only('codex') }))));
     out = '';
     expect(await runPreviewCli(['discuss', '--attach'], { cwd: r, out: (s) => (out += s), detect: only('codex'), rex: noRex })).toBe(1);
-    expect(out).toMatch(/2 agents talk in open panes · report only/);
+    expect(out).toMatch(/2 agents talk in open panes · no managed merge/);
     expect(out).toMatch(/attach agent_a \(agent_a, synthesize\): unbound/);
     expect(out).toMatch(/not ready\n$/);
   });

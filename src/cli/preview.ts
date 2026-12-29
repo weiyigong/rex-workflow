@@ -13,7 +13,8 @@ import { type AgentDefinition, type Provider, agentRefName, resolveAgent } from 
 import type { WorkspaceKind } from '../schema/events.ts';
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { Graph } from '../schema/graph.ts';
-import { commandText, testCmdParam, testCommand } from '../schema/shell.ts';
+import { redactSecrets, redactUrl } from '../schema/redact.ts';
+import { commandText, shellQuote, testCmdParam, testCommand } from '../schema/shell.ts';
 import { parseTemplate } from '../schema/template.ts';
 import { type Diagnostic, formatDiagnostic, validateWorkflow } from '../schema/validate.ts';
 import { type NotificationHook, type Workflow, agentWorkspace } from '../schema/workflow.ts';
@@ -125,13 +126,26 @@ export interface PreviewHook {
   enabled: boolean;
   events: string[];
   type: 'command' | 'webhook';
-  /** The command as it could be typed, or the address. */
+  /** The command as it could be typed, or the address, without the secrets that can be told in it. */
   target: string;
   /** Names of the variables or headers it is given. */
   given: string[];
   timeout_sec: number;
   /** How often it is sent again by itself (only what its receiver takes twice as one). */
   max_retries: number;
+}
+
+/** What of a run executes something or changes files, besides rex-wf's own Git worktrees. In no text is a secret shown (`redactSecrets`). */
+export interface PreviewEffects {
+  /** Every shell step, with the params filled in. `env`: only the names. */
+  commands: { node: string; command: string; cwd: string; env: string[] }[];
+  /** Done once in each new checkout, before anything else in it. */
+  setup: { commands: string[]; copy_untracked: string[] };
+  /**
+   * What each agent may do without being asked. `attached`: it runs already, with what it was started with. `flags`: what
+   * its program is given for that, also by the workflow (`extra_args`).
+   */
+  agents: { node: string; mode: 'auto' | 'manual' | 'attached'; flags: string[]; tools: string[] | null; denied: string[]; mcp: string[]; env: string[]; shares: string | null }[];
 }
 
 export interface LaunchPreview {
@@ -167,6 +181,8 @@ export interface LaunchPreview {
   script_digests: Record<string, ScriptDigest[]>;
   /** What the run tells the outside, by a command or a web request, besides its steps (absent from older previews). */
   hooks?: PreviewHook[];
+  /** What the run executes and what its agents may do (absent from older previews). */
+  effects?: PreviewEffects;
   /** What the run is given besides its task (the texts themselves are not here); empty for most runs. */
   inputs: RunInputInfo[];
   summary: string;
@@ -732,8 +748,9 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     instructions_digests: instructionsDigests,
     script_digests: scripts,
     ...(workflow?.notifications.length ? { hooks: workflow.notifications.map(previewHook) } : {}),
+    ...(workflow ? { effects: effectsOf(workflow, nodeAgents, effective) } : {}),
     inputs: inputInfos(inputs),
-    summary: summarize({ template: i.source.kind === 'template' ? i.source.name : name, replies: inputs.filter((x) => x.kind === 'reply').length, maxRounds: i.source.kind === 'template' ? i.source.opts.maxRounds : undefined, roles, attach, tests, landing, landsCode, target }),
+    summary: summarize({ template: i.source.kind === 'template' ? i.source.name : name, replies: inputs.filter((x) => x.kind === 'reply').length, maxRounds: i.source.kind === 'template' ? i.source.opts.maxRounds : undefined, roles, attach, tests, landing, landsCode, executes: !!workflow?.nodes.some((n) => n.type === 'shell' || n.type === 'agent'), target }),
     diagnostics,
     args: previewArgs(i.source, i.source.kind === 'template' ? stripProviders(i.source.opts) : {}, params, bindings, i.layout, i.files),
     workflow_json: raw,
@@ -855,6 +872,8 @@ function summarize(s: {
   tests: PreviewTests;
   landing: LaunchPreview['landing'];
   landsCode: boolean;
+  /** A command or an agent can change files, whether rex-wf merges anything or not. */
+  executes: boolean;
   target: string;
 }): string {
   const by = new Map(s.roles.map((r) => [r.node, r]));
@@ -920,12 +939,12 @@ function summarize(s: {
   }
   if (s.tests.status === 'skipped') parts.push('tests skipped');
   else if (s.tests.status === 'planned') {
-    const cmds = s.tests.nodes.filter((t) => t.status === 'planned').map((t) => t.cmd).join('; ');
+    const cmds = s.tests.nodes.filter((t) => t.status === 'planned').map((t) => redactSecrets(t.cmd)).join('; ');
     parts.push(`tests: ${cmds.length > 40 ? `${cmds.slice(0, 39)}…` : cmds}`);
   }
   if (s.landing) parts.push(`approval before merge to ${s.landing.target_branch}`);
   else if (s.landsCode) parts.push(`merges to ${s.target}`);
-  else parts.push('report only');
+  else parts.push(s.executes ? 'no managed merge' : 'report only');
   return parts.join(' · ');
 }
 
@@ -943,7 +962,7 @@ export function refusalCode(p: LaunchPreview): number {
 
 function previewHook(h: NotificationHook): PreviewHook {
   const t = h.target;
-  const [target, given] = t.type === 'command' ? [commandText({ argv: t.argv }), Object.keys(t.env ?? {})] : [t.url, Object.keys(t.headers ?? {})];
+  const [target, given] = t.type === 'command' ? [redactSecrets(commandText({ argv: t.argv })), Object.keys(t.env ?? {})] : [redactUrl(t.url), Object.keys(t.headers ?? {})];
   return { id: h.id, label: h.label ?? null, enabled: h.enabled, events: [...h.events], type: t.type, target, given, timeout_sec: t.timeout_sec, max_retries: h.max_retries };
 }
 
@@ -956,6 +975,60 @@ export function hookPreviewLines(p: Pick<LaunchPreview, 'hooks'>): string[] {
     return `${h.id} on ${h.events.join(', ')}: ${h.enabled ? does : `off (${does})`}${with_}${more}`.replace(/[\x00-\x1f\x7f-\x9f]|\p{Bidi_Control}/gu, '�');
   });
 }
+
+function effectsOf(wf: Workflow, agents: Readonly<Record<string, AgentDefinition>>, params: Record<string, string>): PreviewEffects {
+  return {
+    commands: wf.nodes.flatMap((n) => (n.type !== 'shell' ? [] : [{
+      node: n.id, command: redactSecrets(testCommand(n, params)?.text ?? commandText(n)), cwd: n.subdir ? `${n.cwd}/${n.subdir}` : n.cwd, env: Object.keys(n.env ?? {}),
+    }])),
+    setup: { commands: wf.workspace_setup.commands.map(redactSecrets), copy_untracked: [...wf.workspace_setup.copy_untracked] },
+    agents: wf.nodes.flatMap((n): PreviewEffects['agents'] => {
+      const a = agents[n.id];
+      if (n.type !== 'agent' || !a) return [];
+      const none = { flags: [], tools: null, denied: [], mcp: [], env: [], shares: null };
+      if (n.target === 'attach') return [{ node: n.id, mode: 'attached' as const, ...none }];
+      return [{
+        node: n.id, mode: a.mode, flags: [...(a.mode === 'auto' ? adapterFor(a.provider).autoArgs : []), ...redactSecrets(a.extra_args.map(shellQuote).join(' ')).split(' ').filter(Boolean)],
+        tools: a.tools?.length ? a.tools : null, denied: a.disallowed_tools ?? [], mcp: a.mcp_config.map((m) => (m.trimStart().startsWith('{') ? '(inline)' : m)), env: a.env,
+        shares: n.session?.startsWith('reuse:') ? n.session.slice('reuse:'.length) : null,
+      }];
+    }),
+  };
+}
+
+/** Where a shell step runs, in words. */
+function cwdWords(cwd: string): string {
+  const [root, ...sub] = cwd.split('/');
+  const at = sub.length ? `/${sub.join('/')}` : '';
+  if (root === 'repo') return `in the repository itself${at && ` (.${at})`}`;
+  if (root === 'integration') return `in the integration checkout${at && ` (.${at})`}`;
+  if (root === 'run' || root === 'iteration') return `in the folder of the ${root === 'run' ? 'run' : 'step'}${at && ` (.${at})`}`;
+  return `in the checkout of ${root!.replace(/^worktree:/, '')}${at && ` (.${at})`}`;
+}
+
+/** One line for a terminal: a line break shows, and nothing else that a terminal would obey is left. */
+const shownLine = (s: string) => s.replace(/\r?\n/g, ' ⏎ ').replace(/[\x00-\x1f\x7f-\x9f]|\p{Bidi_Control}/gu, '�');
+
+/** What the run executes and may change, in sections (none for the preview of an older rex-wf). */
+export function effectLines(p: Pick<LaunchPreview, 'effects'>): { title: string; lines: string[] }[] {
+  const { effects: e } = p;
+  if (!e) return [];
+  const names = (what: string, xs: readonly string[]) => (xs.length ? [`${what} ${xs.join(', ')}`] : []);
+  const agents = e.agents.map((a) => {
+    if (a.mode === 'attached') return `${a.node}: an open agent, with the permissions that it was started with`;
+    if (a.shares) return `${a.node}: goes on in the session of ${a.shares}, with its permissions`;
+    const how = a.mode === 'auto' ? 'auto, works without asking' : 'manual, asks as your own settings of it say';
+    return [`${a.node}: ${how}${a.flags.length ? ` (${a.flags.join(' ')})` : ''}`, ...names('tools', a.tools ?? []), ...names('never', a.denied), ...names('MCP', a.mcp), ...names('gets', a.env)].join(' · ');
+  });
+  return [
+    { title: 'Commands', lines: e.commands.map((c) => [`${c.node}: ${c.command}`, cwdWords(c.cwd), ...names('with', c.env)].join(' · ')) },
+    { title: 'Setup of each new checkout', lines: [...e.setup.commands.map((c) => `runs ${c}`), ...e.setup.copy_untracked.map((f) => `copies ${f} from your checkout`)] },
+    { title: 'Agent permissions', lines: agents },
+  ].filter((s) => s.lines.length).map((s) => ({ ...s, lines: s.lines.map(shownLine) }));
+}
+
+/** What a confirmation is good for, and what it is not. */
+export const PLAN_NOTE = 'This confirms the workflow plan (steps, params, panes, agents, base commit, named scripts), not the text of the task or the files it names: those are read later, as they are then.';
 
 /** The script files the run executes, one line each (a preview of an older rex-wf has none). */
 export function scriptLines(p: Pick<LaunchPreview, 'workflow_json'> & Partial<Pick<LaunchPreview, 'script_digests'>>): string[] {
@@ -976,6 +1049,7 @@ export function formatPreview(p: LaunchPreview): string {
     }
   }
   for (const a of p.attach) lines.push(`attach ${a.slot} (${a.nodes.join(', ')}): ${a.status}${a.block_id ? ` ${a.block_id}` : ''}${a.foreground ? ` (${a.foreground})` : ''}`);
+  for (const s of effectLines(p)) lines.push(`${s.title.toLowerCase()}:`, ...s.lines.map((x) => `  ${x}`));
   const scripts = scriptLines(p);
   if (scripts.length) lines.push('scripts:', ...scripts.map((x) => `  ${x}`));
   const hooks = hookPreviewLines(p);
@@ -983,11 +1057,12 @@ export function formatPreview(p: LaunchPreview): string {
   if (p.inputs.length) lines.push('given to the run:', ...p.inputs.map((x) => `  ${inputLine(x)}`));
   if (p.tests.status === 'none') lines.push('tests: none (no test step)');
   else if (p.tests.status === 'skipped') lines.push(`tests: SKIPPED, ${p.tests.reason}`);
-  else if (p.tests.nodes.length === 1) lines.push(`tests: ${p.tests.cmd}`);
+  else if (p.tests.nodes.length === 1) lines.push(`tests: ${redactSecrets(p.tests.cmd ?? '')}`);
   else lines.push(`tests: ${p.tests.reason}`);
-  if (p.tests.nodes.length > 1) for (const t of p.tests.nodes) lines.push(`  ${t.node}: ${t.status === 'planned' ? t.cmd : `skipped (no-op ${JSON.stringify(t.cmd)})`}`);
-  for (const [k, v] of Object.entries(p.params.effective)) if (p.params.declared[k] !== v) lines.push(`param ${k}=${v}`);
+  if (p.tests.nodes.length > 1) for (const t of p.tests.nodes) lines.push(`  ${t.node}: ${t.status === 'planned' ? redactSecrets(t.cmd) : `skipped (no-op ${JSON.stringify(t.cmd)})`}`);
+  for (const [k, v] of Object.entries(p.params.effective)) if (p.params.declared[k] !== v) lines.push(`param ${redactSecrets(`${k}=${v}`)}`);
   for (const d of p.diagnostics) lines.push(formatDiagnostic(d));
+  if (p.ok) lines.push(`plan ${p.plan_sha.slice(0, 12)}: ${PLAN_NOTE}`);
   lines.push(p.ok ? 'ready' : 'not ready');
   return lines.join('\n') + '\n';
 }
@@ -1006,7 +1081,11 @@ export interface PreviewIO {
  */
 const PREVIEW_USAGE = 'usage: rex-wf preview <workflow|template> [--coders a,b] [--role k=p]... [--param k=v]... [--bind slot=block]... [--json] | preview --last';
 const PREVIEW_HELP = `
-Shows what a run would do; writes and starts nothing.
+Shows what a run would do; writes and starts nothing. "no managed merge" says that rex-wf itself merges nothing at the
+end. It does not say that nothing changes: see the commands, the setup and what each agent may do.
+
+plan_sha (--expect-plan) covers the workflow, its params, panes, base commit, agents and the scripts that it names. It
+does not cover the text of the task, nor files that the task or an agent names: those are read later, as they are then.
 
 Of a notification hook's env and headers the text shows the names only. --json also has the whole workflow
 (workflow_json, which plan_sha covers), values included: treat it as secret when a hook holds one.

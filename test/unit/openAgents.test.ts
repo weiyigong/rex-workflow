@@ -102,7 +102,7 @@ describe('panel --attach', () => {
     expect(p.diagnostics.map((d) => [d.level, d.code])).toEqual([['warning', 'synthesis_bias']]);
     expect(p.ok).toBe(true);
     expect(p.roles.map((r) => [r.node, r.provider, r.slot])).toEqual([['panel_1', 'codex', 'panel_1'], ['panel_2', 'claude', 'panel_2'], ['panel_3', 'agy', 'panel_3'], ['synthesize', 'codex', 'panel_1']]);
-    expect(p.summary).toBe('3 open agents + synthesis (Codex, reuses panel_1) · report only');
+    expect(p.summary).toBe('3 open agents + synthesis (Codex, reuses panel_1) · no managed merge');
     expect(p.args).toEqual(['template:panel', '--attach', '--bind=panel_1=p1', '--bind=panel_2=p2', '--bind=panel_3=p3']);
     // The panes win over --coders (as for discuss), --role over both.
     const q = await preview(gitRepo(), panel({ coders: ['claude', 'claude'], roles: { panel_1: 'claude' }, synthesizer: 'new' }), { panel_1: 'p1', panel_2: 'p3' });

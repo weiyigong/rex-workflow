@@ -3,11 +3,11 @@
  * confirm. It draws a DecisionModel into a Screen and turns keys, clicks and pastes into steps of it. The
  * host sends what comes out, and opens files; the card itself reads nothing and decides nothing.
  */
-import { type ChoiceRow, type DecisionModel, type Evidence, type Phase, shortSha } from './decisionModel.ts';
+import { type ChoiceRow, type DecisionModel, type Evidence, type Phase, diffWord, shortSha } from './decisionModel.ts';
 import { type Screen, type Style, fit, textWidth, wrap } from './buffer.ts';
 import { DOUBLE_CLICK_MS } from './interaction.ts';
 import { HeldKeys } from './heldKeys.ts';
-import { type ControlId, NOTE_X, TESTS } from './inspectorDecision.ts';
+import { type ControlId, NOTE_X, TESTS, outcomesOf } from './inspectorDecision.ts';
 import { type Row, drawRows, squeeze } from './inspectorRows.ts';
 import type { Palette } from './renderer.ts';
 import type { Key, Mouse } from './term.ts';
@@ -486,11 +486,14 @@ export class DecisionCard {
       const shaW = W - LABEL_W >= (a.sha?.length ?? 0) ? Infinity : Math.min(20, W - LABEL_W);
       fact('Commit', a.sha ? chunks(a.sha, shaW).join('\n') : 'none', 'fg', true);
       if (a.commits) fact('Changes', a.commits);
+      const diff = diffWord(a.diff);
+      if (diff) fact('Diff', diff, 'needs');
       const [tests, tone, more] = TESTS[a.tests] ?? [a.tests, 'quiet'];
       const passed = a.tests === 'passed';
       if (passed) words.push({ x: LABEL_W, y, text: '✓', tone: 'ok', bold: true });
       words.push({ x: 0, y, text: 'Tests', tone: 'dim', bold: false });
       say(tests + (more ? `${a.tests === 'skipped' ? ' ·' : ''} ${more}` : ''), tone, { x: LABEL_W + (passed ? 2 : 0), bold: tone !== 'dim' });
+      for (const o of outcomesOf(a)) fact('', o, 'muted');
       for (const o of a.overrides) fact('Override', o, 'needs');
       const note = m.noteFor(p.choice);
       if (note) fact('Feedback', note);

@@ -797,7 +797,7 @@ describe('EditorApp R (launch preview + pane picker)', () => {
     expect(a.mode.kind).toBe('launch');
     const text = box(a);
     expect(text).toContain('Run discuss?');
-    expect(text).toContain('2 agents talk in open panes · report only');
+    expect(text).toContain('2 agents talk in open panes · no managed merge');
     expect(text).toContain('open pane "Claude"');
     expect(text).toContain('open pane "Codex"');
     expect(text).toContain('Task: split the API?');

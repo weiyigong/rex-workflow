@@ -711,7 +711,7 @@ describe('CanvasApp', () => {
     await a.onKey(named('enter', { alt: true }));
     a.focusTarget(target, s);
     await a.onKey(named('enter', { burst: true }));
-    a.mode = { kind: 'file', view: new FileView('x', []), back: a.mode };
+    a.mode = { kind: 'file', view: new FileView('x', [], null), back: a.mode };
     a.focusTarget(target, s);
     expect(a.mode.kind).toBe('file');
     await a.onKey(ch('q'));
@@ -824,7 +824,7 @@ describe('CanvasApp', () => {
       expect(shown(a)).toContain('Confirm 1a2b3c4d5e');
       later();
       await a.onKey(ch('y'));
-      expect(calls.map((c) => c.params.confirm_sha)).toEqual([null, needs().needs_confirm.approved_sha]);
+      expect(calls.map((c) => c.params.confirm_sha)).toEqual([null, needs().needs_confirm.integration_sha]);
     }
   });
 
@@ -896,7 +896,7 @@ describe('CanvasApp', () => {
   it('keeps the facts and the way to confirm in sight when the overrides are long', async () => {
     const { a } = app();
     a.scr.resize(60, 20);
-    a.ipc.call = async () => needs({ commit_count: 3, tests: 'failed', test_status: 'failed', overrides: ['manual_complete test @ 1a2b3c4d5e: completed manually via port pass'] });
+    a.ipc.call = async () => needs({ commit_count: 3, test_status: 'failed', overrides: ['manual_complete test @ 1a2b3c4d5e: completed manually via port pass'] });
     a.update(snap([gate()]));
     await a.onKey(named('enter'));
     await a.onKey(ch('y'));

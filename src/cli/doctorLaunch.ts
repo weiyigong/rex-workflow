@@ -2,9 +2,10 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
+import { MACOS_OPT_IN, NOTIFY_EVENTS, type NotifyPrefs, readNotifyPrefs, silentEvents } from '../engine/notify.ts';
 import { defaultStateDir, stateDir, stateId } from '../engine/paths.ts';
 import { type ServerStatus, offersFlavor } from '../engine/rexClient.ts';
-import { CANVAS, CREATOR, PLUGIN_NAME, PLUGIN_VERSION, RESTART_COMMAND, TESTED_API_REVISION, flavorName } from '../plugin/contract.ts';
+import { CANVAS, CREATOR, NEEDS_YOU, PLUGIN_NAME, PLUGIN_VERSION, RESTART_COMMAND, TESTED_API_REVISION, flavorName } from '../plugin/contract.ts';
 import { type Check, plainText, reason } from './checks.ts';
 import type { DaemonState } from './doctorDaemon.ts';
 import type { PluginCommand } from './luaBindings.ts';
@@ -194,4 +195,28 @@ export function launchCheck(checks: Check[], daemon: DaemonState, f: PluginFacts
   if (open.length) return push('warn', 'unknown', `unconfirmed: ${reasons.join('; ')}`, reasons, old ? 'See daemon above: finish its runs and let it restart.' : runs.kind === 'unsure' ? same : 'Open Rex and retry.');
   if (notes.length) return push('warn', 'native', `native ${NATIVE}: ${notes.join('; ')}`, notes, `Restart the plugin: ${RESTART_COMMAND}`);
   push('pass', 'native', `native ${NATIVE} (plugin ${f.version})`, []);
+}
+
+/**
+ * Whether anything tells the user of a gate, a hold or the end of a run that starts now. Whether macOS lets a notification
+ * through cannot be asked, and none is sent to find out.
+ */
+export function notificationCheck(checks: Check[], prefs: NotifyPrefs = readNotifyPrefs(), platform: string = process.platform): void {
+  const mode = checks.find((c) => c.name === 'launch')?.details as { mode?: string } | undefined;
+  const mac = platform === 'darwin';
+  const native = mode?.mode === 'native';
+  const silent = silentEvents(prefs);
+  const dead = mac ? [] : NOTIFY_EVENTS.filter((e) => prefs[e].some((c) => c !== 'rex'));
+  const list = NOTIFY_EVENTS.map((e) => `${e}: ${prefs[e].join(', ') || 'none'}`).join('; ');
+  const push = (status: Check['status'], message: string, hint?: string) =>
+    void checks.push({ name: 'notifications', status, message: `${list}${message}`, ...(hint ? { hint } : {}), details: { channels: prefs, canvas: mode?.mode ?? 'unknown', silent: native ? silent : [] } });
+  const needsYou = `Needs You lists what waits (rex block new ${flavorName(NEEDS_YOU)})`;
+  const others = `${needsYou}. For alerts: run with a terminal canvas, whose Activity Rex shows, or give the workflow a notification hook.`;
+  if (dead.length) return push('warn', `. macos and sound do nothing here (${dead.join(', ')})`, others);
+  if (native && silent.length) {
+    return push('warn', `. A native Canvas block cannot tell Rex's Activity (OSC 7501), so nothing alerts you of: ${silent.join(', ')}`,
+      mac ? `${needsYou}. To be alerted: ${MACOS_OPT_IN}. Alerts name the workflow, the run and the step, never the task.` : others);
+  }
+  if (mode?.mode === 'unknown' && silent.length) return push('pass', `. rex alone alerts you only where the run opens in a terminal canvas`, mac ? `If it opens as a native Canvas: ${MACOS_OPT_IN}` : undefined);
+  push('pass', NOTIFY_EVENTS.some((e) => prefs[e].includes('macos')) ? '. macOS must also allow them, for Script Editor, in System Settings › Notifications' : '');
 }

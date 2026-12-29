@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { TemplateName } from '../cli/new.ts';
 import { validateFile } from '../cli/workflowFiles.ts';
 import type { RunPaths } from '../engine/paths.ts';
+import { checkFile, realDir } from '../engine/runFiles.ts';
 import { type RunIndexEntry, entryPaths } from '../engine/runsIndex.ts';
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { isWorkflowShape } from './editor.ts';
@@ -134,10 +135,14 @@ export function recentRuns(index: Record<string, RunIndexEntry>, repo: string | 
     .slice(0, RECENT_MAX);
 }
 
-/** What there is to read about a run that ended: its summary and its reports. */
-export function runFiles(e: RunIndexEntry): string[] {
+/**
+ * What there is to read about a run that ended: its summary and its reports, and the folder that they have to be in. One
+ * that is not to be opened (a link out of the run) is among them, for whoever shows them to say so.
+ */
+export function runFiles(e: RunIndexEntry): { files: string[]; root: string | null } {
   const paths = entryPaths(e);
-  return [paths.summaryFile, ...reportFiles(paths)].filter((f) => fs.existsSync(f));
+  const root = realDir(paths.runDir);
+  return { files: [paths.summaryFile, ...reportFiles(paths, root)].filter((f) => checkFile(f, root).status !== 'gone'), root };
 }
 
 /** `done/total` over the work nodes (start / end markers do not count). */
@@ -158,7 +163,7 @@ export function age(ms: number): string {
 }
 
 /** The latest report.md of every report node of a run. */
-function reportFiles(paths: RunPaths): string[] {
+function reportFiles(paths: RunPaths, root: string | null): string[] {
   const out: string[] = [];
   let nodes: string[];
   try {
@@ -180,7 +185,7 @@ function reportFiles(paths: RunPaths): string[] {
     }
     for (const i of iters) {
       const f = path.join(paths.iterDir(n, i), 'report.md');
-      if (fs.existsSync(f)) {
+      if (checkFile(f, root).status !== 'gone') {
         out.push(f);
         break;
       }

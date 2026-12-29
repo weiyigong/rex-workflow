@@ -4,7 +4,7 @@
  * only words it for a narrow column.
  */
 import { stageName } from './calm.ts';
-import { type ChoiceRow, type DecisionModel, type LandingAudit, shortSha } from './decisionModel.ts';
+import { type ChoiceRow, type DecisionModel, type LandingAudit, diffWord, shortSha } from './decisionModel.ts';
 import { GAP, type Ink, type Piece, type Row, type StepFile, clip, fileRow, heading, linesOf, pair, piece, prose, title } from './inspectorRows.ts';
 
 /** What can be used in a decision, on the card as in the Inspector. A file goes by its path: another one that comes meanwhile moves none of them. */
@@ -68,10 +68,11 @@ function choiceRows(m: DecisionModel, c: ChoiceRow, i: number, w: number, on: bo
   ];
 }
 
-export const branchOf = (a: LandingAudit): string | null => /^\S+ commits? over (.+)$/.exec(a.commits ?? '')?.[1] ?? null;
+/** `unit SKIPPED`: how each test step went, where there are several. */
+export const outcomesOf = (a: LandingAudit): string[] => (a.outcomes.length < 2 ? [] : a.outcomes.map((o) => `${o.node}: ${TESTS[o.status]?.[0] ?? o.status}`));
 
 function confirmRows(m: DecisionModel, choice: ChoiceRow, a: LandingAudit, acked: boolean, w: number): Row<ControlId>[] {
-  const branch = branchOf(a);
+  const diff = diffWord(a.diff);
   const [tests, ink, more] = TESTS[a.tests] ?? [a.tests, 'quiet' as Ink];
   const note = m.noteFor(choice);
   const needs = a.ackRequired && !acked;
@@ -81,12 +82,14 @@ function confirmRows(m: DecisionModel, choice: ChoiceRow, a: LandingAudit, acked
   return [
     ...prose(a.question, w, 'fg', true),
     GAP,
-    ...(branch ? fact('Branch', branch, w) : []),
+    ...(a.branch ? fact('Branch', a.branch, w) : []),
     ...fact('Commit', a.sha ? shortSha(a.sha) : 'none', w, 'fg', true),
     ...Array.from({ length: Math.ceil(sha.length / shaW) }, (_, i): Row<never> => ({ l: [piece(' '.repeat(LABEL_W)), piece(sha.slice(i * shaW, (i + 1) * shaW), 'dim')] })),
     ...(a.commits ? fact('Changes', a.commits, w) : []),
+    ...(diff ? fact('Diff', diff, w, 'needs') : []),
     ...fact('Tests', tests, w, ink, ink !== 'dim').map((r, i) => (i || a.tests !== 'passed' ? r : { l: [r.l[0]!, piece('✓ ', 'ok', true), ...r.l.slice(1)] })),
     ...(more ? fact('', more, w, 'muted') : []),
+    ...outcomesOf(a).flatMap((o) => fact('', o, w, 'muted')),
     ...a.overrides.flatMap((o) => fact('Override', o, w)),
     ...(note ? fact('Note', note, w) : []),
     GAP,

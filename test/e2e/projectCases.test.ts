@@ -232,7 +232,7 @@ describe.skipIf(!isolatedServerOk())('Workflow behavioral cases', { timeout: 150
     const tested = t.log().flatMap(x => x.t === 'node_completed' && x.node === 'test' ? [x.test_sha] : []);
     const integration = git(t.e, 'rev-parse', 'wf/relay/integration');
     expect(tested).toEqual([integration, integration]);
-    expect(t.log().some(x => x.t === 'override')).toBe(false);
+    expect(t.log().flatMap(x => x.t === 'gate_decided' ? (x.overrides ?? []) : x.t === 'override' ? [x] : [])).toEqual([]);
     t.choose('land_gate', 'replan', 'Cover an expired session too.');
     await t.gate('plan_gate', 2);
     expect(t.artifact('planner', 2)).toContain('nodes/land_gate/iter-1/feedback.md');

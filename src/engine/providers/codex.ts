@@ -138,6 +138,7 @@ export function parseCodexUsage(text: string): Usage {
 export const codexAdapter: ProviderAdapter = {
   id: 'codex',
   binary: 'codex',
+  autoArgs: ['--approve-for-me'],
   supportsResume: true, // M0-S4
   supportsFork: true, // M0-S4: `codex fork <id> -C <dir>` keeps the child in its own folder
   preassignsSessionId: false,
@@ -157,7 +158,7 @@ export const codexAdapter: ProviderAdapter = {
     else if (ctx.resumeSessionId) argv.push('resume', ctx.resumeSessionId, ctx.pointer);
     else argv.push(ctx.pointer);
     if (a.native) argv.push('--profile', a.native);
-    if (a.mode === 'auto') argv.push('--approve-for-me'); // overrides a profile's approval/sandbox (M0-6b)
+    if (a.mode === 'auto') argv.push(...this.autoArgs); // overrides a profile's approval/sandbox (M0-6b)
     argv.push('--no-daemon');
     if (a.model) argv.push('--model', a.model);
     argv.push(...a.extra_args);

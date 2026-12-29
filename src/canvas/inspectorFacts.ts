@@ -6,9 +6,9 @@ import fs from 'node:fs';
 import type { RunPaths } from '../engine/paths.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
-import { readHead } from './fileView.ts';
+import { headOf } from './fileView.ts';
 import { type FileFact, NO_FACTS, type RunFacts, type StepDef } from './inspectorModel.ts';
-import { checkFile, runRoot } from '../engine/runFiles.ts';
+import { checkFile, readChecked, runRoot } from '../engine/runFiles.ts';
 
 /** A diff larger than this is not counted: only its size shows. */
 const MAX_DIFF = 2 * 1024 * 1024;
@@ -27,11 +27,11 @@ interface Entry<T> {
 
 /** What `read` makes of a file that is in the run, kept until `refresh` finds another one there. */
 class Kept<T> {
-  private readonly read: (file: string, s: fs.Stats) => T;
+  private readonly read: (fd: number, s: fs.Stats, file: string) => T;
   private readonly denied: ((why: string) => T) | null;
   private readonly kept = new Map<string, Entry<T>>();
 
-  constructor(read: (file: string, s: fs.Stats) => T, denied: ((why: string) => T) | null = null) {
+  constructor(read: (fd: number, s: fs.Stats, file: string) => T, denied: ((why: string) => T) | null = null) {
     this.read = read;
     this.denied = denied;
   }
@@ -76,9 +76,12 @@ class Kept<T> {
     }
     let stamp: string | null = null;
     try {
-      const s = fs.statSync(at.real);
-      stamp = stampOf(s);
-      return stamp === was ? null : { stamp, value: this.read(at.real, s) };
+      stamp = stampOf(fs.statSync(at.real));
+      if (stamp === was) return null;
+      return readChecked(at.real, root, (fd, real) => {
+        const s = fs.fstatSync(fd);
+        return { stamp: (stamp = stampOf(s)), value: this.read(fd, s, real) };
+      });
     } catch {
       return { stamp, value: null }; // being replaced, or not ours to read: as if it were not there
     }
@@ -98,28 +101,23 @@ function countLines(text: string): NonNullable<FileFact['lines']> {
 }
 
 /** The first line of a file; null while it has no end yet. */
-function firstLine(file: string): string | 'too long' | null {
-  const fd = fs.openSync(file, 'r');
-  try {
-    const parts: Buffer[] = [];
-    for (let at = 0; at < MAX_FIRST_LINE; ) {
-      const buf = Buffer.alloc(CHUNK);
-      const n = fs.readSync(fd, buf, 0, CHUNK, at);
-      if (!n) return null;
-      const end = buf.subarray(0, n).indexOf(10);
-      parts.push(buf.subarray(0, end < 0 ? n : end));
-      if (end >= 0) return Buffer.concat(parts).toString('utf8');
-      at += n;
-    }
-    return 'too long';
-  } finally {
-    fs.closeSync(fd);
+function firstLine(fd: number): string | 'too long' | null {
+  const parts: Buffer[] = [];
+  for (let at = 0; at < MAX_FIRST_LINE; ) {
+    const buf = Buffer.alloc(CHUNK);
+    const n = fs.readSync(fd, buf, 0, CHUNK, at);
+    if (!n) return null;
+    const end = buf.subarray(0, n).indexOf(10);
+    parts.push(buf.subarray(0, end < 0 ? n : end));
+    if (end >= 0) return Buffer.concat(parts).toString('utf8');
+    at += n;
   }
+  return 'too long';
 }
 
 /** The first event of a run holds what it was started with. Null: it is not written yet. */
-function paramsOf(file: string): Record<string, string> | null {
-  const line = firstLine(file);
+function paramsOf(fd: number): Record<string, string> | null {
+  const line = firstLine(fd);
   if (line === null) return null;
   try {
     const { params } = JSON.parse(line) as { params?: unknown };
@@ -130,18 +128,18 @@ function paramsOf(file: string): Record<string, string> | null {
 }
 
 /** The steps of the workflow as `createRun` froze it, beside its agents and the scripts that it names. */
-function stepsOf(file: string): Map<string, StepDef> {
-  const { workflow } = JSON.parse(fs.readFileSync(file, 'utf8')) as { workflow?: { nodes?: ({ id: string } & StepDef)[] } };
+function stepsOf(fd: number): Map<string, StepDef> {
+  const { workflow } = JSON.parse(fs.readFileSync(fd, 'utf8')) as { workflow?: { nodes?: ({ id: string } & StepDef)[] } };
   return new Map((workflow?.nodes ?? []).map((n) => [n.id, n]));
 }
 
 export class FactReader {
   private readonly files = new Kept<FileFact>(
-    (file, s) => ({ size: s.size, lines: /\.(patch|diff)$/.test(file) && s.size <= MAX_DIFF ? countLines(fs.readFileSync(file, 'utf8')) : null }),
+    (fd, s, file) => ({ size: s.size, lines: /\.(patch|diff)$/.test(file) && s.size <= MAX_DIFF ? countLines(fs.readFileSync(fd, 'utf8')) : null }),
     (denied) => ({ size: 0, lines: null, denied }),
   );
   private readonly steps = new Kept(stepsOf);
-  private readonly texts = new Kept((file) => readHead(file, { maxBytes: 64 * 1024 }).lines.join('\n'));
+  private readonly texts = new Kept((fd) => headOf(fd, { maxBytes: 64 * 1024 }).lines.join('\n'));
   /** `params`: undefined until the first event is written. `stamp`: of the event log when it was looked at for them. */
   private run: { id: string; root: string | null; paths: RunPaths | null; find: () => string | null; params?: Record<string, string>; stamp: string | null } | null = null;
   private frame = 0;
@@ -204,12 +202,14 @@ export class FactReader {
     const { run } = this;
     if (!run?.paths || run.params) return false;
     try {
-      const stamp = stampOf(fs.statSync(run.paths.eventsFile));
-      if (stamp === run.stamp) return false;
-      run.stamp = stamp;
-      run.params = paramsOf(run.paths.eventsFile) ?? undefined;
+      const { eventsFile } = run.paths;
+      if (stampOf(fs.statSync(eventsFile)) === run.stamp) return false;
+      readChecked(eventsFile, run.root, (fd) => {
+        run.stamp = stampOf(fs.fstatSync(fd));
+        run.params = paramsOf(fd) ?? undefined;
+      });
     } catch {
-      return false; // not begun yet
+      return false; // not begun yet, or not a file of the run
     }
     return !!run.params;
   }

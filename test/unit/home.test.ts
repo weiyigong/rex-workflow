@@ -596,8 +596,7 @@ describe('Home navigation and actions', () => {
     expect(first).toMatch(/lines 1–\d+ of \d+/);
     for (let i = 0; i < 40 && !look().includes('↑ more'); i++) await a.onKey(named('down'));
     expect(a.mode.kind).toBe('launch');
-    await a.onKey(named('pgdn'));
-    await a.onKey(named('pgdn'));
+    for (let i = 0; i < 10 && look().includes('↓ more'); i++) await a.onKey(named('pgdn'));
     const last = look();
     expect(last).not.toContain('↓ more');
     expect([...seen].sort()).toEqual([...all].sort());
@@ -903,7 +902,7 @@ describe('Home navigation and actions', () => {
     await a.onKey(named('enter'));
     expect(a.mode.kind).toBe('launch');
     expect(a.mode.l.preview.ok).toBe(true);
-    expect(a.mode.l.preview.summary).toBe('2 agents talk in open panes · report only');
+    expect(a.mode.l.preview.summary).toBe('2 agents talk in open panes · no managed merge');
     const box = dump(a).join('\n');
     expect(box).toContain('open pane "Claude"');
     expect(box).toContain('open pane "Codex"');
@@ -961,7 +960,7 @@ describe('Home navigation and actions', () => {
     expect(a.mode.kind).toBe('launch');
     expect(a.mode.l.preview.ok).toBe(true);
     const box = dump(a).map((l) => l.match(/│(.*)│/)?.[1]!.trim() ?? l).join(' ');
-    expect(box).toContain('2 open agents + synthesis (Codex, reuses panel_2) · report only');
+    expect(box).toContain('2 open agents + synthesis (Codex, reuses panel_2) · no managed merge');
     expect(box).toMatch(/Runs in: .*my-app · main@[0-9a-f]{10}/);
     expect(box).toContain("written by panel_2's open agent, which also judges its own answer");
     // Edit settings: another synthesizer.
@@ -1058,7 +1057,7 @@ describe('Home navigation and actions', () => {
       const p = a.mode.l.preview;
       expect(p.inputs.map((x: any) => [x.name, x.trimmed, !!x.cut])).toEqual([['Claude', true, true], ['Codex', false, false]]);
       const box = dump(a).map((l) => l.match(/│(.*)│/)?.[1]!.trim() ?? l).join(' ');
-      expect(box).toContain('2 copied replies + synthesis (Claude, a new agent) · report only');
+      expect(box).toContain('2 copied replies + synthesis (Claude, a new agent) · no managed merge');
       expect(box).toContain('reply from "Claude" (claude) · 19 B · 1 of 3 lines');
       expect(box).toContain('the reply from "Claude" may be cut off');
       expect(box).not.toContain('Save as workflow');
@@ -1288,7 +1287,7 @@ describe('Home navigation and actions', () => {
     expect(a.message.text).toMatch(/solo-1218-0900-ef56: no summary yet/);
     await a.onKey(named('up'));
     await a.onKey(named('enter'));
-    expect(a.result).toEqual({ kind: 'pager', files: [path.join(run, 'engine', 'summary.md'), path.join(run, 'nodes', 'report', 'iter-2', 'report.md')] });
+    expect(a.result).toEqual({ kind: 'pager', files: [path.join(run, 'engine', 'summary.md'), path.join(run, 'nodes', 'report', 'iter-2', 'report.md')], root: fs.realpathSync(run) });
   });
 
   it('mouse: a click selects, a click on the selected row activates, headers do nothing, the wheel scrolls', async () => {
@@ -1418,7 +1417,7 @@ describe('runHome', () => {
       { kind: 'edit', file: '/r/.rex-wf/workflows/a.json' },
       { kind: 'exec', argv: ['/bin/rex-wf', 'run', 'a.json', '--input=x', '--run-id=a-1'], cwd: '/r', then: 'canvas', runId: 'a-1' },
       { kind: 'exec', argv: ['/bin/rex-wf', 'run', 'b.json'], cwd: '/r', then: 'canvas', runId: 'b-1' },
-      { kind: 'pager', files: ['/s.md'] },
+      { kind: 'pager', files: ['/s.md'], root: '/' },
       { kind: 'canvas', runId: 'c-1' },
       { kind: 'quit' },
     ];
@@ -1574,12 +1573,13 @@ describe('defaultHomeSteps', () => {
   // Review finding: Ctrl-C reaches the whole foreground process group; Home must survive it and come back.
   it('Home survives a SIGINT delivered while exec or the pager runs', () => {
     const src = path.resolve(import.meta.dirname, '../../src/canvas/homeApp.ts');
+    fs.writeFileSync(path.join(tmp, 'f'), 'x');
     const script = [
       `const { defaultHomeSteps } = await import(${JSON.stringify(src)});`,
       `const s = defaultHomeSteps({ repo: null, bin: '/x' });`,
       `const code = s.exec(['/bin/sh', '-c', 'kill -INT $PPID; sleep 0.2; exit 4'], process.cwd());`,
       `process.env.PAGER = 'kill -INT $PPID; sleep 0.2; true';`,
-      `s.pager(['/dev/null']);`,
+      `s.pager([${JSON.stringify(path.join(tmp, 'f'))}], ${JSON.stringify(fs.realpathSync(tmp))});`,
       `setTimeout(() => console.log('alive ' + code), 200);`,
     ].join('\n');
     const r = spawnSync(process.execPath, ['--no-warnings', '--input-type=module', '-e', script], { encoding: 'utf8', cwd: tmp, timeout: 20_000 });

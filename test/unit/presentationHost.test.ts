@@ -459,6 +459,26 @@ describe('the block host', () => {
       expect(asked('offers')).toBeLessThanOrEqual(7);
     });
 
+    it('is lost once it has been gone for a while, and only then', async () => {
+      const { f, host, revive } = dead();
+      expect(await host.lost(run)).toBe(false);
+      later(9000);
+      expect(await host.lost(run)).toBe(false);
+      later(1000);
+      expect(await host.lost(run)).toBe(true);
+      f.blocks.delete('block:canvas'); // the user closed it
+      expect(await host.lost(run)).toBe(false);
+      f.blocks.add('block:canvas');
+      revive();
+      later(2000);
+      expect(await host.lost(run)).toBe(false);
+      const asked = f.calls.length;
+      for (let i = 0; i < 5; i++) expect(await host.lost(run)).toBe(false);
+      expect(f.calls).toHaveLength(asked); // a run works for hours
+      expect(await host.lost({ ...run, canvas: null })).toBe(false);
+      expect(await new TerminalPresentationHost({ rex: f.rex }).lost(run)).toBe(false);
+    });
+
     it('keeps its block when the plugin was only restarted', async () => {
       const { f, host, revive } = dead();
       expect(await host.restore(run, { key: 'k' })).toBeNull();

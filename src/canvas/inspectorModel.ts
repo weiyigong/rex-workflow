@@ -223,12 +223,12 @@ export class StepInspectorModel {
       const found = decision.evidence.map(({ file }) => this.told(file, true));
       return [...found, ...this.missing(new Set(decision.evidence.map((e) => e.file)))];
     }
-    const own = [...new Set([n.artifact, ...(n.artifacts ?? [])].filter((f): f is string => !!f))];
+    const own = [...new Set([n.artifact, ...(n.refused_artifacts ?? []).map((r) => r.file), ...(n.artifacts ?? [])].filter((f): f is string => !!f))];
     // The task that it was given comes last: what it made of it is what people look for.
     own.sort((a, b) => Number(base(a) === 'prompt.md') - Number(base(b) === 'prompt.md'));
     const out = own.filter((f) => this.facts === NO_FACTS || this.facts.file(f)).map((f) => this.told(f, false));
     const main = MAIN[n.type];
-    if (main && !n.artifact) out.unshift({ name: main, note: n.iter && !n.finished_at ? 'not written yet' : n.started_at && n.finished_at ? 'none' : 'not run yet', path: null });
+    if (main && !n.artifact && !n.refused_artifacts?.some((r) => base(r.file) === main)) out.unshift({ name: main, note: n.iter && !n.finished_at ? 'not written yet' : n.started_at && n.finished_at ? 'none' : 'not run yet', path: null });
     if (snap.state === 'ended' && this.facts.summary && (n.type === 'report' || n.type === 'end')) out.push({ name: base(this.facts.summary), note: 'of the run', path: this.facts.summary });
     return out;
   }
@@ -474,9 +474,9 @@ function condition(port: string): string {
 
 const section = <R extends Row>(rows: R[]): (R | Row<never>)[] => (rows.length ? [GAP, ...rows] : []);
 
-/** Is `file` the output of a step that is at work now? */
+/** Is `file` the output of a step that is at work now? Also while something else is in its place: who shows it has to notice that. */
 export function isWritten(snap: RunSnapshot | null, file: string): boolean {
-  return snap?.state !== 'ended' && !!snap?.nodes.some((n) => (atWork(n) || n.status === 'idle' || isQuiet(n)) && !n.finished_at && (n.artifact === file || (n.artifacts ?? []).includes(file)) && !/^(prompt|gate)\.md$/.test(base(file)));
+  return snap?.state !== 'ended' && !!snap?.nodes.some((n) => (atWork(n) || n.status === 'idle' || isQuiet(n)) && !n.finished_at && (n.artifact === file || (n.artifacts ?? []).includes(file) || !!n.refused_artifacts?.some((r) => r.file === file)) && !/^(prompt|gate)\.md$/.test(base(file)));
 }
 
 /** What the Inspector says where a stage is in use: its counts stand for all of its steps. */

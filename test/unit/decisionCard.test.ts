@@ -7,7 +7,7 @@ import { palette } from '../../src/canvas/renderer.ts';
 import { type Key, type KeyName, type Mouse, Term } from '../../src/canvas/term.ts';
 import type { Rect } from '../../src/canvas/widgets.ts';
 import type { ConfirmInfo, RunSnapshot } from '../../src/schema/ipc.ts';
-import { GATE, SHA, decision, needs } from './helpers/decision.ts';
+import { AUDIT, GATE, SHA, decision, needs } from './helpers/decision.ts';
 
 const char = (c: string, o: Partial<Extract<Key, { kind: 'char' }>> = {}): Key => ({ kind: 'char', ch: c, ctrl: false, alt: false, ...o });
 const named = (name: KeyName, o: Partial<Extract<Key, { kind: 'key' }>> = {}): Key => ({ kind: 'key', name, shift: false, ...o });
@@ -50,7 +50,7 @@ function show(o: { size?: [number, number]; snap?: RunSnapshot; guarded?: boolea
     mouse(x, y, { ...m, release: true });
   };
   const wait = (ms = 2100) => void (time += ms);
-  const answer = (over: Partial<ConfirmInfo> = {}) => {
+  const answer = (over: Parameters<typeof needs>[0] = {}) => {
     model.answered(needs(over));
     draw();
   };
@@ -296,13 +296,13 @@ describe('the confirm', () => {
   it('shows the whole commit, its tests and the overrides, and sends that commit', () => {
     const c = show();
     c.press('y');
-    c.answer({ tests: 'failed', test_status: 'failed', overrides: ['test_override test @ 1a2b3c4d5e: flaky CI', 'manual_complete lint'] });
+    c.answer({ test_status: 'failed', overrides: ['test_override test @ 1a2b3c4d5e: flaky CI', 'manual_complete lint'] });
     for (const s of ['Confirm 1a2b3c4d5e · tests FAILED', 'Land changes onto main?', SHA, '3 commits over main', 'Tests     FAILED', 'Override  test_override test @ 1a2b3c4d5e: flaky CI', 'Override  manual_complete lint', '[ Confirm: Approve ]', '[ Back ]']) expect(c.text()).toContain(s);
     c.press('enter', ' ', 'A', 'x', '1');
     expect(c.sent).toHaveLength(1);
     c.wait();
     c.press('y');
-    expect(c.last()).toEqual({ ...approved, confirm_sha: SHA });
+    expect(c.last()).toEqual({ ...approved, audit_version: AUDIT, confirm_sha: SHA });
   });
 
   it.each<[number, number]>([[30, 9], [40, 12], [100, 30]])('%ix%i: tells how many overrides there are next to the key that confirms', (cols, rows) => {
@@ -326,7 +326,7 @@ describe('the confirm', () => {
   it('lands untested code only after A and then y', () => {
     const c = show();
     c.press('y');
-    c.answer({ tests: 'SKIPPED', test_status: 'skipped', ack_required: true });
+    c.answer({ test_status: 'skipped', ack_required: true });
     c.wait();
     expect(c.text()).toContain('SKIPPED · no test command ran at this commit');
     expect(c.text()).toContain('[ ] Land untested code at 1a2b3c4d5e');
@@ -339,7 +339,7 @@ describe('the confirm', () => {
     expect(c.sent).toHaveLength(1);
     c.wait();
     c.press('y');
-    expect(c.last()).toEqual({ ...approved, confirm_sha: SHA, ack_untested: SHA });
+    expect(c.last()).toEqual({ ...approved, audit_version: AUDIT, confirm_sha: SHA, ack_untested: SHA });
   });
 
   it('works with the mouse alone', () => {
@@ -378,7 +378,7 @@ describe('the confirm', () => {
     c.answer({ test_status: 'skipped', ack_required: true });
     c.wait();
     c.press('A', 'y');
-    c.answer({ approved_sha: 'f'.repeat(40), test_status: 'skipped', ack_required: true });
+    c.answer({ integration_sha: 'f'.repeat(40), test_status: 'skipped', ack_required: true });
     expect(c.text()).toContain('What you confirm has changed: read it again');
     expect(c.text()).toContain('[ ] Land untested code at ffffffffff');
     c.wait();
@@ -412,7 +412,7 @@ describe('a key held down', () => {
     expect(c.text()).toContain('Let go of y, wait 2 s, then press it again');
     c.wait();
     c.press('y');
-    expect(c.sent).toEqual([approved, { ...approved, confirm_sha: SHA }]);
+    expect(c.sent).toEqual([approved, { ...approved, audit_version: AUDIT, confirm_sha: SHA }]);
   });
 
   it('is told from a second press even with the longest delay before keys repeat', () => {
@@ -517,7 +517,7 @@ describe('a key held down', () => {
     c.press(char('y', { fresh: true }));
     c.answer();
     c.press(char('y', { fresh: true }));
-    expect(c.last()).toEqual({ ...approved, confirm_sha: SHA });
+    expect(c.last()).toEqual({ ...approved, audit_version: AUDIT, confirm_sha: SHA });
   });
 
   // It counted as let go before UX.4b: only the last key was remembered.
@@ -530,7 +530,7 @@ describe('a key held down', () => {
     expect(c.text()).toContain('Let go of y');
     c.wait();
     c.press('y');
-    expect(c.last()).toEqual({ ...approved, confirm_sha: SHA, ack_untested: SHA });
+    expect(c.last()).toEqual({ ...approved, audit_version: AUDIT, confirm_sha: SHA, ack_untested: SHA });
   });
 
   it.each([{ key: 'y' }, { guarded: true }])('picks nothing on a card that it opened, or that opened under it: %j', (o) => {
@@ -673,7 +673,7 @@ describe('small panes', () => {
     expect(c.text()).toContain('[ Send: Rej');
     c.press('esc');
     c.model.pick('approved');
-    c.answer({ tests: 'SKIPPED', test_status: 'skipped', ack_required: true, overrides: ['manual_complete lint'] });
+    c.answer({ test_status: 'skipped', ack_required: true, overrides: ['manual_complete lint'] });
     expect(c.text().split('\n').slice(0, 14).join(' ')).toMatch(/1a2b3c4d5e · (tests )?SKIPPED/);
     expect(c.text()).toContain('[ Confirm: ');
     c.press('A');

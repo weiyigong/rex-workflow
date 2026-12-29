@@ -478,15 +478,6 @@ describe('the confirmation of a landing', () => {
     expect(landingText('Land', 'abc', 1, 'main', 'passed', [])).toBe('Land: abc (1 commit over main); tests: passed');
   });
 
-  it('reads the text of an older daemon too', () => {
-    for (const said of ['1 commit over main', '1 commits over main']) {
-      const m = new DecisionModel(decision(), { node_id: 'land_gate', iter: 1 });
-      m.pick('approved');
-      m.answered(needs({ text: `Land: 1a2b3c4d5e (${said}); tests: passed` }));
-      expect(m.phase).toMatchObject({ kind: 'confirming', audit: { commits: '1 commit over main' } });
-    }
-  });
-
   it('Confirm is dim until untested code is accepted, and again when that is taken back', () => {
     const show = (o: Parameters<typeof needs>[0]) => {
       const m = new DecisionModel(decision(), { node_id: 'land_gate', iter: 1 });

@@ -57,6 +57,13 @@ export type HoldReason =
   | 'gate_stale_sha'
   | 'error';
 
+export interface OverrideRecord {
+  kind: 'test_override' | 'manual_complete' | 'gate_override' | 'untested_ack';
+  node: string;
+  sha: string | null;
+  note: string | null;
+}
+
 export interface RunMeta {
   run_id: string;
   workflow_name: string;
@@ -120,7 +127,26 @@ export type RunEvent = At &
       }
     /** A signal that a wait step took: written before its `node_completed`, so that its id counts as used whatever happens then. */
     | { t: 'signal_received'; node: string; iter: number; signal_id: string; data: Record<string, string>; summary?: string | null }
-    | { t: 'gate_decided'; node: string; iter: number; choice: string; note: string | null; approved_sha: string | null; confirmed: boolean }
+    /**
+     * A decision, whole: with `completion` this one record also completes the gate and says what was overridden by it, so
+     * there is no log in which one of these is there and another is not. Logs from before 0.3.2 have no `completion`:
+     * there the overrides come right before it, and a `node_completed` right after it.
+     */
+    | {
+        t: 'gate_decided';
+        node: string;
+        iter: number;
+        choice: string;
+        note: string | null;
+        approved_sha: string | null;
+        confirmed: boolean;
+        /** Of the audit that was accepted (null: the choice asked for no confirm). */
+        audit_version?: string | null;
+        overrides?: OverrideRecord[];
+        /** What feedback.md says: the choice in words, and the note as it was written. */
+        feedback?: { source: string; note: string | null };
+        completion?: { generation: number; verdicts: string[] };
+      }
     | { t: 'hold'; id: string; node: string; iter: number; reason: HoldReason; detail: string; edge?: string }
     | { t: 'hold_cleared'; id: string; action: string }
     /** An attach slot was (re)bound to a pane (Rebind). */
@@ -130,7 +156,8 @@ export type RunEvent = At &
     | { t: 'loop_reset'; edge: string }
     | { t: 'node_reactivate'; node: string; reason: 'retry' | 'restart' }
     | { t: 'node_cancelled'; node: string; iter: number; reason: string }
-    | { t: 'override'; kind: 'test_override' | 'manual_complete' | 'gate_override' | 'untested_ack'; node: string; sha: string | null; note: string | null }
+    /** `orphan`: never logged, set by `settleLog` when an engine died before the decision that it belongs to. */
+    | ({ t: 'override'; orphan?: true } & OverrideRecord)
     | { t: 'session_changed'; node: string; session_id: string | null; block_id: string | null }
     | { t: 'brief_published'; node: string; iter: number; sha: string | null }
     | { t: 'run_paused' }

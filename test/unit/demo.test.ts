@@ -10,7 +10,7 @@ import { DemoDriver } from '../../src/cli/demo.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
 import { later } from './helpers/decision.ts';
 
-const ref = { run_id: 'demo' };
+const ref = { run_id: 'demo', expected_repo: '/demo', expected_started_at: '2026-01-01T00:00:00.000Z' };
 const approval = { ...ref, node: 'gate', iter: 1, choice: 'approved' };
 let dir: string;
 let driver: DemoDriver;
@@ -53,11 +53,11 @@ describe('demo', () => {
     const info = firstStep.needs_confirm;
     expect(info.text).toMatch(/Approve: [a-f0-9]{10} \(2 commits over main\); tests: passed/);
     expect(info.overrides).toEqual([]);
-    expect(info.approved_sha).toHaveLength(40);
+    expect(info.integration_sha).toHaveLength(40);
     expect(await driver.call('gate_decide', { ...approval, confirm_sha: 'wrong' })).toEqual(firstStep);
-    await expect(driver.call('gate_decide', { ...approval, iter: 2, confirm_sha: info.approved_sha })).rejects.toThrow();
+    await expect(driver.call('gate_decide', { ...approval, iter: 2, confirm_sha: info.integration_sha, audit_version: info.audit_version })).rejects.toThrow();
     expect(get('land').status).toBe('not reached');
-    expect(await driver.call('gate_decide', { ...approval, confirm_sha: info.approved_sha })).toEqual({ ok: true });
+    expect(await driver.call('gate_decide', { ...approval, confirm_sha: info.integration_sha, audit_version: info.audit_version })).toEqual({ ok: true });
     expect(get('land').status).toBe('working');
     vi.advanceTimersByTime(100);
     expect(snap.state).toBe('ended');
@@ -81,9 +81,9 @@ describe('demo', () => {
     expected.push('3 forward test#2 gate');
     expect(sent()).toEqual(expected);
     expect(fed('gate')).toEqual(['test#2']);
-    await driver.call('gate_decide', approval);
+    const ask = await driver.call('gate_decide', approval);
     expect(sent()).toEqual(expected); // still to be confirmed
-    await driver.call('gate_decide', { ...approval, confirm_sha: 'deca7ed123456789012345678901234567890abc' });
+    await driver.call('gate_decide', { ...approval, confirm_sha: 'deca7ed123456789012345678901234567890abc', audit_version: ask.ok ? null : ask.needs_confirm.audit_version });
     expected.push('4 forward gate#1 land');
     expect(sent()).toEqual(expected);
     vi.runAllTimers();
@@ -103,7 +103,7 @@ describe('demo', () => {
     vi.advanceTimersByTime(200);
     await driver.call('recover', { ...ref, node: 'test', action: 'complete', port: 'ok' });
     expect(await driver.call('gate_decide', approval)).toMatchObject({
-      ok: false, needs_confirm: { test_status: 'failed', text: expect.stringContaining('tests: failed; overrides: manual_complete test @') },
+      ok: false, needs_confirm: { tests: { status: 'failed' }, text: expect.stringContaining('tests: failed; overrides: manual_complete test @') },
     });
     await driver.call('gate_decide', { ...approval, choice: 'rejected' });
     vi.runAllTimers();

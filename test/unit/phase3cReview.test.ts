@@ -118,12 +118,12 @@ describe('1 · what a run was given is private', () => {
     expect([...holding(), r.paths.summaryFile].filter(exposed)).toEqual([]);
   });
 
-  it('nor can a run with included files; an ordinary run keeps the permissions it had', async () => {
+  it('nor can a run with included files, nor any other run', async () => {
     const f = path.join(tmp, 'notes.md');
     fs.writeFileSync(f, 'secret');
     const mode = (p: RunPaths) => fs.statSync(p.runDir).mode & 0o777;
     expect(mode((await synthesis({ inputs: readIncludes([f], tmp).inputs })).paths)).toBe(0o700);
-    expect(mode((await synthesis()).paths)).toBe(0o777 & ~process.umask());
+    expect(mode((await synthesis()).paths)).toBe(0o700);
   });
 });
 

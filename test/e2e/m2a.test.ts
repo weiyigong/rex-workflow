@@ -39,20 +39,19 @@ describe.skipIf(!ok)('M2a acceptance (isolated Rex server)', () => {
     // The solo default test_cmd "true" runs no tests: SKIPPED, and landing needs the untested acknowledgment.
     expect(gateMd).toContain('Tests at this SHA: SKIPPED (no test command ran at this commit)');
     const c = decideLanding(e, runId, 'land_gate', 'approved');
-    expect(c.ack_required).toBe(true);
+    expect(c.requires_ack).toBe(true);
     expect(c.text).toMatch(/^Land changes onto main\?: [0-9a-f]{10} \(2 commits over main\); tests: SKIPPED \(no test command ran\); press A to land untested code$/);
     await ended(e, runId);
-    expect(git(e, 'rev-parse', 'main')).toBe(c.approved_sha);
+    expect(git(e, 'rev-parse', 'main')).toBe(c.sha);
     expect(fs.readFileSync(path.join(e.repo, 'greet.txt'), 'utf8')).toBe('edit by solo-run:worker:1\n');
     const refs = JSON.parse(fs.readFileSync(path.join(runDir(e, runId), 'engine', 'refs.json'), 'utf8'));
-    expect(refs.landed_sha).toBe(c.approved_sha);
+    expect(refs.landed_sha).toBe(c.sha);
     const report = fs.readFileSync(path.join(runDir(e, runId), 'nodes', 'report', 'iter-1', 'report.md'), 'utf8');
-    expect(report).toContain(`\`${c.approved_sha}\` on \`main\``);
+    expect(report).toContain(`\`${c.sha}\` on \`main\``);
     expect(report).toMatch(/\*\*Diff:\*\* \S+integration\.diff/);
     expect(report).toContain('- **Tests:** SKIPPED (acknowledged untested)');
-    expect(events(e, runId).find((x) => x.t === 'override')).toMatchObject({ kind: 'untested_ack', sha: c.approved_sha });
     expect(fs.readFileSync(path.join(runDir(e, runId), 'engine', 'integration.diff'), 'utf8')).toContain('+edit by solo-run:worker:1');
-    expect(events(e, runId).find((x) => x.t === 'gate_decided')).toMatchObject({ approved_sha: c.approved_sha, confirmed: true });
+    expect(events(e, runId).find((x) => x.t === 'gate_decided')).toMatchObject({ approved_sha: c.sha, confirmed: true, audit_version: c.audit_version, overrides: [{ kind: 'untested_ack', sha: c.sha }] });
   }, 90_000);
 
   it('1b. panel: three providers in parallel → join → synthesize sees all arrivals', async () => {
@@ -84,7 +83,7 @@ describe.skipIf(!ok)('M2a acceptance (isolated Rex server)', () => {
     const c = decideLanding(e, runId, 'land_gate', 'land');
     expect(c.text).toMatch(/^Land winner \(coder_2\) onto main\?/);
     await ended(e, runId);
-    expect(git(e, 'rev-parse', 'main')).toBe(c.approved_sha);
+    expect(git(e, 'rev-parse', 'main')).toBe(c.sha);
     expect(fs.existsSync(path.join(e.repo, 'c2.txt'))).toBe(true);
     expect(fs.existsSync(path.join(e.repo, 'c1.txt'))).toBe(false);
     expect(fs.existsSync(path.join(e.repo, 'c3.txt'))).toBe(false);
@@ -210,7 +209,7 @@ describe.skipIf(!ok)('M2a acceptance (isolated Rex server)', () => {
     await gatePending(e, runId, 'land_gate');
     const c = decideLanding(e, runId, 'land_gate', 'approved');
     await ended(e, runId);
-    expect(git(e, 'rev-parse', 'main')).toBe(c.approved_sha);
+    expect(git(e, 'rev-parse', 'main')).toBe(c.sha);
     expect(git(e, 'merge-base', '--is-ancestor', moved, 'main') === '').toBe(true);
     expect(fs.existsSync(path.join(e.repo, 'upstream.txt'))).toBe(true);
     expect(fs.existsSync(path.join(e.repo, 'greet.txt'))).toBe(true);

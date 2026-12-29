@@ -27,6 +27,8 @@ export interface Refusal {
   stays: { step: string; file: string } | null;
   /** It is the file on screen, which is not to be read again: the viewer has it as it was. */
   again?: boolean;
+  /** There is a viewer from before a restart, and nobody here knows what it shows. */
+  unknown?: boolean;
 }
 
 /** `merged`: a later pick took its place, or the viewer or its canvas was closed meanwhile: nothing more is to be done for it. `unavailable`: read it some other way (`why`: what went wrong, if anything did). */
@@ -122,8 +124,14 @@ export class FileViewerCoordinator {
   /** The user picked a file that is not even to be asked for. The viewer stays as it is. */
   refuse(asked: Refusal['asked'], why: string): void {
     if (this.disposed) return;
-    this.record({ asked, why, stays: this.shown && place(this.shown.pick) }, ++this.turns);
+    this.record({ asked, why, ...this.stays() }, ++this.turns);
     this.o.onChange?.();
+  }
+
+  /** What the viewer goes on showing. Only its id is kept over a restart, so of one from before that is not known. */
+  private stays(): Pick<Refusal, 'stays' | 'unknown'> {
+    if (this.shown) return { stays: place(this.shown.pick) };
+    return this.id !== null && this.id !== this.unused ? { stays: null, unknown: true } : { stays: null };
   }
 
   private record(r: Refusal, turn: number): void {
@@ -216,7 +224,7 @@ export class FileViewerCoordinator {
       if (r.status === 'ok') {
         this.shown = { pick, stamp, behind: false, refused: null, denied: null };
         // What was refused after this pick is still news.
-        if (this.refusal && this.refusedTurn > turn) this.refusal = { ...this.refusal, stays: place(pick) };
+        if (this.refusal && this.refusedTurn > turn) this.refusal = { ...this.refusal, stays: place(pick), unknown: undefined };
         else this.refusal = null;
         this.readAt = this.lookedAt = at;
         return { status: 'shown' };
@@ -232,7 +240,7 @@ export class FileViewerCoordinator {
   }
 
   private no(pick: FilePick, why: string, turn: number): PickOutcome {
-    if (this.refusedTurn < turn) this.record({ asked: place(pick), why, stays: this.shown && place(this.shown.pick) }, turn);
+    if (this.refusedTurn < turn) this.record({ asked: place(pick), why, ...this.stays() }, turn);
     return { status: 'refused' };
   }
 
@@ -414,13 +422,13 @@ export function refusalText(r: Refusal): { asked: string; stays: string } {
   return {
     asked: `Cannot show ${named(r.asked)}: ${r.why}`,
     // In the viewer itself the user may have gone on to another of its files.
-    stays: r.stays ? `Last opened from here: ${named(r.stays)}` : 'Nothing else is open in the viewer',
+    stays: r.stays ? `Last opened from here: ${named(r.stays)}` : r.unknown ? 'Previous viewer contents unknown; kept open' : 'Nothing else is open in the viewer',
   };
 }
 
 /** Both in one line of `w` columns: the two files are named in any, and the reason has what is left. */
 export function refusalLine(r: Refusal, w: number): string {
-  const line = (n: number) => r.again ? `Cannot show ${named(r.asked, n)} again · the viewer keeps what it read before` : `Cannot show ${named(r.asked, n)} · ${r.stays ? `last opened: ${named(r.stays, n)}` : 'nothing else is open'}`;
+  const line = (n: number) => r.again ? `Cannot show ${named(r.asked, n)} again · the viewer keeps what it read before` : `Cannot show ${named(r.asked, n)} · ${r.stays ? `last opened: ${named(r.stays, n)}` : r.unknown ? 'previous viewer contents unknown; kept open' : 'nothing else is open'}`;
   let n = MAX_NAME;
   while (n > 6 && textWidth(line(n)) > w) n--;
   return clip(`${line(n)} · ${r.why}`, w);

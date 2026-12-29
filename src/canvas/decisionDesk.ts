@@ -9,7 +9,7 @@ import { DecisionCard } from './decisionCard.ts';
 import { DecisionModel, type SeenEvidence, sameRun } from './decisionModel.ts';
 import { readHead } from './fileView.ts';
 import { HeldKeys } from './heldKeys.ts';
-import { checkFile, runRoot } from '../engine/runFiles.ts';
+import { runRoot } from '../engine/runFiles.ts';
 import type { Key } from './term.ts';
 
 type GateDecide = IpcMethods['gate_decide'];
@@ -102,8 +102,7 @@ export class DecisionDesk {
   private readReview({ model }: DecisionCard): void {
     const file = model.evidence.find((e) => path.basename(e.file) === 'gate.md')?.file;
     try {
-      const at = file && checkFile(file, runRoot({ repo: model.repo, run_id: model.runId }, this.sample()));
-      model.review = file && at && at.status === 'ok' ? readHead(file, { maxBytes: REVIEW_BYTES }).lines.join('\n') : null;
+      model.review = file ? readHead(file, runRoot({ repo: model.repo, run_id: model.runId }, this.sample()), { maxBytes: REVIEW_BYTES }).lines.join('\n') : null;
     } catch {
       model.review = null;
     }

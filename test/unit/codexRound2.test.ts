@@ -650,8 +650,8 @@ describe('rex-wf run when the start fails', () => {
   it('abandonRun stops through the daemon when one answers', async () => {
     const calls: { method: string; params: unknown }[] = [];
     const client = { call: async (method: string, params: unknown) => (calls.push({ method, params }), { ok: true }), close() {} } as unknown as IpcClient;
-    const msg = await abandonRun('/nowhere', 'r-x', async () => client);
-    expect(calls).toEqual([{ method: 'stop', params: { run_id: 'r-x' } }]);
+    const msg = await abandonRun('/nowhere', 'r-x', async () => client, () => 't-first');
+    expect(calls).toEqual([{ method: 'stop', params: { run_id: 'r-x', expected_repo: '/nowhere', expected_started_at: 't-first' } }]);
     expect(msg).toMatch(/run r-x was stopped/);
   });
 

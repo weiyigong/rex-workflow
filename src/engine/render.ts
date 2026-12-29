@@ -6,6 +6,7 @@ import { FAILURE_PORT, type WorkflowNode, agentWorkspace, isJsonShell } from '..
 import type { RunCore } from './core.ts';
 import { discussionOf, exchangesText } from './discussion.ts';
 import { ITER_FILES, type RunPaths } from './paths.ts';
+import { readChecked, realDir } from './runFiles.ts';
 
 /** Info about the latest completed iteration of a node, as exposed to templates / input.json. */
 export interface NodeInfo {
@@ -51,11 +52,11 @@ export function feedbackFile(core: RunCore, paths: RunPaths, a: Arrival): string
   return path.join(dir, ITER_FILES.output);
 }
 
-/** Extract the `## Handoff` section of an output.md (or the start of the file), bounded. */
-export function handoffOf(file: string, maxBytes = 2000): string | null {
+/** Extract the `## Handoff` section of an output.md (or the start of the file), bounded. Only of a file that is in `runDir`: a step may have left a link there. */
+export function handoffOf(file: string, runDir: string, maxBytes = 2000): string | null {
   let text: string;
   try {
-    text = fs.readFileSync(file, 'utf8');
+    text = readChecked(file, realDir(runDir), (fd) => fs.readFileSync(fd, 'utf8'));
   } catch {
     return null;
   }
@@ -108,7 +109,7 @@ export function formatArrivals(core: RunCore, paths: RunPaths, arrivals: Arrival
         lines.push(`  - output: ${path.join(dir, ITER_FILES.output)}`);
         if (agentWorkspace(def) === 'worktree') lines.push(`  - diff: ${path.join(dir, ITER_FILES.diff)}`);
         const result = readResultSummary(path.join(dir, ITER_FILES.result));
-        const handoff = handoffOf(path.join(dir, ITER_FILES.output), maxBytesEach) ?? result;
+        const handoff = handoffOf(path.join(dir, ITER_FILES.output), paths.runDir, maxBytesEach) ?? result;
         if (handoff) lines.push(indent(`handoff:\n${handoff}`, '    '));
       } else if (def.type === 'shell') {
         lines.push(`  - log: ${path.join(dir, ITER_FILES.shellLog)}`);

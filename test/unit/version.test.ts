@@ -195,9 +195,9 @@ describe('the build', () => {
   });
 });
 
-it('the daemon can say so without another protocol, and the package names its pnpm', () => {
-  expect(PROTOCOL_VERSION).toBe(4);
-  expect(DAEMON_FEATURES).toContain('native_canvas');
+it('the daemon says by its protocol that landing audits and pinned controls are needed, and the package names its pnpm', () => {
+  expect(PROTOCOL_VERSION).toBe(5);
+  expect(DAEMON_FEATURES).toEqual(expect.arrayContaining(['native_canvas', 'landing_audit_v2', 'pinned_controls']));
   const [, pnpm] = /^pnpm@(\d+\.\d+\.\d+)$/.exec(pkg.packageManager)!;
   // Without it there, `pnpm install --frozen-lockfile` refuses: the lockfile would have to change.
   expect(fs.readFileSync(path.join(ROOT, 'pnpm-lock.yaml'), 'utf8')).toContain(`packageManagerDependencies:\n      pnpm:\n        specifier: ${pnpm}\n`);

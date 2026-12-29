@@ -7,7 +7,7 @@ import { DecisionModel } from '../../src/canvas/decisionModel.ts';
 import { landingText } from '../../src/engine/render.ts';
 import { cardDecider } from '../../src/plugin/decider.ts';
 import type { ConfirmInfo, NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
-import { GATE, RUN, SHA, decision, delivery, edge, needs, node } from './helpers/decision.ts';
+import { AUDIT, BASE, GATE, RUN, SHA, decision, delivery, edge, needs, node } from './helpers/decision.ts';
 
 const at = (iter = 1) => ({ node_id: 'land_gate', iter });
 const open = (snap = decision(), draft?: string) => new DecisionModel(snap, at(), draft);
@@ -143,30 +143,30 @@ describe('a decision', () => {
     m.pick('approved');
     m.answered(needs({ commit_count: 3 }));
     expect(m.phase).toMatchObject({ kind: 'confirming', audit: { question: 'Land changes onto main?', sha: SHA, commits: '3 commits over main', tests: 'passed', ackRequired: false } });
-    expect(m.submit()).toEqual(params({ confirm_sha: SHA }));
+    expect(m.submit()).toEqual(params({ confirm_sha: SHA, audit_version: AUDIT }));
   });
 
   it('confirms "none" where there is no commit', () => {
     const m = open();
     m.pick('approved');
-    m.answered(needs({ approved_sha: null, commit_count: null, tests: 'n/a', test_status: 'n/a', text: 'Publish the report?' }));
+    m.answered(needs({ integration_sha: null, commit_count: null, test_status: 'n/a', question: 'Publish the report?' }));
     expect(m.phase).toMatchObject({ audit: { question: 'Publish the report?', sha: null, commits: null, tests: 'n/a' } });
-    expect(m.submit()).toEqual(params({ confirm_sha: 'none' }));
+    expect(m.submit()).toEqual(params({ confirm_sha: 'none', audit_version: AUDIT }));
   });
 
-  it('reads the facts of each kind of confirm text', () => {
-    const audit = (info: Partial<ConfirmInfo>) => {
+  it('shows the facts that the daemon gives, and reads nothing out of its text', () => {
+    const audit = (info: Parameters<typeof needs>[0]) => {
       const m = open();
       m.pick('approved');
       m.answered(needs(info));
       return m.phase.kind === 'confirming' ? m.phase.audit : null;
     };
-    expect(audit({ text: landingText('Land: now?', SHA, 1, 'main', 'failed', ['test_override t']), overrides: ['test_override t'], test_status: 'failed' }))
+    expect(audit({ question: 'Land: now?', commit_count: 1, text: 'other words: abc (9 commits over nowhere); tests: passed', overrides: ['test_override t'], test_status: 'failed' }))
       .toMatchObject({ question: 'Land: now?', commits: '1 commit over main', tests: 'failed', overrides: ['test_override t'] });
-    expect(audit({ approved_sha: null, text: landingText('Approve', null, null, 'main', 'n/a', []) })).toMatchObject({ question: 'Approve', commits: null, token: 'none' });
-    expect(audit({ text: 'Publish? overrides: manual_complete x' })).toMatchObject({ question: 'Publish?' });
-    expect(audit({ text: 'something else' })).toMatchObject({ question: 'something else' });
-    expect(audit({ test_status: undefined, tests: 'SKIPPED' })).toMatchObject({ tests: 'skipped' });
+    expect(audit({ integration_sha: null, question: 'Approve' })).toMatchObject({ question: 'Approve', branch: null, commits: null, token: 'none' });
+    expect(audit({ commit_count: null })).toMatchObject({ commits: '? commits over main' });
+    const failed = { status: 'failed' as const, base_sha: BASE, head_sha: SHA, error: 'fatal: bad object' };
+    expect(audit({ diff_status: failed })).toMatchObject({ diff: failed });
   });
 
   it('lands untested code only once that was acknowledged, for the same commit', () => {
@@ -180,7 +180,7 @@ describe('a decision', () => {
     m.acknowledge(false);
     expect(m.submit()).toBeNull();
     m.acknowledge(true);
-    expect(m.submit()).toEqual(params({ confirm_sha: SHA, ack_untested: SHA }));
+    expect(m.submit()).toEqual(params({ confirm_sha: SHA, audit_version: AUDIT, ack_untested: SHA }));
   });
 
   describe('while its answer is on the way', () => {
@@ -241,7 +241,7 @@ describe('a decision', () => {
     m.acknowledge(true);
     m.submit();
     const next = 'f'.repeat(40);
-    m.answered(needs({ approved_sha: next, test_status: 'skipped', ack_required: true }));
+    m.answered(needs({ integration_sha: next, test_status: 'skipped', ack_required: true }));
     expect(m.phase).toMatchObject({ kind: 'confirming', acked: false, audit: { sha: next } });
     expect(m.notice!.text).toContain('has changed');
     expect(m.submit()).toBeNull();

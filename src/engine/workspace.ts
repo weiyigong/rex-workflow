@@ -1,9 +1,70 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Workflow } from '../schema/workflow.ts';
+import { type Workflow, checkoutPathProblem } from '../schema/workflow.ts';
 import { ensureBranchWorktree, ensureScratch, git, isIgnored } from './git.ts';
 import type { RunPaths } from './paths.ts';
+
+const inside = (root: string, real: string): boolean => {
+  const at = path.relative(root, real);
+  return at !== '' && at !== '..' && !at.startsWith(`..${path.sep}`) && !path.isAbsolute(at);
+};
+
+/** Where `file` leads, every link on the way followed; null: nowhere. */
+function realOf(file: string): string | null {
+  try {
+    return fs.realpathSync(file);
+  } catch {
+    return null;
+  }
+}
+
+/** The folder that `to` goes in, made where it is missing. Throws if a link on the way leads out of the checkout `root`. */
+function parentIn(root: string, to: string, rel: string): void {
+  const dir = path.dirname(to);
+  const check = (at: string) => {
+    const real = realOf(at);
+    if (real === null || (real !== root && !inside(root, real))) throw new Error(`copy_untracked: ${rel} is not copied: its folder in the new checkout is a link that leads out of it`);
+  };
+  let there = dir;
+  while (!fs.lstatSync(there, { throwIfNoEntry: false })) there = path.dirname(there);
+  check(there);
+  fs.mkdirSync(dir, { recursive: true });
+  check(dir);
+}
+
+/**
+ * Copies `from`, a real path in the checkout `repo`, to `to`. Links stay links, and one that leads out of `repo` is left
+ * out, as is what is neither a file nor a folder: `left` has them. Nothing is ever written through a link that is at `to`.
+ */
+function copyInto(repo: string, from: string, to: string, left: string[]): void {
+  const is = fs.lstatSync(from);
+  const at = fs.lstatSync(to, { throwIfNoEntry: false });
+  if (is.isDirectory()) {
+    if (at && !at.isDirectory()) fs.rmSync(to);
+    fs.mkdirSync(to, { recursive: true, mode: is.mode & 0o777 });
+    for (const name of fs.readdirSync(from)) copyInto(repo, path.join(from, name), path.join(to, name), left);
+    return;
+  }
+  const real = is.isSymbolicLink() ? realOf(from) : from;
+  if (!real || !inside(repo, real) || !(is.isFile() || is.isSymbolicLink())) return void left.push(path.relative(repo, from));
+  if (at) fs.rmSync(to, { recursive: true });
+  if (is.isFile()) return fs.copyFileSync(from, to, fs.constants.COPYFILE_FICLONE);
+  const link = fs.readlinkSync(from);
+  fs.symlinkSync(path.isAbsolute(link) ? path.relative(path.dirname(from), real) : link, to); // to its place in the copy
+}
+
+/** Copies `rel` of the checkout `repo` into the checkout `dir`; returns what of it was left out. Throws if either end is not in its checkout. */
+function copyUntracked(repo: string, dir: string, rel: string): string[] {
+  const root = fs.realpathSync(repo);
+  const from = realOf(path.join(repo, rel));
+  if (!from || !inside(root, from)) throw new Error(`copy_untracked: ${rel} is not copied: it is a link that leads out of the main checkout`);
+  const to = path.join(fs.realpathSync(dir), rel);
+  parentIn(fs.realpathSync(dir), to, rel);
+  const left: string[] = [];
+  copyInto(root, from, to, left);
+  return left;
+}
 
 /**
  * Prepare a checkout for use: run `workspace_setup.commands` and copy `copy_untracked` files from the
@@ -23,17 +84,17 @@ export async function setupCheckout(wf: Workflow, paths: RunPaths, dir: string):
   }
   const done = fs.existsSync(markerPath);
   for (const rel of wf.workspace_setup.copy_untracked) {
+    const bad = checkoutPathProblem(rel);
+    if (bad) throw new Error(`copy_untracked: ${JSON.stringify(rel)} is not copied: it ${bad}`);
     // Re-copied when missing (a scratch re-point runs `git clean`, which removes non-ignored copies).
     if (done && fs.existsSync(path.join(dir, rel))) continue;
-    const src = path.join(paths.repo, rel);
-    if (!fs.existsSync(src)) {
+    if (!fs.existsSync(path.join(paths.repo, rel))) {
       warnings.push(`copy_untracked: ${rel} does not exist in the main checkout`);
       continue;
     }
     if (!done && !(await isIgnored(paths.repo, rel))) warnings.push(`copy_untracked: ${rel} is not gitignored in the main repo`);
-    const dst = path.join(dir, rel);
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.cpSync(src, dst, { recursive: true, force: true });
+    const left = copyUntracked(paths.repo, dir, rel);
+    if (left.length) warnings.push(`copy_untracked: ${rel} was copied without ${left.slice(0, 3).join(', ')}${left.length > 3 ? ` and ${left.length - 3} more` : ''}: a link that leads out of the main checkout, or no file`);
   }
   if (done) return warnings;
   for (const cmd of wf.workspace_setup.commands) {

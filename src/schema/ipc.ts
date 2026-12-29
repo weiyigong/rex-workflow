@@ -6,11 +6,13 @@
 import type { TestStatus } from './events.ts';
 
 /**
+ * 5: a landing or confirmed choice carries the `audit_version` of the page that was read, and pause, resume, stop and
+ * recover name the run they mean. An older daemon would drop both without a word, so neither side talks to the other.
  * 3: canvas registration and acknowledged focus events.
  * 2: gate_decide `ack_untested` + ConfirmInfo `ack_required` (skipped tests). A protocol-1 daemon would
  * treat a no-op test as passed and land without the acknowledgment, so clients refuse it (connectDaemon).
  */
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 /**
  * What a daemon of this protocol may or may not do yet (`hello`). `reply_sources`: it never binds a run to
@@ -20,14 +22,27 @@ export const PROTOCOL_VERSION = 4;
  * step's `result_mode: "json"`, and data fields that are numbers or booleans. `notify_hooks`: likewise a
  * workflow's `notifications`; it also has `hook_retry`. `wait_signal`: likewise a `wait` step; it also has
  * `signal`. `native_canvas`: it opens a run in a `com.rexwf.canvas` block where Rex has one; an older one may open a
- * terminal with a Monitor below it, whatever the plugin can do.
+ * terminal with a Monitor below it, whatever the plugin can do. `landing_audit_v2`: it answers with a typed audit and
+ * decides only on the version of it that was read. `pinned_controls`: it refuses a control that names another run.
  */
-export const DAEMON_FEATURES = ['notify', 'reply_sources', 'same_host', 'shell_argv', 'shell_result_json', 'notify_hooks', 'wait_signal', 'native_canvas'] as const;
+export const DAEMON_FEATURES = ['notify', 'reply_sources', 'same_host', 'shell_argv', 'shell_result_json', 'notify_hooks', 'wait_signal', 'native_canvas', 'landing_audit_v2', 'pinned_controls'] as const;
 export type DaemonFeature = (typeof DAEMON_FEATURES)[number];
 
 export interface RunRef {
   run_id: string;
 }
+
+/**
+ * The one run that a control is meant for, as the snapshot it was chosen on told it: another run may have got the id
+ * since. `expected_started_at` is `RunSnapshot.started_at`, when the run began by its own log. (What runs.json says is
+ * when the id was reserved, a little earlier.) The daemon refuses a control without them.
+ */
+export interface RunTarget extends RunRef {
+  expected_repo: string;
+  expected_started_at: string;
+}
+
+export const targetOf = (s: Pick<RunSnapshot, 'run_id' | 'repo'> & { started_at: string | null }): RunTarget => ({ run_id: s.run_id, expected_repo: s.repo, expected_started_at: s.started_at ?? '' });
 
 export interface FocusTarget {
   node_id: string;
@@ -50,20 +65,25 @@ export type IpcMethods = {
   wake: { params: { run_id?: string; reason?: string }; result: { ok: true } };
   start_run: { params: { repo: string; run_id: string }; result: { ok: true } };
   status: { params: { run_id?: string; repo?: string }; result: { runs: RunSnapshot[] } };
-  pause: { params: RunRef; result: { ok: true } };
-  resume: { params: RunRef; result: { ok: true } };
-  stop: { params: RunRef; result: { ok: true } };
+  pause: { params: RunTarget; result: { ok: true } };
+  resume: { params: RunTarget; result: { ok: true } };
+  stop: { params: RunTarget; result: { ok: true } };
   gate_decide: {
     /**
-     * `ack_untested`: the SHA whose skipped tests the user acknowledged (ConfirmInfo.ack_required).
+     * `audit_version`: of the ConfirmInfo that the user read and accepts. A choice that needs a confirm is decided only
+     * on the version that still holds, and with its commit (`confirm_sha`).
+     * `ack_untested`: the SHA whose skipped tests the user acknowledged (ConfirmInfo.requires_ack).
      * `expected_*`: of the run that the user saw. The daemon refuses when another one has the id now.
      */
-    params: RunRef & { node: string; iter: number; choice: string; note?: string | null; confirm_sha?: string | null; ack_untested?: string | null; expected_repo?: string | null; expected_started_at?: string | null };
-    result: { ok: true } | { ok: false; needs_confirm: ConfirmInfo };
+    params: RunRef & { node: string; iter: number; choice: string; note?: string | null; confirm_sha?: string | null; audit_version?: string | null; ack_untested?: string | null; expected_repo?: string | null; expected_started_at?: string | null };
+    result: GateAnswer;
   };
-  /** `expected_iter`: the iteration that the user saw. Refused when the step is in another one now. */
+  /**
+   * `expected_iter`: the iteration that the user saw. Refused when the step is in another one now.
+   * `expected_hold`: the hold that the user saw and means to get rid of. Refused when the step is not held by it any more.
+   */
   recover: {
-    params: RunRef & { node: string; action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate'; port?: string; block_id?: string; hold?: string; provider?: string; expected_iter?: number | null };
+    params: RunTarget & { node: string; action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate'; port?: string; block_id?: string; hold?: string; provider?: string; expected_iter?: number | null; expected_hold?: string | null };
     result: { ok: true; detail?: string };
   };
   /** Send notifications again that failed or whose outcome is unknown: `delivery_id`, or all of them. Answers once that is on disk. */
@@ -92,18 +112,51 @@ export interface IpcRequest<M extends IpcMethod = IpcMethod> {
 
 export type IpcResponse = { id: number; ok: true; result: unknown } | { id: number; ok: false; error: string };
 
+/**
+ * What became of the diff that a gate shows for review. An empty one (`empty`: nothing changed) is a result like any
+ * other; `failed` means that Git could not make it, so that nobody can have reviewed the commit.
+ */
+export type DiffStatus =
+  | { status: 'ok'; base_sha: string; head_sha: string; empty: boolean }
+  | { status: 'failed'; base_sha: string; head_sha: string; error: string };
+
+/** Where a choice leads now: over which edge, to which step, and for a loop how often that was taken (`exhausted`: it is used up, so the run goes on to `to` instead, or nowhere: null). */
+export interface AuditRoute {
+  edge: string;
+  to: string | null;
+  kind: DeliveryKind;
+  traversals?: number;
+  max?: number;
+}
+
+/** All that somebody accepts who confirms a choice, as the daemon sees it now. Clients show it and send its version back. */
 export interface ConfirmInfo {
+  /** Of everything below, of the run, the gate, its iteration and the note, and of how often any of it changed so far. */
+  audit_version: string;
   choice: string;
   label: string;
-  approved_sha: string | null;
+  question: string;
+  /** What would be landed on; null when the choice is about no commit. */
+  branch: string | null;
+  base_sha: string | null;
+  integration_sha: string | null;
   commit_count: number | null;
-  tests: string;
+  /** Null when there is no integration branch, or the gate has no diff to show. */
+  diff_status: DiffStatus | null;
+  routes: AuditRoute[];
+  tests: { status: TestStatus | 'not run' | 'n/a'; /** Each test step that ran at this commit. */ outcomes: { node: string; status: TestStatus }[] };
   overrides: string[];
+  /** Tests were skipped at this SHA: landing needs `ack_untested` = integration_sha, not just confirm_sha. */
+  requires_ack: boolean;
+  /** The same in one line, for a client that only prints it. */
   text: string;
-  test_status?: TestStatus | 'not run' | 'n/a';
-  /** Tests were skipped at this SHA: landing needs `ack_untested` = approved_sha, not just confirm_sha. */
-  ack_required?: boolean;
 }
+
+/**
+ * `stale_audit`: somebody confirmed, but not what holds now (`why`). Nothing was decided, and `needs_confirm` is the page
+ * to read and accept anew. Without it nobody confirmed yet.
+ */
+export type GateAnswer = { ok: true } | { ok: false; needs_confirm: ConfirmInfo; stale_audit?: { sent: string | null; why: string } };
 
 /** How a token travelled: along its edge, back over a loop, or to the `on_exhausted` target of a used-up loop. */
 export type DeliveryKind = 'forward' | 'loop' | 'exhausted';
@@ -157,10 +210,14 @@ export type NodeView = {
   wait?: { signal: string; deadline: string | null; command: string };
   /** End nodes: how the run ends there (absent from older daemons). */
   outcome?: 'completed' | 'stopped' | 'failed';
+  /** A gate's review diff, once it was tried (absent while it was not, for a gate without one, and from older daemons). */
+  diff_status?: DiffStatus;
   /** Main artifact path of the latest iteration (output.md / shell.log / report.md / feedback.md). */
   artifact?: string | null;
   /** Extra artifacts (diff.patch, gate.md) for the viewer. */
   artifacts?: string[];
+  /** What is in the place of an artifact and is not to be opened (a link out of the run, not a file). Neither of the two above names it. */
+  refused_artifacts?: { file: string; why: string }[];
 };
 
 /**

@@ -35,6 +35,12 @@ export function readNotifyPrefs(): NotifyPrefs {
   return { gate: of('gate'), hold: of('hold'), finish: of('finish') };
 }
 
+/** The events that only Rex's Activity is told of, which takes nothing from a Canvas block. One that the user turned off is not among them. */
+export const silentEvents = (p: NotifyPrefs): NotifyEvent[] => NOTIFY_EVENTS.filter((e) => p[e].length > 0 && p[e].every((c) => c === 'rex'));
+
+/** Sets the notifications of macOS beside what Rex shows. */
+export const MACOS_OPT_IN = 'rex-wf notify --gate rex,macos --hold rex,macos --finish rex,macos';
+
 export const writeNotifyPrefs = (p: NotifyPrefs): void => writeJsonAtomic(notifyFile(), { version: 1, ...p }, 0o600);
 
 export interface Notice {
@@ -159,7 +165,7 @@ export class Notifier {
   }
 
   private try(channel: 'macos' | 'sound', n: Notice): void {
-    const failed = (e: unknown) => this.log(`${channel} notification failed: ${(e as Error)?.message ?? e}`);
+    const failed = (e: unknown) => this.log(`${channel} notification failed (what waits is still in Needs You and the canvas): ${(e as Error)?.message ?? e}`);
     try {
       void Promise.resolve(this.send(channel, n)).catch(failed);
     } catch (e) {

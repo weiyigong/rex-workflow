@@ -142,7 +142,7 @@ export abstract class StepListBlock implements PluginBlock {
     this.filter = prefs.filter;
     this.panel = new CardPanel({
       feed: deps.feed, submit: deps.submit, now: this.now,
-      view: (label, files) => this.navigator.view(ctx.id, label, files),
+      view: (label, files, root) => this.navigator.view(ctx.id, label, files, root),
       changed: () => this.draw(),
       say: (text, ok) => this.say(text, ok),
     });
@@ -182,13 +182,13 @@ export abstract class StepListBlock implements PluginBlock {
     return step ? () => this.navigator.canvas(this.ctx.id, step) : 'The run has only just begun: try again in a moment';
   }
 
-  /** In a pager, or in the block itself where no pane can be opened. */
-  protected async showFiles(label: string, files: string[]): Promise<Outcome> {
+  /** In a pager, or in the block itself where no pane can be opened. `root`: the folder of the run that they are files of. */
+  protected async showFiles(label: string, files: string[], root: string | null): Promise<Outcome> {
     try {
-      await this.navigator.view(this.ctx.id, label, files);
+      await this.navigator.view(this.ctx.id, label, files, root);
       return { status: 'focused', message: `opened ${label}` };
     } catch (e) {
-      this.panel.showFile(label, files);
+      this.panel.showFile(label, files, root);
       return { status: 'focused', message: `no pane for ${label}: ${(e as Error).message.split('\n')[0]}` };
     }
   }

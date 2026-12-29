@@ -19,6 +19,7 @@ import { PlanDriftError, createRun, ensureRunsExcluded } from '../engine/reconci
 import { dropDraft } from '../engine/replies.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { findRunRepo, readRunsIndex, runPathsOf } from '../engine/runsIndex.ts';
+import { runControl, runRecover } from './controls.ts';
 import { DoneError, runDone } from './done.ts';
 import { runHooks } from './hooks.ts';
 import { PANEL_SLOT, runNew } from './new.ts';
@@ -26,7 +27,7 @@ import { runInitLua } from './initLua.ts';
 import { runSignal } from './signal.ts';
 import { type Workflow, WorkflowSchema, isJsonShell } from '../schema/workflow.ts';
 import { versionLine } from '../version.ts';
-import { cleanTargets, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
+import { cleanPanes, cleanTargets, cleanText, joinSnapshotRefs, paneClaims, worksInWorktree } from './runQueries.ts';
 import { abandonRun } from './runStart.ts';
 import { choiceFor, expandLastArgs, rememberChoice } from './choices.ts';
 import { checkExpectedPlan, parseLaunchArgs, previewWithWorkflow, refusalCode, resolveSource, runPreviewCli, sourceSpec } from './preview.ts';
@@ -73,8 +74,9 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
                              (tell a waiting Wait step that what it waits for has happened; safe to send again
                              with the same --signal-id; rex-wf status shows the exact command.
                              --started-at: refuse a later run that has the same id)
-  rex-wf pause|resume|stop [--run <id>]
-  rex-wf recover --run <id> <node> <resume|restart|retry|complete|clear|reintegrate|rebind> [--port P] [--block B]
+  rex-wf pause|resume|stop [--run <id>] [--started-at <iso>]
+  rex-wf recover [--run <id>] [--started-at <iso>] [--iter <n>] <node> <resume|restart|retry|complete|clear|reintegrate|rebind> [--port P] [--hold H] [--block B]
+                             (--started-at, --iter: refuse a later run with the same id, or a later iteration of the step)
   rex-wf done <ticket> [--verdict V]... [--data K=V]... [--summary "..."] [--output-stdin] [--error "..."] [--amend]
   rex-wf ref <node> | refs <join> | branch <node>   (inside a run: REX_WF_RUN or --run)
   rex-wf clean [--run <id>] [--yes]
@@ -479,29 +481,11 @@ async function main(argv: string[]): Promise<number> {
 
     case 'pause':
     case 'resume':
-    case 'stop': {
-      const { values } = parseArgs({ args: rest, options: { run: { type: 'string' } } });
-      const { runId } = await pickRun(values.run);
-      const c = await connectDaemon();
-      await c.call(cmd, { run_id: runId });
-      c.close();
-      process.stdout.write(`${cmd}: ${runId}\n`);
-      return 0;
-    }
+    case 'stop':
+      return runControl(cmd, rest, { pickRun });
 
-    case 'recover': {
-      const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { run: { type: 'string' }, port: { type: 'string' }, hold: { type: 'string' }, block: { type: 'string' } } });
-      const [node, action] = positionals;
-      const actions = ['resume', 'restart', 'retry', 'complete', 'clear', 'reintegrate', 'rebind'] as const;
-      if (!node || !actions.includes(action as (typeof actions)[number])) throw new CliError(`usage: rex-wf recover <node> <${actions.join('|')}> [--port P] [--block BLOCK_ID]`, 2);
-      if (action === 'rebind' && !values.block) throw new CliError('rebind needs --block <block_id>', 2);
-      const { runId } = await pickRun(values.run);
-      const c = await connectDaemon();
-      const r = await c.call('recover', { run_id: runId, node, action: action as (typeof actions)[number], port: values.port, hold: values.hold, block_id: values.block });
-      c.close();
-      process.stdout.write(`${r.detail ?? 'ok'}\n`);
-      return 0;
-    }
+    case 'recover':
+      return runRecover(rest, { pickRun });
 
     case 'ref':
     case 'branch':
@@ -556,15 +540,17 @@ async function main(argv: string[]): Promise<number> {
     case 'clean': {
       const { values } = parseArgs({ args: rest, options: { run: { type: 'string' }, yes: { type: 'boolean' } } });
       const { runId, repo } = await pickRun(values.run);
-      const spawned = cleanTargets(readEvents(runPathsOf(repo, runId).eventsFile));
+      const events = readEvents(runPathsOf(repo, runId).eventsFile);
       if (!values.yes) {
-        process.stdout.write(`would close ${spawned.length} spawned pane(s) of ${runId}; re-run with --yes to confirm (branches and worktrees are kept)\n`);
+        const { claims, unknown } = paneClaims(runId);
+        const spawned = cleanTargets(events);
+        const kept = spawned.flatMap((b) => (claims.get(b) ?? unknown ? [`  protected ${b}: ${claims.get(b) ?? unknown}\n`] : []));
+        process.stdout.write(`would close ${spawned.length - kept.length} spawned pane(s) of ${runId}; re-run with --yes to confirm (branches and worktrees are kept)\n${kept.join('')}`);
         return 0;
       }
-      const rex = new RexClient();
-      for (const b of spawned) await rex.closeBlock(b).catch(() => undefined);
-      process.stdout.write(`closed ${spawned.length} pane(s)\n`);
-      return 0;
+      const r = await cleanPanes(new RexClient(), runId, events);
+      process.stdout.write(cleanText(runId, r));
+      return r.failed.length ? 1 : 0;
     }
 
     case 'daemon': {
@@ -605,7 +591,7 @@ function exitWhenFlushed(code: number): void {
 // command finishes and exits with its own code instead of crashing on `write EPIPE`.
 for (const s of [process.stdout, process.stderr]) {
   s.on('error', (e: NodeJS.ErrnoException) => {
-    if (e.code !== 'EPIPE' && e.code !== 'ERR_STREAM_DESTROYED') throw e;
+    if (e.code !== 'EPIPE' && e.code !== 'ENOTCONN' && e.code !== 'ERR_STREAM_DESTROYED') throw e;
   });
 }
 

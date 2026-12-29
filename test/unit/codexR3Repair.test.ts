@@ -77,8 +77,8 @@ async function decideConfirmed(host: RunHost, gate: string, iter: number, choice
   const first = await host.gateDecide(gate, iter, choice, note, null);
   expect(first.ok).toBe(false);
   if (first.ok) throw new Error('unreachable');
-  const sha = first.needs_confirm.approved_sha;
-  expect((await host.gateDecide(gate, iter, choice, note, sha ?? 'none')).ok).toBe(true);
+  const sha = first.needs_confirm.integration_sha;
+  expect((await host.gateDecide(gate, iter, choice, note, { confirm_sha: sha ?? 'none', audit_version: first.needs_confirm.audit_version })).ok).toBe(true);
   return sha;
 }
 

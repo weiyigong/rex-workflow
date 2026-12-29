@@ -9,10 +9,11 @@ import { CANVAS_METHODS, type CanvasDaemon, CanvasLink } from '../../src/plugin/
 import { readCanvasPreferences, readOptions } from '../../src/plugin/canvasBlock.ts';
 import { runControl } from '../../src/plugin/control.ts';
 import { only } from '../../src/plugin/daemonFeed.ts';
+import { writeNotifyPrefs } from '../../src/engine/notify.ts';
 import { readReturns } from '../../src/engine/canvasReturn.ts';
 import { daemonSocket, stateId } from '../../src/engine/paths.ts';
 import type { ViewerAnswer } from '../../src/engine/rexClient.ts';
-import { type CanvasFocusEvent, type IpcEvent, type NodeView, PROTOCOL_VERSION, type RunSnapshot } from '../../src/schema/ipc.ts';
+import { type CanvasFocusEvent, type IpcEvent, type NodeView, PROTOCOL_VERSION, type RunSnapshot, targetOf } from '../../src/schema/ipc.ts';
 import { SHA, decision, needs } from './helpers/decision.ts';
 import { type BlockSetup, run, settle, setupBlocks } from './helpers/plugin.ts';
 
@@ -783,10 +784,10 @@ describe('what changes a run', () => {
     const call = runControl({ live: () => live, connect: c.connect }) as any;
     for (const m of ['gate_decide', 'shutdown', 'hello', 'start_run', 'toString']) await expect(call(m, {})).rejects.toThrow('cannot send');
     live = false;
-    await expect(call('pause', { run_id: 'r1' })).rejects.toThrow('nothing was changed');
+    await expect(call('pause', targetOf({ run_id: 'r1', repo: '/repo', started_at: 't0' }))).rejects.toThrow('nothing was changed');
     expect(c.sent).toEqual([]);
     const none = runControl({ live: () => true, connect: async () => { throw Object.assign(new Error('x'), { code: 'ENOENT' }); } });
-    await expect(none('pause', { run_id: 'r1' }, () => {})).rejects.toThrow('daemon is not running');
+    await expect(none('pause', targetOf({ run_id: 'r1', repo: '/repo', started_at: 't0' }), () => {})).rejects.toThrow('daemon is not running');
   });
 });
 
@@ -795,6 +796,22 @@ describe('keys', () => {
     t.wire.event('b', 'keys_changed', { keys: Object.entries(keys).map(([key, action]) => ({ key, action })) });
     await settle();
   };
+
+  it('the help says that a block alerts nobody, for as long as that is so', async () => {
+    const t = await canvas([landing()]);
+    const help = async () => {
+      await t.b.call('toggle_help');
+      const text = t.b.screen();
+      await t.b.call('toggle_help');
+      return text;
+    };
+    expect(await help()).toMatch(/alerts +none from a Canvas block \(gate, hold, finish\): see Needs You/);
+    writeNotifyPrefs({ gate: ['rex', 'macos'], hold: ['sound'], finish: ['rex'] });
+    expect(await help()).toMatch(/alerts +none from a Canvas block \(finish\)/);
+    writeNotifyPrefs({ gate: ['macos'], hold: ['macos'], finish: [] });
+    expect(await help()).not.toContain('alerts');
+    expect(t.rexCalls).toEqual([]); // and it opens nothing for it
+  });
 
   it('the footer and the help have the keys that the user has', async () => {
     const t = await canvas([landing()]);
