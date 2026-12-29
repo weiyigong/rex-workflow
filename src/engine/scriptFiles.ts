@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { type ScriptRef, literalScriptRefs, scriptRefs } from '../schema/shell.ts';
-import { type NotificationHook, type ShellNode, type Workflow, parseCwd } from '../schema/workflow.ts';
+import { type NotificationHook, type ShellNode, type Workflow, copiedPaths, parseCwd } from '../schema/workflow.ts';
 
 /** Where the files that a step names are looked for. */
 export interface ScriptPlaces {
@@ -277,7 +277,7 @@ export async function hookScriptsAsync(h: NotificationHook, repo: string): Promi
  * whose files are the ones in its checkouts; those of a step in the repository are read there.
  */
 export function scriptDigests(wf: Pick<Workflow, 'nodes' | 'workspace_setup'> & Partial<Pick<Workflow, 'notifications'>>, params: Record<string, string>, repo: string, base: string | null = null): Record<string, ScriptDigest[]> {
-  const at = { repo, base, copied: wf.workspace_setup.copy_untracked };
+  const at = { repo, base, copied: copiedPaths(wf) };
   const tree = base ? new Tree(repo, base) : null;
   const out: Record<string, ScriptDigest[]> = {};
   for (const n of wf.nodes) {

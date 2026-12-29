@@ -86,6 +86,8 @@ function confirmRows(m: DecisionModel, choice: ChoiceRow, a: LandingAudit, acked
     ...fact('Commit', a.sha ? shortSha(a.sha) : 'none', w, 'fg', true),
     ...Array.from({ length: Math.ceil(sha.length / shaW) }, (_, i): Row<never> => ({ l: [piece(' '.repeat(LABEL_W)), piece(sha.slice(i * shaW, (i + 1) * shaW), 'dim')] })),
     ...(a.commits ? fact('Changes', a.commits, w) : []),
+    ...(a.base ? fact('Base', shortSha(a.base), w, 'muted') : []),
+    ...a.then.flatMap((t, i) => fact(i ? '' : 'Then', t, w)),
     ...(diff ? fact('Diff', diff, w, 'needs') : []),
     ...fact('Tests', tests, w, ink, ink !== 'dim').map((r, i) => (i || a.tests !== 'passed' ? r : { l: [r.l[0]!, piece('✓ ', 'ok', true), ...r.l.slice(1)] })),
     ...(more ? fact('', more, w, 'muted') : []),

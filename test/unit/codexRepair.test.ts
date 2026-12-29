@@ -18,6 +18,7 @@ import { type HostOptions, RunHost, createRun } from '../../src/engine/reconcile
 const NO_PROCS: NonNullable<HostOptions['procs']> = { snapshot: async () => new Map(), openFiles: async () => [] };
 import type { LayoutNode, ProgramRecord, RexClient } from '../../src/engine/rexClient.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
+import { recover } from './helpers/engine.ts';
 
 let tmp = '';
 const saved: Record<string, string | undefined> = {};
@@ -330,8 +331,8 @@ describe('repair: Retry / Restart refuse a completed node whose output already w
     finish(host, 'worker', 1, { verdicts: ['a'] });
     await until(host, 'base_moved on worker', () => holdsOf(host, 'worker').some((h) => h.reason === 'base_moved'));
     expect(host.core.node('worker').phase).toBe('done');
-    await expect(host.recover('worker', 'retry', {})).rejects.toThrow(/already completed.*went downstream.*Re-integrate/);
-    await expect(host.recover('worker', 'restart', {})).rejects.toThrow(/already completed.*Re-integrate/);
+    await expect(recover(host, 'worker', 'retry', {})).rejects.toThrow(/already completed.*went downstream.*Re-integrate/);
+    await expect(recover(host, 'worker', 'restart', {})).rejects.toThrow(/already completed.*Re-integrate/);
     await settle(host);
     expect(host.core.node('worker').iter).toBe(1);
   });
@@ -341,7 +342,7 @@ describe('repair: Retry / Restart refuse a completed node whose output already w
     await until(host, 'worker spawned', () => host.core.node('worker').spawn === 'done');
     finish(host, 'worker', 1, { verdicts: ['a', 'b'] });
     await until(host, 'unconnected hold', () => holdsOf(host, 'worker').some((h) => h.reason === 'unconnected_port'));
-    await expect(host.recover('worker', 'retry', {})).rejects.toThrow(/already completed.*went downstream/);
+    await expect(recover(host, 'worker', 'retry', {})).rejects.toThrow(/already completed.*went downstream/);
     await settle(host);
     expect(host.core.node('worker').iter).toBe(1);
   });
@@ -351,7 +352,7 @@ describe('repair: Retry / Restart refuse a completed node whose output already w
     await until(host, 'worker spawned', () => host.core.node('worker').spawn === 'done');
     finish(host, 'worker', 1, { verdicts: ['b'] });
     await until(host, 'unconnected hold', () => holdsOf(host, 'worker').some((h) => h.reason === 'unconnected_port'));
-    await host.recover('worker', 'retry', {});
+    await recover(host, 'worker', 'retry', {});
     await until(host, 'round 2', () => host.core.node('worker').iter === 2);
     expect(host.core.node('review').arrivals).toHaveLength(0);
   });
@@ -377,7 +378,7 @@ describe('Resume while the agents are being polled', () => {
     const starting = new Promise<void>((r) => (open = r));
     const newWindow = rex.newWindow.bind(rex);
     rex.newWindow = async (s, o) => (await starting, newWindow(s, o));
-    const resumed = host.recover('worker', 'resume', {});
+    const resumed = recover(host, 'worker', 'resume', {});
     for (let i = 0; i < 100 && host.core.node('worker').spawn !== 'intent'; i++) await sleep(5);
     await poll();
     open();

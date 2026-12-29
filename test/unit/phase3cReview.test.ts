@@ -19,6 +19,7 @@ import { referencesFor } from '../../src/schema/references.ts';
 import { parseTemplate } from '../../src/schema/template.ts';
 import { parseWorkflowOrThrow } from '../../src/schema/validate.ts';
 import { type Harness, ch, editorHarness, named, savedFile } from './helpers/editorHarness.ts';
+import { recover } from './helpers/engine.ts';
 
 let tmp: string;
 let hosts: RunHost[] = [];
@@ -87,7 +88,7 @@ async function synthesis(o: { git?: boolean; inputs?: RunInput[]; input?: string
   }
   const { workflow, agents } = parseWorkflowOrThrow(generateWorkflow('synthesize', { attach: true }), {});
   const runId = `syn-${seq}`;
-  const paths = await createRun({ repo, workspaceKind: o.git ? 'git' : 'non-git', runId, workflow, agents, source: null, input: o.input ?? 'Which one?', inputs: o.inputs ?? [], params: {}, bindings: { synthesize: 'c' }, worktreesRoot: path.join(tmp, 'wt') });
+  const { paths } = await createRun({ repo, workspaceKind: o.git ? 'git' : 'non-git', runId, workflow, agents, source: null, input: o.input ?? 'Which one?', inputs: o.inputs ?? [], params: {}, bindings: { synthesize: 'c' }, worktreesRoot: path.join(tmp, 'wt') });
   return { paths, runId, repo };
 }
 function open(r: { repo: string; runId: string }, rex: RexClient, onUpdate?: (s: RunSnapshot) => void): RunHost {
@@ -135,7 +136,7 @@ describe('3 · which tabs are protected is known without the manifest', () => {
     const { reply_sources: _, ...ev } = JSON.parse(first!);
     fs.writeFileSync(p.eventsFile, [JSON.stringify(ev), ...rest].join('\n'));
   };
-  const rebind = (r: { repo: string; runId: string }, block: string) => open(r, fakeRex(TABS())).recover('synthesize', 'rebind', { block_id: block });
+  const rebind = (r: { repo: string; runId: string }, block: string) => recover(open(r, fakeRex(TABS())), 'synthesize', 'rebind', { block_id: block });
 
   it('a lost or broken one does not open the tabs the replies came from, nor close the others', async () => {
     for (const spoil of [(f: string) => fs.unlinkSync(f), (f: string) => fs.writeFileSync(f, '{'), (f: string) => fs.writeFileSync(f, '{}')]) {
@@ -251,7 +252,7 @@ describe('8, 9 · notifications', () => {
     const host = follow();
     void host.kick();
     await until(() => sent.length === 1);
-    await host.recover('synthesize', 'clear', {});
+    await recover(host, 'synthesize', 'clear', {});
     await until(() => sent.length === 2);
     expect(host.snapshot().holds).toHaveLength(1);
     await host.kick();
@@ -294,7 +295,7 @@ describe('8, 9 · notifications', () => {
     }
     n.update(dir, s);
     n.update(dir, s);
-    expect(sent).toEqual(['Go?: your decision']);
+    expect(sent).toEqual([expect.stringMatching(/^Run \S+ · Go\?: your decision$/)]);
   });
 });
 

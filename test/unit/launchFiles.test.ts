@@ -117,7 +117,7 @@ describe('--include', () => {
     const before = fs.readFileSync(a);
     const { workflow, agents, inputs } = await previewWithWorkflow({ repo, detect, source: discuss(), files: { include: [a] } });
     fs.writeFileSync(a, 'changed');
-    const paths = await createRun({ repo, runId: 'inc', workflow: workflow!, agents, source: null, input: 'Look', inputs, params: {}, bindings: {}, worktreesRoot: path.join(tmp, 'wt') });
+    const { paths } = await createRun({ repo, runId: 'inc', workflow: workflow!, agents, source: null, input: 'Look', inputs, params: {}, bindings: {}, worktreesRoot: path.join(tmp, 'wt') });
     const copy = path.join(paths.nodesDir, '_inputs', '1-a.ts');
     expect(fs.readFileSync(copy).equals(before)).toBe(true);
     expect(fs.statSync(copy).mode & 0o222).toBe(0);

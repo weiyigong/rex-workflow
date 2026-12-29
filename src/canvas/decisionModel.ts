@@ -5,7 +5,7 @@
  * (node, iter) it was opened on, of the one run: another run may get the same id once the first is deleted.
  */
 import { attentionNode } from '../schema/attention.ts';
-import type { ConfirmInfo, DiffStatus, EdgeDelivery, FocusTarget, IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
+import { type AuditRoute, type ConfirmInfo, type DiffStatus, type EdgeDelivery, type FocusTarget, type IpcMethods, type NodeView, type RunSnapshot, orderedArtifacts } from '../schema/ipc.ts';
 
 type GateDecide = IpcMethods['gate_decide'];
 type RawChoice = NonNullable<NodeView['choices']>[number];
@@ -38,8 +38,12 @@ export interface LandingAudit {
   version: string;
   question: string;
   branch: string | null;
+  /** What `branch` was at when this was asked. */
+  base: string | null;
   sha: string | null;
   commits: string | null;
+  /** Where the choice leads, as the daemon said along with the rest. */
+  then: string[];
   diff: DiffStatus | null;
   tests: ConfirmInfo['tests']['status'];
   /** Of each test step at this commit. */
@@ -178,6 +182,24 @@ export class DecisionModel {
     });
   }
 
+  /**
+   * Where the daemon says that the choice leads, in words. It answers for itself: what the graph shows may be older than
+   * the page to confirm, and a loop may have been used up since.
+   */
+  private wordsOf(routes: readonly AuditRoute[]): string[] {
+    const to = (id: string) => {
+      const n = this.lastWaiting.nodes.find((x) => x.id === id);
+      return `→ ${this.labelOf(id)}${n?.type === 'end' ? ' (ends the run)' : ''}`;
+    };
+    const words = routes.map((r) => {
+      const used = `${r.traversals ?? 0}/${r.max ?? 1} used`;
+      if (r.kind === 'forward') return r.to === null ? 'nowhere: the run stops here' : to(r.to);
+      if (r.kind === 'loop') return `↺ ${this.labelOf(r.to ?? '')} · ${used}`;
+      return r.to === null ? `no retries left (${used}): the run stops here` : `${to(r.to)}, no retries left (${used})`;
+    });
+    return words.length ? words : ['nowhere: the run stops here'];
+  }
+
   private leads(port: string): string | null {
     const back = (e: { to: string; traversals: number; max: number | null }) => `↺ ${this.labelOf(e.to)} · ${e.traversals}/${e.max ?? 1} used`;
     const ways = this.taken(port).map(({ e, over, on }) => {
@@ -218,14 +240,15 @@ export class DecisionModel {
   /** Every file that the gate was about in this iteration, in its place, also if it is not there any more. */
   get seen(): SeenEvidence {
     const g = this.gate;
-    // They are named too, and say why when they are opened. One that could be opened before keeps its place (`withSeen`).
-    const refused = (n: NodeView | undefined) => (n?.refused_artifacts ?? []).map((r) => r.file).filter((f) => !this.known.files.some((x) => x.file === f));
-    const own = [...refused(g), ...(g?.artifacts ?? [])];
+    // One that is refused is named too, in its place, and says why when it is opened.
+    const own = g ? orderedArtifacts(g) : [];
     // Where the workflow picks nothing to show, the changes of the agents before the gate are part of what it is about.
     const picked = own.some((f) => f !== g?.artifact && baseName(f) !== 'gate.md' && baseName(f) !== 'prompt.md');
-    const diffs = (n: NodeView) => [...(n.artifacts ?? []), ...refused(n)].filter((f) => baseName(f) === 'diff.patch').map((file) => ({ file, extra: true }));
-    const shown = (file: string | null | undefined) => (file ? [{ file, extra: false }] : []);
-    const all = [...[g?.artifact, ...own].flatMap(shown), ...this.before().flatMap((n) => [...shown(n.artifact), ...refused(n).filter((f) => baseName(f) !== 'diff.patch').flatMap(shown), ...diffs(n)])];
+    const before = (n: NodeView) => orderedArtifacts(n).flatMap((file) => {
+      if (baseName(file) === 'diff.patch') return [{ file, extra: true }];
+      return file === n.artifact || n.refused_artifacts?.some((r) => r.file === file) ? [{ file, extra: false }] : [];
+    });
+    const all = [...own.map((file) => ({ file, extra: false })), ...this.before().flatMap(before)];
     const files = all.filter((f, i) => baseName(f.file) !== 'prompt.md' && all.findIndex((x) => x.file === f.file) === i);
     return withSeen(this.known, { picked, files });
   }
@@ -354,7 +377,7 @@ export class DecisionModel {
     return {
       run_id: this.runId, node: this.node, iter: this.iter, choice: choice.id, note: this.noteFor(choice),
       confirm_sha: audit?.token ?? null, ...(audit ? { audit_version: audit.version } : {}), ...(audit?.ackRequired ? { ack_untested: audit.token } : {}),
-      expected_repo: this.repo, ...(this.startedAt ? { expected_started_at: this.startedAt } : {}),
+      expected_repo: this.repo, expected_started_at: this.startedAt ?? '',
     };
   }
 
@@ -386,7 +409,7 @@ export class DecisionModel {
     else if (p.goneWhy && p.goneWhy !== CHANGED) this.phase = { kind: 'stale', why: p.goneWhy };
     else if (p.goneWhy || p.terms !== this.termsOf(p.choice.id)) this.changed(p.choice);
     else {
-      this.phase = { kind: 'confirming', choice: p.choice, audit: auditOf(r.needs_confirm), acked: false, terms: p.terms };
+      this.phase = { kind: 'confirming', choice: p.choice, audit: { ...auditOf(r.needs_confirm), then: this.wordsOf(r.needs_confirm.routes) }, acked: false, terms: p.terms };
       if (p.from.kind === 'confirming') this.notice = { text: 'What you confirm has changed: read it again', error: true };
     }
   }
@@ -404,12 +427,13 @@ export class DecisionModel {
 
 const firstStep = (choice: ChoiceRow): Choosing | Writing => (choice.feedback === 'none' ? { kind: 'choosing' } : { kind: 'writing', choice });
 
-function auditOf(info: ConfirmInfo): LandingAudit {
+function auditOf(info: ConfirmInfo): Omit<LandingAudit, 'then'> {
   const { integration_sha: sha, branch, commit_count: n } = info;
   return {
     version: info.audit_version,
     question: info.question,
     branch: sha && branch,
+    base: info.base_sha,
     sha,
     commits: sha && branch ? `${n ?? '?'} ${n === 1 ? 'commit' : 'commits'} over ${branch}` : null,
     diff: info.diff_status,

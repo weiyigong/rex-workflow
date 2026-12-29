@@ -486,6 +486,8 @@ export class DecisionCard {
       const shaW = W - LABEL_W >= (a.sha?.length ?? 0) ? Infinity : Math.min(20, W - LABEL_W);
       fact('Commit', a.sha ? chunks(a.sha, shaW).join('\n') : 'none', 'fg', true);
       if (a.commits) fact('Changes', a.commits);
+      if (a.base) fact('Base', shortSha(a.base), 'muted');
+      a.then.forEach((t, i) => fact(i ? '' : 'Then', t));
       const diff = diffWord(a.diff);
       if (diff) fact('Diff', diff, 'needs');
       const [tests, tone, more] = TESTS[a.tests] ?? [a.tests, 'quiet'];

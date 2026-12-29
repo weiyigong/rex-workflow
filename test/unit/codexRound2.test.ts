@@ -25,6 +25,7 @@ import { readRunsIndex, reserveRunId } from '../../src/engine/runsIndex.ts';
 import { validateWorkflow } from '../../src/schema/validate.ts';
 import type { LayoutNode, ProgramRecord, RexClient } from '../../src/engine/rexClient.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
+import { recover } from './helpers/engine.ts';
 
 let tmp = '';
 const saved: Record<string, string | undefined> = {};
@@ -302,7 +303,7 @@ describe('Retry of a stopped completion after a back-edge restarted its round', 
     // The round s stopped in no longer exists: its hold is gone, and Retry would run s behind an undecided gate.
     expect(holdsOf(host, 's')).toHaveLength(0);
     expect(host.core.node('s').completed?.invalidated).toBe(true);
-    await expect(host.recover('s', 'retry', {})).rejects.toThrow(/a loop has since restarted/);
+    await expect(recover(host, 's', 'retry', {})).rejects.toThrow(/a loop has since restarted/);
     await settle(host);
     expect(host.core.node('s').iter).toBe(1);
     expect(host.core.node('s').phase).toBe('done');
@@ -310,7 +311,7 @@ describe('Retry of a stopped completion after a back-edge restarted its round', 
     const again = RunHost.open(repo, host.runId, { rex: new FakeRex() as unknown as RexClient });
     try {
       expect(again.core.node('s').completed?.invalidated).toBe(true);
-      await expect(again.recover('s', 'retry', {})).rejects.toThrow(/a loop has since restarted/);
+      await expect(recover(again, 's', 'retry', {})).rejects.toThrow(/a loop has since restarted/);
     } finally {
       again.dispose();
     }
@@ -336,7 +337,7 @@ describe('Retry of a stopped completion after a back-edge restarted its round', 
     };
     const { host } = await setup(wf);
     await until(host, 's failed', () => host.core.node('s').phase === 'done' && holdsOf(host, 's').length > 0);
-    await host.recover('s', 'retry', {});
+    await recover(host, 's', 'retry', {});
     await until(host, 's ran again', () => host.core.node('s').iter === 2 && host.core.node('s').phase === 'done');
   });
 });
@@ -355,11 +356,11 @@ describe('Rebind and Clear keep a stopped node retryable', () => {
     await until(host, 'helper done', () => host.core.node('helper').phase === 'done');
     expect(holdsOf(host, 'helper').map((h) => h.reason)).toEqual(['unconnected_port']);
     const block2 = rex.addPane('other', { pid: 4301, name: 'claude' }, rex.idle(4301));
-    await host.recover('helper', 'rebind', { block_id: block2 });
+    await recover(host, 'helper', 'rebind', { block_id: block2 });
     await settle(host);
     // Rebind is about the pane: the routing hold (and with it what the human must decide) stays.
     expect(holdsOf(host, 'helper').map((h) => h.reason)).toEqual(['unconnected_port']);
-    await host.recover('helper', 'retry', {});
+    await recover(host, 'helper', 'retry', {});
     await until(host, 'delivered to the new pane', () => pointers(rex, block2).length === 1);
     expect(pointers(rex, block2)[0]!.text).toContain(':helper:2]');
     expect(host.core.state.ended).toBeNull();
@@ -372,7 +373,7 @@ describe('Rebind and Clear keep a stopped node retryable', () => {
     await until(host, 'delivered', () => pointers(rex, block).length === 1);
     host.emit({ t: 'hold', id: 'helper:1:base_moved', node: 'helper', iter: 1, reason: 'base_moved', detail: 'moved' });
     const block2 = rex.addPane('other', { pid: 4311, name: 'claude' }, rex.idle(4311));
-    await host.recover('helper', 'rebind', { block_id: block2 });
+    await recover(host, 'helper', 'rebind', { block_id: block2 });
     expect(holdsOf(host, 'helper').map((h) => h.reason)).toContain('base_moved');
   });
 
@@ -392,9 +393,9 @@ describe('Rebind and Clear keep a stopped node retryable', () => {
     };
     const { host } = await setup(wf);
     await until(host, 's failed', () => host.core.node('s').phase === 'done' && holdsOf(host, 's').length > 0);
-    await host.recover('s', 'clear', {});
+    await recover(host, 's', 'clear', {});
     await settle(host);
-    await host.recover('s', 'retry', {});
+    await recover(host, 's', 'retry', {});
     await until(host, 's ran again', () => host.core.node('s').iter === 2 && host.core.node('s').phase === 'done');
   });
 
@@ -417,7 +418,7 @@ describe('Rebind and Clear keep a stopped node retryable', () => {
     };
     const { host } = await setup(wf);
     await until(host, 'gate pending', () => active(host, 'g'));
-    await expect(host.recover('s', 'retry', {})).rejects.toThrow(/output went downstream/);
+    await expect(recover(host, 's', 'retry', {})).rejects.toThrow(/output went downstream/);
   });
 });
 
@@ -437,7 +438,7 @@ describe('attach pane with a shell in the foreground', () => {
     // Not a consent hold: the canvas offers no "Deliver anyway into this process" for a shell.
     expect(unconfirmedPid(h.id)).toBeNull();
     // Clearing it never types into the shell: the hold comes back while the shell is foreground.
-    await host.recover('helper', 'clear', {});
+    await recover(host, 'helper', 'clear', {});
     await settle(host);
     expect(pointers(rex, block)).toHaveLength(0);
     expect(holdsOf(host, 'helper')).toHaveLength(1);
@@ -509,7 +510,7 @@ describe('session reuse into an engine-spawned pane', () => {
     await settle(host);
     expect(pointers(rex, blk)).toHaveLength(0);
     expect(holdsOf(host, 'b')[0]!.detail).toMatch(/has not reported that it is ready/);
-    await host.recover('b', 'clear', { hold: holdsOf(host, 'b')[0]!.id });
+    await recover(host, 'b', 'clear', { hold: holdsOf(host, 'b')[0]!.id });
     await until(host, 'b delivered', () => pointers(rex, blk).length === 1);
   });
 
@@ -650,27 +651,27 @@ describe('rex-wf run when the start fails', () => {
   it('abandonRun stops through the daemon when one answers', async () => {
     const calls: { method: string; params: unknown }[] = [];
     const client = { call: async (method: string, params: unknown) => (calls.push({ method, params }), { ok: true }), close() {} } as unknown as IpcClient;
-    const msg = await abandonRun('/nowhere', 'r-x', async () => client, () => 't-first');
+    const msg = await abandonRun('/nowhere', 'r-x', 't-first', async () => client);
     expect(calls).toEqual([{ method: 'stop', params: { run_id: 'r-x', expected_repo: '/nowhere', expected_started_at: 't-first' } }]);
     expect(msg).toMatch(/run r-x was stopped/);
   });
 
   it('abandonRun stops the run on disk when no daemon is running', async () => {
     const repo = makeRepo();
-    await newRun(repo, 'r-offline');
-    const msg = await abandonRun(repo, 'r-offline', async () => {
+    const { started_at } = await newRun(repo, 'r-offline');
+    const msg = await abandonRun(repo, 'r-offline', started_at, async () => {
       throw new Error('ECONNREFUSED');
     });
     expect(msg).toMatch(/run r-offline was stopped/);
     expect(readRunsIndex()['r-offline']!.status).toBe('ended');
     expect(readEvents(new RunPaths(repo, 'r-offline').eventsFile).some((e) => e.t === 'run_stopped')).toBe(true);
     // Idempotent.
-    await stopRunOffline(repo, 'r-offline');
+    await stopRunOffline(repo, 'r-offline', started_at);
   });
 
   it('abandonRun tells the user how to cancel when stopping fails', async () => {
     const client = { call: async () => Promise.reject(new Error('timeout')), close() {} } as unknown as IpcClient;
-    expect(await abandonRun('/nowhere', 'r-y', async () => client)).toMatch(/rex-wf stop --run r-y/);
+    expect(await abandonRun('/nowhere', 'r-y', 't-y', async () => client)).toMatch(/rex-wf stop --run r-y --started-at t-y/);
   });
 });
 

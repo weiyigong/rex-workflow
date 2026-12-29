@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Usage } from '../../schema/events.ts';
-import type { LaunchContext, ProviderAdapter } from './types.ts';
+import { AUTO, type Grant, type GrantContext, type LaunchContext, type ProviderAdapter } from './types.ts';
 
 export function agyDataDir(): string {
   return process.env.ANTIGRAVITY_APP_DATA_DIR ?? path.join(os.homedir(), '.gemini', 'antigravity-cli');
@@ -140,6 +140,14 @@ export function lsofOpenFiles(pids: readonly number[]): Promise<string[]> {
   });
 }
 
+const profile = (a: LaunchContext['agent']): Grant[] => (a.native ? [{ args: ['--agent', a.native], says: `works as your Agy agent ${a.native}, with what that one may do` }] : []);
+/** Per-session settings, never saved: trust the fresh worktree (M0-6c) and pre-allow the finish command. */
+const settings = (ctx: GrantContext): Grant => ({
+  args: ['--settings', JSON.stringify({ trustedWorkspaces: [ctx.cwd], permissions: { allow: [`command(${ctx.bin})`] } })],
+  says: 'trusts its checkout without asking you, may run rex-wf without asking',
+});
+const nodesDir = (ctx: GrantContext): Grant => ({ args: ['--add-dir', ctx.nodesDir], says: "may write in the run's folder of steps" });
+
 export const agyAdapter: ProviderAdapter = {
   id: 'agy',
   binary: 'agy',
@@ -152,22 +160,21 @@ export const agyAdapter: ProviderAdapter = {
   nativeInstructionFiles: ['GEMINI.md', 'AGENTS.md'], // M0-S7 verified
   processNames: ['agy'],
 
+  grants(ctx) {
+    return [...(ctx.agent.mode === 'auto' ? [{ args: [...this.autoArgs], says: AUTO }] : []), settings(ctx), ...profile(ctx.agent), nodesDir(ctx)];
+  },
+
   launchArgv(ctx: LaunchContext): string[] {
     const a = ctx.agent;
     const argv = [this.binary];
     if (a.mode === 'auto') argv.push(...this.autoArgs);
-    // Per-session settings, never saved: trust the fresh worktree (M0-6c) and pre-allow the finish command.
-    const settings = {
-      trustedWorkspaces: [ctx.cwd],
-      permissions: { allow: [`command(${ctx.bin})`] },
-    };
-    argv.push('--settings', JSON.stringify(settings));
+    argv.push(...settings(ctx).args);
     if (ctx.resumeSessionId) argv.push('--resume', ctx.resumeSessionId);
-    else if (a.native) argv.push('--agent', a.native); // a conversation remembers its agent
+    else argv.push(...profile(a).flatMap((g) => g.args)); // a conversation remembers its agent
     if (a.model) argv.push('--model', a.model);
     if (a.effort) argv.push('--effort', a.effort);
     argv.push(...a.extra_args);
-    argv.push('--add-dir', ctx.nodesDir);
+    argv.push(...nodesDir(ctx).args);
     argv.push('-i', ctx.pointer);
     return argv;
   },

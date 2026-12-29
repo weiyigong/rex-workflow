@@ -1,4 +1,5 @@
 /** What a landing confirms: the page that the daemon issued, all of it, and only while nothing in it has changed. Without a diff there is nothing to confirm. */
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { replay } from '../../src/engine/core.ts';
 import { RunHost } from '../../src/engine/reconciler.ts';
 import type { NewEvent } from '../../src/schema/events.ts';
-import { asked, events, fakeRex, git, newRun, pending, until, yes } from './helpers/engine.ts';
+import { asked, events, fakeRex, git, newRun, pending, until, yes, recover } from './helpers/engine.ts';
 
 let tmp = '';
 beforeAll(() => {
@@ -134,7 +135,7 @@ describe('while it is read', () => {
   it('somebody overrides something at the same commit: it is read again', async () => {
     const { host, head } = await atGate(side('broken'));
     const page = await ask(host);
-    await host.recover('broken', 'complete', { port: 'ok' });
+    await recover(host, 'broken', 'complete', { port: 'ok' });
     const fresh = asked(await approve(host, page));
     expect(fresh).toMatchObject({ integration_sha: head, stale: expect.any(String), overrides: [expect.stringContaining('broken')] });
     expect(await approve(host, fresh)).toEqual({ ok: true });
@@ -165,21 +166,64 @@ describe('while it is read', () => {
     expect(await approve(third, fresh)).toEqual({ ok: true });
   });
 
-  it('a loop of the gate is reset: that counts, also when it is back to what it was', async () => {
-    const { host } = await atGate();
-    const core = replay(host.wf, events(host));
-    const at = '2026-01-01T00:00:00.000Z';
-    const loop = core.graph.outEdges('land_gate').find((e) => e.loop)!.id;
-    const count = () => core.consentGeneration('land_gate');
+  it('a test of the same commit fails, and passes once more: that is not what was read, though it says the same', async () => {
+    // `late` is run again whenever `pace` is told to go round.
+    const { dir, host, say } = await atGate({
+      side: [
+        { id: 'late', type: 'shell', cwd: 'integration', role: 'test', cmd: 'test -f a.txt && exit "$(cat @DIR@/late 2>/dev/null || echo 0)"' },
+        ...['paced', 'again'].map((id) => ({ id, type: 'shell', cwd: 'repo', cmd: 'while [ ! -f @DIR@/go ]; do [ -d @DIR@ ] || exit 9; sleep 0.05; done; rm @DIR@/go; exit 1' })),
+        { id: 'after', type: 'shell', cwd: 'repo', cmd: 'true' },
+      ],
+      sideEdges: [
+        { from: 'integrate.ok', to: 'late' }, { from: 'late.ok', to: 'paced' }, { from: 'late.fail', to: 'again' },
+        ...['paced', 'again'].flatMap((id) => [{ from: `${id}.ok`, to: 'after' }, { from: `${id}.fail`, to: 'late', loop: true, max_traversals: 5, on_exhausted: 'after' }]),
+      ],
+    });
+    const late = (iter: number) => until(host, `late ${iter}`, () => host.core.node('late').history.some((h) => h.iter === iter && h.completedAt) && ['paced', 'again'].some((id) => pending(host, id)));
+    await late(1);
+    const page = await ask(host);
+    const count = () => host.core.consentGeneration('land_gate', page.integration_sha);
     const first = count();
-    core.apply({ t: 'hold_cleared', at, id: 'none', action: 'clear' });
-    expect(count()).toBe(first);
-    core.state.traversals.set(loop, 1); // as a way around does
-    core.apply({ t: 'hold_cleared', at, id: 'none', action: 'clear' });
-    const used = count();
-    core.apply({ t: 'loop_reset', at, edge: loop });
-    expect(core.state.traversals.get(loop)).toBe(0);
-    expect([used > first, count() > used]).toEqual([true, true]);
+    say('late', 1);
+    say('go', 1);
+    await late(2);
+    await expect(approve(host, page)).rejects.toThrow('failed its tests');
+    fs.rmSync(path.join(dir, 'late'));
+    say('go', 1);
+    await late(3);
+    const { stale, ...fresh } = asked(await approve(host, page));
+    expect(stale).toContain('changed since');
+    const { stale: _, ...same } = page;
+    expect({ ...fresh, audit_version: page.audit_version }).toEqual(same); // word for word what was read
+    expect([count() - first, replay(host.wf, events(host)).consentGeneration('land_gate', page.integration_sha)]).toEqual([2, count()]);
+    expect(await approve(host, asked(await approve(host, page)))).toEqual({ ok: true });
+  });
+
+  it('something becomes known of another commit than the one to land: what was read still counts', async () => {
+    const { repo, host } = await atGate(side('other'));
+    const page = await ask(host);
+    const base = git(repo, 'rev-parse', 'main');
+    // As a test that ran on an earlier commit reports it, and as somebody overrode it there.
+    const test = { t: 'node_completed', node: 'test', iter: 1, generation: host.core.state.generation, status: 'ok', verdicts: ['fail'], data: {}, summary: null, test_sha: base, test_outcome: 'failed' };
+    host.dispose();
+    const core = replay(host.wf, events(host));
+    const [before, there] = [page.integration_sha, base].map((sha) => core.consentGeneration('land_gate', sha));
+    core.apply({ ...test, at: '2026-01-01T00:00:00.000Z' } as never);
+    core.apply({ t: 'override', kind: 'test_override', node: 'test', sha: base, note: 'x', at: '2026-01-01T00:00:00.000Z' });
+    expect(core.consentGeneration('land_gate', page.integration_sha)).toBe(before);
+    expect(core.consentGeneration('land_gate', base)).toBeGreaterThan(there!);
+
+    const again = RunHost.open(repo, host.paths.runId, { rex: fakeRex });
+    (again as unknown as { emit(e: NewEvent): void }).emit({ t: 'override', kind: 'test_override', node: 'test', sha: base, note: 'an old one' } as NewEvent);
+    expect((await ask(again)).audit_version).toBe(page.audit_version);
+    expect(await approve(again, page)).toEqual({ ok: true });
+  });
+
+  it.each([[null, '  \n '], ['fine', ' fine\n'], [' fine ', 'fine']])('the note %j is the note %j: spaces around it change nothing', async (read, sent) => {
+    const { host } = await atGate();
+    const page = await ask(host, read);
+    expect(await approve(host, page, sent)).toEqual({ ok: true });
+    expect(decided(host)).toMatchObject([{ note: read?.trim() ?? null, audit_version: page.audit_version, feedback: { note: read?.trim() ?? null } }]);
   });
 });
 
@@ -235,5 +279,101 @@ describe('the diff that is reviewed', () => {
     expect(page.diff_status).toMatchObject({ status: 'ok', empty: true });
     expect(fs.readFileSync(host.paths.integrationDiff, 'utf8')).toBe('');
     expect(await approve(host, page)).toEqual({ ok: true });
+  });
+
+  /** Somebody else's file, and what can be done with the diff meanwhile. */
+  const SWAPS: [string, (diff: string, dir: string) => void][] = [
+    ['changed', (f) => fs.appendFileSync(f, '\n+more')],
+    ['changed, but as long as it was', (f) => fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace('+v1', '+v2'))],
+    ['a link out of the run', (f, dir) => (fs.renameSync(f, path.join(dir, 'outside')), fs.symlinkSync(path.join(dir, 'outside'), f))],
+    ['a folder', (f) => (fs.rmSync(f), fs.mkdirSync(f), fs.writeFileSync(path.join(f, 'kept'), 'x'))],
+    ['a FIFO', (f) => (fs.rmSync(f), void execFileSync('mkfifo', [f]))],
+    ['gone', (f) => fs.rmSync(f)],
+  ];
+  /** Refused, made again as it was, and only then, once it was read anew, to be landed. */
+  async function refusedOnce({ dir, host }: { dir: string; host: RunHost }, page: Parameters<typeof yes>[0], text: string, gate = 'land_gate') {
+    const send = (p: Parameters<typeof yes>[0]) => host.gateDecide(gate, 1, 'approved', null, yes(p));
+    await expect(send(page)).rejects.toThrow(/was not the one that was made for review \(.+\).*review it, then decide again/);
+    expect([decided(host), pending(host, gate)]).toEqual([[], true]);
+    expect([fs.lstatSync(host.paths.integrationDiff).isFile(), fs.readFileSync(host.paths.integrationDiff, 'utf8')]).toEqual([true, text]);
+    const outside = path.join(dir, 'outside');
+    if (fs.existsSync(outside)) expect(fs.readFileSync(outside, 'utf8')).toBe(text);
+    const fresh = asked(await send(page));
+    expect(fresh.stale).toContain('changed since');
+    expect(await send(fresh)).toEqual({ ok: true });
+  }
+
+  it.each(SWAPS)('is %s before the approval comes: it does not land', async (_what, swap) => {
+    const t = await atGate();
+    const page = await ask(t.host);
+    const text = fs.readFileSync(t.host.paths.integrationDiff, 'utf8');
+    swap(t.host.paths.integrationDiff, t.dir);
+    await refusedOnce(t, page, text);
+  });
+
+  it.each(SWAPS)('is %s while Git is asked for the last time: it does not land', async (_what, swap) => {
+    const t = await atGate();
+    const page = await ask(t.host);
+    const text = fs.readFileSync(t.host.paths.integrationDiff, 'utf8');
+    const host = t.host as unknown as { auditOf(...a: unknown[]): unknown };
+    const real = host.auditOf.bind(host);
+    let checked = 0;
+    // The page is compared once before that last question, and once after it.
+    host.auditOf = (...a) => {
+      if (++checked === 1) queueMicrotask(() => swap(t.host.paths.integrationDiff, t.dir));
+      return real(...a);
+    };
+    await refusedOnce(t, page, text);
+    expect(checked).toBeGreaterThan(1);
+  });
+
+  it('that somebody swapped does not keep a run from being rejected', async () => {
+    const { host, dir } = await atGate();
+    SWAPS[2]![1](host.paths.integrationDiff, dir);
+    const r = await host.gateDecide('land_gate', 1, 'rejected', null);
+    expect(r.ok || (await host.gateDecide('land_gate', 1, 'rejected', null, yes(asked(r)))).ok).toBe(true);
+    expect(decided(host)).toMatchObject([{ choice: 'rejected', approved_sha: null }]);
+  });
+
+  it('is shown by a gate that shows nothing of its own, and two gates do not spoil it for each other', async () => {
+    const t = await atGate({
+      side: [{ id: 'second', type: 'gate', choices: [{ id: 'approved', label: 'Approve' }, { id: 'rejected', label: 'Reject' }] }],
+      sideEdges: [{ from: 'test.ok', to: 'second' }, { from: 'second.approved', to: 'land' }, { from: 'second.rejected', to: 'dropped' }],
+    });
+    const { host } = t;
+    await until(host, 'the second gate', () => pending(host, 'second'));
+    const diff = host.paths.integrationDiff;
+    const view = host.snapshot().nodes.find((x) => x.id === 'second')!;
+    expect(view.artifacts).toContain(diff);
+    expect(fs.readFileSync(path.join(host.paths.iterDir('second', 1), 'gate.md'), 'utf8')).toContain(`- integration diff: ${diff}`);
+    const other = asked(await host.gateDecide('second', 1, 'approved', null));
+    const mine = await ask(host);
+    expect(other.diff_status).toEqual(mine.diff_status);
+    fs.appendFileSync(diff, 'x');
+    await expect(host.gateDecide('second', 1, 'approved', null, yes(other))).rejects.toThrow('was not the one that was made');
+    // Made again, it is the one that was read at the other gate.
+    expect(await approve(host, mine)).toEqual({ ok: true });
+  });
+
+  it.each<[string, (f: string, dir: string) => void]>([
+    ['was cut short', (f) => fs.rmSync(f)],
+    ['is no JSON', (f) => fs.writeFileSync(f, '{"sha":')],
+    ['lacks something', (f) => fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, 'utf8')), diff: { status: 'ok' } }))],
+    ['is about another file', (f, dir) => {
+      const r = JSON.parse(fs.readFileSync(f, 'utf8'));
+      fs.writeFileSync(f, JSON.stringify({ ...r, diff: { ...r.diff, file: path.join(dir, 'outside') } }));
+    }],
+    ['is a link', (f, dir) => (fs.renameSync(f, path.join(dir, 'review')), fs.symlinkSync(path.join(dir, 'review'), f))],
+  ])('has a record that %s: it is not taken for reviewed, and made again', async (_what, spoil) => {
+    const { dir, repo, host } = await atGate();
+    const page = await ask(host);
+    const text = fs.readFileSync(host.paths.integrationDiff, 'utf8');
+    host.dispose();
+    spoil(path.join(host.paths.iterDir('land_gate', 1), '.gate-review.json'), dir);
+    const again = RunHost.open(repo, host.paths.runId, { rex: fakeRex });
+    await until(again, 'the gate', () => again.snapshot().nodes.find((x) => x.id === 'land_gate')!.diff_status?.status === 'ok');
+    const fresh = await ask(again);
+    expect([fresh.diff_status, fs.readFileSync(again.paths.integrationDiff, 'utf8')]).toEqual([page.diff_status, text]);
+    expect(await approve(again, fresh)).toEqual({ ok: true });
   });
 });

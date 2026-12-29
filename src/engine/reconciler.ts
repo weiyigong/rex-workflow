@@ -13,17 +13,18 @@ import { type AgentDefinition, resolveAgent } from '../schema/agents.ts';
 import type { Arrival, HoldReason, NewEvent, OverrideRecord, RunEvent, TestStatus, Usage, WorkspaceKind } from '../schema/events.ts';
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, checkSignalData, formatTicket } from '../schema/io.ts';
-import type { ConfirmInfo, DiffStatus, GateAnswer, IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
-import { commandText, runsNothing, testCommand } from '../schema/shell.ts';
+import { type ConfirmInfo, type DiffStatus, type GateAnswer, type IpcMethods, type NodeView, type RunSnapshot, WHOLE_DECISIONS } from '../schema/ipc.ts';
+import { displayCommand, runsNothing, testCommand } from '../schema/shell.ts';
 import { isoTime, signalCommand, signalIdProblem, waitDeadline } from '../schema/signal.ts';
 import { SHELL_RESULT_VAR, type ShellRunVar, parseTemplate } from '../schema/template.ts';
-import { type AgentNode, type GateNode, type ShellNode, type WaitNode, type Workflow, type WorkflowNode, WorkflowSchema, agentVerdicts, agentWorkspace, gateChoices, isJsonShell, parseCwd, parseSession, portPriority } from '../schema/workflow.ts';
+import { type AgentNode, type GateNode, type ShellNode, type WaitNode, type Workflow, type WorkflowNode, agentVerdicts, agentWorkspace, copiedPaths, gateChoices, isJsonShell, parseCwd, parseFrozenWorkflow, parseSession, portPriority } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
-import { ROUTING_HOLDS, RunCore, deliveryOf, settleLog } from './core.ts';
+import { type Hold, ROUTING_HOLDS, RunCore, deliveryOf, settleLog } from './core.ts';
 import { discussionText } from './discussion.ts';
-import { EventLog, readEvents } from './eventLog.ts';
-import { exists, nowIso, readJson, sha256, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
+import { EventLog, readEvents, startedAtOf } from './eventLog.ts';
+import { exists, nowIso, readJson, sha256, syncDir, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
+import { type GateReview, diffProblem, loadReview, makeRoom, saveDiff, saveReview } from './gateReview.ts';
 import { HookRunner, createDeliveryFile } from './hooks.ts';
 import { commitCount, currentBranch, diffRange, git, gitOut, headSha, revParse, snapshot, workingTree } from './git.ts';
 import { binPath, daemonEnv } from './ipcClient.ts';
@@ -35,9 +36,9 @@ import { findAgyConversations } from './providers/agy.ts';
 import { findCodexThreads } from './providers/codex.ts';
 import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
-import { approvedTestStatus, commitsOver, landingText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
+import { approvedTestStatus, commitsOver, landingText, feedbackText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
-import { checkFile, realDir } from './runFiles.ts';
+import { checkFile, placeInside, readText, realDir } from './runFiles.ts';
 import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
 import { type RunIndexEntry, entryPaths, readRunsIndex, reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { type HostCheck, checkHost } from './sameHost.ts';
@@ -51,7 +52,7 @@ export interface HostOptions {
   /** Where the run is shown (default: a canvas in a terminal pane). */
   presentation?: PresentationHost;
   /** Whether some canvas shows this run, or is about to, also one that the engine did not open. */
-  hasCanvas?: () => boolean;
+  hasCanvas?: (except?: string) => boolean;
   /** Called after every state change (canvas / status subscribers). */
   onUpdate?: (snap: RunSnapshot) => void;
   log?: (msg: string) => void;
@@ -105,21 +106,6 @@ interface Live {
   detail: string | null;
   pid: number | null;
   transcriptSig: string;
-}
-
-/** The commit whose diff the gate shows. Not there when there is no such diff. */
-const GATE_SHA_FILE = '.gate-sha';
-/** All of what the gate shows for review (`GateReview`). Runs from before 0.3.2 have only the file above. */
-const GATE_REVIEW_FILE = '.gate-review.json';
-
-/** What a gate was opened on. */
-interface GateReview {
-  sha: string | null;
-  /** Null: not known, and neither is whether there is a diff (from before 0.3.2). */
-  base_sha: string | null;
-  /** How often it was made: what was read of an earlier one is not consent to this one, even where both say the same. */
-  revision: number;
-  diff: DiffStatus | null;
 }
 
 /** What somebody who confirms a choice says they have read. */
@@ -222,7 +208,7 @@ export class RunHost {
     const probe = runPathsOf(repo, runId);
     const frozen = readJson<FrozenWorkflow>(probe.frozenWorkflow);
     if (!frozen) throw new Error(`run ${runId}: missing ${probe.frozenWorkflow}`);
-    const wf = WorkflowSchema.parse(frozen.workflow);
+    const wf = parseFrozenWorkflow(frozen);
     const events = readEvents(probe.eventsFile);
     // createRun registers the id before it logs run_started: a run without it is still being created
     // (or its creation failed). A host opened now would have no metadata and never re-read the log.
@@ -475,8 +461,9 @@ export class RunHost {
       if (def.type === 'agent') await this.driveAgent(def, n.iter);
       else if (def.type === 'shell') await this.driveShell(def, n.iter);
       else if (def.type === 'report') this.driveReport(n.id, n.iter);
-      else if (def.type === 'gate' && !this.reviewOf(n.id, n.iter)) {
-        // Crash between activation and gate.md: write it now (never show a previous round's review).
+      else if (def.type === 'gate' && (this.reviewOf(n.id, n.iter)?.base_sha ?? null) === null) {
+        // Crash between activation and gate.md: write it now (never show a previous round's review). So too for a gate
+        // that an older engine opened: it did not write down what there is to review.
         await this.prepareGate(def, n.iter, n.arrivals).catch((e: Error) => this.say(`gate ${n.id}: ${e.message}`));
       }
       // gates wait for a decision (IPC), waits for a signal (IPC) or their deadline (settleWaits); joins/start/end complete synchronously in the core.
@@ -842,7 +829,7 @@ export class RunHost {
         briefPath: path.join(this.paths.contextDir, 'brief.md'),
         arrivalsText,
         contextDir: this.paths.contextDir,
-        excludePaths: this.wf.workspace_setup.copy_untracked,
+        excludePaths: copiedPaths(this.wf),
       });
       // Seen-state belongs to the live session, which `reuse:` nodes share with their root.
       const seenFile = this.seenFileOf(node);
@@ -923,12 +910,7 @@ export class RunHost {
    */
   private async deliver(node: AgentNode, iter: number): Promise<'spawn' | 'sent' | 'wait'> {
     const iterDir = this.paths.iterDir(node.id, iter);
-    let mode: string;
-    try {
-      mode = fs.readFileSync(path.join(iterDir, '.delivery'), 'utf8').trim();
-    } catch {
-      mode = await this.prepareAgent(node, iter, this.core.node(node.id).arrivals);
-    }
+    const mode = this.notedWord(path.join(iterDir, '.delivery')) ?? (await this.prepareAgent(node, iter, this.core.node(node.id).arrivals));
     if (mode !== 'send') return 'spawn';
     const root = this.sessionRoot(node);
     let block: string | null;
@@ -980,14 +962,15 @@ export class RunHost {
 
   /** The live pane of a node (block exists and its agent is still the foreground), or null. */
   private async livePane(nodeId: string): Promise<string | null> {
-    const n = this.core.node(nodeId);
-    if (!n.blockId) return null;
+    // The pane that it has now: by the time Rex answers, the node may have another one.
+    const block = this.core.node(nodeId).blockId;
+    if (!block) return null;
     try {
-      if (!(await this.rex.blockExists(n.blockId))) return null;
-      const p = await this.rex.process(n.blockId);
+      if (!(await this.rex.blockExists(block))) return null;
+      const p = await this.rex.process(block);
       const fg = p.foreground;
       if (!fg || isShellName(fg.name)) return null;
-      return n.blockId;
+      return block;
     } catch {
       return null;
     }
@@ -1112,8 +1095,33 @@ export class RunHost {
     return { argv, sessionId, cwd, mode: forkFrom ? 'fork' : resumeId ? 'resume' : 'fresh' };
   }
 
+  /** The real folder of the run, which nothing that is read for it may lead out of. */
+  private root(): string | null {
+    return (this.realRunDir ??= realDir(this.paths.runDir));
+  }
+
+  /** What the engine noted in the folder of a step (undefined: nothing that can be read as such). A step can put anything in its place. */
+  private noted(file: string): Record<string, unknown> | undefined {
+    try {
+      const v: unknown = JSON.parse(readText(file, this.root()));
+      return v && typeof v === 'object' ? (v as Record<string, unknown>) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The same of a file with one word in it; null: there is none. */
+  private notedWord(file: string): string | null {
+    try {
+      return readText(file, this.root(), 200).trim();
+    } catch {
+      return null;
+    }
+  }
+
   private agyWorkspace(nodeId: string): string | null {
-    return readJson<{ cwd?: string }>(path.join(this.paths.nodeDir(nodeId), 'session.json'))?.cwd ?? null;
+    const cwd = this.noted(path.join(this.paths.nodeDir(nodeId), 'session.json'))?.cwd;
+    return typeof cwd === 'string' ? cwd : null;
   }
 
   private async spawnWindow(ids: string[]): Promise<void> {
@@ -1177,8 +1185,9 @@ export class RunHost {
     const def = this.core.def(nodeId);
     if (def.type !== 'agent') return;
     const file = this.seenFileOf(def);
-    const seen = readJson<{ session_id: string | null; seen: Record<string, string> }>(file);
-    if (seen && !seen.session_id) writeJsonAtomic(file, { ...seen, session_id: sessionId });
+    if (!exists(file)) return;
+    const seen = loadSeen(file);
+    if (!seen.session_id) saveSeen(file, { ...seen, session_id: sessionId });
   }
 
   private spawned(s: { id: string; iter: number; argv: string[]; sessionId: string | null; cwd: string }, blockId: string): void {
@@ -1231,12 +1240,7 @@ export class RunHost {
     if (c.snapshot?.sha) return c.snapshot.sha;
     const ws = agentWorkspace(this.sessionRoot(pdef));
     if (ws === 'worktree' || ws === 'integration') throw fail(`its iteration ${c.iter} ended without a snapshot (status ${c.status}${c.manual ? ', completed by hand' : ''})`);
-    let sha = '';
-    try {
-      sha = fs.readFileSync(path.join(this.paths.iterDir(parentId, c.iter), START_SHA_FILE), 'utf8').trim();
-    } catch {
-      /* not recorded */
-    }
+    const sha = this.notedWord(path.join(this.paths.iterDir(parentId, c.iter), START_SHA_FILE)) ?? '';
     if (!/^[0-9a-f]{40,64}$/.test(sha)) throw fail(`the commit its ${ws ?? 'attached'} checkout was at is not recorded`);
     return sha;
   }
@@ -1247,7 +1251,7 @@ export class RunHost {
     if (session.kind !== 'fork') return;
     const dir = this.checkoutOf(this.core.def(session.target) as AgentNode);
     if (!dir || !fs.existsSync(dir)) return;
-    const tree = await workingTree(dir, this.wf.workspace_setup.copy_untracked).catch(() => null);
+    const tree = await workingTree(dir, copiedPaths(this.wf)).catch(() => null);
     if (tree) writeJsonAtomic(path.join(this.paths.iterDir(node.id, iter), 'fork-parent.json'), { parent: session.target, dir, tree });
   }
 
@@ -1255,9 +1259,9 @@ export class RunHost {
   private async forkParentClean(node: AgentNode, iter: number): Promise<boolean> {
     const holdId = `${node.id}:${iter}:fork_parent_edited`;
     if (this.core.state.clearedHolds.has(holdId)) return true;
-    const rec = readJson<{ parent: string; dir: string; tree: string }>(path.join(this.paths.iterDir(node.id, iter), 'fork-parent.json'));
-    if (!rec || !fs.existsSync(rec.dir) || this.core.node(rec.parent).phase === 'active') return true;
-    const now = await workingTree(rec.dir, this.wf.workspace_setup.copy_untracked).catch(() => rec.tree);
+    const rec = this.noted(path.join(this.paths.iterDir(node.id, iter), 'fork-parent.json')) as { parent: string; dir: string; tree: string } | undefined;
+    if (!rec || !this.core.state.nodes.has(rec.parent) || typeof rec.tree !== 'string' || !fs.existsSync(rec.dir) || this.core.node(rec.parent).phase === 'active') return true;
+    const now = await workingTree(rec.dir, copiedPaths(this.wf)).catch(() => rec.tree);
     if (now === rec.tree) return true;
     const changed = (await git(rec.dir, ['diff', '--name-only', rec.tree, now], { allowFail: true })).stdout.split('\n').filter(Boolean);
     this.hold(node.id, iter, 'fork_parent_edited', `the forked child changed ${rec.parent}'s checkout (${rec.dir}): ${changed.slice(0, 8).join(', ')}${changed.length > 8 ? ', …' : ''}. Check those files, then Clear the hold to continue`);
@@ -1306,14 +1310,15 @@ export class RunHost {
   private async consumeResult(node: AgentNode, iter: number): Promise<boolean> {
     const iterDir = this.paths.iterDir(node.id, iter);
     const file = path.join(iterDir, ITER_FILES.result);
-    if (!fs.existsSync(file)) return false;
     // Parse the very text the amend check below compares against.
     let raw: string;
     let json: unknown;
     try {
-      raw = fs.readFileSync(file, 'utf8');
-    } catch {
-      return false; // vanished since the existence check
+      raw = readText(file, this.root());
+    } catch (e) {
+      if (checkFile(file, this.root()).status === 'gone') return false;
+      this.hold(node.id, iter, 'error', `invalid result.json: ${(e as Error).message}`);
+      return true;
     }
     try {
       json = JSON.parse(raw);
@@ -1345,7 +1350,11 @@ export class RunHost {
     const usage = sessionId && cwd ? await this.usageFor(def, sessionId, cwd, n.history.find((h) => h.iter === iter)?.activatedAt ?? null) : null;
     if (def.provider === 'agy' && sessionId && cwd) writeJsonAtomic(path.join(this.paths.nodeDir(node.id), 'session.json'), { cwd, session_id: sessionId });
     // `rex-wf done --amend` may have rewritten the result while we snapshotted: consume the new one.
-    if (fs.readFileSync(file, 'utf8') !== raw) return false;
+    try {
+      if (readText(file, this.root()) !== raw) return false;
+    } catch {
+      return false; // it is looked at anew
+    }
     writeFileAtomic(path.join(iterDir, CONSUMED_MARKER), nowIso() + '\n');
     if (r.brief_sha !== null && node.writes_brief) this.emit({ t: 'brief_published', node: node.id, iter, sha: r.brief_sha });
     this.emit({
@@ -1369,16 +1378,17 @@ export class RunHost {
     return true;
   }
 
-  /** Snapshot a worktree/integration agent's edits into its private ref and advance its branch (ARCH §3.4). */
-  private async snapshotNode(node: AgentNode, iter: number): Promise<{ sha: string; ref: string } | null> {
+  /** Snapshot a worktree/integration agent's edits into its private ref and advance its branch (ARCH §3.4). `still` throws when that is not wanted any more: it is asked before each change. */
+  private async snapshotNode(node: AgentNode, iter: number, still: () => void = () => undefined): Promise<{ sha: string; ref: string } | null> {
     const cwd = this.checkoutOf(node);
     const ws = agentWorkspace(this.sessionRoot(node));
     if (!cwd || (ws !== 'worktree' && ws !== 'integration')) return null;
     const ref = this.paths.snapRef(node.id, iter);
-    const sha = await snapshot(cwd, ref, `rex-wf ${this.runId} ${node.id} iter ${iter}`, this.wf.workspace_setup.copy_untracked);
+    const sha = await snapshot(cwd, ref, `rex-wf ${this.runId} ${node.id} iter ${iter}`, copiedPaths(this.wf), false, still);
     if (sha !== (await headSha(cwd))) {
       // The agent may still be running git in its pane (index.lock): retry briefly before giving up.
       for (let i = 0; ; i++) {
+        still();
         try {
           await git(cwd, ['reset', '-q', sha]);
           break;
@@ -1388,7 +1398,9 @@ export class RunHost {
         }
       }
     }
-    if (ws === 'worktree') fs.writeFileSync(path.join(this.paths.iterDir(node.id, iter), ITER_FILES.diff), await diffRange(cwd, this.baseSha(), sha));
+    const diff = ws === 'worktree' ? await diffRange(cwd, this.baseSha(), sha) : null;
+    still();
+    if (diff !== null) writeFileAtomic(path.join(this.paths.iterDir(node.id, iter), ITER_FILES.diff), diff);
     return { sha, ref };
   }
 
@@ -1620,7 +1632,7 @@ export class RunHost {
     if (Date.now() - (this.discoverAt.get(key) ?? 0) < 3000) return;
     this.discoverAt.set(key, Date.now());
     const file = path.join(this.paths.nodeDir(nodeId), 'session.json');
-    const rec = readJson<{ cwd?: string; spawned_at?: string; session_id?: string }>(file);
+    const rec = this.noted(file) as { cwd?: string; spawned_at?: string; session_id?: string } | undefined;
     const since = rec?.spawned_at ? Date.parse(rec.spawned_at) : Number.NaN;
     if (!rec?.cwd || !Number.isFinite(since)) return;
     let found: string[] = [];
@@ -1926,7 +1938,7 @@ export class RunHost {
       const isTest = node.role === 'test' && node.cwd === 'integration';
       const test = isTest ? testCommand(node, this.meta().params) : null;
       if (test?.noop || (isTest && runsNothing(command))) {
-        const shown = (test?.noop ? test.text : commandText(command)).trim();
+        const shown = (test?.noop ? displayCommand(node, this.meta().params) : displayCommand(command, {})).trim();
         writeFileAtomic(path.join(iterDir, TEST_SKIPPED_FILE), shown + '\n');
         command = { cmd: `printf 'rex-wf: no test command configured (test_cmd=%s): tests SKIPPED\\n' ${shellQuote(shown)}` };
       }
@@ -2014,18 +2026,12 @@ export class RunHost {
         note = ' (not run in the integration checkout: outcome not recorded for any SHA)';
       } else if (node.role === 'test') {
         // Record the outcome only for the commit that was actually tested, unchanged since.
-        const tested = (() => {
-          try {
-            return fs.readFileSync(path.join(this.paths.iterDir(node.id, iter), TEST_SHA_FILE), 'utf8').trim();
-          } catch {
-            return null;
-          }
-        })();
+        const tested = this.notedWord(path.join(this.paths.iterDir(node.id, iter), TEST_SHA_FILE));
         const head = await headSha(this.paths.integrationDir).catch(() => null);
         // Tracked content only: files the test itself creates (reports, caches) do not make it "changed".
         const clean =
           !!head &&
-          (await workingTree(this.paths.integrationDir, this.wf.workspace_setup.copy_untracked, true).catch(() => null)) ===
+          (await workingTree(this.paths.integrationDir, copiedPaths(this.wf), true).catch(() => null)) ===
             (await gitOut(this.paths.integrationDir, ['rev-parse', 'HEAD^{tree}']).catch(() => ''));
         if (tested && head === tested && clean) testSha = tested;
         else note = ' (checkout changed during the test run: outcome not recorded for any SHA)';
@@ -2126,37 +2132,36 @@ export class RunHost {
       const file = !info ? null : item.artifact === 'diff' ? info.diff : item.artifact === 'log' ? info.log : info.path;
       if (file) out.push({ label: `${item.node} ${item.artifact}`, file });
     }
+    // Whatever the workflow has it show: what somebody lands here, they can read here.
+    if (this.core.graph.landingChoices(node).length && !node.show.includes('integration_diff')) out.unshift({ label: 'integration diff', file: this.paths.integrationDiff });
     return out;
   }
 
   private readonly reviews = new Map<string, GateReview>();
 
-  /** What iteration `iter` of a gate was opened on; null: that is not written yet. */
+  /** What iteration `iter` of a gate was opened on; null: that is not written yet, or is not what was written. */
   private reviewOf(id: string, iter: number): GateReview | null {
     const key = `${id}:${iter}`;
     const known = this.reviews.get(key);
     if (known) return known;
-    const dir = this.paths.iterDir(id, iter);
-    let review = readJson<GateReview>(path.join(dir, GATE_REVIEW_FILE));
-    if (!review) {
-      try {
-        const sha = fs.readFileSync(path.join(dir, GATE_SHA_FILE), 'utf8').trim();
-        review = { sha: sha === 'none' ? null : sha, base_sha: null, revision: 0, diff: null };
-      } catch {
-        return null;
-      }
-    }
-    this.reviews.set(key, review);
+    const review = loadReview(this.paths.iterDir(id, iter), this.root(), this.paths.integrationDiff);
+    if (review) this.reviews.set(key, review);
     return review;
+  }
+
+  /** Why nobody can have reviewed what iteration `iter` of a gate would land; null: the diff that was made for it is there, as it was made. */
+  private unreviewed(id: string, iter: number): string | null {
+    const diff = this.reviewOf(id, iter)?.diff;
+    if (!diff) return 'none was made';
+    return diff.status === 'failed' ? diff.error : diffProblem(diff, this.root());
   }
 
   /** Make integration.diff. Whatever Git has to say instead of a diff never gets into it, and none of an earlier commit stays there. */
   private async makeDiff(base_sha: string, head_sha: string): Promise<DiffStatus> {
     try {
-      const diff = await diffRange(this.paths.repo, base_sha, head_sha);
-      writeFileAtomic(this.paths.integrationDiff, diff);
-      return { status: 'ok', base_sha, head_sha, empty: diff === '' };
+      return saveDiff(this.paths.integrationDiff, await diffRange(this.paths.repo, base_sha, head_sha), base_sha, head_sha);
     } catch (e) {
+      makeRoom(this.paths.integrationDiff);
       fs.rmSync(this.paths.integrationDiff, { force: true });
       return { status: 'failed', base_sha, head_sha, error: (e as Error).message.trim().split('\n').slice(0, 3).join(' ') };
     }
@@ -2189,17 +2194,15 @@ export class RunHost {
     lines.push('## Arrivals', '', formatArrivals(this.core, this.paths, arrivals), '');
     lines.push('## Choices', '', ...gateChoices(node).map((c, i) => `${i + 1}. ${c.label} (\`${c.id}\`)${c.note !== 'none' ? `, note ${c.note}` : ''}`), '');
     writeFileAtomic(path.join(iterDir, 'gate.md'), lines.join('\n'));
-    if (diff?.status === 'failed') fs.rmSync(path.join(iterDir, GATE_SHA_FILE), { force: true });
-    else writeFileAtomic(path.join(iterDir, GATE_SHA_FILE), `${sha ?? 'none'}\n`);
     const review: GateReview = { sha, base_sha: base, revision: (this.reviewOf(node.id, iter)?.revision ?? 0) + 1, diff };
-    writeJsonAtomic(path.join(iterDir, GATE_REVIEW_FILE), review);
+    saveReview(iterDir, review);
     this.reviews.set(`${node.id}:${iter}`, review);
   }
 
   /**
    * A landing choice is refused (ARCH §5.4) when the integration moved since the gate opened (the
    * human reviewed another diff: it is regenerated), when it would land something whose diff could not be
-   * made (it is tried again each time) or, when it routes to landing now (`landsNow`), when HEAD was never tested and nobody took an override path for it (only in workflows that have a
+   * made (it is tried again each time) or is not the one that was made any more or, when it routes to landing now (`landsNow`), when HEAD was never tested and nobody took an override path for it (only in workflows that have a
    * `role: test` step).
    */
   private async landingPrecheck(def: GateNode, iter: number, choice: string, sha: string | null, overrideSha: string | null, landsNow: boolean): Promise<void> {
@@ -2215,14 +2218,14 @@ export class RunHost {
     }
     // Where the choice only repairs something, or somebody decides once more before the end, the diff can still be missing.
     const unseen = this.landsUnseen(def.id, choice);
-    const lost = was.diff?.status === 'ok' && !exists(this.paths.integrationDiff);
-    if (was.base_sha === null || lost || (unseen && was.diff?.status === 'failed')) {
+    const lost = was.diff?.status === 'ok' ? this.unreviewed(def.id, iter) : null;
+    if (was.base_sha === null || lost || (sha && unseen && was.diff?.status !== 'ok')) {
       await again();
       const now = this.reviewOf(def.id, iter)?.diff;
-      if (now?.status === 'ok' && was.base_sha !== null) throw new Error(`the integration diff ${lost ? 'was gone' : 'could not be generated before'}, and is there now: review it, then decide again`);
+      if (now?.status === 'ok' && was.base_sha !== null) throw new Error(`the integration diff ${lost ? `was not the one that was made for review (${lost})` : 'could not be generated before'}, and is there now: review it, then decide again`);
     }
-    const diff = this.reviewOf(def.id, iter)?.diff;
-    if (unseen && diff?.status === 'failed') throw new Error(`the integration diff could not be generated (${diff.error}). ${diffRefusal(diff)}`);
+    const why = sha && unseen ? this.unreviewed(def.id, iter) : null;
+    if (why) throw new Error(`the integration diff could not be generated (${why}). ${diffRefusal(this.reviewOf(def.id, iter)?.diff)}`);
     // The tested check is about what lands now: a landing-capable choice whose firing route re-runs the
     // tests (or meets another gate) first, e.g. a retest loop with traversals left, is not refused for it.
     if (!sha || !landsNow) return;
@@ -2294,11 +2297,12 @@ export class RunHost {
 
   /** Landing choices need a 2-step confirm pinned to the audit that was read (SPEC §2.3 gate rule). */
   gateDecide(nodeId: string, iter: number, choice: string, note: string | null, consent: GateConsent | null = null): Promise<GateAnswer> {
-    const run = this.decisions.then(() => this.decideGate(nodeId, iter, choice, note, consent));
+    const run = this.decisions.then(() => this.decideGate(nodeId, iter, choice, note?.trim() || null, consent));
     this.decisions = run.catch(() => undefined);
     return run;
   }
 
+  /** `note`: null or with something in it, in the one form in which it is confirmed, logged and passed on. */
   private async decideGate(nodeId: string, iter: number, choice: string, note: string | null, consent: GateConsent | null): Promise<GateAnswer> {
     const def = this.core.def(nodeId);
     if (def.type !== 'gate') throw new Error(`${nodeId} is not a gate`);
@@ -2312,7 +2316,7 @@ export class RunHost {
     const n = this.core.node(nodeId);
     const c = gateChoices(def).find((x) => x.id === choice);
     if (!c) throw new Error(`unknown choice "${choice}" (choices: ${gateChoices(def).map((x) => x.id).join(', ')})`);
-    if (c.note === 'required' && !note?.trim()) throw new Error(`choice "${choice}" requires a note`);
+    if (c.note === 'required' && !note) throw new Error(`choice "${choice}" requires a note`);
     const landing = this.core.graph.landingChoices(def).includes(choice);
     // Override trace (SPEC §2.3): sending a failed-test integration on toward landing is recorded for
     // the SHA that failed, and only while the integration is still at that SHA.
@@ -2366,25 +2370,46 @@ export class RunHost {
     }
     const { overriding, landsNow, untested } = terms(head);
     if (overriding !== first.overriding || landsNow !== first.landsNow) throw new Error('the routing of this choice changed while deciding (a loop was reset or exhausted): decide again');
-    const said = note?.trim() || null;
-    const overrides: OverrideRecord[] = [];
-    if (overriding) overrides.push({ kind: 'test_override', node: nodeId, sha: overrideSha, note: said ?? `tests failed; "${c.label}" chosen anyway` });
-    if (untested && !this.core.state.overrides.some((o) => o.kind === 'untested_ack' && o.sha === head)) {
-      overrides.push({ kind: 'untested_ack', node: nodeId, sha: head, note: said ?? 'landed without tests: no test command ran' });
+    // Read once more, from beginning to end, after all that was waited for: what lands is what was reviewed.
+    const unread = landing && head ? this.unreviewed(nodeId, iter) : null;
+    if (unread && this.landsUnseen(nodeId, choice)) {
+      await this.prepareGate(def, iter, n.arrivals);
+      throw new Error(`the integration diff was not the one that was made for review (${unread}): nothing was decided. It was generated again: review it, then decide again`);
     }
+    const overrides: OverrideRecord[] = [];
+    if (overriding) overrides.push({ kind: 'test_override', node: nodeId, sha: overrideSha, note: note ?? `tests failed; "${c.label}" chosen anyway` });
+    if (untested && !this.core.state.overrides.some((o) => o.kind === 'untested_ack' && o.sha === head)) {
+      overrides.push({ kind: 'untested_ack', node: nodeId, sha: head, note: note ?? 'landed without tests: no test command ran' });
+    }
+    this.fence();
     // One record for all of it: there is no moment at which a part of the decision holds and the rest does not.
     this.emit({
       t: 'gate_decided', node: nodeId, iter, choice, note, confirmed: confirms,
       // A diff that nobody could see is no review: what repairs the run from here on approves nothing.
-      approved_sha: landing && this.reviewOf(nodeId, iter)?.diff?.status !== 'failed' ? head : null,
+      approved_sha: landing && !unread ? head : null,
       audit_version: consent?.audit_version ?? null,
       overrides,
-      feedback: { source: `${def.id}: ${c.label}`, note: said },
+      feedback: { source: `${def.id}: ${c.label}`, note },
       completion: { generation: n.activeGen ?? this.core.state.generation, verdicts: [choice] },
     });
     this.restoreFeedback();
     void this.kick();
     return { ok: true };
+  }
+
+  private fenced = false;
+
+  /** Before the first record that an older engine would misread, the run says that it is not for one (`WHOLE_DECISIONS`). */
+  private fence(): void {
+    if (this.fenced) return;
+    const file = this.paths.frozenWorkflow;
+    const frozen = readJson<FrozenWorkflow & { workflow: { min_protocol?: number } }>(file);
+    if (!frozen) throw new Error(`run ${this.runId}: missing ${file}: nothing was decided`);
+    if ((frozen.workflow.min_protocol ?? 0) < WHOLE_DECISIONS) {
+      writeJsonAtomic(file, { ...frozen, workflow: { ...frozen.workflow, min_protocol: WHOLE_DECISIONS } }, fs.statSync(file).mode & 0o777);
+      syncDir(path.dirname(file)); // the log must not be the first of the two to survive a power cut
+    }
+    this.fenced = true;
   }
 
   private auditOf(def: GateNode, iter: number, c: { id: string; label: string }, note: string | null, f: { head: string | null; count: number | null; landing: boolean; hasTests: boolean; untested: boolean }): ConfirmInfo {
@@ -2415,7 +2440,7 @@ export class RunHost {
     return {
       ...page,
       // `revision` and the generation count what changed and was changed back: that was read by nobody either.
-      audit_version: sha256(JSON.stringify([this.paths.repo, this.runId, s.startedAt, def.id, iter, note?.trim() || null, page, review?.revision ?? 0, this.core.consentGeneration(def.id)])),
+      audit_version: sha256(JSON.stringify([this.paths.repo, this.runId, s.startedAt, def.id, iter, note, page, review?.revision ?? 0, this.core.consentGeneration(def.id, head)])),
       text: about ? landingText(question, head, count, base, tests, overrides, untested) : `${question}${overrides.length ? ` overrides: ${overrides.join('; ')}` : ''}`,
     };
   }
@@ -2434,16 +2459,26 @@ export class RunHost {
     }
   }
 
-  /** The feedback.md of every decision that has none yet. The log says all that is in it, so nothing is lost with the file. */
+  /**
+   * The feedback.md of every decision, where it does not say what was decided: it may be missing, or be of a decision
+   * that an engine died over. What counts is the log. Where it cannot be written, `render` passes on what the log says.
+   */
   private restoreFeedback(): void {
-    for (const d of this.core.state.gateDecisions) {
+    const last = new Map(this.core.state.gateDecisions.map((d) => [`${d.node}:${d.iter}`, d]));
+    for (const d of last.values()) {
       const file = path.join(this.paths.iterDir(d.node, d.iter), ITER_FILES.feedback);
       const def = this.core.def(d.node);
-      if (def.type !== 'gate' || exists(file)) continue;
-      const label = gateChoices(def).find((x) => x.id === d.choice)?.label ?? d.choice;
+      if (def.type !== 'gate') continue;
+      const text = feedbackText(def, d);
       try {
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        writeFileAtomic(file, `# ${d.feedback?.source ?? `${def.id}: ${label}`}\n\n${(d.feedback?.note ?? d.note)?.trim() || '(no note)'}\n`);
+        if (readText(file, this.root()) === text) continue;
+      } catch {
+        // missing, or nothing that is to be read: it is replaced, not followed
+      }
+      try {
+        placeInside(path.dirname(file), this.root());
+        makeRoom(file);
+        writeFileAtomic(file, text);
       } catch (e) {
         this.say(`feedback of ${d.node}: ${(e as Error).message}`); // decided it is all the same
       }
@@ -2577,34 +2612,97 @@ export class RunHost {
   }
 
   async stop(): Promise<void> {
-    if (this.core.state.ended) return;
-    // Running agents and shells are never killed (SPEC §3); the run just stops tracking them.
-    this.emit({ t: 'run_stopped' });
-    try {
-      await this.finish();
-    } finally {
-      // The daemon evicts ended hosts on its next tick, possibly before any pass runs: subscribers get
-      // the final state now (no node of an ended run is shown as waiting on you).
-      this.publish();
+    if (!this.isCurrent()) throw new Error(`a different run now has the id ${this.runId}, or it is gone: nothing was done`);
+    if (!this.core.state.ended) {
+      // Running agents and shells are never killed (SPEC §3); the run just stops tracking them.
+      this.emit({ t: 'run_stopped' });
+      try {
+        await this.finish();
+      } finally {
+        // The daemon evicts ended hosts on its next tick, possibly before any pass runs: subscribers get
+        // the final state now (no node of an ended run is shown as waiting on you).
+        this.publish();
+      }
     }
+    // A recovery that this overtook does nothing more, but the step it was at has to end before the run is left alone.
+    await this.controls;
   }
 
-  async recover(nodeId: string, action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate', opts: { port?: string; hold?: string; block_id?: string; expected_iter?: number | null; expected_hold?: string | null }): Promise<string> {
+  /** Recoveries of this run, one after another: each is checked against what the one before it left. */
+  private controls: Promise<unknown> = Promise.resolve();
+  private exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.controls.then(work);
+    this.controls = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Every action is validated here, not only in the canvas menu: the CLI and IPC reach this directly. What was chosen for
+   * one iteration, pane and hold must not be done to the next one, so all of that is noted at once, and compared again
+   * after everything that takes time, before anything is changed.
+   */
+  async recover(nodeId: string, action: RecoverAction, o: RecoverOptions): Promise<string> {
     const n = this.core.node(nodeId);
     const def = this.core.def(nodeId);
-    // Every action is validated here, not only in the canvas menu: the CLI and IPC reach this directly.
-    if (this.core.state.ended) throw new Error(`the run has ended (${this.core.state.ended.outcome}): nothing to recover`);
-    // What was chosen for one iteration must not be done to the next one. Asked again after everything that takes time.
-    const pinned = () => {
-      if (!this.isCurrent()) throw new Error(`a different run now has the id ${this.runId}, or it is gone: nothing was done`);
-      const want = opts.expected_iter ?? null;
-      if (want !== null && want !== n.iter) throw new Error(`${nodeId} is in iteration ${n.iter} now, not ${want}: nothing was done`);
-      const held = opts.expected_hold ?? null;
-      if (held !== null && this.core.state.holds.get(held)?.node !== nodeId) throw new Error(`${nodeId} is not held by ${held} any more: nothing was done. Look at it again`);
+    const nothing = 'nothing was done';
+    if (!Number.isSafeInteger(o.expected_iter) || o.expected_iter < 0) throw new Error(`which iteration of ${nodeId} is meant was not said (expected_iter): ${nothing}`);
+    if (!Array.isArray(o.expected_holds) || !o.expected_holds.every((h) => typeof h?.id === 'string' && Number.isSafeInteger(h.seq))) throw new Error(`which holds were seen was not said (expected_holds, each with its id and seq): ${nothing}`);
+    const slot = def.type === 'agent' && this.isAttach(def) ? this.slotOf(def) : null;
+    const now = () => ({ iter: n.iter, gen: n.activeGen, phase: n.phase, block: n.blockId, bound: slot === null ? undefined : this.core.state.bindings.get(slot) });
+    const was = now();
+    /** The holds that this gets rid of, all of which somebody must have seen. */
+    const about = (h: Hold): boolean => {
+      if (action === 'reintegrate') return h.reason === 'base_moved';
+      // Only holds about the pane (delivery, liveness): a routing hold of a completed node and base_moved are about
+      // the graph and the repo, which a new pane does not change.
+      if (action === 'rebind') return this.inSlot(h.node, slot) && !ROUTING_HOLDS.has(h.reason) && h.reason !== 'base_moved';
+      return h.node === nodeId && (!o.hold || h.id === o.hold);
     };
-    pinned();
+    const held = () => [...this.core.state.holds.values()].filter(about);
+    const meant = held().map((h) => h.id);
+    const seen = new Map(o.expected_holds.map((h) => [h.id, h.seq]));
+    if (o.hold && seen.has(o.hold)) meant.push(o.hold);
+    /** Is it still the run, the iteration and the state of the step that this was chosen for? */
+    const same = () => {
+      if (!this.isCurrent()) throw new Error(`a different run now has the id ${this.runId}, or it is gone: ${nothing}`);
+      if (this.core.state.ended) throw new Error(`the run has ended (${this.core.state.ended.outcome}): ${nothing}`);
+      const x = now();
+      if (x.iter !== was.iter || x.gen !== was.gen || x.phase !== was.phase) throw new Error(`${nodeId} went on by itself meanwhile: iteration ${was.iter} is no longer ${was.phase === 'active' ? 'running' : 'as it was'}`);
+      if (action === 'rebind' && x.bound !== was.bound) throw new Error(`slot "${slot}" was bound to pane ${x.bound} meanwhile: ${nothing}`);
+      if ((action === 'resume' || action === 'restart') && x.block !== was.block) throw new Error(`${nodeId} has another pane by now: ${nothing}`);
+    };
+    /** And does it still wait for just that? */
+    const pinned = () => {
+      same();
+      const there = held();
+      const fresh = there.find((h) => seen.get(h.id) !== h.seq);
+      if (fresh) throw new Error(`${fresh.node} is held by something that was not there when this was chosen (${fresh.id}: ${fresh.detail}): ${nothing}. Look at it again`);
+      const gone = [...new Set([...meant, ...seen.keys()])].find((id) => !this.core.state.holds.has(id) && (meant.includes(id) || (action !== 'rebind' && action !== 'reintegrate' && !o.hold && id.startsWith(`${nodeId}:`))));
+      if (gone) throw new Error(`${nodeId} is not held by ${gone} any more: ${nothing}. Look at it again`);
+    };
+    return this.exclusive(async () => {
+      if (this.core.state.ended) throw new Error(`the run has ended (${this.core.state.ended.outcome}): nothing to recover`);
+      if (o.expected_iter !== was.iter) throw new Error(`${nodeId} is in iteration ${was.iter} now, not ${o.expected_iter}: ${nothing}`);
+      pinned();
+      return this.recoverNow(nodeId, action, o, { same, pinned, held, slot });
+    });
+  }
+
+  /** Whether an attach node of slot `slot` is `nodeId`. */
+  private inSlot(nodeId: string, slot: string | null): boolean {
+    const d = this.core.def(nodeId);
+    return d.type === 'agent' && this.isAttach(d) && this.slotOf(d) === slot;
+  }
+
+  /** `same` and `pinned` throw when the step, or also what holds it, is not what it was when this was chosen. `held`: the holds that go with it. */
+  private async recoverNow(nodeId: string, action: RecoverAction, opts: RecoverOptions, { same, pinned, held, slot }: { same: () => void; pinned: () => void; held: () => Hold[]; slot: string | null }): Promise<string> {
+    const n = this.core.node(nodeId);
+    const def = this.core.def(nodeId);
     const clearHolds = (why: string) => {
-      for (const h of [...this.core.state.holds.values()]) if (h.node === nodeId && (!opts.hold || h.id === opts.hold)) this.emit({ t: 'hold_cleared', id: h.id, action: why });
+      for (const h of held()) this.emit({ t: 'hold_cleared', id: h.id, action: why });
+    };
+    const notSpawning = () => {
+      if (def.type === 'agent' && this.spawning.has(nodeId)) throw new Error(`${nodeId} is being spawned right now; try again in a moment`);
     };
     switch (action) {
       case 'clear': {
@@ -2626,10 +2724,15 @@ export class RunHost {
       case 'retry':
       case 'restart':
         this.assertRerunnable(nodeId, action);
-        if (def.type === 'agent' && this.spawning.has(nodeId)) throw new Error(`${nodeId} is being spawned right now; try again in a moment`);
-        if (action === 'restart' && (await this.closeOld(nodeId))) {
-          pinned();
-          this.assertRerunnable(nodeId, action); // it may have finished meanwhile
+        notSpawning();
+        if (action === 'restart') {
+          await this.closeOld(nodeId, () => {
+            pinned();
+            notSpawning();
+          });
+          same(); // what may hold it by now is that its pane is gone
+          this.assertRerunnable(nodeId, action);
+          notSpawning();
         }
         // From here on nothing is waited for: a log that ends in between is one of an engine that died (see `finishHalfway`).
         clearHolds(action);
@@ -2640,11 +2743,12 @@ export class RunHost {
         if (def.type !== 'agent') throw new Error('resume applies to agent nodes');
         if (this.isAttach(def)) throw new Error('resume does not apply to attached panes; restart your agent there and Rebind the slot to it (the task is sent again)');
         if (n.phase !== 'active') throw new Error(`${nodeId} is not running`);
-        if (this.spawning.has(nodeId)) throw new Error(`${nodeId} is being spawned right now`);
+        notSpawning();
         // A Restart fresh activation has its own pane: the reused session's pane is not its agent.
         const alive = (await this.livePane(nodeId)) ?? (this.freshStart(def, n.iter) ? null : await this.livePane(this.sessionRoot(def).id));
-        if (alive) throw new Error(`the agent in pane ${alive} is still running: answer it there, or use Restart fresh`);
         pinned();
+        if (alive) throw new Error(`the agent in pane ${alive} is still running: answer it there, or use Restart fresh`);
+        notSpawning();
         const session = this.core.state.rexSession;
         if (!session) throw new Error('run has no Rex session');
         const l = this.launchFor(nodeId, n.iter);
@@ -2664,7 +2768,6 @@ export class RunHost {
       case 'complete': {
         if (def.type === 'gate') throw new Error('gates cannot be completed manually; decide them');
         if (n.phase !== 'active') throw new Error(`${nodeId} is not running`);
-        const [origIter, origGen] = [n.iter, n.activeGen];
         const ports = this.core.manualPorts(nodeId);
         if (!ports.length) throw new Error(`${nodeId} (${def.type}) has no port to complete manually`);
         const port = opts.port ?? (ports.length === 1 ? ports[0] : undefined);
@@ -2673,12 +2776,10 @@ export class RunHost {
         const landing = def.type === 'shell' && def.role === 'land' && port === 'ok';
         // All that takes time comes first: with the holds gone, any pass could complete the step by itself.
         const base = landing ? await revParse(this.paths.repo, `refs/heads/${this.meta().base_branch}`).catch(() => null) : null;
-        const snap = def.type === 'agent' && port !== 'error' ? await this.snapshotNode(def, origIter) : null; // its work must reach the integration
+        const snap = def.type === 'agent' && port !== 'error' ? await this.snapshotNode(def, n.iter, pinned) : null; // its work must reach the integration
         const sha = isTest ? await revParse(this.paths.repo, this.paths.integrationBranch) : null;
         // No await below: what was checked is still so when it is logged.
         pinned();
-        if (this.core.state.ended) throw new Error('the run has ended meanwhile: nothing to complete');
-        if (n.phase !== 'active' || n.iter !== origIter || n.activeGen !== origGen) throw new Error(`${nodeId} went on by itself meanwhile: iteration ${origIter} is no longer running`);
         if (landing) {
           // Verified on role: land (ARCH §5.4): the base branch must already be at the approved SHA.
           const approved = this.core.state.approvedSha;
@@ -2708,25 +2809,26 @@ export class RunHost {
       }
       case 'reintegrate': {
         // "Base branch moved since run start" → Re-integrate on the new base (ARCH §5.3).
-        const moved = () => [...this.core.state.holds.values()].some((h) => h.reason === 'base_moved');
-        if (!moved()) throw new Error('the base branch has not moved');
+        const moved = held().map((h) => ({ ...h }));
+        if (!moved.length) throw new Error('the base branch has not moved');
         const sha = await revParse(this.paths.repo, `refs/heads/${this.meta().base_branch}`);
         if (!sha) throw new Error(`cannot resolve ${this.meta().base_branch}`);
         // The integration branch takes in the new base, keeping every round already integrated on it
         // (a conflict throws and leaves the run held on base_moved, nothing changed).
         pinned();
-        await this.mergeBaseIntoIntegration(sha);
-        pinned();
-        if (!moved()) throw new Error('the base branch has not moved'); // a concurrent Re-integrate got here first
+        await this.mergeBaseIntoIntegration(sha, pinned);
+        // It is merged: that counts, whatever the steps did meanwhile, unless the run itself is over.
+        if (!this.isCurrent() || this.core.state.ended) throw new Error(`the run ended while ${this.meta().base_branch} was merged into its integration branch: nothing else was done`);
         this.emit({ t: 'base_rebased', sha, reason: 'reintegrate' });
-        for (const h of [...this.core.state.holds.values()]) if (h.reason === 'base_moved') this.emit({ t: 'hold_cleared', id: h.id, action: 'reintegrate' });
+        // One that came up meanwhile is about a base that moved once more.
+        for (const h of moved) if (this.core.state.holds.get(h.id)?.seq === h.seq) this.emit({ t: 'hold_cleared', id: h.id, action: 'reintegrate' });
         this.redoIntegration();
         break;
       }
       case 'rebind': {
         if (def.type !== 'agent' || !this.isAttach(def)) throw new Error('rebind applies to attach nodes');
         if (!opts.block_id) throw new Error('rebind needs a block id');
-        const slot = this.slotOf(def);
+        if (slot === null) throw new Error('rebind applies to attach nodes');
         // Each slot needs its own pane: two slots typing into one agent would interleave their tasks.
         const assertFree = () => {
           for (const [other, b] of this.core.state.bindings) {
@@ -2744,16 +2846,11 @@ export class RunHost {
         // Again with no await before the event: a concurrent rebind of another slot may have taken it meanwhile.
         assertFree();
         pinned();
-        if (this.core.state.ended) throw new Error('the run has ended meanwhile: nothing was rebound');
         this.emit({ t: 'slot_bound', slot, block_id: opts.block_id });
+        clearHolds('rebind');
         // Every node of this slot follows the new pane; undelivered work is re-sent there.
         for (const d of this.wf.nodes) {
-          if (d.type !== 'agent' || !this.isAttach(d) || this.slotOf(d) !== slot) continue;
-          // Only holds about the pane (delivery, liveness): a routing hold of a completed node and
-          // base_moved are about the graph and the repo, which a new pane does not change.
-          for (const h of [...this.core.state.holds.values()]) {
-            if (h.node === d.id && !ROUTING_HOLDS.has(h.reason) && h.reason !== 'base_moved') this.emit({ t: 'hold_cleared', id: h.id, action: 'rebind' });
-          }
+          if (!this.inSlot(d.id, slot)) continue;
           const x = this.core.node(d.id);
           if (x.phase !== 'active') continue;
           if (x.send !== 'done') {
@@ -2802,13 +2899,13 @@ export class RunHost {
     this.emit({ t: 'node_reactivate', node: first, reason: 'retry' });
   }
 
-  /** Restart fresh replaces the agent: close its old pane so two agents never share the checkout. True when it had to wait for that. */
-  private async closeOld(nodeId: string): Promise<boolean> {
+  /** Restart fresh replaces the agent: close the pane it has now, so two agents never share the checkout. `still` throws when that is not wanted any more. */
+  private async closeOld(nodeId: string, still: () => void): Promise<void> {
     const def = this.core.def(nodeId);
-    if (def.type !== 'agent' || this.isAttach(def) || this.core.node(nodeId).phase !== 'active') return false;
+    if (def.type !== 'agent' || this.isAttach(def) || this.core.node(nodeId).phase !== 'active') return;
     const old = await this.livePane(nodeId);
+    still();
     if (old) await this.rex.closeBlock(old).catch(() => undefined);
-    return true;
   }
 
   /**
@@ -2816,10 +2913,17 @@ export class RunHost {
    * nobody would see that anything is wrong. Do the rest of what was asked for.
    */
   private async finishHalfway(): Promise<void> {
+    if (this.core.state.halfway) await this.exclusive(() => this.finishHalf());
+  }
+
+  private async finishHalf(): Promise<void> {
     const h = this.core.state.halfway;
     if (!h) return;
-    if (h.action === 'restart') await this.closeOld(h.node);
-    if (this.core.state.halfway !== h) return;
+    const still = () => {
+      if (this.core.state.halfway !== h || this.core.state.ended || !this.isCurrent()) throw new Error(`the ${h.action} of ${h.node} is not wanted any more`);
+    };
+    if (h.action === 'restart') await this.closeOld(h.node, still);
+    still();
     this.say(`finishing the ${h.action} of ${h.node} that was cut short`);
     if (h.action === 'reintegrate') return this.redoIntegration(true);
     this.killShell(h.node);
@@ -2864,7 +2968,7 @@ export class RunHost {
   /** Commit uncommitted edits of a checkout onto its branch (copy_untracked excluded); returns HEAD. */
   private async commitDirty(dir: string, nodeId: string, iter: number): Promise<string> {
     const head = await headSha(dir);
-    const exclude = this.wf.workspace_setup.copy_untracked;
+    const exclude = copiedPaths(this.wf);
     // Tracked edits only: untracked files (test reports, caches) must not ride into the branch that lands.
     const untracked = (await gitOut(dir, ['ls-files', '-z', '--others', '--exclude-standard']).catch(() => '')).split('\0').filter((f) => f && !exclude.includes(f));
     if (untracked.length) this.warn([`${nodeId}: untracked files in the integration checkout are not part of the tested commit: ${untracked.slice(0, 5).join(', ')}${untracked.length > 5 ? ', …' : ''}`]);
@@ -2878,12 +2982,15 @@ export class RunHost {
    * Re-integrate (ARCH §5.3): merge the new base commit into the integration branch, in its checkout,
    * so the integration contains it while every snapshot/round integrated so far is preserved (`lead`
    * accumulates rounds on that branch and never rebuilds it). Throws, leaving everything as it was, when
-   * the checkout has uncommitted work or the merge conflicts.
+   * the checkout has uncommitted work or the merge conflicts. `still` throws when it is not wanted any more: it is
+   * asked before each change.
    */
-  private async mergeBaseIntoIntegration(baseSha: string): Promise<void> {
+  private async mergeBaseIntoIntegration(baseSha: string, still: () => void): Promise<void> {
     const integ = await revParse(this.paths.repo, this.paths.integrationBranch).catch(() => null);
-    if (!integ) return; // nothing integrated yet: the branch will be created on the new base
-    if ((await git(this.paths.repo, ['merge-base', '--is-ancestor', baseSha, integ], { allowFail: true })).code === 0) return;
+    // Nothing integrated yet: the branch will be created on the new base.
+    const contained = !integ || (await git(this.paths.repo, ['merge-base', '--is-ancestor', baseSha, integ], { allowFail: true })).code === 0;
+    still();
+    if (contained) return;
     const base = this.meta().base_branch;
     // Never race a command that is itself rewriting the integration branch (a test only reads it).
     for (const d of this.wf.nodes) {
@@ -2892,13 +2999,15 @@ export class RunHost {
       const pid = x.phase === 'active' && x.shell === 'started' ? (this.shells.get(`${d.id}:${x.iter}`) ?? x.shellPid) : null;
       if (pid && pidAliveSafe(pid)) throw new Error(`${d.id} is updating the integration branch right now: wait for it to finish, then Re-integrate`);
     }
+    still();
     this.warn((await prepareIntegration(this.wf, this.paths, this.baseSha())).warnings);
     const dir = this.paths.integrationDir;
     if ((await headSha(dir)) !== integ) throw new Error(`the integration checkout ${dir} is not on ${this.paths.integrationBranch}: check it out there, then Re-integrate`);
-    const exclude = this.wf.workspace_setup.copy_untracked;
+    const exclude = copiedPaths(this.wf);
     if ((await workingTree(dir, exclude, true)) !== (await gitOut(dir, ['rev-parse', 'HEAD^{tree}']))) {
       throw new Error(`the integration checkout ${dir} has uncommitted changes: commit or discard them, then Re-integrate`);
     }
+    still();
     const r = await git(dir, ['merge', '--no-ff', '--no-edit', '-m', `rex-wf ${this.runId}: merge ${base} (${baseSha.slice(0, 10)}) into the integration`, baseSha], { allowFail: true, env: ENGINE_GIT_IDENTITY });
     if (r.code === 0) return;
     // Undo only our own merge (a failure before it started, e.g. a locked index, left nothing to undo).
@@ -2973,31 +3082,36 @@ export class RunHost {
    */
   private async ensureCanvas(): Promise<void> {
     const s = this.core.state;
-    if (!s.rexSession || s.ended || Date.now() - this.lastCanvasCheck < 3000) return;
+    if (!s.rexSession || s.ended || this.canvasBusy || Date.now() - this.lastCanvasCheck < 3000) return;
     const reportDone = this.wf.nodes.some((n) => n.type === 'report' && this.core.node(n.id).phase === 'done');
     this.lastCanvasCheck = Date.now();
     const run = this.presented();
     if (!this.core.pendingGates().length && !reportDone && !(await this.presentation.lost(run).catch(() => false))) return;
+    if (this.canvasBusy) return;
     this.canvasBusy = true;
     try {
       // The recorded canvas is gone, but the user has another one. It is not recorded in its place: it may
       // run in a shell of the user's, which the engine must never type into.
       if (this.opts.hasCanvas?.() && !(await this.presentation.find(run))) return;
-      if (s.ended) return;
-      const p = await this.presentation.restore(run, { key: `${this.keyBase}:canvas:${s.eventCount}:${this.reopenCount}` });
+      const active = () => !this.disposed && this.isCurrent() && !this.core.state.ended && this.core.state.canvasBlock === run.canvas;
+      const wanted = (made?: string) => active() && !this.opts.hasCanvas?.(made);
+      if (!active()) return;
+      const p = await this.presentation.restore(run, { key: `${this.keyBase}:canvas:${run.canvas ?? 'none'}:${this.takenBack}`, active, wanted });
       if (!p) return;
-      this.reopenCount++;
+      // Rex would answer the same key with the window that is closed again.
+      if (!p.canvas) this.takenBack++;
+      if (!p.canvas || !wanted(p.canvas)) return;
       this.canvasOpenedAt = Date.now();
       this.emit({ t: 'rex_session', session_id: p.session, canvas_block: p.canvas });
     } catch (e) {
-      this.reopenCount++;
       this.say(`reopening canvas failed: ${(e as Error).message}`);
     } finally {
       this.canvasBusy = false;
     }
   }
 
-  private reopenCount = 0;
+  /** Canvases that were opened in vain. A failure is none of them: Rex may have opened the window all the same. */
+  private takenBack = 0;
 
   private async finish(): Promise<void> {
     const s = this.core.state;
@@ -3216,23 +3330,19 @@ export class RunHost {
     const dir = this.paths.iterDir(id, n.iter);
     const main =
       def.type === 'shell' ? ITER_FILES.shellLog : def.type === 'report' ? ITER_FILES.report : def.type === 'gate' ? (n.phase === 'active' ? 'gate.md' : ITER_FILES.feedback) : def.type === 'agent' ? ITER_FILES.output : null;
-    const root = (this.realRunDir ??= realDir(this.paths.runDir));
-    const refused = new Map<string, string>();
-    /** Whatever a step left there: only a file of the run is named as one to open. */
-    const there = (file: string): boolean => {
-      const at = checkFile(file, root);
-      if (at.status === 'denied') refused.set(file, at.why);
-      return at.status === 'ok';
-    };
-    const extra = [ITER_FILES.diff, ITER_FILES.prompt, 'gate.md'].map((f) => path.join(dir, f)).filter(there);
-    if (def.type === 'gate') for (const x of this.gateShowFiles(def)) if (there(x.file) && !extra.includes(x.file)) extra.push(x.file);
-    const report = path.join(dir, ITER_FILES.shellResult);
-    if (isJsonShell(def) && there(report)) extra.unshift(report);
+    const root = this.root();
     const artifact = main ? path.join(dir, main) : null;
+    const extra = [
+      ...(isJsonShell(def) ? [ITER_FILES.shellResult] : []), ITER_FILES.diff, ITER_FILES.prompt, 'gate.md',
+    ].map((f) => path.join(dir, f)).concat(def.type === 'gate' ? this.gateShowFiles(def).map((x) => x.file) : []);
+    // Whatever a step left there: only a file of the run is named as one to open. What is refused keeps its place.
+    const all = [...new Set(artifact ? [artifact, ...extra] : extra)].map((file) => ({ file, is: checkFile(file, root) })).filter((x) => x.is.status !== 'gone');
+    const ok = new Set(all.filter((x) => x.is.status === 'ok').map((x) => x.file));
+    const refused = all.flatMap(({ file, is }, at) => (is.status === 'denied' ? [{ file, why: is.why, at }] : []));
     return {
-      artifact: artifact && there(artifact) ? artifact : null,
-      artifacts: extra,
-      ...(refused.size ? { refused_artifacts: [...refused].map(([file, why]) => ({ file, why })) } : {}),
+      artifact: artifact && ok.has(artifact) ? artifact : null,
+      artifacts: [...new Set(extra)].filter((f) => ok.has(f)),
+      ...(refused.length ? { refused_artifacts: refused } : {}),
     };
   }
 
@@ -3313,8 +3423,8 @@ function subfolder(base: string, sub: string): string {
 const diffOf = (r: GateReview | null): { diff_status?: DiffStatus } => (r?.diff ? { diff_status: r.diff } : {});
 
 /** What to do about a diff that could not be made. */
-const diffRefusal = (d: DiffStatus): string =>
-  `So nobody can review what would land, and nothing lands. Choose to land once more to generate it again (or look for yourself: git diff ${d.base_sha.slice(0, 10)}...${d.head_sha.slice(0, 10)}), or decide something else`;
+const diffRefusal = (d: DiffStatus | null | undefined): string =>
+  `So nobody can review what would land, and nothing lands. Choose to land once more to generate it again${d ? ` (or look for yourself: git diff ${d.base_sha.slice(0, 10)}...${d.head_sha.slice(0, 10)})` : ''}, or decide something else`;
 
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
@@ -3334,6 +3444,10 @@ function frozenForm({ notifications, ...wf }: Workflow): unknown {
   const plain = ({ result_mode, ...n }: ShellNode) => (result_mode === 'json' ? { ...n, result_mode } : n);
   return { ...wf, nodes: wf.nodes.map((n) => (n.type === 'shell' ? plain(n) : n)), ...(notifications.length ? { notifications } : {}) };
 }
+
+type RecoverAction = IpcMethods['recover']['params']['action'];
+/** Of a recovery: what is meant, and what its user saw (see `IpcMethods`). */
+export type RecoverOptions = Pick<IpcMethods['recover']['params'], 'port' | 'hold' | 'block_id' | 'expected_iter' | 'expected_holds'>;
 
 /** What createRun freezes into the run (`engine/workflow.json`). */
 interface FrozenWorkflow {
@@ -3365,6 +3479,12 @@ export interface ExpectedPlan {
   scripts?: Record<string, ScriptDigest[]>;
 }
 
+/** `started_at`: by its own log. With the id and the repository it tells the run from any other one, also from a later one with the same id. */
+export interface CreatedRun {
+  paths: RunPaths;
+  started_at: string;
+}
+
 /** Helpers for `rex-wf run`: freeze the workflow and log `run_started` (no daemon needed). */
 export async function createRun(o: {
   /** The working directory: the repo root, or any folder when `workspaceKind` is `non-git`. */
@@ -3389,7 +3509,7 @@ export async function createRun(o: {
    * adopts an unconfirmed base or role text, and nothing is left registered or on disk).
    */
   expect?: ExpectedPlan;
-}): Promise<RunPaths> {
+}): Promise<CreatedRun> {
   const nonGit = o.workspaceKind === 'non-git';
   const refusal = nonGit ? nonGitRefusal(o.workflow, o.repo) : null;
   if (refusal) throw new Error(refusal);
@@ -3443,7 +3563,7 @@ export async function createRun(o: {
     if (o.workflow.notifications.length) createDeliveryFile(paths.hookDeliveriesFile, o.runId);
     const log = EventLog.open(paths.eventsFile);
     try {
-      log.append({
+      const { at } = log.append({
         t: 'run_started',
         run_id: o.runId,
         workflow_name: o.workflow.name,
@@ -3461,6 +3581,7 @@ export async function createRun(o: {
         bin: binPath(),
         path: o.path !== undefined ? o.path : (process.env.PATH ?? null),
       });
+      return { paths, started_at: at };
     } finally {
       log.close();
     }
@@ -3472,17 +3593,20 @@ export async function createRun(o: {
     });
     throw e;
   }
-  return paths;
 }
 
 /**
  * Stop a run without a daemon (`rex-wf run` when the daemon cannot be reached to start or stop it):
  * logs run_stopped and marks the runs.json entry ended, exactly as RunHost.stop() does,
- * so no daemon replays it later. Never touches Rex. A no-op for a run that already ended.
+ * so no daemon replays it later. Never touches Rex. A no-op for a run that already ended. Throws, and leaves the run
+ * alone, when it is not the one that began at `startedAt`. The caller holds the daemon's lock.
  */
-export async function stopRunOffline(repo: string, runId: string): Promise<void> {
+export async function stopRunOffline(repo: string, runId: string, startedAt: string): Promise<void> {
+  const other = () => new Error(`a different run now has the id ${runId}: it was left alone`);
+  if (startedAtOf(runPathsOf(repo, runId).eventsFile) !== startedAt) throw other(); // opening it could already change it
   const host = RunHost.open(repo, runId, { rex: new RexClient() });
   try {
+    if (host.core.state.startedAt !== startedAt) throw other();
     await host.stop();
   } finally {
     host.dispose();

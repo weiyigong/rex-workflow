@@ -11,6 +11,7 @@ import type { RunSnapshot } from '../../src/schema/ipc.ts';
 import { later } from './helpers/decision.ts';
 
 const ref = { run_id: 'demo', expected_repo: '/demo', expected_started_at: '2026-01-01T00:00:00.000Z' };
+const SEEN = { expected_iter: 1, expected_holds: [] };
 const approval = { ...ref, node: 'gate', iter: 1, choice: 'approved' };
 let dir: string;
 let driver: DemoDriver;
@@ -43,7 +44,7 @@ describe('demo', () => {
     expect(fs.readFileSync(get('test').artifact!, 'utf8')).toContain('FAIL');
     expect(fs.readFileSync(get('test').artifacts![0]!, 'utf8')).toContain('Team inbox');
     await expect(driver.call('gate_decide', approval)).rejects.toThrow();
-    await driver.call('recover', { ...ref, node: 'test', action: 'retry' });
+    await driver.call('recover', { ...ref, ...SEEN, node: 'test', action: 'retry' });
     expect(get('test')).toMatchObject({ status: 'working', iter: 2, artifact: null });
     vi.advanceTimersByTime(60_000);
     expect(get('gate').status).toBe('waiting on you');
@@ -62,7 +63,7 @@ describe('demo', () => {
     vi.advanceTimersByTime(100);
     expect(snap.state).toBe('ended');
     expect(get('end').finished_at).toBeTruthy();
-    await expect(driver.call('recover', { ...ref, node: 'test', action: 'retry' })).rejects.toThrow();
+    await expect(driver.call('recover', { ...ref, ...SEEN, node: 'test', action: 'retry' })).rejects.toThrow();
   });
 
   it('hands over from step to step as a real run does: each time once, and never for a retry or a rejection', async () => {
@@ -74,7 +75,7 @@ describe('demo', () => {
     vi.advanceTimersByTime(200);
     expected.push('2 forward coder#1 test');
     expect(sent()).toEqual(expected);
-    await driver.call('recover', { ...ref, node: 'test', action: 'retry' });
+    await driver.call('recover', { ...ref, ...SEEN, node: 'test', action: 'retry' });
     expect(sent()).toEqual(expected);
     expect([get('test').iter, fed('test')]).toEqual([2, ['coder#1']]);
     vi.advanceTimersByTime(100);
@@ -92,7 +93,7 @@ describe('demo', () => {
     driver = new DemoDriver(fs.mkdtempSync(path.join(dir, 'again-')), 100);
     await driver.subscribeCanvas('demo', 'canvas', (s) => { snap = s; });
     vi.advanceTimersByTime(200);
-    await driver.call('recover', { ...ref, node: 'test', action: 'complete', port: 'ok' });
+    await driver.call('recover', { ...ref, ...SEEN, node: 'test', action: 'complete', port: 'ok' });
     const byHand = ['1 forward start#1 coder', '2 forward coder#1 test', '3 forward test#1 gate'];
     expect(sent()).toEqual(byHand);
     await driver.call('gate_decide', { ...approval, choice: 'rejected' });
@@ -101,7 +102,7 @@ describe('demo', () => {
 
   it('never describes an override as passed, and rejection never lands', async () => {
     vi.advanceTimersByTime(200);
-    await driver.call('recover', { ...ref, node: 'test', action: 'complete', port: 'ok' });
+    await driver.call('recover', { ...ref, ...SEEN, node: 'test', action: 'complete', port: 'ok' });
     expect(await driver.call('gate_decide', approval)).toMatchObject({
       ok: false, needs_confirm: { tests: { status: 'failed' }, text: expect.stringContaining('tests: failed; overrides: manual_complete test @') },
     });
@@ -117,7 +118,7 @@ describe('demo', () => {
     expect(get('coder').status).toBe('working');
     await driver.call('resume', ref);
     vi.advanceTimersByTime(200);
-    await driver.call('recover', { ...ref, node: 'test', action: 'clear' });
+    await driver.call('recover', { ...ref, ...SEEN, node: 'test', action: 'clear' });
     await driver.call('stop', ref);
     expect(snap.state).toBe('ended');
     expect(get('test').status).toBe('cancelled');
@@ -150,7 +151,7 @@ describe('demo', () => {
     app.ipc = driver;
     await driver.subscribeCanvas('demo', 'canvas', (s) => { snap = s; app.update(s); });
     vi.advanceTimersByTime(200);
-    await driver.call('recover', { ...ref, node: 'test', action, ...(action === 'complete' ? { port: 'ok' } : {}) });
+    await driver.call('recover', { ...ref, ...SEEN, node: 'test', action, ...(action === 'complete' ? { port: 'ok' } : {}) });
     vi.advanceTimersByTime(100);
     call.mockClear();
     expect(app.current()).toBe('gate');

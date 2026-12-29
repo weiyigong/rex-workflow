@@ -5,7 +5,6 @@
  */
 import { type LaunchPreview, PLAN_NOTE, effectLines, hookPreviewLines, scriptLines, testCmdParam } from '../cli/preview.ts';
 import { inputLine } from '../engine/runInputs.ts';
-import { redactSecrets } from '../schema/redact.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 
 const NAMES: Record<string, string> = { claude: 'Claude', agy: 'Agy', codex: 'Codex' };
@@ -101,9 +100,9 @@ export function previewLines(p: LaunchPreview, labels: Readonly<Record<string, s
   if (p.inputs?.length) lines.push('Given to the run:', ...p.inputs.map((x) => `  ${inputLine(x)}`));
   if (p.tests.status === 'none') lines.push('Tests: none (no test step)');
   else if (p.tests.status === 'skipped') lines.push(`Tests: SKIPPED, ${p.tests.reason}; landing asks you to acknowledge untested code`);
-  else lines.push(`Tests: ${p.tests.nodes.length > 1 ? p.tests.reason : redactSecrets(p.tests.cmd ?? '')}`);
+  else lines.push(`Tests: ${p.tests.nodes.length > 1 ? p.tests.reason : p.tests.cmd}`);
   // Several steps: each on its own line, so no command hides behind the first (or the summary's cut).
-  if (p.tests.nodes.length > 1) for (const t of p.tests.nodes) lines.push(`  ${t.node}: ${t.status === 'planned' ? redactSecrets(t.cmd) : `skipped (no-op ${JSON.stringify(t.cmd)})`}`);
+  if (p.tests.nodes.length > 1) for (const t of p.tests.nodes) lines.push(`  ${t.node}: ${t.status === 'planned' ? t.cmd : `skipped (no-op ${JSON.stringify(t.cmd)})`}`);
   if (p.location) lines.push(`Runs in: ${p.location}`);
   if (p.effects) lines.push(PLAN_NOTE);
   const diags = p.diagnostics.filter((d) => d.code !== 'tests_skipped');

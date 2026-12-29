@@ -158,7 +158,7 @@ export function shellProgress(events: readonly RunEvent[], iterDir: string, node
     else if (e.t === 'node_activated' && e.node === node && e.iter > iter) left ??= { at: e.at, why: `iter ${e.iter} replaced it` };
   }
   const started_at = started?.at ?? null;
-  const exit = done ? { exitCode: done.exit_code, timedOut: done.timed_out } : started && isPlainFile(path.join(iterDir, ITER_FILES.shellExit)) ? readShellExit(iterDir) : null;
+  const exit = done ? { exitCode: done.exit_code, timedOut: done.timed_out } : started ? readShellExit(iterDir) : null;
   if (exit) {
     const when = { started_at, finished_at: done?.at ?? mtime(path.join(iterDir, ITER_FILES.shellExit)) };
     if (exit.timedOut) return { state: 'failed', text: 'timed out', ...when };
@@ -172,14 +172,9 @@ export function shellProgress(events: readonly RunEvent[], iterDir: string, node
   return { state: 'failed', text: 'ended, no exit code', started_at, finished_at: mtime(path.join(iterDir, ITER_FILES.shellLog)) };
 }
 
-/** Neither a link nor anything that a reader could wait for. */
-function isPlainFile(file: string): boolean {
-  return !!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile();
-}
-
 function mtime(file: string): string | null {
   try {
-    return fs.statSync(file).mtime.toISOString();
+    return fs.lstatSync(file).mtime.toISOString();
   } catch {
     return null;
   }
@@ -191,6 +186,7 @@ export class ShellWatch {
   readonly iter: number;
   readonly tail: LogTail;
   progress: ShellProgress = { state: 'waiting', text: 'starting', started_at: null, finished_at: null };
+  /** The engine's own: no step is given its folder, and only the daemon writes it. All that is below `iterDir` a step can replace (`readShellExit`, `LogTail`). */
   private readonly eventsFile: string;
   private readonly iterDir: string;
   private events: RunEvent[] = [];
@@ -209,7 +205,7 @@ export class ShellWatch {
     const was = JSON.stringify(this.progress);
     // State first: once it says finished, everything the command wrote is in the log read below.
     try {
-      const size = fs.statSync(this.eventsFile).size;
+      const { size } = fs.lstatSync(this.eventsFile);
       if (size !== this.eventsSize) {
         this.events = readEvents(this.eventsFile);
         this.eventsSize = size;

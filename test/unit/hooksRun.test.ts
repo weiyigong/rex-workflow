@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasApp, hookTrouble } from '../../src/canvas/app.ts';
-import { targetOf } from '../../src/schema/ipc.ts';
+import { seenHolds, targetOf } from '../../src/schema/ipc.ts';
 import { previewLines } from '../../src/canvas/launchBox.ts';
 import { runHooks } from '../../src/cli/hooks.ts';
 import { buildPreview, formatPreview, planSha, runPreviewCli } from '../../src/cli/preview.ts';
@@ -53,8 +53,8 @@ function repoWith(files: Record<string, string> = {}): string {
   git(repo, 'commit', '-qm', 'init');
   return repo;
 }
-const create = (repo: string, notifications: object[], o: object = {}) =>
-  createRun({ repo, runId: 'r1', workflow: WorkflowSchema.parse(flow(notifications)), agents: {}, source: null, input: '', params: {}, bindings: {}, worktreesRoot: tmp, ...o });
+const create = async (repo: string, notifications: object[], o: object = {}) =>
+  (await createRun({ repo, runId: 'r1', workflow: WorkflowSchema.parse(flow(notifications)), agents: {}, source: null, input: '', params: {}, bindings: {}, worktreesRoot: tmp, ...o })).paths;
 function daemon(o: Partial<DaemonOptions> = {}): any {
   const d = new Daemon({ idleExitMs: 0, startTimeoutMs: 5000, hookRetryMs: 20, notify: () => {}, ...o } as DaemonOptions) as any;
   d.log = () => {};
@@ -73,7 +73,7 @@ async function until<T>(what: string, f: () => T, ms = 8000): Promise<NonNullabl
     await new Promise((r) => setTimeout(r, 20));
   }
 }
-const decide = (d: any) => d.handle('gate_decide', { run_id: 'r1', node: 'ok', iter: 1, choice: 'approved' }, null);
+const decide = (d: any) => d.handle('gate_decide', { ...targetOf(d.host('r1').snapshot()), node: 'ok', iter: 1, choice: 'approved' }, null);
 
 describe('what a run is created with', () => {
   it('no hooks: nothing of them is frozen or written, as before there were any', async () => {
@@ -100,7 +100,7 @@ describe('what a run is created with', () => {
     for (const text of [formatPreview(p), previewLines(p).join('\n')]) {
       expect(text).toMatch(/notification hooks:/i);
       expect(text).toContain('ping on gate, hold, finish: runs ./ping.sh (with TOKEN)');
-      expect(text).toContain('web on finish: off (sends to https://x.test/h) (with Authorization) · up to 2 retries');
+      expect(text).toContain('web on finish: off (sends to https://x.test/***) (with Authorization) · up to 2 retries');
       expect(text).toMatch(/hook ping: ping\.sh/);
       expect(text).not.toContain('secret');
     }
@@ -281,7 +281,7 @@ describe('the daemon', () => {
       await until('both gates', () => ['r1', 'r2'].every((r) => d.hosts.get(r).core.node('ok').phase === 'active'));
       await decide(d);
       await until('the end of the first', () => d.hosts.get('r1').ended);
-      await d.handle('gate_decide', { run_id: 'r2', node: 'ok', iter: 1, choice: 'approved' }, null);
+      await d.handle('gate_decide', { ...targetOf(d.host('r2').snapshot()), node: 'ok', iter: 1, choice: 'approved' }, null);
       await until('the other one told all', () => JSON.parse(fs.readFileSync(other.hookDeliveriesFile, 'utf8')).settled);
       expect(got).toHaveLength(2);
       expect(readDeliveries(paths.hookDeliveriesFile)).toEqual([]);
@@ -356,7 +356,7 @@ describe('the daemon', () => {
           d.evict('r1', h);
           fs.appendFileSync(paths.eventsFile, `${JSON.stringify({ t: 'hold_cleared', id: hold.id, action: 'retry', at: new Date().toISOString() })}\n`);
           daemon().attach(repo, 'r1');
-        } else await d.handle('recover', { ...targetOf(d.hosts.get('r1').snapshot()), node: 'a', action: 'retry' }, null);
+        } else await d.handle('recover', { ...targetOf(d.hosts.get('r1').snapshot()), node: 'a', action: 'retry', expected_iter: 1, expected_holds: seenHolds(d.hosts.get('r1').snapshot()) }, null);
         await until('it is told what came of it', () => heard().length === 2);
         expect(heard()).toEqual(['hold', works ? 'finish' : 'hold']);
         logs.push(kinds(paths.eventsFile));

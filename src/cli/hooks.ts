@@ -5,6 +5,7 @@ import { readJson } from '../engine/fsutil.ts';
 import { connectDaemon } from '../engine/ipcClient.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
 import type { DaemonFeature } from '../schema/ipc.ts';
+import { frozenWorkflowOf } from '../schema/workflow.ts';
 import { CliError } from './workflowFiles.ts';
 
 export const HOOKS_USAGE = 'usage: rex-wf hooks [--run <id>] [--json] | hooks retry [--run <id>] <delivery_id | --all>';
@@ -41,8 +42,7 @@ export async function runHooks(args: readonly string[], io: HooksIO): Promise<nu
   const { runId, repo } = await io.pickRun(values.run);
   const paths = runPathsOf(repo, runId);
   const file = paths.hookDeliveriesFile;
-  const frozen = readJson<{ workflow?: { notifications?: { target?: { timeout_sec?: number } }[] } }>(paths.frozenWorkflow);
-  const hooks = frozen?.workflow?.notifications ?? [];
+  const { notifications: hooks = [] } = frozenWorkflowOf(readJson(paths.frozenWorkflow)) as { notifications?: { target?: { timeout_sec?: number } }[] };
   if (!hooks.length) {
     if (retry) throw new CliError(`run ${runId} has no notification hooks`);
     out(values.json ? '[]\n' : `run ${runId} has no notification hooks\n`);

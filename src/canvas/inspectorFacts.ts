@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import type { RunPaths } from '../engine/paths.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
+import { frozenWorkflowOf } from '../schema/workflow.ts';
 import { headOf } from './fileView.ts';
 import { type FileFact, NO_FACTS, type RunFacts, type StepDef } from './inspectorModel.ts';
 import { checkFile, readChecked, runRoot } from '../engine/runFiles.ts';
@@ -129,8 +130,8 @@ function paramsOf(fd: number): Record<string, string> | null {
 
 /** The steps of the workflow as `createRun` froze it, beside its agents and the scripts that it names. */
 function stepsOf(fd: number): Map<string, StepDef> {
-  const { workflow } = JSON.parse(fs.readFileSync(fd, 'utf8')) as { workflow?: { nodes?: ({ id: string } & StepDef)[] } };
-  return new Map((workflow?.nodes ?? []).map((n) => [n.id, n]));
+  const { nodes = [] } = frozenWorkflowOf(JSON.parse(fs.readFileSync(fd, 'utf8'))) as { nodes?: ({ id: string } & StepDef)[] };
+  return new Map(nodes.map((n) => [n.id, n]));
 }
 
 export class FactReader {

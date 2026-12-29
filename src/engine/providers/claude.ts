@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Usage } from '../../schema/events.ts';
-import type { LaunchContext, ProviderAdapter } from './types.ts';
+import { AUTO, type Grant, type GrantContext, type LaunchContext, type ProviderAdapter } from './types.ts';
 
 /** `~/.claude/projects/<cwd with "/" and "." → "-">/<session>.jsonl` (M0-S9). */
 export function claudeTranscript(sessionId: string, cwd: string): string {
@@ -60,6 +60,16 @@ export function parseClaudeUsage(text: string, sinceIso?: string | null): Usage 
   return total;
 }
 
+const profile = (a: LaunchContext['agent']): Grant[] => (a.native ? [{ args: ['--agent', a.native], says: `works as your Claude agent ${a.native}, with what that one may do` }] : []);
+const nodesDir = (ctx: GrantContext): Grant => ({
+  args: ['--settings', JSON.stringify({ permissions: { additionalDirectories: [ctx.nodesDir] } })],
+  says: "may work in the run's folder of steps",
+});
+const finish = (ctx: GrantContext): Grant => ({
+  args: ['--allowedTools', `Bash(${ctx.bin} done:*)`, ...(ctx.mcpDoneConfig ? ['mcp__rexwf__done'] : [])],
+  says: 'may run rex-wf done without asking',
+});
+
 export const claudeAdapter: ProviderAdapter = {
   id: 'claude',
   binary: 'claude',
@@ -72,6 +82,10 @@ export const claudeAdapter: ProviderAdapter = {
   // M0-S7 (inferred from debug log): CLAUDE.md + AGENTS.md via built-in cc-plugin-agents-md; never GEMINI.md.
   nativeInstructionFiles: ['CLAUDE.md', '.claude/CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', '.claude/AGENTS.md'],
   processNames: ['claude'],
+
+  grants(ctx) {
+    return [...(ctx.agent.mode === 'auto' ? [{ args: [...this.autoArgs], says: AUTO }] : []), ...profile(ctx.agent), nodesDir(ctx), finish(ctx)];
+  },
 
   /**
    * Only flags on Rex's built-in `claude` resume keep-list are used, so a Rex server restart relaunches
@@ -92,7 +106,7 @@ export const claudeAdapter: ProviderAdapter = {
       argv.push('--session-id', ctx.sessionId);
     }
     if (a.mode === 'auto') argv.push(...this.autoArgs);
-    if (a.native) argv.push('--agent', a.native);
+    argv.push(...profile(a).flatMap((g) => g.args));
     if (a.model) argv.push('--model', a.model);
     if (a.effort) argv.push('--effort', a.effort);
     if (a.setting_sources) argv.push('--setting-sources', a.setting_sources);
@@ -100,15 +114,13 @@ export const claudeAdapter: ProviderAdapter = {
     if (ctx.instructionsFile && !ctx.forkFromSessionId && !ctx.resumeSessionId) {
       argv.push('--append-system-prompt', fs.readFileSync(ctx.instructionsFile, 'utf8'));
     }
-    argv.push('--settings', JSON.stringify({ permissions: { additionalDirectories: [ctx.nodesDir] } }));
+    argv.push(...nodesDir(ctx).args);
     argv.push(...a.extra_args);
     if (a.disallowed_tools?.length) argv.push('--disallowedTools', a.disallowed_tools.join(','));
     if (a.tools?.length) argv.push('--tools', a.tools.join(','));
     const mcp = [...a.mcp_config, ...(ctx.mcpDoneConfig ? [ctx.mcpDoneConfig] : [])];
     if (mcp.length) argv.push('--mcp-config', ...mcp);
-    const allowed = [`Bash(${ctx.bin} done:*)`];
-    if (ctx.mcpDoneConfig) allowed.push('mcp__rexwf__done');
-    argv.push('--allowedTools', ...allowed);
+    argv.push(...finish(ctx).args);
     return argv;
   },
 

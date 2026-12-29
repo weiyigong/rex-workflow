@@ -436,7 +436,7 @@ describe('the way to a new tab', () => {
     await nav.view('h', 'Review file', [file], root);
     expect(rex.newFloating.mock.calls[0]!.slice(0, 2)).toEqual(['s1', 'w1']);
     const { label, argv, cwd } = rex.newFloating.mock.calls[0]![2];
-    expect([label, argv.slice(3)]).toEqual(['view Review file', ['sh', cwd, 'nodes/gate.md']]);
+    expect([label, argv.slice(3)]).toEqual(['view Review file', ['sh', cwd, './nodes/gate.md']]);
     // The pager gets a copy, which nothing in the run can change any more, and which goes with it.
     fs.writeFileSync(file, 'changed');
     expect(execFileSync(argv[0], argv.slice(1), { cwd, env: { PATH: process.env.PATH, PAGER: 'cat' }, encoding: 'utf8' })).toBe('review');

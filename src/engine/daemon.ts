@@ -73,6 +73,9 @@ function isOther(h: RunHost, seen: { expected_repo?: string | null; expected_sta
   return (!!seen.expected_repo && !sameDir(seen.expected_repo, h.paths.repo)) || (!!seen.expected_started_at && seen.expected_started_at !== h.core.state.startedAt);
 }
 
+/** What changes a run, or this process. Whoever sends it first has to say `hello` with this very protocol: one that speaks another may mean something else by it. */
+const CHANGES: ReadonlySet<IpcMethod> = new Set<IpcMethod>(['start_run', 'pause', 'resume', 'stop', 'gate_decide', 'recover', 'signal', 'hook_retry', 'shutdown']);
+
 export class Daemon {
   private hosts = new Map<string, RunHost>();
   private server: net.Server | null = null;
@@ -169,7 +172,7 @@ export class Daemon {
         presentation: new BlockPresentationHost({ rex: this.rex, navigate: (p) => this.focusCanvas(p), log: (m) => this.log(m) }),
         log: (m) => this.log(m),
         timing: this.opts.timing,
-        hasCanvas: () => this.hasCanvas(runId),
+        hasCanvas: (except) => this.hasCanvas(runId, except),
         hooks: { ...(this.opts.hookRetryMs === undefined ? {} : { retryMs: this.opts.hookRetryMs }) },
         onUpdate: (snap) => {
           if (isStale(host)) return; // clients were told, or will be, that it is gone
@@ -277,14 +280,23 @@ export class Daemon {
   }
 
   /** Some canvas shows the run, or is about to: the engine need not open another one. */
-  private hasCanvas(runId: string): boolean {
+  private hasCanvas(runId: string, except?: string): boolean {
     const now = Date.now();
-    return now - this.startedAt < RECONNECT_MS || (this.opening.get(runId) ?? 0) > now || this.canvases(runId).length > 0;
+    return now - this.startedAt < RECONNECT_MS || (this.opening.get(runId) ?? 0) > now || this.canvases(runId).some((s) => s.canvasId !== except);
   }
 
   private onConnection(sock: net.Socket): void {
     sock.setEncoding('utf8');
     let buf = '';
+    /** What it said it speaks, in its latest hello. */
+    let speaks: unknown;
+    const ask = async (method: IpcMethod, params: never): Promise<unknown> => {
+      if (method === 'hello') speaks = (params as IpcMethods['hello']['params'] | undefined)?.protocol;
+      else if (CHANGES.has(method) && speaks !== PROTOCOL_VERSION) {
+        throw new Error(`${method} was refused, and nothing was done: ${speaks === undefined ? 'this connection did not say hello first' : `this connection speaks protocol ${String(speaks)}`}, and this rex-wf daemon needs protocol ${PROTOCOL_VERSION}`);
+      }
+      return this.handle(method, params, sock);
+    };
     sock.on('data', (d: string) => {
       buf += d;
       let nl: number;
@@ -298,7 +310,7 @@ export class Daemon {
         } catch {
           continue;
         }
-        this.handle(req.method, req.params as never, sock)
+        ask(req.method, req.params as never)
           .then((result) => sock.write(JSON.stringify({ id: req.id, ok: true, result }) + '\n'))
           .catch((e: Error) => sock.write(JSON.stringify({ id: req.id, ok: false, error: e.message }) + '\n'));
       }
@@ -358,6 +370,7 @@ export class Daemon {
         if (!sameDir(owner, p.repo)) throw new Error(`run id "${p.run_id}" belongs to ${owner}, not ${p.repo}`);
         const h = this.attach(p.repo, p.run_id);
         if (!h) throw new Error(`cannot start run ${p.run_id} (see ${daemonLogFile()})`);
+        if (isOther(h, p)) throw new Error(`a different run now has the id ${p.run_id} (it started at ${h.core.state.startedAt}): it was left alone`);
         try {
           await this.awaitStarted(h);
         } catch (e) {
@@ -389,14 +402,12 @@ export class Daemon {
         return { ok: true };
       case 'gate_decide': {
         const p = params as IpcMethods['gate_decide']['params'];
-        const h = this.host(p.run_id);
-        if (isOther(h, p)) throw new Error(`a different run now has the id ${p.run_id}: nothing was decided`);
-        return h.gateDecide(p.node, p.iter, p.choice, p.note ?? null, { confirm_sha: p.confirm_sha ?? null, audit_version: p.audit_version ?? null, ack_untested: p.ack_untested ?? null });
+        return this.target(p).gateDecide(p.node, p.iter, p.choice, p.note ?? null, { confirm_sha: p.confirm_sha ?? null, audit_version: p.audit_version ?? null, ack_untested: p.ack_untested ?? null });
       }
       case 'recover': {
         const p = params as IpcMethods['recover']['params'];
         // It asks again after everything that takes time (`pinned`).
-        const detail = await this.target(p).recover(p.node, p.action, { port: p.port, hold: p.hold, block_id: p.block_id, expected_iter: p.expected_iter, expected_hold: p.expected_hold });
+        const detail = await this.target(p).recover(p.node, p.action, { port: p.port, hold: p.hold, block_id: p.block_id, expected_iter: p.expected_iter, expected_holds: p.expected_holds });
         return { ok: true, detail };
       }
       case 'signal': {

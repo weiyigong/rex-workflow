@@ -31,6 +31,7 @@ beforeEach(() => {
   vi.stubEnv('REX_BLOCK', 'block:of-the-process'); // the plugin is in no pane: nothing may go by this
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllEnvs();
   fs.rmSync(repo, { recursive: true, force: true });
@@ -797,7 +798,21 @@ describe('keys', () => {
     await settle();
   };
 
+  it.each([['darwin', ' · macOS alerts: rex-wf doctor'], ['linux', '']] as const)('a block that was just opened says that it alerts nobody, before anybody asks for help (%s)', async (platform, more) => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
+    const t = await canvas([landing()], { size: [180, 40] });
+    expect(t.footer()).toMatch(new RegExp(`\\? help +No alerts from here \\(gate, hold, finish\\): see Needs You${more}$`));
+    await t.keys('j'); // seen: the keys have the row for themselves again
+    expect(t.footer()).not.toContain('alerts');
+    const small = await canvas([landing()], { size: [62, 30] });
+    expect(small.footer()).toMatch(/\? help +No alerts: see Needs You$/);
+    writeNotifyPrefs({ gate: ['macos'], hold: ['macos'], finish: [] });
+    const told = await canvas([landing()]);
+    expect(told.footer().includes('alerts')).toBe(platform === 'linux');
+  });
+
   it('the help says that a block alerts nobody, for as long as that is so', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
     const t = await canvas([landing()]);
     const help = async () => {
       await t.b.call('toggle_help');

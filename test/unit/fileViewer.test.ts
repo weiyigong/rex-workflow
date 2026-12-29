@@ -28,8 +28,12 @@ function rex(o: { offers?: boolean | Error; answer?: (method: string, file: stri
     viewerOpen: async (id: string, items: readonly { name: string }[], index: number): Promise<ViewerAnswer> => {
       calls.push(`open ${id} ${items.map((i) => i.name).join(',')} #${index}`);
       await wait();
+      t.at = index;
       return !open.has(id) ? { status: 'closed' } : (o.answer?.('open', items[index]!.name) ?? { status: 'ok' });
     },
+    /** Which file is on screen: the user can go on to another one in the viewer. */
+    at: null as number | null,
+    viewerIndex: async (_id: string, _count: number): Promise<number | null> => t.at,
     viewerReload: async (id: string): Promise<ViewerAnswer> => {
       calls.push(`reload ${id}`);
       await wait();
@@ -435,6 +439,28 @@ describe('when things cross', () => {
       expect(t.v.refused).toEqual(said);
     });
 
+    it('is read again only while it is what the user looks at in the viewer, and not while nobody can tell', async () => {
+      const t = await setup(true);
+      for (const [at, reloads, behind] of [[0, 1, false], [1, 1, true], [null, 1, true], [0, 2, false]] as const) {
+        t.r.at = at;
+        await t.tick();
+        expect([t.reloads(), t.v.behind], String(at)).toEqual([reloads, behind]);
+      }
+      // It becomes a link while Rex says what is on screen.
+      t.r.viewerIndex = async () => (t.bad.set('/run/a/a.log', OUT), 0);
+      await t.tick();
+      expect([t.reloads(), t.v.refused?.why]).toEqual([2, OUTSIDE]);
+    });
+
+    it('does not stay on screen if it was swapped right when Rex opened it', async () => {
+      const { r, v } = viewer(rex(), { check: (f) => (swapped && f.endsWith('a.log') ? OUT : { status: 'ok', real: f }) });
+      let swapped = false;
+      const open = r.viewerOpen;
+      r.viewerOpen = async (...a) => { swapped = true; return open(...a); };
+      expect(await v.pick(pick('a', 'a.log', 'b.md'))).toEqual({ status: 'refused' });
+      expect([v.refused, v.block, r.open.size]).toEqual([{ asked: { step: 'a', file: 'a.log' }, why: OUTSIDE, stays: null }, null, 0]);
+    });
+
     it('takes back what it said while the step was at work, also when the file is back only after it', async () => {
       let live = true;
       const bad = new Map<string, FileCheck>();
@@ -584,6 +610,7 @@ describe('in the canvas', () => {
     vi.useFakeTimers({ toFake: ['Date'], now: NOW });
     vi.stubEnv('REX_BLOCK', 'block:me');
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-viewer-'));
+    vi.stubEnv('TMPDIR', dir); // for copies whose pager never runs
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -725,7 +752,7 @@ describe('in the canvas', () => {
     types.no(new Error('timed out'));
     await flush();
     await flush();
-    expect(t.floated.map((x: any) => x[2].argv.slice(4).map((f: string) => path.basename(f)))).toEqual([['diff.patch', 'output.md']]);
+    expect(t.floated.map((x: any) => x[2].argv.slice(5).map((f: string) => path.basename(f)))).toEqual([['diff.patch', 'output.md']]);
   });
 
   it('a pick when the canvas is quit opens nothing, and leaves no empty pane', async () => {
@@ -922,16 +949,16 @@ describe('in the canvas', () => {
       return { t, file };
     };
 
-    it.each([['in Rex without a file viewer', 'block:me'], ['outside Rex', '']])('%s: opens neither a pager nor the canvas\'s own view, and is left out beside the others', async (_n, self) => {
+    it.each([['in Rex without a file viewer', 'block:me'], ['outside Rex', '']])('%s: opens neither a pager nor the canvas\'s own view, and is told in its place beside the others', async (_n, self) => {
       const { t, file } = await closed(self, false);
       await t.press('v');
       await flush();
       expect([t.floated, t.a.mode.kind]).toEqual([[], 'normal']);
       expect(t.screen().at(-1)).toContain('output.md is not readable: permission denied');
       await t.a.read(t.a.node('coder_1'), `file:${t.a.node('coder_1').artifacts[0]}`);
-      if (self) expect(t.floated.map((x: any) => x[2].argv.slice(4).map((f: string) => path.basename(f)))).toEqual([['diff.patch']]);
-      else expect(t.screen().join('\n')).toMatch(/▸ diff\.patch/);
-      expect(t.screen().join('\n')).not.toMatch(/▸ output\.md|EACCES/);
+      if (self) expect(t.floated.map((x: any) => x[2].argv.slice(5).map((f: string) => path.basename(f)))).toEqual([['diff.patch', 'output.md']]);
+      else expect(t.screen().join('\n')).toMatch(/▸ diff\.patch[\s\S]*▸ output\.md[\s\S]*permission denied/);
+      if (self) expect(fs.readFileSync(path.join((t.floated as any)[0][2].cwd, (t.floated as any)[0][2].argv[6]), 'utf8')).toContain('rex-wf did not open this file. output.md: not readable: permission denied');
       await t.press(key('esc'));
       // Readable again, it opens.
       fs.chmodSync(file, 0o600);

@@ -213,8 +213,8 @@ export class RunCore {
   private stalled = false;
   /** Timestamp of the event being applied (for derived records). */
   private now = '';
-  /** Of each gate that waits: what somebody who decides it now relies on, and how often that changed so far. */
-  private readonly consent = new Map<string, { basis: string; generation: number }>();
+  /** How often each thing changed so far that a decision may rely on (`countChanges`): `run`, `gate:<id>`, `sha:<commit>`. */
+  private readonly changes = new Map<string, { basis: string; count: number }>();
 
   constructor(wf: Workflow) {
     this.wf = wf;
@@ -281,26 +281,27 @@ export class RunCore {
   }
 
   /**
-   * How often what a decision at gate `id` relies on has changed: the test results, the overrides, the base and the
-   * approved commit, and how far its own loops are used up. It only grows, so a change that is undone later still tells
-   * itself from none, and it comes from the log alone, so an engine that is started anew counts the same. What other
-   * steps do meanwhile does not count.
+   * How often what a decision at gate `id` about commit `head` relies on has changed: the tests and overrides of that very
+   * commit, the overrides that are about none, the base, and how far the gate's own loops are used up. It only grows, so a
+   * change that is undone later still tells itself from none, and it comes from the log alone, so an engine that is started
+   * anew counts the same. What other steps do meanwhile does not count, nor what becomes known of another commit.
    */
-  consentGeneration(id: string): number {
-    return this.consent.get(id)?.generation ?? 0;
+  consentGeneration(id: string, head: string | null): number {
+    return ['run', `gate:${id}`, ...(head ? [`sha:${head}`] : [])].reduce((sum, k) => sum + (this.changes.get(k)?.count ?? 0), 0);
   }
 
   private countChanges(): void {
     const gates = this.pendingGates();
     if (!gates.length) return;
     const s = this.state;
-    const shared = JSON.stringify([s.overrides, [...s.testsByNode].map(([sha, by]) => [sha, ...by]), s.baseSha, s.approvedSha]);
-    for (const { id } of gates) {
-      const loops = this.graph.outEdges(id).flatMap((e) => (e.loop ? [[e.id, s.traversals.get(e.id) ?? 0]] : []));
-      const basis = `${shared} ${JSON.stringify(loops)}`;
-      const was = this.consent.get(id);
-      if (was?.basis !== basis) this.consent.set(id, { basis, generation: (was?.generation ?? 0) + 1 });
-    }
+    const note = (key: string, of: unknown) => {
+      const basis = JSON.stringify(of);
+      const was = this.changes.get(key);
+      if (was?.basis !== basis) this.changes.set(key, { basis, count: (was?.count ?? 0) + 1 });
+    };
+    note('run', [s.overrides.filter((o) => !o.sha), s.baseSha]);
+    for (const { id } of gates) note(`gate:${id}`, this.graph.outEdges(id).flatMap((e) => (e.loop ? [[e.id, s.traversals.get(e.id) ?? 0]] : [])));
+    for (const sha of new Set([...s.testsByNode.keys(), ...s.overrides.flatMap((o) => o.sha ?? [])])) note(`sha:${sha}`, [s.overrides.filter((o) => o.sha === sha), ...(s.testsByNode.get(sha) ?? [])]);
   }
 
   /** Notes what this event brought about that is worth telling, holds that routing raised included. */
@@ -610,19 +611,12 @@ export class RunCore {
       else s.dispatch.delete(j.id);
     }
 
-    // The loop edges this completion fires are ONE batch (e.g. a reviewer's revise_1 + revise_2). If any of
-    // them is exhausted, none of them fires: the batch goes to the exhausted edges' on_exhausted routes (or
-    // holds) instead. Firing the rest would let the exhaustion target (say a review gate → integration) run
-    // while a sibling revision is outstanding, against a join whose input the back-edge just invalidated.
-    const firedLoops = ports.flatMap((p) => this.graph.outEdges(nodeId, p).filter((e) => e.loop));
-    const isExhausted = (e: GraphEdge) => (s.traversals.get(e.id) ?? 0) >= (e.maxTraversals ?? 1);
-    const batchExhausted = firedLoops.some(isExhausted);
-    const suppressed = batchExhausted ? firedLoops.filter((e) => !isExhausted(e)).map((e) => e.id) : [];
+    const routes = this.resolve(nodeId, ports);
+    const suppressed = ports.flatMap((p) => this.graph.outEdges(nodeId, p)).filter((e) => !routes.some((r) => r.edge === e)).map((e) => e.id);
 
     const deliveries: { edge: GraphEdge; to: string; loop: boolean; exhausted: boolean }[] = [];
     for (const port of ports) {
-      const edges = this.graph.outEdges(nodeId, port);
-      if (!edges.length) {
+      if (!this.graph.outEdges(nodeId, port).length) {
         if (def.type !== 'end') {
           const id = `${nodeId}:${c.iter}:unconnected:${port}`;
           s.holds.set(id, {
@@ -637,25 +631,19 @@ export class RunCore {
         }
         continue;
       }
-      for (const e of edges.filter((x) => x.loop)) {
-        const t = s.traversals.get(e.id) ?? 0;
-        const max = e.maxTraversals ?? 1;
-        if (t >= max) {
-          if (e.onExhausted && e.onExhausted !== 'blocked') {
-            deliveries.push({ edge: e, to: e.onExhausted, loop: false, exhausted: true });
-          } else {
-            const id = `${nodeId}:${c.iter}:exhausted:${e.id}`;
-            const also = suppressed.length ? `; not taken with it: ${suppressed.join(', ')}` : '';
-            s.holds.set(id, { id, seq: s.eventCount, node: nodeId, iter: c.iter, reason: 'loop_exhausted', detail: `loop ${e.id} reached max_traversals ${max}${also}`, edge: e.id, at: c.at });
-          }
+      for (const { edge: e, to, kind, traversals = 0, max } of routes.filter((r) => r.edge.port === port)) {
+        if (to === null) {
+          const id = `${nodeId}:${c.iter}:exhausted:${e.id}`;
+          const also = suppressed.length ? `; not taken with it: ${suppressed.join(', ')}` : '';
+          s.holds.set(id, { id, seq: s.eventCount, node: nodeId, iter: c.iter, reason: 'loop_exhausted', detail: `loop ${e.id} reached max_traversals ${max}${also}`, edge: e.id, at: c.at });
           continue;
         }
-        if (batchExhausted) continue; // a sibling loop of this batch is exhausted: do not revise alone
-        s.traversals.set(e.id, t + 1);
-        this.fireBackEdge(e);
-        deliveries.push({ edge: e, to: e.to, loop: true, exhausted: false });
+        if (kind === 'loop') {
+          s.traversals.set(e.id, traversals + 1);
+          this.fireBackEdge(e);
+        }
+        deliveries.push({ edge: e, to, loop: kind === 'loop', exhausted: kind === 'exhausted' });
       }
-      for (const e of edges.filter((x) => !x.loop)) deliveries.push({ edge: e, to: e.to, loop: false, exhausted: false });
     }
     c.delivered = deliveries.length > 0;
     for (const d of deliveries) {
@@ -678,19 +666,33 @@ export class RunCore {
     }
   }
 
-  /** Where the edges of `port` lead if the node completes with it now: by the rule of `complete`, a used-up loop stops the others. */
-  routesOf(nodeId: string, port: string): AuditRoute[] {
+  /**
+   * Which edges a completion on `ports` takes now, those of a port together and its loops first; `complete` goes by it, and
+   * so does what a decision is said to do. The loop edges are ONE batch (e.g. a reviewer's revise_1 + revise_2). If any of
+   * them is used up, none of them fires: the batch goes to the used-up edges' on_exhausted routes (or holds: `to` null)
+   * instead. Firing the rest would let the exhaustion target (say a review gate → integration) run while a sibling
+   * revision is outstanding, against a join whose input the back-edge just invalidated.
+   */
+  private resolve(nodeId: string, ports: readonly string[]): (Omit<AuditRoute, 'edge'> & { edge: GraphEdge })[] {
     const used = (e: GraphEdge) => this.state.traversals.get(e.id) ?? 0;
     const max = (e: GraphEdge) => e.maxTraversals ?? 1;
-    const edges = this.graph.outEdges(nodeId, port);
-    const spent = edges.some((e) => e.loop && used(e) >= max(e));
-    return edges.flatMap((e): AuditRoute[] => {
-      if (!e.loop) return [{ edge: e.id, to: e.to, kind: 'forward' }];
-      const loop = { edge: e.id, traversals: used(e), max: max(e) };
-      if (!spent) return [{ ...loop, to: e.to, kind: 'loop' }];
-      if (used(e) < max(e)) return [];
-      return [{ ...loop, to: e.onExhausted && e.onExhausted !== 'blocked' && this.graph.nodes.has(e.onExhausted) ? e.onExhausted : null, kind: 'exhausted' }];
+    const edges = ports.flatMap((p) => {
+      const of = this.graph.outEdges(nodeId, p);
+      return [...of.filter((e) => e.loop), ...of.filter((e) => !e.loop)];
     });
+    const spent = edges.some((e) => e.loop && used(e) >= max(e));
+    return edges.flatMap((edge): (Omit<AuditRoute, 'edge'> & { edge: GraphEdge })[] => {
+      if (!edge.loop) return [{ edge, to: edge.to, kind: 'forward' }];
+      const loop = { edge, traversals: used(edge), max: max(edge) };
+      if (!spent) return [{ ...loop, to: edge.to, kind: 'loop' }];
+      if (used(edge) < max(edge)) return [];
+      return [{ ...loop, to: edge.onExhausted && edge.onExhausted !== 'blocked' ? edge.onExhausted : null, kind: 'exhausted' }];
+    });
+  }
+
+  /** Where the run goes on if the node completes with `port` now. */
+  routesOf(nodeId: string, port: string): AuditRoute[] {
+    return this.resolve(nodeId, [port]).map((r) => ({ ...r, edge: r.edge.id }));
   }
 
   /** Back-edge u → v fired: new generation, supersede R(v), reset inner loops, invalidate joins. */
@@ -1013,15 +1015,21 @@ export function deliveryOf(a: Arrival): EdgeDelivery {
 }
 
 /**
- * A log as it counts. An engine from before 0.3.2 wrote what a decision overrides right before the decision; if it died
- * in between, nobody decided anything, and the override must not vouch for whatever is decided later. The event stays in
+ * A log as it counts. An engine from before protocol 5 wrote what a decision overrides right before the decision; if it
+ * died in between, nobody decided anything, and the override must not vouch for whatever is decided later. So it only
+ * counts with the decision of that same kind of engine that comes next, for the same gate, in the iteration that waits,
+ * and about the same commit. A decision that says itself what it overrides has nothing to do with it. The event stays in
  * its place (the numbers of all later ones are in the ids of holds and notifications), but does nothing.
  */
 export function settleLog(events: readonly RunEvent[]): RunEvent[] {
+  const iter = new Map<string, number>();
   return events.map((e, i) => {
+    if (e.t === 'node_activated') iter.set(e.node, e.iter);
     if (e.t !== 'override' || (e.kind !== 'test_override' && e.kind !== 'untested_ack')) return e;
-    const next = events.slice(i + 1, i + 3).find((x) => x.t !== 'override');
-    return next?.t === 'gate_decided' && next.node === e.node ? e : { ...e, orphan: true };
+    const next = events[i + 1];
+    const mine = next?.t === 'gate_decided' && !next.completion && !next.overrides && next.node === e.node && next.iter === iter.get(e.node)
+      && (!next.approved_sha || !e.sha || next.approved_sha === e.sha);
+    return mine ? e : { ...e, orphan: true };
   });
 }
 

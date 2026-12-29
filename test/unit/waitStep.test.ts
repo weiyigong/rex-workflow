@@ -16,6 +16,7 @@ import { gitNeeds } from '../../src/schema/gitNeeds.ts';
 import { MAX_SIGNAL_ID, isoTime, signalCommand, signalIdProblem, waitDeadline } from '../../src/schema/signal.ts';
 import { validateWorkflow } from '../../src/schema/validate.ts';
 import { WorkflowNodeSchema, WorkflowSchema, nodePorts } from '../../src/schema/workflow.ts';
+import { recover } from './helpers/engine.ts';
 
 const wait = (id: string, o: object = {}) => ({ id, type: 'wait', signal: `${id}.done`, ...o });
 const sh = (id: string, cmd = 'true', o: object = {}) => ({ id, type: 'shell', cmd, ...o });
@@ -510,8 +511,8 @@ describe('by hand', () => {
     for (const port of ['received', 'timeout']) {
       const { h } = await start(FLOW(), port);
       await waits(h);
-      await expect(h.recover('w', 'complete', { port: 'done' })).rejects.toThrow(/received, timeout/);
-      await h.recover('w', 'complete', { port });
+      await expect(recover(h, 'w', 'complete', { port: 'done' })).rejects.toThrow(/received, timeout/);
+      await recover(h, 'w', 'complete', { port });
       expect(() => h.signal('w', 1, 's')).toThrow(/completed by hand|has ended/);
       await over(h);
       expect([begun(h, 'use'), begun(h, 'late')]).toEqual(port === 'received' ? [1, 0] : [0, 1]);
@@ -521,9 +522,9 @@ describe('by hand', () => {
   it('there is nothing to restart, rebind or retry while it waits', async () => {
     const { h } = await start(FLOW());
     await waits(h);
-    await expect(h.recover('w', 'retry', {})).rejects.toThrow('there is nothing to retry');
-    await expect(h.recover('w', 'restart', {})).rejects.toThrow('restart does not apply to wait nodes');
-    await expect(h.recover('w', 'rebind', { block_id: 'b' })).rejects.toThrow();
+    await expect(recover(h, 'w', 'retry', {})).rejects.toThrow('there is nothing to retry');
+    await expect(recover(h, 'w', 'restart', {})).rejects.toThrow('restart does not apply to wait nodes');
+    await expect(recover(h, 'w', 'rebind', { block_id: 'b' })).rejects.toThrow();
     expect([view(h).status, begun(h, 'w')]).toEqual(['waiting', 1]);
   });
 
@@ -531,7 +532,7 @@ describe('by hand', () => {
     const { h } = await start(flow([wait('w', { timeout_sec: 1 })], [['start.out', 'w'], ['w.received', 'done']]));
     await until(h, 'it to time out', () => h.core.node('w').phase === 'done');
     expect(view(h)).toMatchObject({ status: 'timeout', rerunnable: true });
-    await h.recover('w', 'retry', {});
+    await recover(h, 'w', 'retry', {});
     await waits(h, 2);
     expect(() => h.signal('w', 1, 's')).toThrow('timed out at');
     h.signal('w', 2, 's');
@@ -543,9 +544,9 @@ describe('by hand', () => {
     await waits(h);
     h.signal('w', 1, 'sig-1');
     await waits(h, 2);
-    await expect(h.recover('w', 'complete', { port: 'received', expected_iter: 1 })).rejects.toThrow('w is in iteration 2 now, not 1: nothing was done');
+    await expect(recover(h, 'w', 'complete', { port: 'received', expected_iter: 1 })).rejects.toThrow('w is in iteration 2 now, not 1: nothing was done');
     expect([ends(h, 'w').length, view(h)]).toMatchObject([1, { status: 'waiting', iter: 2 }]);
-    await h.recover('w', 'complete', { port: 'received', expected_iter: 2 });
+    await recover(h, 'w', 'complete', { port: 'received', expected_iter: 2 });
     await over(h);
   });
 });

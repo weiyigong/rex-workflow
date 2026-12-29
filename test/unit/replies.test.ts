@@ -16,6 +16,7 @@ import type { ProgramRecord, RexClient } from '../../src/engine/rexClient.ts';
 import { MAX_REPLY_BYTES, type RunInput, inputLine, withReplies } from '../../src/engine/runInputs.ts';
 import { PROVIDERS, type Provider } from '../../src/schema/agents.ts';
 import { parseWorkflowOrThrow } from '../../src/schema/validate.ts';
+import { recover } from './helpers/engine.ts';
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};
@@ -319,7 +320,7 @@ describe('template:synthesize', () => {
 
     // Outside Git, what was previewed is what the run holds, even if the folder changes in between.
     fs.writeFileSync(path.join(dir, '1-ada.txt'), 'changed');
-    const paths = await createRun({ repo: plain, workspaceKind: 'non-git', runId: 'syn', workflow: workflow!, agents, source: null, input: 'Which one?', inputs, params: {}, bindings: { synthesize: 'c' }, worktreesRoot: path.join(tmp, 'wt') });
+    const { paths } = await createRun({ repo: plain, workspaceKind: 'non-git', runId: 'syn', workflow: workflow!, agents, source: null, input: 'Which one?', inputs, params: {}, bindings: { synthesize: 'c' }, worktreesRoot: path.join(tmp, 'wt') });
     expect(paths.runDir).toBe(path.join(tmp, 'state', 'runs', 'syn'));
     expect(fs.readFileSync(path.join(paths.runDir, 'inputs', '1-ada.txt'), 'utf8')).toBe('Use a lexer.');
     expect(fs.statSync(path.join(paths.runDir, 'inputs', '1-ada.txt')).mode & 0o077).toBe(0);
@@ -329,7 +330,7 @@ describe('template:synthesize', () => {
     expect(fs.readdirSync(plain)).toEqual([]);
 
     const host = RunHost.open(plain, 'syn', { rex: rex as unknown as RexClient });
-    await expect(host.recover('synthesize', 'rebind', { block_id: 'b' })).rejects.toThrow(/tab "Bob" is one of the tabs the replies were copied from/);
+    await expect(recover(host, 'synthesize', 'rebind', { block_id: 'b' })).rejects.toThrow(/tab "Bob" is one of the tabs the replies were copied from/);
     host.dispose();
   });
 });

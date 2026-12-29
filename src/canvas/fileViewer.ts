@@ -10,7 +10,7 @@ import { clip } from './inspectorRows.ts';
 import { type FileCheck, GONE } from '../engine/runFiles.ts';
 import { FILE_VIEWER, type RexClient, RexError, type ViewerItem, isBlockClosedError, reasonOf } from '../engine/rexClient.ts';
 
-export type ViewerRex = Pick<RexClient, 'offers' | 'newFileViewer' | 'viewerOpen' | 'viewerReload' | 'closeBlock'>;
+export type ViewerRex = Pick<RexClient, 'offers' | 'newFileViewer' | 'viewerOpen' | 'viewerIndex' | 'viewerReload' | 'closeBlock'>;
 
 /** A file that the user picked, among the files of its step. */
 export interface FilePick {
@@ -216,11 +216,20 @@ export class FileViewerCoordinator {
       if (now !== null) return this.no(asked, now, turn);
       const items = asked.items.filter((i) => this.denies(i.path) === null);
       const pick = { step: asked.step, items, index: items.findIndex((i) => i.path === file) };
+      if (pick.index < 0) return this.no(asked, this.denies(file) ?? GONE, turn); // it changed between the two looks: no other one is opened for it
       const stamp = this.stamp(file);
       const at = this.now();
       const r = await this.o.rex.viewerOpen(id, pick.items, pick.index);
       if (r.status === 'ok' && this.unused === id) this.unused = null; // it is the user's now, whatever happens here
       if (life !== this.life) return merged;
+      // Rex opened the path a moment after it was checked. If something else is there now, that may be what is on screen.
+      const swapped = r.status === 'ok' ? this.o.check?.(file) : null;
+      if (swapped?.status === 'denied') {
+        this.unused = id;
+        this.shown = null;
+        await this.tidy();
+        return this.wanted ? merged : this.no(asked, swapped.why, turn);
+      }
       if (r.status === 'ok') {
         this.shown = { pick, stamp, behind: false, refused: null, denied: null };
         // What was refused after this pick is still news.
@@ -331,8 +340,13 @@ export class FileViewerCoordinator {
     return true;
   }
 
+  /** Only while that very file is on screen: the viewer reads again whatever is there, and another one is none of ours to read. */
   private async reload(id: string, shown: NonNullable<FileViewerCoordinator['shown']>, stamp: string | null): Promise<void> {
     try {
+      const at = await this.o.rex.viewerIndex(id, shown.pick.items.length);
+      if (this.disposed || this.id !== id || this.shown !== shown) return;
+      if (at !== shown.pick.index) return this.fell(shown); // it is asked again with the next look
+      if (this.deny(shown)) return;
       const r = await this.o.rex.viewerReload(id);
       if (this.disposed || this.id !== id || this.shown !== shown) return;
       if (r.status === 'closed') return this.gone();

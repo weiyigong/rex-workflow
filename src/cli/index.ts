@@ -25,10 +25,10 @@ import { runHooks } from './hooks.ts';
 import { PANEL_SLOT, runNew } from './new.ts';
 import { runInitLua } from './initLua.ts';
 import { runSignal } from './signal.ts';
-import { type Workflow, WorkflowSchema, isJsonShell } from '../schema/workflow.ts';
+import { type Workflow, WorkflowSchema, isJsonShell, parseFrozenWorkflow } from '../schema/workflow.ts';
 import { versionLine } from '../version.ts';
-import { cleanPanes, cleanTargets, cleanText, joinSnapshotRefs, paneClaims, worksInWorktree } from './runQueries.ts';
-import { abandonRun } from './runStart.ts';
+import { cleanPanes, cleanText, endedRun, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
+import { abandonRun, silentLaunch } from './runStart.ts';
 import { choiceFor, expandLastArgs, rememberChoice } from './choices.ts';
 import { checkExpectedPlan, parseLaunchArgs, previewWithWorkflow, refusalCode, resolveSource, runPreviewCli, sourceSpec } from './preview.ts';
 import { CliError, WORKFLOW_NAME_RE, activeRuns, decideCanvasTarget, decideNoArgs, loadRepoAgents, newRunId, resolveWorkflowFile, validateFile } from './workflowFiles.ts';
@@ -133,7 +133,7 @@ function loadCore(repo: string, runId: string) {
   const p = runPathsOf(repo, runId);
   const frozen = readJson<{ workflow: unknown }>(p.frozenWorkflow);
   if (!frozen) throw new CliError(`run ${runId}: no frozen workflow`);
-  const wf = WorkflowSchema.parse(frozen.workflow);
+  const wf = parseFrozenWorkflow(frozen);
   return replay(wf, readEvents(p.eventsFile));
 }
 
@@ -290,21 +290,22 @@ async function main(argv: string[]): Promise<number> {
       // The base, instructions files and scripts were previewed (and confirmed) before the daemon was reached:
       // createRun refuses, registering nothing, when they changed in between.
       const confirmed = { ...(preview.base.sha ? { base: { branch: preview.base.branch, sha: preview.base.sha } } : {}), instructions: preview.instructions_digests, scripts: preview.script_digests };
+      let started_at: string;
       try {
         if (workspaceKind === 'git') await ensureRunsExcluded(repo);
-        await createRun({ repo, workspaceKind, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, inputs, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo), expect: confirmed });
+        ({ started_at } = await createRun({ repo, workspaceKind, runId, workflow: wf, agents, source: source.kind === 'file' ? source.path : null, input, inputs, params: a.params, bindings: a.bindings, worktreesRoot: defaultWorktreesRoot(repo), expect: confirmed }));
       } catch (e) {
         c.close();
         if (e instanceof PlanDriftError) throw new CliError(e.message, 3);
         throw e;
       }
       try {
-        await c.call('start_run', { repo, run_id: runId }, 120_000);
+        await c.call('start_run', { repo, run_id: runId, expected_started_at: started_at }, 120_000);
       } catch (e) {
         c.close();
         // Never leave a run registered as active that the user was told did not start: it would start
         // later on its own (and a re-run of this command would start a second one).
-        const how = await abandonRun(repo, runId);
+        const how = await abandonRun(repo, runId, started_at);
         const suffix = `; run ${runId} was stopped`;
         const why = (e as Error).message.endsWith(suffix) ? (e as Error).message.slice(0, -suffix.length) : (e as Error).message;
         throw new CliError(`could not start run ${runId}: ${why}\n${how}`);
@@ -317,6 +318,7 @@ async function main(argv: string[]): Promise<number> {
       // Run sessions are labelled "<workflow name> <run id>" (reconciler createSession).
       process.stdout.write(`started ${runId}${snap?.rex_session ? ` in Rex session "${wf.name} ${runId}" (${snap.rex_session})` : ''}\n`);
       process.stdout.write(`  open it: rex-wf canvas --run ${runId}\n`);
+      if (snap) for (const l of await silentLaunch(new RexClient({ autostart: false }), snap)) process.stdout.write(`  ${l}\n`);
       try {
         // An attached panel is remembered by the agents its panes ran (the panes themselves never are).
         if (source.kind === 'template' && source.name === 'panel' && source.opts.attach) {
@@ -540,16 +542,8 @@ async function main(argv: string[]): Promise<number> {
     case 'clean': {
       const { values } = parseArgs({ args: rest, options: { run: { type: 'string' }, yes: { type: 'boolean' } } });
       const { runId, repo } = await pickRun(values.run);
-      const events = readEvents(runPathsOf(repo, runId).eventsFile);
-      if (!values.yes) {
-        const { claims, unknown } = paneClaims(runId);
-        const spawned = cleanTargets(events);
-        const kept = spawned.flatMap((b) => (claims.get(b) ?? unknown ? [`  protected ${b}: ${claims.get(b) ?? unknown}\n`] : []));
-        process.stdout.write(`would close ${spawned.length - kept.length} spawned pane(s) of ${runId}; re-run with --yes to confirm (branches and worktrees are kept)\n${kept.join('')}`);
-        return 0;
-      }
-      const r = await cleanPanes(new RexClient(), runId, events);
-      process.stdout.write(cleanText(runId, r));
+      const r = await cleanPanes(new RexClient(), runId, endedRun(runId, runPathsOf(repo, runId).eventsFile), undefined, !values.yes);
+      process.stdout.write(cleanText(runId, r, !values.yes));
       return r.failed.length ? 1 : 0;
     }
 

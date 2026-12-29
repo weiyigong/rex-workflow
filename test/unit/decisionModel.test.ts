@@ -11,7 +11,7 @@ import { AUDIT, BASE, GATE, RUN, SHA, decision, delivery, edge, needs, node } fr
 
 const at = (iter = 1) => ({ node_id: 'land_gate', iter });
 const open = (snap = decision(), draft?: string) => new DecisionModel(snap, at(), draft);
-const params = (over: object) => ({ run_id: 'r1', node: 'land_gate', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo', ...over });
+const params = (over: object) => ({ run_id: 'r1', node: 'land_gate', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo', expected_started_at: '', ...over });
 
 describe('the choices of a gate', () => {
   it('name a key only where it picks that choice, for the first nine by place', () => {
@@ -330,5 +330,5 @@ it('the model reads nothing but the schema, so it runs in any host', () => {
     expect(fs.readFileSync(file, 'utf8')).not.toMatch(/\b(process|require|globalThis)\b\.?|import\(/);
   };
   check(path.resolve('src/canvas/decisionModel.ts'));
-  expect(checked.size).toBe(2);
+  expect(checked.size).toBe(3);
 });

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { AgentDefinitionSchema, AgentRefSchema } from './agents.ts';
+import { PROTOCOL_VERSION } from './ipc.ts';
 
 /** SPEC §2.3 node id grammar. `integration` is reserved. */
 export const NODE_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
@@ -208,18 +209,32 @@ export const WorkflowEdgeSchema = z.strictObject({
   ui: Ui,
 });
 
+const checkoutParts = (rel: string): string[] => rel.split('/').filter((p) => p !== '' && p !== '.');
+
 /**
  * Why `rel` cannot be under `workspace_setup.copy_untracked`, or null: it names a file or folder of the checkout, by its
  * path from there. Whether it really leads there is looked at when it is copied (`setupCheckout`).
  */
 export function checkoutPathProblem(rel: string): string | null {
-  const parts = rel.split('/').filter((p) => p !== '' && p !== '.');
+  const parts = checkoutParts(rel);
   if (!noNul(rel)) return 'must not contain NUL';
-  if (rel.startsWith('/') || /^[a-z]:[\\/]/i.test(rel)) return 'must be a path in the checkout, not an absolute one';
+  if (rel.startsWith('/') || /^[a-z]:/i.test(rel)) return 'must be a path in the checkout, not an absolute one or one with a drive';
+  // A name on one system and a way up on another: which one is meant cannot be told.
+  if (rel.includes('\\')) return 'must not contain "\\": folders are separated by "/"';
   if (parts.includes('..')) return 'must not contain ".."';
   if (!parts.length || !rel.trim()) return 'must name a file or folder in the checkout, not all of it';
   return parts[0]!.toLowerCase() === '.git' ? 'must not be in .git: a checkout has its own' : null;
 }
+
+/**
+ * The names on the way to `rel` in the one form that all of `./a//b/`, `a/b/.` and `a/b` have. With a "/" at its end a
+ * path is where a link leads to, and no longer the link.
+ */
+export const checkoutPath = (rel: string): string => checkoutParts(rel).join('/');
+
+/** What a run copies into its checkouts, each path as `checkoutPath`. One that is refused stays as it was written. */
+export const copiedPaths = (wf: { workspace_setup: { copy_untracked: readonly string[] } }): string[] =>
+  wf.workspace_setup.copy_untracked.map((rel) => (checkoutPathProblem(rel) ? rel : checkoutPath(rel)));
 
 export const WorkspaceSetupSchema = z.strictObject({
   commands: z.array(z.string().min(1)).default([]),
@@ -360,6 +375,19 @@ export const WorkflowSchema = z.strictObject({
   notifications: z.array(NotificationHookSchema).default([]),
   ui: Ui,
 });
+
+/**
+ * The workflow in what a run froze (`engine/workflow.json`), as it was written there. `min_protocol` is not of the
+ * workflow: it says from which protocol on an engine can read the run. Throws when this one cannot.
+ */
+export function frozenWorkflowOf(frozen: unknown): Record<string, unknown> {
+  const { min_protocol: min = 0, ...wf } = ((frozen as { workflow?: unknown } | null)?.workflow ?? {}) as Record<string, unknown>;
+  if (typeof min !== 'number' || !(min <= PROTOCOL_VERSION)) throw new Error(`this run needs a newer rex-wf: it was decided on by one of protocol ${String(min)}, and this one has protocol ${PROTOCOL_VERSION}. Upgrade rex-wf, or end the run with the one that it was decided on with`);
+  return wf;
+}
+
+/** The same, checked. Every reader of a run goes through here. */
+export const parseFrozenWorkflow = (frozen: unknown): Workflow => WorkflowSchema.parse(frozenWorkflowOf(frozen));
 
 export type WorkflowInput = z.input<typeof WorkflowSchema>;
 export type Workflow = z.infer<typeof WorkflowSchema>;

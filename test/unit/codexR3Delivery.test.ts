@@ -15,6 +15,7 @@ import { readEvents } from '../../src/engine/eventLog.ts';
 import { RunHost, createRun } from '../../src/engine/reconciler.ts';
 import type { LayoutNode, ProgramRecord, RexClient } from '../../src/engine/rexClient.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
+import { recover } from './helpers/engine.ts';
 
 let tmp = '';
 const saved: Record<string, string | undefined> = {};
@@ -226,14 +227,14 @@ describe('P1: delivery consent needs the explicit hold id', () => {
     await until(host, 'unconfirmed hold', () => holdsOf(host, 'helper').some((h) => unconfirmedPid(h.id) === 5150));
     const unconfirmed = holdsOf(host, 'helper')[0]!;
     // The plain Clear (canvas without a hold id, or `rex-wf recover … clear` without --hold) is refused.
-    await expect(host.recover('helper', 'clear', {})).rejects.toThrow(`--hold ${unconfirmed.id}`);
+    await expect(recover(host, 'helper', 'clear', {})).rejects.toThrow(`--hold ${unconfirmed.id}`);
     await settle(host);
     expect(pointers(rex, block)).toHaveLength(0);
     expect(holdsOf(host, 'helper').map((h) => h.id)).toEqual([unconfirmed.id]);
     const events = readEvents(host.paths.eventsFile);
     expect(events.some((e) => e.t === 'hold_cleared' && e.id === unconfirmed.id)).toBe(false);
     // "Deliver anyway (pid 5150)" names exactly that hold: that is the consent.
-    await host.recover('helper', 'clear', { hold: unconfirmed.id });
+    await recover(host, 'helper', 'clear', { hold: unconfirmed.id });
     await until(host, 'delivered into the editor', () => pointers(rex, block).length === 1);
   });
 
@@ -244,7 +245,7 @@ describe('P1: delivery consent needs the explicit hold id', () => {
     await until(host, 'unconfirmed hold', () => holdsOf(host, 'helper').some((h) => unconfirmedPid(h.id) === 4401));
     const unconfirmed = holdsOf(host, 'helper')[0]!;
     host.emit({ t: 'hold', id: 'helper:1:no_done_after_nudge', node: 'helper', iter: 1, reason: 'no_done_after_nudge', detail: 'x' });
-    await host.recover('helper', 'clear', {});
+    await recover(host, 'helper', 'clear', {});
     expect(holdsOf(host, 'helper').map((h) => h.id)).toEqual([unconfirmed.id]);
     await settle(host);
     expect(pointers(rex, block)).toHaveLength(0);
@@ -265,7 +266,7 @@ describe('P1: a Rebind during pane inspection', () => {
     rex.onStatus = async (b) => {
       if (b !== oldBlock) return;
       rex.onStatus = null;
-      await host.recover('helper', 'rebind', { block_id: newBlock });
+      await recover(host, 'helper', 'rebind', { block_id: newBlock });
     };
     await until(host, 'delivered', () => host.core.node('helper').send === 'done');
     expect(pointers(rex, oldBlock)).toHaveLength(0);
@@ -299,7 +300,7 @@ describe('P2: switching from a gone reuse pane to a spawn', () => {
 describe('P2: Restart fresh bypasses the reused session for that activation', () => {
   it('spawns a new pane with a new session instead of waiting on (or resuming) the root pane', async () => {
     const { host, rex, blk, aSession } = await reuseHeldByEditor();
-    await host.recover('b', 'restart', {});
+    await recover(host, 'b', 'restart', {});
     await until(host, 'b iteration 2 spawned', () => host.core.node('b').iter === 2 && host.core.node('b').spawn === 'done');
     expect(holdsOf(host, 'b')).toHaveLength(0);
     const fresh = host.core.node('b').blockId!;
@@ -319,7 +320,7 @@ describe('P2: Restart fresh bypasses the reused session for that activation', ()
     const { host, rex, blk, aSession } = await reuseHeldByEditor();
     rex.panes.delete(blk);
     // Restart before any pass sees the pane gone.
-    await host.recover('b', 'restart', {});
+    await recover(host, 'b', 'restart', {});
     await until(host, 'b iteration 2 spawned', () => host.core.node('b').iter === 2 && host.core.node('b').spawn === 'done');
     const argv = rex.panes.get(host.core.node('b').blockId!)!.argv.join(' ');
     expect(argv).not.toContain('--resume');

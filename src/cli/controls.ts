@@ -1,7 +1,7 @@
 /** `rex-wf pause|resume|stop|recover`: each names the very run and iteration that it is for, so that the daemon can refuse another one. */
 import { parseArgs } from 'node:util';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
-import { type RunSnapshot, type RunTarget, targetOf } from '../schema/ipc.ts';
+import { type RunSnapshot, type RunTarget, seenHolds, targetOf } from '../schema/ipc.ts';
 import { startOption } from './signal.ts';
 import { CliError } from './workflowFiles.ts';
 
@@ -58,7 +58,8 @@ export async function runRecover(args: string[], deps: ControlDeps): Promise<num
     const { target, snap } = await pinned(c, run, at);
     const now = snap.nodes.find((n) => n.id === node);
     if (!now) throw new CliError(`unknown node "${node}"`);
-    const r = await c.call('recover', { ...target, node, action: action as Action, port: values.port, hold: values.hold, block_id: values.block, expected_iter: want ?? now.iter });
+    // `--hold` says which one to clear; what the run was held by as this looked at it goes along, whatever is asked for.
+    const r = await c.call('recover', { ...target, node, action: action as Action, port: values.port, hold: values.hold, block_id: values.block, expected_iter: want ?? now.iter, expected_holds: seenHolds(snap) });
     (deps.out ?? print)(`${r.detail ?? 'ok'}\n`);
   } finally {
     c.close();

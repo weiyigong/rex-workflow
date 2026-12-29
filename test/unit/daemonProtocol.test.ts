@@ -233,10 +233,10 @@ describe('daemon protocol negotiation', () => {
     const sent: unknown[] = [];
     await fakeDaemon(PROTOCOL_VERSION, 4242, (m, p) => (m === 'hello' ? null : (sent.push((p as { action: string }).action), { ok: true })), ['notify', 'reply_sources']);
     const c = await connectDaemon();
-    const err = await c.call('recover', { ...PINS, node: 'helper', action: 'rebind', block_id: 'b' }).catch((e: unknown) => e);
+    const err = await c.call('recover', { ...PINS, expected_iter: 1, expected_holds: [], node: 'helper', action: 'rebind', block_id: 'b' }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DaemonVersionError);
     expect((err as Error).message).toMatch(/older version.*kill 4242 .*restarts on demand/);
-    await c.call('recover', { ...PINS, node: 'helper', action: 'clear' });
+    await c.call('recover', { ...PINS, expected_iter: 1, expected_holds: [], node: 'helper', action: 'clear' });
     c.close();
     expect(sent).toEqual(['clear']);
   });
@@ -247,7 +247,7 @@ describe('daemon protocol negotiation', () => {
     expect(features).toContain('same_host');
     await fakeDaemon(PROTOCOL_VERSION, 4242, () => ({ ok: true, detail: 'rebound' }), features);
     const c = await connectDaemon();
-    await expect(c.call('recover', { ...PINS, node: 'helper', action: 'rebind', block_id: 'b' })).resolves.toMatchObject({ detail: 'rebound' });
+    await expect(c.call('recover', { ...PINS, expected_iter: 1, expected_holds: [], node: 'helper', action: 'rebind', block_id: 'b' })).resolves.toMatchObject({ detail: 'rebound' });
     c.close();
   });
 
@@ -352,6 +352,74 @@ describe('daemon protocol negotiation', () => {
     const d = new Daemon({ idleExitMs: 0 });
     const handle = (d as unknown as { handle(m: string, p: unknown, s: unknown, f: unknown): Promise<{ protocol: number; pid: number }> }).handle.bind(d);
     expect(await handle('hello', { protocol: PROTOCOL_VERSION, client: 'cli' }, null, () => undefined)).toMatchObject({ protocol: PROTOCOL_VERSION, pid: process.pid });
+  });
+});
+
+describe('who may change something, over a real socket', () => {
+  const CHANGES = ['start_run', 'pause', 'resume', 'stop', 'gate_decide', 'recover', 'signal', 'hook_retry', 'shutdown'] as const;
+  type Answer = { id: number; ok: boolean; result?: unknown; error?: string };
+
+  /** The connections of a real daemon, whose methods only note that they were reached. */
+  async function daemon() {
+    const d = new Daemon({ idleExitMs: 0 }) as any;
+    const reached: string[] = [];
+    const real = d.handle.bind(d);
+    d.handle = async (method: string, params: unknown, sock: unknown) => (method === 'hello' ? real(method, params, sock) : (reached.push(method), { done: method }));
+    const srv = net.createServer((sock) => {
+      conns.add(sock);
+      d.onConnection(sock);
+    });
+    await new Promise<void>((resolve, reject) => void srv.once('error', reject).listen(daemonSocket(), resolve));
+    server = srv;
+    return reached;
+  }
+  /** Sends all of it in one piece, and resolves with one answer for each, by their ids. */
+  async function pipelined(...requests: [method: string, params?: unknown][]): Promise<Answer[]> {
+    const sock = net.connect(daemonSocket());
+    conns.add(sock);
+    sock.write(requests.map(([method, params], id) => `${JSON.stringify({ id, method, params })}\n`).join(''));
+    let buf = '';
+    for await (const chunk of sock) {
+      buf += chunk;
+      if (buf.split('\n').length > requests.length) break;
+    }
+    return buf.trim().split('\n').map((l) => JSON.parse(l) as Answer).sort((a, b) => a.id - b.id);
+  }
+  const hello = (protocol?: unknown): [string, unknown] => ['hello', { client: 'cli', ...(protocol === undefined ? {} : { protocol }) }];
+
+  it('nobody who has not said which protocol they speak', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const reached = await daemon();
+    for (const m of CHANGES) {
+      const [a, b, c] = await pipelined([m, {}], hello(), [m, {}]);
+      expect([a!.ok, b!.ok, c!.ok]).toEqual([false, true, false]);
+      for (const x of [a!, c!]) expect(x.error).toBe(`${m} was refused, and nothing was done: this connection did not say hello first, and this rex-wf daemon needs protocol ${PROTOCOL_VERSION}`);
+    }
+    expect(reached).toEqual([]);
+  });
+
+  it.each([PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1, String(PROTOCOL_VERSION), null])('nobody who speaks protocol %j', async (protocol) => {
+    if (noSockets) return expect(noSockets).toBeNull();
+    const reached = await daemon();
+    for (const m of CHANGES) {
+      const [, x, looks] = await pipelined(hello(protocol), [m, {}], ['status', {}]);
+      expect(x).toMatchObject({ ok: false, error: expect.stringContaining(`this connection speaks protocol ${protocol}`) });
+      expect(looks!.ok).toBe(true); // it may still ask how things are
+    }
+    expect(reached).toEqual(CHANGES.map(() => 'status'));
+  });
+
+  it('whoever says hello with this one, for as long as that is the last thing they said, and for no other connection', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const reached = await daemon();
+    const answers = await pipelined(hello(PROTOCOL_VERSION), ...CHANGES.map((m): [string, unknown] => [m, {}]), hello(PROTOCOL_VERSION - 1), ['stop', {}], hello(PROTOCOL_VERSION), ['pause', {}]);
+    expect(answers.map((a) => a.ok)).toEqual([true, ...CHANGES.map(() => true), true, false, true, true]);
+    expect(reached).toEqual([...CHANGES, 'pause']);
+    expect((await pipelined(['stop', {}]))[0]!.ok).toBe(false);
+    expect(reached).toHaveLength(CHANGES.length + 1);
+    const c = await connectDaemon({ autostart: false }); // what every client of rex-wf does
+    await expect(c.call('shutdown', {} as never)).resolves.toEqual({ done: 'shutdown' });
+    c.close();
   });
 });
 
@@ -497,7 +565,7 @@ describe('rex-wf run starts from the base it previewed', () => {
       const answer: Handler = (method, params) => (method === 'signal' ? (asked.push(params), { status, node: 'ci', iter: 1, signal: 'ci.done' }) : { ok: true, runs: [] });
       await fakeDaemon(PROTOCOL_VERSION, 4242, answer, features);
       expect((await run(wait, 'new', 'received')).stdout).toContain('started new');
-      expect(await signal('--data', 'a=1', '--summary', 'ok')).toEqual({ code: 0, stdout: 'delivered: ci.done to ci iteration 1 of new\n', stderr: '' });
+      expect(await signal('--data', 'a=1', '--summary', 'ok')).toMatchObject({ code: 0, stdout: 'delivered: ci.done to ci iteration 1 of new\n', stderr: expect.stringContaining('warning: without --started-at this is for whichever run has the id new now') });
       expect(asked).toEqual([{ run_id: 'new', node: 'ci', iter: 1, signal_id: 's1', data: { a: '1' }, summary: 'ok' }]);
       status = 'duplicate';
       const again = await signal('--json');

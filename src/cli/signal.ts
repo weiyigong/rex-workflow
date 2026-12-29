@@ -71,9 +71,10 @@ export function parseSignalArgs(args: readonly string[]): SignalRequest & { json
   return { run_id: v.run!, node: v.node!, iter, signal_id: v['signal-id']!, data: Object.fromEntries(data), summary: v.summary ?? null, ...(started ? { expected_started_at: started } : {}), json: !!given.json };
 }
 
-export async function runSignal(args: readonly string[], out: (s: string) => void = (s) => void process.stdout.write(s)): Promise<number> {
+export async function runSignal(args: readonly string[], out: (s: string) => void = (s) => void process.stdout.write(s), warn: (s: string) => void = (s) => void process.stderr.write(s)): Promise<number> {
   const { json, ...req } = parseSignalArgs(args);
   if (!findRunRepo(req.run_id)) throw new CliError(`run "${req.run_id}" not found`);
+  if (!req.expected_started_at) warn(`warning: without --started-at this is for whichever run has the id ${req.run_id} now, also a later one than the one you mean. rex-wf status shows the whole command\n`);
   const c = await connectDaemon();
   try {
     const known: DaemonFeature = 'wait_signal';

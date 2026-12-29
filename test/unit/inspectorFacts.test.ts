@@ -125,7 +125,7 @@ describe('only what is in the run is read', () => {
       const floated: any[] = [];
       Object.assign(t.a.rex, { sessionOf: async () => 's', listBlocks: async () => [{ block_id: 'block:me', window_id: 'w' }], newFloating: async (...x: unknown[]) => void floated.push(x) });
       await t.press('v');
-      if (self) expect(floated.map((x) => x[2].argv.slice(4))).toEqual([[output]]);
+      if (self) expect(floated.map((x) => x[2].argv.slice(5))).toEqual([['./nodes/coder_1/iter-4/output.md']]);
       else expect(t.screen().join('\n')).not.toMatch(/SECRET|▸ diff\.patch/);
       await t.press(key('esc'));
       floated.length = 0;

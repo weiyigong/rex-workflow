@@ -13,6 +13,7 @@ import type { RexClient } from '../../src/engine/rexClient.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
 import { agree } from './helpers/decision.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
+import { recover } from './helpers/engine.ts';
 
 let tmp = '';
 const savedState = process.env.REX_WF_STATE_DIR;
@@ -145,12 +146,12 @@ describe('P1: a land command is verified against the approved SHA', () => {
     const refs = fs.existsSync(host.paths.refsFile) ? JSON.parse(fs.readFileSync(host.paths.refsFile, 'utf8')) : {};
     expect(refs.landed_sha).toBeUndefined();
     // Clearing the hold without landing re-verifies and holds again.
-    await host.recover('land', 'clear', {});
+    await recover(host, 'land', 'clear', {});
     await until(host, 'land hold again', () => host.core.isHeld('land'));
     expect(host.core.node('land').phase).toBe('active');
     // Land it by hand, then clear: the engine verifies and completes.
     sh(repo, 'merge', '-q', '--ff-only', approved);
-    await host.recover('land', 'clear', {});
+    await recover(host, 'land', 'clear', {});
     await until(host, 'end', () => host.ended);
     expect(host.core.state.ended?.outcome).toBe('completed');
     expect(JSON.parse(fs.readFileSync(host.paths.refsFile, 'utf8')).landed_sha).toBe(approved);
@@ -306,7 +307,7 @@ describe('P2: Re-integrate incorporates the new base', () => {
   it('merges the new base into the integration branch, keeping integrated rounds, and lands', async () => {
     const { repo, host, branch, newBase } = await toBaseMoved('b.txt', 'unrelated\n');
     const before = sh(repo, 'rev-parse', branch);
-    await host.recover('land', 'reintegrate', {});
+    await recover(host, 'land', 'reintegrate', {});
     // The integration now contains both the new base and the round integrated before.
     sh(repo, 'merge-base', '--is-ancestor', newBase, branch);
     sh(repo, 'merge-base', '--is-ancestor', before, branch);
@@ -322,7 +323,7 @@ describe('P2: Re-integrate incorporates the new base', () => {
   it('on a conflict leaves the integration untouched and the run held', async () => {
     const { repo, host, integ, branch } = await toBaseMoved('f1.txt', 'base version\n');
     const before = sh(repo, 'rev-parse', branch);
-    await expect(host.recover('land', 'reintegrate', {})).rejects.toThrow(/conflicts; nothing was changed/);
+    await expect(recover(host, 'land', 'reintegrate', {})).rejects.toThrow(/conflicts; nothing was changed/);
     expect(sh(repo, 'rev-parse', branch)).toBe(before);
     expect(sh(integ, 'status', '--porcelain')).toBe('');
     expect([...host.core.state.holds.values()].some((h) => h.reason === 'base_moved')).toBe(true);
@@ -336,7 +337,7 @@ describe('P2: Re-integrate incorporates the new base', () => {
     sh(repo, 'commit', '-q', '--allow-empty', '-m', 'base moved');
     host.emit({ t: 'hold', id: 'round_integrate:1:base_moved', node: 'round_integrate', iter: 1, reason: 'base_moved', detail: 'test' });
     const before = sh(repo, 'rev-parse', branch);
-    await expect(host.recover('round_integrate', 'reintegrate', {})).rejects.toThrow(/updating the integration branch right now/);
+    await expect(recover(host, 'round_integrate', 'reintegrate', {})).rejects.toThrow(/updating the integration branch right now/);
     expect(sh(repo, 'rev-parse', branch)).toBe(before);
   });
 });

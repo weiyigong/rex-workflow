@@ -15,6 +15,7 @@ import { readRunsIndex } from '../../src/engine/runsIndex.ts';
 import { sha256 } from '../../src/engine/fsutil.ts';
 import type { LayoutNode, ProgramRecord, RexClient } from '../../src/engine/rexClient.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
+import { recover } from './helpers/engine.ts';
 
 let tmp = '';
 const saved: Record<string, string | undefined> = {};
@@ -229,7 +230,7 @@ describe('P1: attach delivery needs a positively safe foreground agent', () => {
     expect(h.detail).toMatch(/runs `vim`.*not a claude agent/);
     expect(h.detail).toMatch(/Clear this hold to deliver anyway/);
     // The human chooses "deliver anyway" (naming the hold they saw): exactly that process receives the task.
-    await host.recover('helper', 'clear', { hold: h.id });
+    await recover(host, 'helper', 'clear', { hold: h.id });
     await until(host, 'delivered', () => pointers(rex, block).length === 1);
     expect(host.core.node('helper').send).toBe('done');
   });
@@ -277,7 +278,7 @@ describe('P1: attach delivery needs a positively safe foreground agent', () => {
     const shown = holdsOf(host, 'helper')[0]!.id;
     // The agent restarts (new pid, still silent) before the human clears the old hold.
     rex.panes.get(block)!.fg = { pid: 4246, name: 'claude' };
-    await host.recover('helper', 'clear', { hold: shown });
+    await recover(host, 'helper', 'clear', { hold: shown });
     await until(host, 'new hold', () => holdsOf(host, 'helper').some((h) => h.id.includes('/4246')));
     expect(pointers(rex, block)).toHaveLength(0);
   });
@@ -315,14 +316,14 @@ describe('P1: recovery actions are validated in the daemon', () => {
     const { host } = await setup(soloFlow());
     await until(host, 'worker spawned', () => host.core.node('worker').spawn === 'done');
     // `test` never ran: its worker has not finished.
-    await expect(host.recover('test', 'retry', {})).rejects.toThrow(/test has never run/);
+    await expect(recover(host, 'test', 'retry', {})).rejects.toThrow(/test has never run/);
     // A command behind an undecided gate.
-    await expect(host.recover('after', 'retry', {})).rejects.toThrow(/after has never run/);
-    await expect(host.recover('gate', 'retry', {})).rejects.toThrow(/gates are decided/);
-    await expect(host.recover('test', 'restart', {})).rejects.toThrow(/restart applies to agent nodes/);
-    await expect(host.recover('start', 'retry', {})).rejects.toThrow(/start/);
-    await expect(host.recover('test', 'clear', {})).rejects.toThrow(/no hold/);
-    await expect(host.recover('test', 'complete', { port: 'ok' })).rejects.toThrow(/not running/);
+    await expect(recover(host, 'after', 'retry', {})).rejects.toThrow(/after has never run/);
+    await expect(recover(host, 'gate', 'retry', {})).rejects.toThrow(/gates are decided/);
+    await expect(recover(host, 'test', 'restart', {})).rejects.toThrow(/restart applies to agent nodes/);
+    await expect(recover(host, 'start', 'retry', {})).rejects.toThrow(/start/);
+    await expect(recover(host, 'test', 'clear', {})).rejects.toThrow(/no hold/);
+    await expect(recover(host, 'test', 'complete', { port: 'ok' })).rejects.toThrow(/not running/);
     await settle(host);
     for (const id of ['test', 'after', 'gate']) {
       expect(host.core.node(id).pending).toHaveLength(0);
@@ -337,10 +338,10 @@ describe('P1: recovery actions are validated in the daemon', () => {
     await until(host, 'worker spawned', () => host.core.node('worker').spawn === 'done');
     finish(host, 'worker', 1);
     await until(host, 'test running', () => host.core.node('test').shell === 'started');
-    await expect(host.recover('worker', 'retry', {})).rejects.toThrow(/already completed/);
-    await host.recover('test', 'retry', {});
+    await expect(recover(host, 'worker', 'retry', {})).rejects.toThrow(/already completed/);
+    await recover(host, 'test', 'retry', {});
     await until(host, 'test iter 2', () => host.core.node('test').iter === 2 && host.core.node('test').shell === 'started');
-    await host.recover('test', 'complete', { port: 'ok' });
+    await recover(host, 'test', 'complete', { port: 'ok' });
   });
 });
 
@@ -352,7 +353,7 @@ describe('P2: a fresh restart gets the original task', () => {
   it('restarting a first-round worker repeats the original prompt, not the re-entry prompt', async () => {
     const { host } = await setup(soloFlow());
     await until(host, 'worker spawned', () => host.core.node('worker').spawn === 'done');
-    await host.recover('worker', 'restart', {});
+    await recover(host, 'worker', 'restart', {});
     await until(host, 'worker iter 2 spawned', () => host.core.node('worker').iter === 2 && host.core.node('worker').spawn === 'done');
     const prompt = fs.readFileSync(path.join(host.paths.iterDir('worker', 2), 'prompt.md'), 'utf8');
     expect(prompt).toContain('ORIGINAL TASK: build the widget');
@@ -385,7 +386,7 @@ describe('P2: a fresh restart gets the original task', () => {
     expect(warm).not.toContain('## Original task');
     // The pane dies; Restart fresh starts a new session that has never seen the task.
     rex.panes.clear();
-    await host.recover('worker', 'restart', {});
+    await recover(host, 'worker', 'restart', {});
     await until(host, 'worker iter 3 spawned', () => host.core.node('worker').iter === 3 && host.core.node('worker').spawn === 'done');
     const cold = fs.readFileSync(path.join(host.paths.iterDir('worker', 3), 'prompt.md'), 'utf8');
     expect(cold).toContain('Previous check did not pass');
@@ -408,7 +409,7 @@ describe('P2: Rebind re-delivers an unfinished task to the new pane', () => {
     rex.panes.delete(old);
     await until(host, 'missing_attach', () => holdsOf(host, 'helper').some((h) => h.reason === 'missing_attach'));
     const spare = rex.addPane('spare', { pid: 4302, name: 'claude' }, rex.idle(4302));
-    await host.recover('helper', 'rebind', { block_id: spare });
+    await recover(host, 'helper', 'rebind', { block_id: spare });
     await until(host, 'delivered to the spare', () => pointers(rex, spare).length === 1);
     expect(host.core.node('helper').iter).toBe(2);
     expect(pointers(rex, spare)[0]!.text).toContain(':helper:2]');
@@ -445,10 +446,10 @@ describe('P2: Rebind re-delivers an unfinished task to the new pane', () => {
     await until(host, 'delivered', () => host.core.node('helper').send === 'done');
     expect(host.snapshot().bindings).toEqual({ helper: mine, checker: theirs });
     expect(host.snapshot().nodes.find((n) => n.id === 'checker')!.block_id).toBeNull(); // not reached: no delivery pane yet
-    await expect(host.recover('helper', 'rebind', { block_id: theirs })).rejects.toThrow(`pane ${theirs} is already bound to slot "checker"; pick another pane`);
+    await expect(recover(host, 'helper', 'rebind', { block_id: theirs })).rejects.toThrow(`pane ${theirs} is already bound to slot "checker"; pick another pane`);
     expect(host.snapshot().bindings).toEqual({ helper: mine, checker: theirs });
     // Its own pane again is fine (an agent restarted in it).
-    await host.recover('helper', 'rebind', { block_id: mine });
+    await recover(host, 'helper', 'rebind', { block_id: mine });
   });
 
   // Review finding: the ownership check ran before the pane inspection awaits, so two concurrent
@@ -475,7 +476,7 @@ describe('P2: Rebind re-delivers an unfinished task to the new pane', () => {
     };
     const { host } = await setup(wf, { rex, bindings: { helper: mine, checker: theirs } });
     await until(host, 'delivered', () => host.core.node('helper').send === 'done');
-    const results = await Promise.allSettled([host.recover('helper', 'rebind', { block_id: spare }), host.recover('checker', 'rebind', { block_id: spare })]);
+    const results = await Promise.allSettled([recover(host, 'helper', 'rebind', { block_id: spare }), recover(host, 'checker', 'rebind', { block_id: spare })]);
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
     const lost = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
     expect(String(lost.reason)).toMatch(`pane ${spare} is already bound to slot`);
@@ -491,7 +492,7 @@ describe('P2: Rebind re-delivers an unfinished task to the new pane', () => {
     await until(host, 'delivered', () => host.core.node('helper').send === 'done');
     const spare = rex.addPane('spare', { pid: 4304, name: 'claude' }, rex.idle(4304));
     finish(host, 'helper', 1);
-    await host.recover('helper', 'rebind', { block_id: spare });
+    await recover(host, 'helper', 'rebind', { block_id: spare });
     await until(host, 'ended', () => host.ended);
     expect(pointers(rex, spare)).toHaveLength(0);
     expect(host.core.node('helper').iter).toBe(1);
@@ -674,7 +675,7 @@ describe('P2: codex / agy session ids are captured while the agent runs', () => 
     // The agent dies before `done`: Resume relaunches the same thread.
     rex.panes.clear();
     await until(host, 'dead', () => holdsOf(host, 'worker').some((h) => h.reason === 'dead_agent'), 10_000);
-    await host.recover('worker', 'resume', {});
+    await recover(host, 'worker', 'resume', {});
     const pane = [...rex.panes.values()].at(-1)!;
     expect(pane.argv.slice(0, 3)).toEqual(['codex', 'resume', 'thread-live-1']);
   });
@@ -693,7 +694,7 @@ describe('P2: codex / agy session ids are captured while the agent runs', () => 
     rex.panes.clear();
     await until(host, 'dead', () => holdsOf(host, 'worker').some((h) => h.reason === 'dead_agent'), 10_000);
     const before = rex.panes.size;
-    await expect(host.recover('worker', 'resume', {})).rejects.toThrow(/no resumable codex session/);
+    await expect(recover(host, 'worker', 'resume', {})).rejects.toThrow(/no resumable codex session/);
     expect(rex.panes.size).toBe(before);
     expect(holdsOf(host, 'worker').some((h) => h.reason === 'dead_agent')).toBe(true);
   });
@@ -778,7 +779,7 @@ describe('re-review: createRun holds the run to the confirmed plan', () => {
     const rex = new FakeRex();
     rex.agentName = 'codex';
     const { repo, runId, run } = await tryCreate(undefined);
-    const paths = await run;
+    const { paths } = await run;
     const frozen = JSON.parse(fs.readFileSync(paths.frozenWorkflow, 'utf8'));
     delete frozen.instructions;
     fs.writeFileSync(paths.frozenWorkflow, JSON.stringify(frozen));

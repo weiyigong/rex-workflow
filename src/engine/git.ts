@@ -210,7 +210,7 @@ async function stageWorking(dir: string, env: Record<string, string>, exclude: r
   if (exclude.length) await git(dir, ['reset', '-q', 'HEAD', '--', ...exclude.map((p) => `:(top,literal)${p}`)], { env });
 }
 
-export async function snapshot(dir: string, ref: string, message: string, exclude: readonly string[] = [], trackedOnly = false): Promise<string> {
+export async function snapshot(dir: string, ref: string, message: string, exclude: readonly string[] = [], trackedOnly = false, still: () => void = () => undefined): Promise<string> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-idx-'));
   const index = path.join(tmpDir, 'index');
   const env = { GIT_INDEX_FILE: index };
@@ -225,6 +225,7 @@ export async function snapshot(dir: string, ref: string, message: string, exclud
         : await gitOut(dir, ['commit-tree', tree, '-p', head, '-m', message], {
             env: { GIT_AUTHOR_NAME: 'rex-wf', GIT_AUTHOR_EMAIL: 'rex-wf@localhost', GIT_COMMITTER_NAME: 'rex-wf', GIT_COMMITTER_EMAIL: 'rex-wf@localhost' },
           });
+    still();
     await git(dir, ['update-ref', ref, sha]);
     return sha;
   } finally {

@@ -24,12 +24,28 @@ export interface LaunchContext {
   mcpDoneConfig?: string | null;
 }
 
+/** What an agent may do beyond what the user's own settings of its program allow, or by which rules it asks. */
+export interface Grant {
+  /** What its program is given for that: `launchArgv` has exactly these, in this order, next to each other. */
+  args: string[];
+  /** The same in words. */
+  says: string;
+}
+
+/** The words for what `autoArgs` are. */
+export const AUTO = 'works without asking';
+
+/** What of a launch the grants depend on; all of it is known before a run is started, but for the paths. */
+export type GrantContext = Pick<LaunchContext, 'bin' | 'nodesDir' | 'cwd' | 'agent' | 'mcpDoneConfig'>;
+
 export interface ProviderAdapter {
   readonly id: Provider;
   /** CLI binary name. */
   readonly binary: string;
   /** What `mode: "auto"` adds to its command line. Without it the agent asks as the user's own settings of it say. */
   readonly autoArgs: readonly string[];
+  /** Every grant of a launch, in both modes. `launchArgv` is made from the same ones. */
+  grants(ctx: GrantContext): Grant[];
   /** argv (no shell) for a fresh launch / resume / fork. Prompt pointer travels in argv (zero race). */
   launchArgv(ctx: LaunchContext): string[];
   /** Whether resume / fork are supported by this adapter (M0-S1/S2/S4/S5). */

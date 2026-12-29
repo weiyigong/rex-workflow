@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { RexClient, TERMINAL, shellBlock } from '../../src/engine/rexClient.ts';
 import type { GateAnswer } from '../../src/schema/ipc.ts';
 import { blockServer } from './blockServer.ts';
 import { BIN, type Env, SERVER, attachedPanes, cli, consentTo, daemonPid, events, git, ipc, isolatedServerOk, makeEnv, status, stopDaemon, teardown, template, waitFor } from './harness.ts';
@@ -33,17 +34,11 @@ async function start(e: Env, run: string, ...args: string[]): Promise<void> {
 const started = new Set<string>();
 /** Ends the session of a run and the canvas in it, which would start the daemon again as soon as it is gone. */
 async function closeCanvas({ rex_session, canvas_block }: { rex_session: string | null; canvas_block: string | null }): Promise<void> {
-  if (rex_session && canvas_block && alive(canvas_block)) execFileSync('rex', ['-S', SERVER, '--autostart=false', 'kill', rex_session], { stdio: 'ignore', timeout: 10_000 });
-  await waitFor('the canvas to close', () => !canvas_block || !alive(canvas_block), 10_000);
+  if (rex_session && canvas_block && (await alive(canvas_block))) execFileSync('rex', ['-S', SERVER, '--autostart=false', 'kill', rex_session], { stdio: 'ignore', timeout: 10_000 });
+  await waitFor('the canvas to close', async () => !canvas_block || !(await alive(canvas_block)), 10_000);
 }
-const alive = (b: string): boolean => {
-  try {
-    execFileSync('rex', ['-S', SERVER, '--autostart=false', 'block', 'call', '-s', b, '-b', b, 'size', '-'], { input: '{}', stdio: ['pipe', 'ignore', 'ignore'] });
-    return true;
-  } catch {
-    return false;
-  }
-};
+/** Whether Rex has the pane. A Rex that does not answer is no pane that is gone: that throws. */
+const alive = (b: string): Promise<boolean> => new RexClient({ server: SERVER, autostart: false }).blockExists(b);
 
 /** solo, with a second test of the same commit that ends when the file `late` is next to the repository. */
 function solo(): object {
@@ -192,6 +187,29 @@ describe.skipIf(!ok)('Phase 5.1 acceptance (isolated Rex)', { timeout: 150_000 }
     expect([entry().status, events(e, 'cut').length, ran()]).toEqual(['ended', length, 1]);
   });
 
+  it('5.1.8 · what was confirmed is what starts, with the task from a file as that is then; another plan starts nothing', async () => {
+    const e = makeEnv('p51-plan', { ...gated, params: { word: 'ran' } });
+    const [task, file] = [path.join(e.dir, 'task.md'), path.join(e.repo, '.rex-wf', 'workflows', 'wf.json')];
+    fs.writeFileSync(task, 'as it was at the preview');
+    const plan = async () => (JSON.parse((await cli(e, ['preview', 'wf', '--param', 'word=x', '--json'])).stdout) as { plan_sha: string }).plan_sha;
+    const run = (id: string, sha: string) => cli(e, ['run', 'wf', '--param', 'word=x', '--input-file', task, `--expect-plan=${sha}`, '--run-id', id]);
+    const seen = await plan();
+    // The plan does not hold the text of the task: PLAN_NOTE says so to whoever confirms.
+    const text = 'line one\n\n"quoted" $HOME `x` {{run.id}} é\n';
+    fs.writeFileSync(task, text);
+    expect(await plan()).toBe(seen);
+    const ok = await run('planned', seen);
+    expect(ok.code, ok.stderr).toBe(0);
+    cleanups.push(() => teardown(e, 'planned'));
+    await waits(e, 'planned', 'sign');
+    expect(events(e, 'planned')[0]).toMatchObject({ t: 'run_started', input: text });
+
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('echo ran', 'echo other'));
+    const no = await run('drifted', seen);
+    expect([no.code, no.stderr]).toEqual([3, expect.stringMatching(/the launch plan changed since it was confirmed; nothing was started[\s\S]*echo other/)]);
+    expect(fs.existsSync(runDir(e, 'drifted'))).toBe(false);
+  });
+
   it('5.1.5 · clean --yes leaves the pane that another active run has borrowed, and closes it once that is over', async () => {
     const one = (over: object) => ({
       version: 1, name: 'one', agents: { worker: { provider: 'claude', mode: 'auto' } },
@@ -212,16 +230,16 @@ describe.skipIf(!ok)('Phase 5.1 acceptance (isolated Rex)', { timeout: 150_000 }
 
     const clean = (...args: string[]) => cli(e, ['clean', '--run', 'owner', ...args]);
     const dry = await clean();
-    expect([dry.code, dry.stdout.includes('guest'), alive(pane)]).toEqual([0, true, true]);
+    expect([dry.code, dry.stdout.includes('guest'), await alive(pane)]).toEqual([0, true, true]);
     const kept = await clean('--yes');
-    expect([kept.code, alive(pane)]).toEqual([0, true]);
+    expect([kept.code, await alive(pane)]).toEqual([0, true]);
     expect(kept.stdout).toMatch(/closed 0 pane\(s\), 0 gone, 1 protected, 0 failed[\s\S]*protected \S+: run guest uses it: it is bound to its slot me/);
     expect((await nodeOf(e, 'guest', 'sign')).status).toBe('waiting on you');
 
     expect(ipc(e, 'gate_decide', { run_id: 'guest', node: 'sign', iter: 1, choice: 'approved', note: null, confirm_sha: null })).toEqual({ ok: true });
     await ended(e, 'guest');
     expect((await clean('--yes')).stdout).toContain('closed 1 pane(s), 0 gone, 0 protected, 0 failed');
-    await waitFor('the pane to close', () => !alive(pane));
+    await waitFor('the pane to close', async () => !(await alive(pane)));
     expect((await clean('--yes')).stdout).toContain('closed 0 pane(s), 1 gone, 0 protected, 0 failed');
   });
 });
@@ -235,6 +253,17 @@ describe.skipIf(!ok)('Phase 5.1, when the plugin goes away (isolated Rex 1.1)', 
     nodes: [{ id: 'start', type: 'start' }, { id: 'step', type: 'shell', cwd: 'repo', cmd }, { id: 'done', type: 'end', outcome: 'completed' }],
     edges: [{ from: 'start.out', to: 'step' }, { from: 'step.ok', to: 'done' }],
   });
+  const until = (file: string) => `while [ ! -f ${r.at(file)} ]; do [ -d ${r.base} ] || exit 9; sleep 0.1; done`;
+  const asks = {
+    version: 1, name: 'asks', nodes: [{ id: 'start', type: 'start' }, { id: 'step', type: 'gate', choices: [{ id: 'yes', label: 'Yes' }] }, { id: 'done', type: 'end' }],
+    edges: [{ from: 'start.out', to: 'step' }, { from: 'step.yes', to: 'done' }],
+  };
+  /** Its report comes while the plugin is gone, and then it goes on. */
+  const reports = {
+    version: 1, name: 'reports',
+    nodes: [{ id: 'start', type: 'start' }, { id: 'step', type: 'shell', cwd: 'repo', cmd: until('report') }, { id: 'told', type: 'report', template: 'half of it' }, { id: 'rest', type: 'shell', cwd: 'repo', cmd: until('go') }, { id: 'done', type: 'end' }],
+    edges: [{ from: 'start.out', to: 'step' }, { from: 'step.ok', to: 'told' }, { from: 'told.out', to: 'rest' }, { from: 'rest.ok', to: 'done' }],
+  };
   beforeAll(async () => {
     // The plugin of `init-lua --plugin`, by a script that does not start it while there is a file `down`.
     fs.mkdirSync(r.at('home'));
@@ -244,8 +273,8 @@ describe.skipIf(!ok)('Phase 5.1, when the plugin goes away (isolated Rex 1.1)', 
     fs.writeFileSync(r.at('plugin.sh'), `[ ! -e ${r.at('down')} ] || exit 1\nexec "$@"\n`);
     fs.writeFileSync(r.at('init.lua'), wrapped);
     await r.start();
-    e = makeEnv('p51-dead', flow(`while [ ! -f ${r.at('go')} ]; do [ -d ${r.base} ] || exit 9; sleep 0.1; done`), {}, r.runEnv, (repo) =>
-      fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'fails.json'), JSON.stringify(flow('exit 3'))));
+    e = makeEnv('p51-dead', flow(until('go')), {}, r.runEnv, (repo) =>
+      Object.entries({ fails: flow('exit 3'), asks, reports }).forEach(([name, wf]) => fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', `${name}.json`), JSON.stringify(wf))));
   }, 60_000);
   afterAll(async () => {
     try {
@@ -255,40 +284,55 @@ describe.skipIf(!ok)('Phase 5.1, when the plugin goes away (isolated Rex 1.1)', 
     }
   }, 40_000);
 
-  it('5.1.6 · doctor says that nothing alerts from a native canvas, and what does', async () => {
-    const check = async () => {
-      const { stdout } = await cli(e, ['doctor', '--json']);
-      return (JSON.parse(stdout) as { checks: { name: string; status: string; hint?: string }[] }).checks.find((c) => c.name === 'notifications')!;
-    };
-    expect(await check()).toMatchObject({ status: 'warn', hint: expect.stringContaining('Needs You') });
-    if (process.platform !== 'darwin') return;
+  const check = async () => {
+    const { stdout } = await cli(e, ['doctor', '--json']);
+    return (JSON.parse(stdout) as { checks: { name: string; status: string; hint?: string }[] }).checks.find((c) => c.name === 'notifications')!;
+  };
+  it('5.1.6 · doctor says that nothing alerts from a native canvas, and where to look', async () => {
+    expect(await check()).toMatchObject({ status: 'warn', hint: expect.stringContaining('Needs You'), details: { canvas: 'native', silent: ['gate', 'hold', 'finish'], off: [] } });
+  });
+
+  it('5.1.6 · with the alerts of macOS turned on, something does', async ({ task }) => {
+    if (process.platform !== 'darwin') {
+      task.meta.unexercised = 'the alerts of macOS: this is another system';
+      return;
+    }
     expect((await cli(e, ['notify', '--gate', 'rex,macos', '--hold', 'rex,macos', '--finish', 'rex,macos'])).code).toBe(0);
     expect(await check()).toMatchObject({ status: 'pass' });
     expect((await cli(e, ['notify', '--gate', 'rex', '--hold', 'rex', '--finish', 'rex'])).code).toBe(0); // no test alerts anybody
   });
 
-  it('5.1.7 · a run that works and one that is held each get one terminal canvas, and the empty block stays', async () => {
+  it('5.1.7 · a run that works, one that is held, one that asks and one that reports meanwhile each get one terminal canvas, and the empty block stays; one that is open in another canvas gets none', async () => {
     const begin = async (run: string, wf: string) => {
       const done = await cli(e, ['run', wf, '--input', 'x', '--run-id', run]);
       expect(done.code, done.stderr).toBe(0);
       const v = await waitFor('the canvas', async () => { const x = await status(e, run); return x.canvas_block ? x : null; });
       expect((await r.blocksOf(v.rex_session!)).map((x) => x.flavor)).toEqual([CANVAS]);
+      expect(done.stdout).toContain('nothing alerts you of: gate, hold, finish (it opened as a Canvas block). What waits is in Needs You: rex block new com.rexwf.needs_you');
       return { run, s: v.rex_session!, b: v.canvas_block! };
     };
-    const runs = [await begin('works', 'wf'), await begin('held', 'fails')];
+    const runs = [await begin('works', 'wf'), await begin('held', 'fails'), await begin('asks', 'asks'), await begin('reports', 'reports')];
+    const mine = await begin('mine', 'wf');
+    // Somebody has this one open in a terminal of their own, all along.
+    const own = (await new RexClient({ server: r.address, autostart: false }).newWindow(mine.s, { label: 'mine', focus: false, layout: shellBlock({ label: 'mine', argv: [BIN, 'canvas', '--run', 'mine'], cwd: e.repo, env: e.env as Record<string, string> }) })).block_ids[0]!;
+    await waitFor('the canvas of the user', async () => (await r.text(own)).includes('mine'), 20_000);
     await waitFor('the hold', async () => (await status(e, 'held')).holds.length === 1);
     expect((await nodeOf(e, 'works', 'step')).status).toBe('working');
 
     fs.writeFileSync(r.at('down'), '');
     process.kill((await r.plugin()).pid, 'SIGKILL');
+    fs.writeFileSync(r.at('report'), '');
+    await waitFor('the report', async () => (await nodeOf(e, 'reports', 'rest')).status === 'working');
     for (const { run, s, b } of runs) {
       const other = await waitFor(`a terminal canvas of ${run}`, async () => (await r.blocksOf(s)).find((x) => x.block_id !== b), 60_000);
-      expect(other.flavor).not.toBe(CANVAS);
-      await waitFor('the canvas in it', async () => (await r.text(other.block_id)).includes(run === 'held' ? 'held' : 'works'), 20_000).catch(async (err: Error) => { throw new Error(`${err.message}\n${await r.text(other.block_id)}`); });
+      expect(other.flavor).toBe(TERMINAL);
+      await waitFor('the canvas in it', async () => (await r.text(other.block_id)).includes(run), 20_000).catch(async (err: Error) => { throw new Error(`${err.message}\n${await r.text(other.block_id)}`); });
       expect((await status(e, run)).canvas_block).toBe(other.block_id);
     }
     await new Promise((done) => setTimeout(done, 7000)); // twice as long as between two looks
     for (const { s, b } of runs) expect([(await r.blocksOf(s)).length, (await r.blocksOf(s)).some((x) => x.block_id === b)]).toEqual([2, true]);
+    expect((await r.blocksOf(mine.s)).map((x) => x.block_id).sort()).toEqual([mine.b, own].sort());
+    expect((await status(e, 'mine')).canvas_block).toBe(mine.b);
     // Nothing of it changed a run. By hand it opens anywhere, too.
     expect((await nodeOf(e, 'works', 'step')).status).toBe('working');
     expect((await cli(e, ['canvas', '--run', 'works', '--once'])).stdout).toContain('works');

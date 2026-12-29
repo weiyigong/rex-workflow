@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { choiceArgs, choiceFor, lastChoice, rememberChoice } from '../../src/cli/choices.ts';
 import { TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
 import { type PaneProbe, buildPreview, planSha } from '../../src/cli/preview.ts';
+import { startedAtOf } from '../../src/engine/eventLog.ts';
 import { stopRunOffline, RunHost, createRun } from '../../src/engine/reconciler.ts';
 import type { ProviderProbe } from '../../src/engine/providers/detect.ts';
 import type { RexClient } from '../../src/engine/rexClient.ts';
@@ -220,7 +221,7 @@ describe('a run outside Git', () => {
 
   it('keeps every artifact under the state dir, survives a restart, and never reads or writes the folder', async () => {
     const dir = plainDir();
-    const paths = await create(dir, 'r-plain');
+    const { paths } = await create(dir, 'r-plain');
     expect(paths.runDir).toBe(path.join(state, 'runs', 'r-plain'));
     expect(readRunsIndex()['r-plain']).toMatchObject({ repo: dir, workspace_kind: 'non-git', artifacts_dir: paths.runDir });
     expect(findRunRepo('r-plain', '/')).toBe(dir);
@@ -274,7 +275,7 @@ describe('a run outside Git', () => {
 
   it('done says what to do when the agent may not write to the run folder, and records nothing', async () => {
     const dir = plainDir();
-    const paths = await create(dir, 'r-sandboxed');
+    const { paths } = await create(dir, 'r-sandboxed');
     const { rex, sent } = fakeRex();
     const host = open(dir, 'r-sandboxed', rex);
     await until(host, () => sent.length === 3);
@@ -309,11 +310,11 @@ describe('a run outside Git', () => {
     const asGit = (runId: string) => createRun({ repo: dir, runId, workflow, agents, source: null, input: 'x', params: {}, bindings: BIND3, worktreesRoot: path.join(tmp, 'wt') });
     await expect(asGit('r-kind')).rejects.toThrow(/already used by/);
     expect(fs.existsSync(path.join(dir, '.rex-wf'))).toBe(false);
-    expect((await asGit('r-git')).runDir).toBe(path.join(dir, '.rex-wf', 'runs', 'r-git'));
+    expect((await asGit('r-git')).paths.runDir).toBe(path.join(dir, '.rex-wf', 'runs', 'r-git'));
     expect(Object.keys(readRunsIndex()['r-git']!).sort()).toEqual(['repo', 'rex_session', 'run_id', 'started_at', 'status', 'workflow', 'worktrees_root']);
     expect(runPathsOf(dir, 'r-kind').runDir).toBe(path.join(state, 'runs', 'r-kind'));
     expect(() => reserveRunId({ run_id: 'r-kind', repo: '/other', workflow: 'x', status: 'active', started_at: '' })).toThrow(/already used by/);
-    await stopRunOffline(dir, 'r-kind');
+    await stopRunOffline(dir, 'r-kind', startedAtOf(runPathsOf(dir, 'r-kind').eventsFile)!);
     expect(readRunsIndex()['r-kind']!.status).toBe('ended');
   });
 });

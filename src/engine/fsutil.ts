@@ -61,6 +61,16 @@ export async function writeFileAtomicAsync(file: string, data: string | Uint8Arr
   return false;
 }
 
+/** What was renamed or made in a folder is there for good only after this. */
+export function syncDir(dir: string): void {
+  const fd = fs.openSync(dir, 'r');
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function writeJsonAtomic(file: string, value: unknown, mode?: number): void {
   writeFileAtomic(file, JSON.stringify(value, null, 2) + '\n', mode);
 }

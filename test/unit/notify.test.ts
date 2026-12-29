@@ -5,10 +5,11 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CanvasApp } from '../../src/canvas/app.ts';
 import { runNotify } from '../../src/cli/notify.ts';
+import { silentLaunch } from '../../src/cli/runStart.ts';
 import { Daemon } from '../../src/engine/daemon.ts';
-import { type Notice, Notifier, macosArgv, noticesOf, notifyFile, readNotifyPrefs, writeNotifyPrefs } from '../../src/engine/notify.ts';
+import { type Notice, Notifier, canvasAlertNotes, effectiveChannels, launchAlertLines, macosArgv, noticesOf, notifyFile, readNotifyPrefs, silentEvents, writeNotifyPrefs } from '../../src/engine/notify.ts';
 import { createRun } from '../../src/engine/reconciler.ts';
-import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { type NodeView, type RunSnapshot, targetOf } from '../../src/schema/ipc.ts';
 import { needsAttention } from '../../src/schema/attention.ts';
 import { parseWorkflowOrThrow } from '../../src/schema/validate.ts';
 
@@ -83,11 +84,53 @@ describe('preferences', () => {
   });
 });
 
+describe('which of them tell anybody', () => {
+  const rex: Parameters<typeof silentEvents>[0] = { gate: ['rex'], hold: ['rex'], finish: ['rex'] };
+  const p = (o: object) => ({ ...rex, ...o });
+
+  it.each<[string, boolean, string, object, string[]]>([
+    ['Rex only, in a Canvas block of macOS', true, 'darwin', {}, ['gate', 'hold', 'finish']],
+    ['the same in a terminal', false, 'darwin', {}, []],
+    ['macOS and sound beside it, in a Canvas block', true, 'darwin', { gate: ['rex', 'macos'], hold: ['sound'] }, ['finish']],
+    ['the same on Linux: neither does anything there', true, 'linux', { gate: ['rex', 'macos'], hold: ['sound'] }, ['gate', 'hold', 'finish']],
+    ['the same on Linux in a terminal: only what Rex is not told of', false, 'linux', { gate: ['rex', 'macos'], hold: ['sound'] }, ['hold']],
+    ['what was turned off is not silent, but off', true, 'linux', { gate: [], hold: ['macos'] }, ['hold', 'finish']],
+  ])('%s', (_what, native, platform, prefs, silent) => {
+    expect(silentEvents(p(prefs), { native, platform })).toEqual(silent);
+    for (const e of ['gate', 'hold', 'finish'] as const) expect(effectiveChannels(p(prefs), e, { native, platform }).length > 0).toBe(!silent.includes(e) && p(prefs)[e].length > 0);
+  });
+
+  it('are named at a launch, with what does tell, and with nothing that would do nothing', () => {
+    expect(launchAlertLines(p({}), 'OPEN', 'darwin')).toEqual([
+      'nothing alerts you of: gate, hold, finish (it opened as a Canvas block). What waits is in Needs You: OPEN',
+      'macOS alerts: rex-wf notify --gate rex,macos --hold rex,macos --finish rex,macos',
+    ]);
+    // An event that is off is not turned on by the way.
+    expect(launchAlertLines(p({ hold: [], finish: ['macos'] }), 'OPEN', 'darwin')[1]).toBe('macOS alerts: rex-wf notify --gate rex,macos');
+    expect(launchAlertLines(p({}), 'OPEN', 'linux')).toHaveLength(1);
+    expect(launchAlertLines(p({ gate: ['macos'], hold: ['sound'], finish: [] }), 'OPEN', 'darwin')).toEqual([]);
+    expect(canvasAlertNotes(p({}), 'linux').join()).not.toContain('macOS');
+    expect(canvasAlertNotes(p({}), 'darwin')[0]).toBe('No alerts from here (gate, hold, finish): see Needs You · macOS alerts: rex-wf doctor');
+  });
+
+  it('are only looked for where the run did open as a Canvas block', async () => {
+    const asked: string[] = [];
+    const rexWith = (flavor: string | null) => ({ listBlocks: async (s: string) => (asked.push(s), flavor === null ? Promise.reject(new Error('x')) : [{ block_id: 'b1', flavor }]) }) as never;
+    const run = { rex_session: 's1', canvas_block: 'b1' };
+    expect((await silentLaunch(rexWith('com.rexwf.canvas'), run, p({}), 'darwin'))[0]).toContain('rex block new com.rexwf.needs_you');
+    expect(await silentLaunch(rexWith('com.superlogical.terminal.shell'), run, p({}), 'darwin')).toEqual([]);
+    expect(await silentLaunch(rexWith(null), run, p({}), 'darwin')).toEqual([]);
+    expect(asked).toEqual(['s1', 's1', 's1']);
+    expect(await silentLaunch(rexWith('com.rexwf.canvas'), run, p({ gate: ['macos'], hold: [], finish: ['sound'] }), 'darwin')).toEqual([]);
+    expect(asked).toHaveLength(3);
+  });
+});
+
 describe('notices', () => {
   it('are a waiting gate, each hold, a stall and the end; ordinary progress is none', () => {
     const of = (s: RunSnapshot) => [...noticesOf(s)].map(([k, n]) => [k, n.event, n.body]);
     expect(of(snap([{ id: 'a' }, { id: 'q', status: 'quiet' }]))).toEqual([]);
-    expect(of(snap([gate(3), held('w:1:dead_agent')]))).toEqual([['gate/review/3', 'gate', 'Review: your decision'], ['hold/w:1:dead_agent', 'hold', 'w: dead agent']]);
+    expect(of(snap([gate(3), held('w:1:dead_agent')]))).toEqual([['gate/review/3', 'gate', 'Run r1 · Review: your decision'], ['hold/w:1:dead_agent', 'hold', 'Run r1 · w: dead agent']]);
     expect(of(snap([], { state: 'paused', detail: 'stalled' }))).toEqual([['stalled', 'hold', 'Run r1 is stalled']]);
     expect(of(snap([], { state: 'paused', detail: 'you paused' }))).toEqual([]);
     expect(of(snap([gate()], { state: 'ended', detail: 'completed' }))).toEqual([['ended', 'finish', 'Run r1: completed']]);
@@ -111,11 +154,11 @@ describe('Notifier', () => {
     n.follow(engine());
     n.update(engine(), snap([gate(), held('a')]));
     n.update(engine(), snap([gate(), held('a')]));
-    expect(sent).toEqual(['macos Review: your decision', 'sound Review: your decision']);
+    expect(sent).toEqual(['macos Run r1 · Review: your decision', 'sound Run r1 · Review: your decision']);
     n.update(engine(), snap([held('a')]));
     n.update(engine(), snap([gate(2), held('a')]));
     n.update(engine(), snap([], { state: 'ended', detail: 'completed' }));
-    expect(sent.slice(2)).toEqual(['macos Review: your decision', 'sound Review: your decision']);
+    expect(sent.slice(2)).toEqual(['macos Run r1 · Review: your decision', 'sound Run r1 · Review: your decision']);
   });
 
   it('a restart, a replay and a channel turned on later repeat nothing; a hold raised again is told again', () => {
@@ -129,7 +172,7 @@ describe('Notifier', () => {
     expect([...first.sent, ...second.sent]).toEqual([]);
     second.n.update(engine(), snap([gate()]));
     second.n.update(engine(), snap([gate(), held('a')]));
-    expect(second.sent).toEqual(['macos w: dead agent', 'sound w: dead agent']);
+    expect(second.sent).toEqual(['macos Run r1 · w: dead agent', 'sound Run r1 · w: dead agent']);
   });
 
   it('a run that ended before anyone kept count is no news', () => {
@@ -163,7 +206,7 @@ describe('the daemon', () => {
     const repo = path.join(tmp, 'plain');
     fs.mkdirSync(repo);
     const { workflow } = parseWorkflowOrThrow({ version: 1, name: 'ask', nodes: [{ id: 'start', type: 'start' }, { id: 'ok', label: 'Go on?', type: 'gate' }, { id: 'done', type: 'end', outcome: 'completed' }], edges: [{ from: 'start.out', to: 'ok' }, { from: 'ok.approved', to: 'done' }, { from: 'ok.rejected', to: 'done' }] }, {});
-    const paths = await createRun({ repo, workspaceKind: 'non-git', runId: 'r1', workflow, agents: {}, source: null, input: '', params: {}, bindings: {}, worktreesRoot: tmp });
+    const { paths } = await createRun({ repo, workspaceKind: 'non-git', runId: 'r1', workflow, agents: {}, source: null, input: '', params: {}, bindings: {}, worktreesRoot: tmp });
     const sent: Notice[] = [];
     const rex = new Proxy(
       { server: null, createSession: async () => ({ session_id: 's', block_ids: ['c'], window_id: 'w' }), blockExists: async () => true, process: async () => ({ foreground: { pid: 1, name: 'node' } }), programStatus: async () => [] } as Record<string | symbol, unknown>,
@@ -197,15 +240,15 @@ describe('the daemon', () => {
     const a = daemon();
     await a.handle('start_run', { repo, run_id: 'r1' }, null);
     await until(() => sent.length > 0);
-    expect(sent.map((n) => n.body)).toEqual(['Go on?: your decision']);
+    expect(sent.map((n) => n.body)).toEqual(['Run r1 · Go on?: your decision']);
     stop(a);
 
     const b = await look();
     expect(b.run.nodes.find((n) => n.id === 'ok')!.status).toBe('waiting on you');
     expect(sent).toHaveLength(1);
-    expect(await b.d.handle('gate_decide', { run_id: 'r1', node: 'ok', iter: 1, choice: 'approved' }, null)).toMatchObject({ ok: true });
+    expect(await b.d.handle('gate_decide', { ...targetOf(b.run), node: 'ok', iter: 1, choice: 'approved' }, null)).toMatchObject({ ok: true });
     await until(() => sent.length > 1);
-    expect(sent.map((n) => [n.event, n.body])).toEqual([['gate', 'Go on?: your decision'], ['finish', 'Run r1: completed']]);
+    expect(sent.map((n) => [n.event, n.body])).toEqual([['gate', 'Run r1 · Go on?: your decision'], ['finish', 'Run r1: completed']]);
     stop(b.d);
 
     // Looking at the finished run again, with or without the record, is no news either.
@@ -237,7 +280,7 @@ describe('the daemon', () => {
       for (let i = 0; i < 200 && !sent.length; i++) await new Promise((r) => setTimeout(r, 50));
       for (let i = 0; i < 3; i++) (h.publish(), await h.kick());
       expect(sent).toHaveLength(1);
-      expect(sent[0]).toMatch(how === 'held' ? /^macos hold rex-wf · bg step: / : /^macos finish rex-wf · bg Run .*completed/);
+      expect(sent[0]).toMatch(how === 'held' ? new RegExp(`^macos hold rex-wf · bg Run ${runId} · step: `) : /^macos finish rex-wf · bg Run .*completed/);
       expect(sent.join()).not.toContain('PRIVATE TASK');
       for (const lines of got) expect(lines.length).toBeGreaterThan(0);
       for (const [id, x] of [...d.hosts]) d.evict(id, x);

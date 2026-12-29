@@ -11,10 +11,11 @@ import { runFiles } from '../../src/canvas/homeData.ts';
 import { FactReader } from '../../src/canvas/inspectorFacts.ts';
 import { isWritten } from '../../src/canvas/inspectorModel.ts';
 import { palette } from '../../src/canvas/renderer.ts';
-import { GONE, NO_FILE, OUTSIDE, PAGER_COPY_SH, copyForPager, readChecked } from '../../src/engine/runFiles.ts';
+import { CIRCLE, GONE, MAX_COPY, NOWHERE, NO_FILE, OUTSIDE, PAGER_COPY_SH, checkFile, copyForPager, readChecked, readText } from '../../src/engine/runFiles.ts';
 import { runPathsOf } from '../../src/engine/runsIndex.ts';
 import { Navigator } from '../../src/plugin/navigator.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { FakePanes, agentRun } from './helpers/agents.ts';
 import { GATE, RUN, decision, node } from './helpers/decision.ts';
 import { events, newRun, pending, until } from './helpers/engine.ts';
 import { settle, setupBlocks } from './helpers/plugin.ts';
@@ -48,6 +49,8 @@ const TRAPS: [string, (p: string) => void, string][] = [
   ['nothing', () => {}, GONE],
   ['a link out of the run', (p) => fs.symlinkSync(secret, p), OUTSIDE],
   ['a link to a link out of the run', (p) => (fs.symlinkSync(secret, `${p}.2`), fs.symlinkSync(`${p}.2`, p)), OUTSIDE],
+  ['a link to itself', (p) => fs.symlinkSync(path.basename(p), p), CIRCLE],
+  ['a link that leads nowhere', (p) => fs.symlinkSync(path.join(root, 'no', 'such'), p), NOWHERE],
   ['a folder', (p) => void fs.mkdirSync(p), NO_FILE],
   ['a FIFO, which would never end', (p) => void execFileSync('mkfifo', [p]), NO_FILE],
 ];
@@ -96,6 +99,16 @@ describe.each(TRAPS)('%s', (_what, trap, why) => {
     expect(text).toContain('the summary');
     expect(text).not.toContain(SECRET);
     expect(text.includes(why)).toBe(why !== GONE);
+  });
+
+  it('is no reason to show the report of an earlier iteration for the last one', () => {
+    const p = runPathsOf(repo, 'r1');
+    for (const i of [1, 2]) fs.mkdirSync(path.join(p.nodesDir, 'report', `iter-${i}`), { recursive: true });
+    fs.writeFileSync(path.join(p.nodesDir, 'report', 'iter-1', 'report.md'), 'the old report');
+    trap(path.join(p.nodesDir, 'report', 'iter-2', 'report.md'));
+    const r = runFiles({ run_id: 'r1', repo, workflow: 'w', status: 'ended', started_at: '2026-01-01T00:00:00.000Z' });
+    const text = shown(new FileView('Reports', r.files, r.root));
+    expect([text.includes('the old report'), text.includes(why)]).toEqual(why === GONE ? [true, false] : [false, true]); // no second one was written yet
   });
 
   it('is not read for the Inspector', () => {
@@ -147,6 +160,28 @@ describe('a file that is swapped for a link', () => {
   });
 });
 
+describe('what is there and cannot be looked at', () => {
+  it('is refused, and only what is not there is gone', () => {
+    const file = at('nodes/a/iter-1/output.md');
+    fs.writeFileSync(file, 'fine');
+    expect(checkFile(path.join(file, 'x'), root)).toEqual({ status: 'gone' }); // below a file
+    const folder = path.dirname(file);
+    fs.chmodSync(folder, 0);
+    try {
+      expect(checkFile(file, root)).toEqual({ status: 'denied', why: 'not readable: permission denied' });
+    } finally {
+      fs.chmodSync(folder, 0o700);
+    }
+  });
+
+  it('is not read at all when it is larger than it may be', () => {
+    const file = at('result.json');
+    fs.writeFileSync(file, 'x'.repeat(11));
+    expect(readText(file, root, 11)).toHaveLength(11);
+    expect(() => readText(file, root, 10)).toThrow('larger than 10 bytes');
+  });
+});
+
 describe('the pager', () => {
   it('gets private copies, which cannot be swapped and are gone afterwards', () => {
     const file = at('nodes/a/iter-1/output.md');
@@ -158,6 +193,65 @@ describe('the pager', () => {
     fs.symlinkSync(secret, file);
     expect(execFileSync('/bin/sh', ['-c', PAGER_COPY_SH, 'sh', copy.dir, ...copy.names], { cwd: copy.dir, env: { ...process.env, PAGER: 'cat' }, encoding: 'utf8' })).toBe('fine');
     expect(fs.existsSync(copy.dir)).toBe(false);
+  });
+
+  it('takes the name of a file for a name, whatever it begins with', () => {
+    const names = ['-n', '+G', "a b'$(x).md"];
+    names.forEach((n) => fs.writeFileSync(at(n), `text of ${n}\n`));
+    fs.symlinkSync('-n', at('nodes-output.md'));
+    const copy = copyForPager([...names, 'nodes-output.md'].map((n) => path.join(root, n)), root);
+    const run = (PAGER: string) => execFileSync('/bin/sh', ['-c', PAGER_COPY_SH.replace(/trap 'rm[^;]*;/, ''), 'sh', copy.dir, ...copy.names], { cwd: copy.dir, env: { PATH: process.env.PATH, PAGER }, encoding: 'utf8' });
+    try {
+      for (const pager of ['cat', "awk '{ print }'", 'X=1 cat -u']) expect(run(pager), pager).toBe(names.map((n) => `text of ${n}\n`).join(''));
+    } finally {
+      fs.rmSync(copy.dir, { recursive: true });
+    }
+  });
+
+  it('gets all of a file of exactly the limit, and is told where one is cut', () => {
+    const file = at('nodes/a/iter-1/output.md');
+    const size = (n: number) => {
+      fs.writeFileSync(file, '');
+      fs.truncateSync(file, n);
+      const copy = copyForPager([file], root);
+      const to = path.join(copy.dir, copy.names[0]!);
+      const end = fs.readFileSync(to).subarray(MAX_COPY).toString();
+      fs.rmSync(copy.dir, { recursive: true });
+      return end;
+    };
+    expect(size(MAX_COPY)).toBe('');
+    expect(size(MAX_COPY + 1)).toContain('cut here by rex-wf');
+  });
+
+  it('gets all that was read, also where one write takes only a part', () => {
+    const file = at('nodes/a/iter-1/output.md');
+    const text = 'all of it '.repeat(100);
+    fs.writeFileSync(file, text);
+    const write = fs.writeSync;
+    const spy = vi.spyOn(fs, 'writeSync').mockImplementation(((fd: number, buf: Uint8Array, from = 0) => write(fd, buf, from, Math.min(7, buf.length - from))) as never);
+    const copy = copyForPager([file], root);
+    spy.mockRestore();
+    expect(fs.readFileSync(path.join(copy.dir, copy.names[0]!), 'utf8')).toBe(text);
+    fs.rmSync(copy.dir, { recursive: true });
+  });
+
+  it('has copies of a week ago removed that nobody removed, and nothing else', () => {
+    vi.stubEnv('TMPDIR', tmp);
+    const file = at('nodes/a/iter-1/output.md');
+    fs.writeFileSync(file, 'fine');
+    const old = new Date(Date.now() - 8 * 86_400_000);
+    const make = (name: string, mode = 0o700, when = old) => {
+      fs.mkdirSync(path.join(tmp, name), { mode });
+      fs.writeFileSync(path.join(tmp, name, 'x'), '');
+      fs.utimesSync(path.join(tmp, name), when, when);
+    };
+    make('rexwf-view-stale1');
+    make('rexwf-view-fresh1', 0o700, new Date());
+    make('rexwf-view-other1', 0o755);
+    make('rexwf-view-of-mine');
+    fs.symlinkSync(path.join(tmp, 'rexwf-view-fresh1'), path.join(tmp, 'rexwf-view-link01'));
+    const copy = copyForPager([file], root);
+    expect(fs.readdirSync(tmp).filter((n) => n.startsWith('rexwf-view-') && path.join(tmp, n) !== copy.dir).sort()).toEqual(['rexwf-view-fresh1', 'rexwf-view-link01', 'rexwf-view-of-mine', 'rexwf-view-other1']);
   });
 
   it('of a block is never given a path of the run, and no pane is opened for a file that is refused', async () => {
@@ -247,7 +341,7 @@ describe('a run', () => {
     expect(view()).toMatchObject({ artifact: file });
     fs.rmSync(file);
     fs.symlinkSync(secret, file);
-    expect(view()).toMatchObject({ artifact: null, refused_artifacts: [{ file, why: OUTSIDE }] });
+    expect(view()).toMatchObject({ artifact: null, refused_artifacts: [{ file, why: OUTSIDE, at: 0 }] });
     expect(view().artifacts).not.toContain(file);
     host.dispose();
   });
@@ -263,8 +357,43 @@ describe('a run', () => {
     expect(order(was)).toEqual([file, other]);
     expect(order(new DecisionModel(decision({ gate: refused }), target))).toEqual([file, other]);
 
+    // One in the middle, in a decision that knew it before and in one that is opened now. All come from the daemon with their places.
+    const files = [file, other, `${RUN}/nodes/coder/iter-2/output.md`];
+    const middle = { artifact: file, artifacts: [file, files[2]!], refused_artifacts: [{ file: other, why: OUTSIDE, at: 1 }] };
+    const all = (m: DecisionModel) => m.evidence.map((x) => x.file).filter((f) => files.includes(f));
+    const knew = new DecisionModel(decision({ gate: { artifacts: files } }), target);
+    knew.observe(decision({ gate: middle }));
+    expect([all(knew), all(new DecisionModel(decision({ gate: middle }), target))]).toEqual([files, files]);
+
     const log = `${RUN}/nodes/test/iter-1/shell.log`;
     const at = (over: Partial<NodeView>): RunSnapshot => ({ ...decision({ nodes: [node('test', { type: 'shell', status: 'working', finished_at: null, ...over })] }), state: 'running' });
     expect([{ artifact: log }, { refused_artifacts: [{ file: log, why: OUTSIDE }] }, {}].map((x) => isWritten(at(x), log))).toEqual([true, true, false]);
   });
+});
+
+describe('what the engine reads back of what a step wrote', () => {
+  it('is never something outside the run, and nothing that it would wait for', async () => {
+    const rex = new FakePanes();
+    const { repo: at, host } = await agentRun(path.join(tmp, 'agents'), 'r-swapped', {
+      version: 1, name: 'swapped',
+      nodes: [{ id: 'start', type: 'start' }, { id: 'work', type: 'agent', agent: 'claude', pack: false, prompt: 'x' }, { id: 'done', type: 'end' }],
+      edges: [{ from: 'start.out', to: 'work' }, { from: 'work.done', to: 'done' }],
+    }, rex);
+    await until(host, 'the agent', () => host.core.node('work').spawn === 'done');
+    host.dispose();
+    // It would hang, and not fail, if it waited for a pipe.
+    const out = JSON.parse(execFileSync(process.execPath, [path.join(import.meta.dirname, 'helpers', 'swapped.ts'), at, 'r-swapped'], { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL' })) as Record<string, unknown>;
+    expect(JSON.stringify(out)).not.toContain('FROM-OUTSIDE');
+    expect(Object.keys(out).filter((k) => k.endsWith('written'))).toEqual([]);
+    const of = (what: string) => Object.entries(out).filter(([k]) => k.startsWith(`${what}: `)).map(([, v]) => v);
+    for (const v of of('result')) expect(v).toEqual(['active', expect.stringContaining('invalid result.json')]);
+    for (const what of ['review', 'commit', 'exit']) expect(of(what), what).toEqual([null, null, null, null, null]);
+    for (const v of of('diff')) expect(v).toEqual(expect.any(String));
+    for (const v of of('pid')) expect(v).toEqual([null, false]);
+    for (const v of of('log')) expect(v).toEqual([[], true, true]);
+    for (const v of of('new log')) expect(v).toEqual([0, 'mine\n']);
+    expect(of('brief')).toEqual([0, 0, 0, 0, 0]);
+    for (const v of of('handed over')) expect(v).toContain('what it said');
+    expect(Object.keys(out)).toHaveLength(55);
+  }, 45_000);
 });

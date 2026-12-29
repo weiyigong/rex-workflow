@@ -246,7 +246,7 @@ describe('CanvasApp Rebind uses the pane picker', () => {
     expect(dump).toContain('Rebind slot "a" (agent_a) to a pane');
     expect(dump.split('\n').at(-1)).toContain('Rebind slot "a" to the pane you pick');
     await a.onKey(named('enter'));
-    expect(calls).toEqual([{ method: 'recover', params: { run_id: 'r1', expected_repo: '/repo', expected_started_at: '', node: 'agent_a', action: 'rebind', block_id: 'b-cl', expected_iter: 1 } }]);
+    expect(calls).toEqual([{ method: 'recover', params: { run_id: 'r1', expected_repo: '/repo', expected_started_at: '', node: 'agent_a', action: 'rebind', block_id: 'b-cl', expected_iter: 1, expected_holds: [] } }]);
     expect(a.mode.kind).toBe('normal');
     expect(a.message.text).toBe('rebound agent_a');
   });

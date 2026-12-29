@@ -614,7 +614,7 @@ describe('workspace', () => {
       return { repo, dir, outside: path.join(side, 'outside'), copy: (...copy_untracked: string[]) => setupCheckout(wfWith({ copy_untracked }), paths, dir) };
     };
 
-    it.each(['/etc/hosts', '../outside/key', 'a/../../outside/key', '.', './', 'a\0b', '.git/config'])('refuses %j, in the run and when the workflow is validated', async (rel) => {
+    it.each(['/etc/hosts', '../outside/key', 'a/../../outside/key', '.', './', 'a\0b', '.git/config', './.git/', 'a\\..\\..\\key', '\\\\host\\share\\key', 'c:key', 'C:/key'])('refuses %j, in the run and when the workflow is validated', async (rel) => {
       const { copy } = await checkout();
       await expect(copy(rel)).rejects.toThrow('is not copied: it must');
       const found = validateWorkflow(wfWith({ copy_untracked: [rel] }));
@@ -636,6 +636,73 @@ describe('workspace', () => {
         await expect(copy(rel), rel).rejects.toThrow('leads out of the main checkout');
         expect(fs.lstatSync(path.join(dir, rel), { throwIfNoEntry: false })).toBeUndefined();
       }
+    });
+
+    /** Every file below `dir`, with what is in it: nothing may be different, more or less. */
+    const tree = (dir: string): string[] => (fs.readdirSync(dir, { recursive: true, withFileTypes: true })).map((e) => {
+      const at = path.join(e.parentPath, e.name);
+      return `${path.relative(dir, at)}=${e.isFile() ? fs.readFileSync(at, 'utf8') : e.isSymbolicLink() ? fs.readlinkSync(at) : '/'}`;
+    }).sort();
+
+    it.each(['assets', 'assets/', 'assets/.', './assets//', 'assets/././'])('leaves what a link at the target leads to as it is: %j', async (rel) => {
+      const { repo, dir, outside, copy } = await checkout();
+      write(repo, 'assets/key', 'new');
+      write(repo, 'assets/sub/deep', 'new');
+      write(outside, 'sub/deep', 'old');
+      const was = tree(outside);
+      fs.symlinkSync(outside, path.join(dir, 'assets'));
+      await expect(copy(rel)).rejects.toThrow('it is a folder, and a link in the new checkout');
+      expect([tree(outside), fs.readlinkSync(path.join(dir, 'assets'))]).toEqual([was, outside]);
+    });
+
+    it.each([
+      ['a file where the target has a folder', (r: string) => write(r, 'assets/a/b', 'file'), (d: string) => write(d, 'assets/a/b/mine', 'x')],
+      ['a folder where it has a file', (r: string) => write(r, 'assets/a/b/c', 'file'), (d: string) => write(d, 'assets/a/b', 'mine')],
+    ])('refuses %s before it changes anything', async (_what, source, target) => {
+      const { repo, dir, outside, copy } = await checkout();
+      write(repo, 'assets/0first', 'new');
+      source(repo);
+      target(dir);
+      fs.symlinkSync(outside, path.join(dir, 'assets', 'out'));
+      const was = [tree(path.join(dir, 'assets')), tree(outside)];
+      await expect(copy('assets/')).rejects.toThrow(/assets\/a\/b is not copied: it is a folder/);
+      expect([tree(path.join(dir, 'assets')), tree(outside)]).toEqual(was);
+    });
+
+    it('a file that goes where a folder on the way leads out, deep in what is copied, changes nothing there', async () => {
+      const { repo, dir, outside, copy } = await checkout();
+      write(repo, 'assets/in/key', 'new');
+      fs.mkdirSync(path.join(dir, 'assets'));
+      fs.symlinkSync(outside, path.join(dir, 'assets', 'in'));
+      const was = tree(outside);
+      await expect(copy('assets')).rejects.toThrow('assets/in is not copied');
+      expect(tree(outside)).toEqual(was);
+    });
+
+    it('makes no link that stays in the main checkout and would lead out of the new one', async () => {
+      const { repo, dir, outside, copy } = await checkout();
+      write(repo, 'target/file', 'ours');
+      write(repo, 'links/own', 'ours');
+      fs.symlinkSync('../target/file', path.join(repo, 'links', 'file'));
+      fs.symlinkSync(path.join(repo, 'target', 'file'), path.join(repo, 'links', 'absolute'));
+      fs.symlinkSync('own', path.join(repo, 'links', 'fine'));
+      fs.symlinkSync(outside, path.join(dir, 'target'));
+      const warnings = await copy('links');
+      expect(fs.readdirSync(path.join(dir, 'links')).sort()).toEqual(['fine', 'own']);
+      expect(warnings.join('\n')).toMatch(/links was copied without links\/absolute, links\/file: a link that would lead out of the new checkout/);
+    });
+
+    it('looks at a link once more when what was copied later is on its way', async () => {
+      const { repo, dir, outside, copy } = await checkout();
+      write(repo, 'real/x/file', 'ours');
+      fs.mkdirSync(path.join(repo, 'later'));
+      fs.symlinkSync('../real/x', path.join(repo, 'later', 'x'));
+      fs.mkdirSync(path.join(repo, 'first'));
+      fs.symlinkSync('../later/x/file', path.join(repo, 'first', 'file'));
+      fs.mkdirSync(path.join(dir, 'real'));
+      fs.symlinkSync(outside, path.join(dir, 'real', 'x'));
+      const warnings = (await copy('first', 'later')).filter((w) => w.includes('would lead out'));
+      expect([fs.readdirSync(path.join(dir, 'first')), fs.readdirSync(path.join(dir, 'later')), warnings.length]).toEqual([[], [], 2]);
     });
 
     it('leaves such a link out of a folder, and says so', async () => {

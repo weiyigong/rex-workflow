@@ -1,4 +1,5 @@
 /** UX.3a in the canvas: the card over the graph, and the files read from it, with and without Rex. */
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,7 @@ import { CanvasApp } from '../../src/canvas/app.ts';
 import { readHead } from '../../src/canvas/fileView.ts';
 import { SpriteLayer } from '../../src/canvas/sprites.ts';
 import { type Key, type KeyName, type Mouse, Term } from '../../src/canvas/term.ts';
+import { PAGER_COPY_SH } from '../../src/engine/runFiles.ts';
 import type { NodeView } from '../../src/schema/ipc.ts';
 import { decision, needs } from './helpers/decision.ts';
 
@@ -23,6 +25,7 @@ beforeEach(() => {
   fs.mkdirSync(gateDir, { recursive: true });
   vi.stubEnv('REX_WF_STATE_DIR', tmp);
   vi.stubEnv('REX_BLOCK', '');
+  vi.stubEnv('TMPDIR', tmp); // for copies whose pager never runs
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -116,7 +119,13 @@ describe('files read from the card', () => {
     await c.press('enter', 'v');
     expect(c.opened).toHaveLength(1);
     expect(c.opened[0].slice(0, 2)).toEqual(['s1', 'w1']);
-    expect(c.opened[0][2]).toMatchObject({ label: 'view Review file', argv: ['/bin/sh', '-c', 'most "$@"', 'sh', file], cwd: gateDir });
+    expect(c.opened[0][2]).toMatchObject({ label: 'view Review file', argv: ['/bin/sh', '-c', PAGER_COPY_SH, 'sh', expect.any(String), expect.stringMatching(/^\.\/.*gate\.md$/)], env: { PAGER: 'most' } });
+    // A copy: what is put in its place before the pager opens it changes nothing.
+    fs.rmSync(file);
+    fs.symlinkSync('/etc/hosts', file);
+    const { argv, cwd } = c.opened[0][2];
+    expect(execFileSync(argv[0], argv.slice(1), { cwd, env: { PATH: process.env.PATH, PAGER: 'cat' }, encoding: 'utf8' })).toBe('x');
+    expect(fs.existsSync(cwd)).toBe(false);
     expect(c.a.mode.kind).toBe('card');
     expect(c.calls).toEqual([]);
   });
@@ -226,6 +235,48 @@ it('a jump to a gate that waits again opens a card that can decide in place of t
   expect(c.text()).not.toContain('STALE');
   expect(c.text()).toContain('[ Cancel ]');
   expect(c.calls).toEqual([]);
+});
+
+describe.each<['the card' | 'the Inspector', boolean]>([['the card', false], ['the Inspector', true]])('where a choice leads, to confirm in %s', (_where, inspector) => {
+  const loop = 'land_gate.approved->coder';
+  /** The feed stays as it is: only what the daemon answers says that something changed. */
+  async function confirming(...answers: ReturnType<typeof needs>[]) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const c = app();
+    c.a.inspectorOn = inspector;
+    c.a.scr.resize(140, 48);
+    c.a.ipc.call = async (_: string, params: Record<string, unknown>) => (c.calls.push(params), answers.shift() ?? { ok: true });
+    await c.press('enter');
+    const key = async (k: string) => {
+      vi.advanceTimersByTime(3000);
+      await c.press(k);
+      await settle();
+    };
+    await key('y');
+    const said = () => c.text().replace(/[│┃]/g, ' ').replace(/\s+/g, ' ');
+    expect(c.a.inline).toBe(inspector);
+    return { c, key, said };
+  }
+
+  it('is what the daemon says with the commit, and so is what it lands on', async () => {
+    const { said } = await confirming(needs({ routes: [{ edge: 'a', to: 'land', kind: 'forward' }, { edge: loop, to: 'coder', kind: 'loop', traversals: 1, max: 3 }] }));
+    for (const s of ['Base ba5e000000', 'Then → Land on main', '↺ Coder · 1/3 used']) expect(said()).toContain(s);
+  });
+
+  it.each([
+    ['the run stops', { edge: loop, to: null, kind: 'exhausted' as const, traversals: 3, max: 3 }, 'no retries left (3/3 used): the run stops here'],
+    ['it goes elsewhere', { edge: loop, to: 'end', kind: 'exhausted' as const, traversals: 3, max: 3 }, '→ End (ends the run), no retries left (3/3 used)'],
+  ])('changed, and only that, before the feed says so (%s): it is shown, and needs another yes', async (_what, route, words) => {
+    const { c, key, said } = await confirming(needs(), { ...needs({ audit_version: 'audit-2', routes: [route] }), stale_audit: { sent: 'audit-1', why: 'changed' } } as never);
+    expect(said()).toContain('Then → Land on main');
+    await key('y');
+    expect(c.calls.map((p) => p.audit_version)).toEqual([undefined, 'audit-1']);
+    expect(said()).toContain(words);
+    expect(said()).not.toContain('Then → Land on main');
+    expect(said()).toContain('What you confirm has changed: read it again');
+    await key('y');
+    expect(c.calls.map((p) => p.audit_version)).toEqual([undefined, 'audit-1', 'audit-2']);
+  });
 });
 
 describe('the canvas under the card', () => {

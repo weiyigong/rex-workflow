@@ -16,6 +16,7 @@ import type { LayoutNode, ProgramRecord, RexClient } from '../../src/engine/rexC
 import { type AgentDefinition, AgentDefinitionSchema } from '../../src/schema/agents.ts';
 import { needsAttention } from '../../src/schema/attention.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
+import { recover } from './helpers/engine.ts';
 
 let tmp = '';
 const saved: Record<string, string | undefined> = {};
@@ -477,13 +478,13 @@ process.exit(0);`);
       await until(host, 'held', () => holds(host, 's').length > 0);
       expect(holds(host, 's')[0], how).toMatchObject({ reason: 'shell_unknown', detail: expect.stringContaining(`process group ${pid} is still the command that s started in iteration 1`) });
       expect([groupAlive(pid), host.core.node('b').iter, host.core.node('s').phase]).toEqual([true, 0, 'active']);
-      await host.recover('s', 'retry', {});
+      await recover(host, 's', 'retry', {});
       await until(host, 'held again', () => host.core.node('s').iter === 2 && holds(host, 's').length > 0);
       expect(holds(host, 's')[0], how).toMatchObject({ reason: 'workspace_failed', detail: expect.stringMatching(/Nothing else is started in the worktree of a until it is gone/) });
       expect(groupAlive(pid)).toBe(true);
       process.kill(-pid, 'SIGKILL');
       await expect.poll(() => groupAlive(pid)).toBe(false);
-      await host.recover('s', 'retry', {});
+      await recover(host, 's', 'retry', {});
       await over(host, 's', 3);
       expect(fs.readFileSync(path.join(c.wt, 'who'), 'utf8')).toBe('first\nsecond\n');
     }
@@ -506,7 +507,7 @@ process.exit(0);`);
     const host = c.reopen();
     await until(host, 'held', () => holds(host, 's').length > 0);
     expect(holds(host, 's')[0]).toMatchObject({ reason: 'shell_unknown', detail: expect.stringContaining(`process group ${pid}`) });
-    await host.recover('s', 'retry', {});
+    await recover(host, 's', 'retry', {});
     await until(host, 'the second started', () => host.core.node('s').iter === 2 && host.core.node('s').shell !== 'none');
     expect(groupAlive(pid)).toBe(false);
     await over(host, 's', 2);
@@ -519,7 +520,7 @@ process.exit(0);`);
     (c.host as unknown as { emit(e: object): void }).emit({ t: 'shell_intent', node: 's', iter: 1 });
     const host = c.reopen(noPs);
     await until(host, 'held', () => holds(host, 's').length > 0);
-    await host.recover('s', 'retry', {});
+    await recover(host, 's', 'retry', {});
     await over(host, 's', 2);
     expect(readShellPid(host.paths.iterDir('s', 1))).toBeNull();
     expect(fs.readFileSync(path.join(host.paths.iterDir('s', 1), 'shell.pid'), 'utf8')).toBe('void\n');
@@ -531,7 +532,7 @@ process.exit(0);`);
     const pid = shellPid(host, 's');
     host.dispose();
     const again = open();
-    await again.recover('s', 'retry', {});
+    await recover(again, 's', 'retry', {});
     await until(again, 'the second started', () => again.core.node('s').iter === 2 && again.core.node('s').shell !== 'none');
     expect(groupAlive(pid)).toBe(false);
     await over(again, 's', 2);
@@ -664,11 +665,11 @@ describe('a command that reports its verdict in $WF_RESULT_FILE', () => {
   it('a Retry runs it again, without what the last one left', async () => {
     const { host, repo } = await run(bench(`test ! -e good.json || cp good.json "$WF_RESULT_FILE"`));
     await held(host);
-    await host.recover('bench', 'retry', {});
+    await recover(host, 'bench', 'retry', {});
     await held(host, 2);
     expect(holds(host, 'bench')).toMatchObject([{ iter: 2, detail: expect.stringMatching(/was not written/) }]);
     fs.writeFileSync(path.join(repo, 'good.json'), JSON.stringify(PASS));
-    await host.recover('bench', 'retry', {});
+    await recover(host, 'bench', 'retry', {});
     await over(host, 'good');
     expect(completions(host)).toMatchObject([{ iter: 3, verdicts: ['pass'] }]);
   });
@@ -676,18 +677,18 @@ describe('a command that reports its verdict in $WF_RESULT_FILE', () => {
   it('a corrected file is read again when the hold is cleared; by hand it takes any of its verdicts', async () => {
     const a = await run(bench('true'));
     await held(a.host);
-    await a.host.recover('bench', 'clear', {});
+    await recover(a.host, 'bench', 'clear', {});
     await held(a.host); // still not there
     fs.writeFileSync(resultOf(a.host), JSON.stringify(PASS));
-    await a.host.recover('bench', 'clear', {});
+    await recover(a.host, 'bench', 'clear', {});
     await over(a.host, 'good');
     expect(completions(a.host)).toMatchObject([{ iter: 1, verdicts: ['pass'], data: { ms: '12.4' } }]);
 
     const b = await run(bench('true'));
     await held(b.host);
     expect(view(b.host, 'bench').manual_ports).toEqual(['pass', 'regress', 'fail']);
-    await expect(b.host.recover('bench', 'complete', { port: 'ok' })).rejects.toThrow(/pass/);
-    await b.host.recover('bench', 'complete', { port: 'regress' });
+    await expect(recover(b.host, 'bench', 'complete', { port: 'ok' })).rejects.toThrow(/pass/);
+    await recover(b.host, 'bench', 'complete', { port: 'regress' });
     await over(b.host, 'bad');
     expect(completions(b.host)).toMatchObject([{ verdicts: ['regress'], manual: true, data: {} }]);
     expect(holds(b.host, 'bench')).toEqual([]);
@@ -744,7 +745,7 @@ describe('a command that reports its verdict in $WF_RESULT_FILE', () => {
   it('a verdict named `error` is a verdict', async () => {
     const { host } = await setup([bench('true', { verdicts: ['error'], data_schema: undefined })], [['start.out', 'bench'], ['bench.error', 'done']]);
     await held(host);
-    await host.recover('bench', 'complete', { port: 'error' });
+    await recover(host, 'bench', 'complete', { port: 'error' });
     expect(completions(host)).toMatchObject([{ status: 'ok', verdicts: ['error'] }]);
   });
 
@@ -808,7 +809,7 @@ process.exit(0);`);
     const { host } = await run(bench('true'));
     await held(host);
     fs.writeFileSync(resultOf(host), JSON.stringify(PASS));
-    const byHand = host.recover('bench', 'complete', { port: 'regress' });
+    const byHand = recover(host, 'bench', 'complete', { port: 'regress' });
     await Promise.all([byHand, host.kick(), passes(host, 3)]);
     await over(host, 'bad');
     expect(completions(host)).toMatchObject([{ verdicts: ['regress'], data: {}, manual: true }]);
@@ -826,7 +827,7 @@ process.exit(0);`);
       await over(host, 'a');
       return null;
     };
-    await expect(host.recover('a', 'complete', { port: 'again' })).rejects.toThrow(/a went on by itself meanwhile: iteration 1 is no longer running/);
+    await expect(recover(host, 'a', 'complete', { port: 'again' })).rejects.toThrow(/a went on by itself meanwhile: iteration 1 is no longer running/);
     expect(completions(host, 'a')).toMatchObject([{ verdicts: ['done'] }]);
     expect(readEvents(host.paths.eventsFile).filter((x) => x.t === 'override')).toEqual([]);
     fs.writeFileSync(path.join(host.paths.repo, 'go'), '');
@@ -846,7 +847,7 @@ process.exit(0);`);
         if (restart) c.host.dispose();
         const host = restart ? c.open() : c.host;
         expect(host.core.node('bench').shellExit, at).toEqual({ exitCode: 0, timedOut: false });
-        await host.recover('bench', 'clear', {});
+        await recover(host, 'bench', 'clear', {});
         await over(host, 'good');
         expect(completions(host), at).toMatchObject([{ verdicts: ['pass'], data: { ms: '12.4' } }]);
         expect(ended(host), at).toHaveLength(1);
@@ -953,7 +954,7 @@ process.exit(0);`);
       const { host } = await reports(bench('true')); // completed by hand: what the file says by then was not used
       await held(host);
       fs.writeFileSync(resultOf(host), JSON.stringify({ ...PASS, summary: 'LEAK' }));
-      await host.recover('bench', 'complete', { port });
+      await recover(host, 'bench', 'complete', { port });
       expect(await told(host, id)).toBe(head(host, port));
     }
   }, 30_000);

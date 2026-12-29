@@ -121,6 +121,14 @@ export function renderTemplate(tpl: string, resolve: TemplateResolver): string {
   });
 }
 
+/** `text` with the params that it has filled in, and every other variable left as it is written: only a run knows those. */
+export function renderParams(text: string, params: Readonly<Record<string, string>>): string {
+  return text.replace(VAR_RE, (whole, raw: string) => {
+    const r = parseRef(raw.trim());
+    return r.ok && r.ref.kind === 'param' ? params[r.ref.key] || NONE : whole;
+  });
+}
+
 /** Commands that provably run nothing. */
 const NOOP_TOKENS = new Set(['true', ':', 'exit 0']);
 

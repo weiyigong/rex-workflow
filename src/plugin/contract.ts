@@ -8,6 +8,24 @@ export const PLUGIN_NAME = 'rex-wf';
 /** Reported to Rex. Raise it with every change of the plugin, so that `doctor` can tell when Rex still runs an old one. */
 export const PLUGIN_VERSION = '0.3.2';
 
+/**
+ * The oldest plugin that this daemon can talk to: its feed says protocol 5. Raise it when `PROTOCOL_VERSION` is raised.
+ * Rex goes on running the plugin that it started, whatever is installed since, until that is restarted.
+ */
+export const MIN_COMPATIBLE_PLUGIN_VERSION = '0.3.2';
+
+/** Whether a running plugin of `version` can show the runs of this daemon: not older than that one, and of the same minor version. */
+export function speaksWithPlugin(version: string | null | undefined): boolean {
+  const parts = (v: string) => /^(\d+)\.(\d+)\.(\d+)$/.exec(v)?.slice(1).map(Number);
+  const min = parts(MIN_COMPATIBLE_PLUGIN_VERSION)!;
+  const is = parts(version ?? '');
+  return !!is && is[0] === min[0] && is[1] === min[1] && is[2]! >= min[2]!;
+}
+
+/** Why it cannot. */
+export const otherProtocol = (version: string | null | undefined): string =>
+  `the running plugin ${version ? `is version ${version}` : 'does not say its version'}, and this rex-wf needs ${MIN_COMPATIBLE_PLUGIN_VERSION}, or a later one of ${MIN_COMPATIBLE_PLUGIN_VERSION.replace(/\.\d+$/, '')}`;
+
 export const CREATOR = 'com.rexwf';
 export const NEEDS_YOU = 'needs_you';
 export const MONITOR = 'monitor';

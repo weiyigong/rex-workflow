@@ -57,7 +57,7 @@ function show(o: { size?: [number, number]; snap?: RunSnapshot; guarded?: boolea
   draw();
   return { model, card, scr, sent, viewed, press, mouse, click, at, wait, answer, draw, closed: () => closed, text: () => scr.dump(), last: () => sent.at(-1) };
 }
-const approved = { run_id: 'r1', node: 'land_gate', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo' };
+const approved = { run_id: 'r1', node: 'land_gate', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo', expected_started_at: '' };
 
 describe('what is under the card', () => {
   const under = (cols: number, rows: number) => {

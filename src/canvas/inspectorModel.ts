@@ -4,9 +4,8 @@
  * screen, no files and no Rex in here, so every host shows the same.
  */
 import { attentionReason, isQuiet } from '../schema/attention.ts';
-import type { DeliveryKind, EdgeDelivery, NodeView, RunSnapshot } from '../schema/ipc.ts';
-import { renderParamsOnly } from '../schema/template.ts';
-import { commandText } from '../schema/shell.ts';
+import { type DeliveryKind, type EdgeDelivery, type NodeView, type RunSnapshot, orderedArtifacts } from '../schema/ipc.ts';
+import { displayCommand } from '../schema/shell.ts';
 import { FAILURE_PORT, type NodeType } from '../schema/workflow.ts';
 import { stageTitle } from './calm.ts';
 import { type ControlId, commonName, decisionPage } from './inspectorDecision.ts';
@@ -194,18 +193,13 @@ export class StepInspectorModel {
     }
     const def = this.facts.step(n.id);
     if (n.type === 'shell' && def && (def.cmd !== undefined || def.argv)) {
-      const told = def.argv ? commandText({ argv: def.argv.map((a) => this.filled(a)) }) : this.filled(def.cmd!);
-      const rows = linesOf(told.trim(), w - 4);
+      const rows = linesOf(displayCommand({ ...def }, this.facts.params).trim(), w - 4);
       out.push(heading('Command'), ...rows.slice(0, 5).map((t, i): Row<never> => ({ l: [piece(i ? '    ' : '  $ ', 'dim'), piece(i === 4 && rows.length > 5 ? clip(`${t} …`, w - 4) : t)] })));
       out.push(...linesOf([def.cwd ?? 'repo', ...(def.subdir ? [def.subdir] : [])].join('/'), w - 7).map((t, i): Row<never> => ({ l: [piece(i ? '       ' : '  cwd  ', 'dim'), piece(t, 'muted')] })));
     }
     const next = this.next();
     if (next) out.push(...(out.length ? [GAP] : []), heading('Next'), ...prose(next, w));
     return out;
-  }
-
-  private filled(text: string): string {
-    return renderParamsOnly(text, this.facts.params) ?? text;
   }
 
   private usage(): Row<never>[] {
@@ -223,7 +217,7 @@ export class StepInspectorModel {
       const found = decision.evidence.map(({ file }) => this.told(file, true));
       return [...found, ...this.missing(new Set(decision.evidence.map((e) => e.file)))];
     }
-    const own = [...new Set([n.artifact, ...(n.refused_artifacts ?? []).map((r) => r.file), ...(n.artifacts ?? [])].filter((f): f is string => !!f))];
+    const own = orderedArtifacts(n);
     // The task that it was given comes last: what it made of it is what people look for.
     own.sort((a, b) => Number(base(a) === 'prompt.md') - Number(base(b) === 'prompt.md'));
     const out = own.filter((f) => this.facts === NO_FACTS || this.facts.file(f)).map((f) => this.told(f, false));

@@ -7,14 +7,14 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { type FocusTarget, type IpcMethods, type NodeView, PROTOCOL_VERSION, type RunSnapshot, type RunTarget, targetOf } from '../schema/ipc.ts';
+import { type FocusTarget, type IpcMethods, type NodeView, PROTOCOL_VERSION, type RunSnapshot, type SeenHold, type RunTarget, seenHolds, targetOf } from '../schema/ipc.ts';
 import { attentionNode, isQuiet } from '../schema/attention.ts';
 import { DaemonVersionError, type IpcClient, binPath, connectDaemon } from '../engine/ipcClient.ts';
 import { runEnv } from '../cli/launch.ts';
 import { forgetReturns, rememberReturn } from '../engine/canvasReturn.ts';
 import { ITER_FILES } from '../engine/paths.ts';
 import { FILE_VIEWER, RexClient, reasonOf } from '../engine/rexClient.ts';
-import { readNotifyPrefs, silentEvents } from '../engine/notify.ts';
+import { canvasAlertNotes, readNotifyPrefs, silentEvents } from '../engine/notify.ts';
 import { runInputInfos } from '../engine/runInputs.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
 import { Screen, fit, fitTail, graphemes, plainText, textWidth, wrap } from './buffer.ts';
@@ -41,7 +41,7 @@ import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
 import { type Theme, ThemeProbe } from './theme.ts';
-import { GONE, type FileCheck, NOT_READABLE, canRead, checkFile, runRoot } from '../engine/runFiles.ts';
+import { GONE, type FileCheck, NOT_READABLE, PAGER_COPY_SH, type PagerCopy, canRead, checkFile, copyForPager, runRoot } from '../engine/runFiles.ts';
 import { inRect, screenView } from './viewport.ts';
 
 /**
@@ -58,7 +58,7 @@ type Pressed =
   | null;
 type MenuItem = { label: string; run: () => Promise<void> | void };
 /** What was on the screen when a person asked for something: it must not be done to anything else. */
-type Subject = Pick<RunSnapshot, 'run_id' | 'repo' | 'started_at'> & { node: string | null; iter: number };
+type Subject = Pick<RunSnapshot, 'run_id' | 'repo' | 'started_at'> & { node: string | null; iter: number; /** What the run was held by then. */ holds: SeenHold[] };
 export type CanvasMethod = 'hello' | 'pause' | 'resume' | 'stop' | 'recover' | 'gate_decide';
 export interface CanvasIpc extends Pick<IpcClient, 'subscribeCanvas' | 'close'> {
   call<M extends CanvasMethod>(method: M, params: IpcMethods[M]['params'], timeoutMs?: number): Promise<IpcMethods[M]['result']>;
@@ -1229,8 +1229,27 @@ export class CanvasApp {
     }
     if (m.kind === 'panes') return ask(`Rebind slot "${m.slot}" to the pane you pick`, p.fg);
     if (m.kind === 'stop') return ask('Stop this run? Running agents keep running; the run is marked ended (stopped).', p.needs, [hint('y', 'stop', 'stop'), hint('n', 'cancel', 'cancel')]);
-    const spots = drawKeys(scr, p, y, this.keys());
+    const spots = this.drawKeysAndAlerts(y);
     if (m.kind === 'normal' || this.docked()) this.spots = spots;
+  }
+
+  /** The user has done something here. */
+  private greeted = false;
+
+  /** A Canvas block that was just opened says that it alerts nobody, until the user does something in it. After that it is in the help. */
+  private drawKeysAndAlerts(y: number): HintSpot[] {
+    const { scr, p } = this;
+    let keys = this.keys();
+    const notes = this.host && this.mode.kind === 'normal' && !this.greeted ? canvasAlertNotes(readNotifyPrefs()) : [];
+    const room = (text: string, of = keys) => scr.cols - 5 - keysWidth(of) >= textWidth(text);
+    // The shortest one goes before the keys that are only for looking around, but not before the first one, or the help.
+    const few = [...keys];
+    while (notes.length && !room(notes.at(-1)!, few) && few.length > 2) few.splice(-2, 1);
+    if (notes.length && room(notes.at(-1)!, few)) keys = few;
+    const says = notes.find((t) => room(t));
+    const spots = drawKeys(scr, p, y, keys);
+    if (says) scr.text(scr.cols - 1 - textWidth(says), y, says, { fg: p.fg, bold: true });
+    return spots;
   }
 
   private keys(): KeyHint[] {
@@ -1316,7 +1335,7 @@ export class CanvasApp {
 
   /** A block can put nothing in Rex's Activity. Said here, where it covers nothing, for as long as nothing else tells the user either. */
   private alertNote(): string[] {
-    const silent = silentEvents(readNotifyPrefs());
+    const silent = silentEvents(readNotifyPrefs(), { native: true });
     return silent.length ? [`alerts               none from a Canvas block (${silent.join(', ')}): see Needs You${process.platform === 'darwin' ? ', or turn on macOS ones: rex-wf doctor says how' : ''}`] : [];
   }
 
@@ -1383,6 +1402,7 @@ export class CanvasApp {
 
   /** Any deliberate input: resets the idle clock. */
   private touch(): void {
+    this.greeted = true;
     this.resting = null;
     this.away = false;
     this.lastInputAt = Date.now();
@@ -1692,7 +1712,7 @@ export class CanvasApp {
 
   private subject(n: NodeView | null = null): Subject {
     const { run_id, repo, started_at } = this.snap!;
-    return { run_id, repo, started_at, node: n?.id ?? null, iter: n?.iter ?? 0 };
+    return { run_id, repo, started_at, node: n?.id ?? null, iter: n?.iter ?? 0, holds: seenHolds(this.snap!) };
   }
 
   /** Why what was asked for is not on the screen any more; null if it still is. */
@@ -2099,28 +2119,26 @@ export class CanvasApp {
     if (no) return this.refuse(step, picked, no);
     const { self } = this;
     const shown: Opened = { status: 'shown', message: `${path.basename(picked)} of ${step}` };
-    // The pager is the one that the environment of the new pane names, where this process has none of the user's.
-    const pager = this.host ? '${PAGER:-less -R}' : process.env.PAGER || 'less -R';
+    // The sample never runs a command of the user's or writes a pager history file. Else the pager is the one that the
+    // environment of the new pane names, where this process has none of the user's.
+    const env: Record<string, string> | null = this.simulated ? { PAGER: '/usr/bin/less -R', LESSHISTFILE: '-', LESSSECURE: '1' } : !this.host && process.env.PAGER ? { PAGER: process.env.PAGER } : null;
     const over = () => this.closed || turn !== this.picks;
     let why = '';
     if (self) {
+      let copy: PagerCopy | null = null;
       try {
         await openFloatingPane(this.rex, self, () => {
           // Rex took its time, and the files may be others by now.
           if (over()) throw new Error('something else was opened meanwhile');
           const late = this.denied(picked, true);
           if (late) throw new Error(late);
-          const files = wanted.filter((f) => !this.denied(f, true));
-          return {
-            label: `view ${label}`,
-            // The sample never runs a user-supplied command or writes a pager history file.
-            argv: this.simulated ? ['/usr/bin/less', '-R', ...files] : ['/bin/sh', '-c', `${pager} "$@"`, 'sh', ...files],
-            ...(this.simulated ? { env: { LESSHISTFILE: '-', LESSSECURE: '1' } } : {}),
-            cwd: path.dirname(files[0]!),
-          };
+          // Copies: the pager opens them later, and follows whatever is there by then. Each is in its place, or why it is not.
+          copy = copyForPager(wanted, runRoot(this.snap!, this.simulated));
+          return { label: `view ${label}`, argv: ['/bin/sh', '-c', PAGER_COPY_SH, 'sh', copy.dir, ...copy.names], ...(env ? { env } : {}), cwd: copy.dir };
         });
         return shown;
       } catch (e) {
+        if (copy) fs.rmSync((copy as PagerCopy).dir, { recursive: true, force: true }); // no pane does it
         why = reasonOf(e);
       }
     }
@@ -2128,7 +2146,7 @@ export class CanvasApp {
     const late = this.denied(picked, true);
     if (late) return this.refuse(step, picked, late);
     if (this.mode !== from) return null;
-    this.cover({ kind: 'file', view: new FileView(label, wanted.filter((f) => !this.denied(f, true)), runRoot(this.snap!, this.simulated)), back: from });
+    this.cover({ kind: 'file', view: new FileView(label, wanted, runRoot(this.snap!, this.simulated)), back: from });
     if (why) this.flash(`no pane for the files: ${why}`, true);
     else this.render();
     return shown;
@@ -2147,7 +2165,7 @@ export class CanvasApp {
     if (!seen) return m.picker.fail('Press Enter to pick this pane');
     let res;
     try {
-      res = await this.control('recover', { node: m.node, action: 'rebind', block_id: r.pane.block_id, expected_iter: m.iter }, m.of);
+      res = await this.control('recover', { node: m.node, action: 'rebind', block_id: r.pane.block_id, expected_iter: m.iter, expected_holds: m.of.holds }, m.of);
     } catch (e) {
       if (e instanceof DaemonVersionError) {
         if (this.mode === m) this.uncover();
@@ -2167,8 +2185,8 @@ export class CanvasApp {
     const moved = this.movedOn(of);
     if (moved) return this.flash(`nothing was done: ${moved}`, true);
     const items: MenuItem[] = [];
-    const call = (action: 'resume' | 'restart' | 'retry' | 'complete' | 'clear' | 'reintegrate' | 'rebind', port?: string, hold?: string, seen?: string) => async () => {
-      const r = await this.control('recover', { node: n.id, action, port, expected_iter: n.iter, ...(hold ? { hold } : {}), ...(seen ? { expected_hold: seen } : {}) }, of);
+    const call = (action: 'resume' | 'restart' | 'retry' | 'complete' | 'clear' | 'reintegrate' | 'rebind', port?: string, hold?: string) => async () => {
+      const r = await this.control('recover', { node: n.id, action, port, expected_iter: n.iter, expected_holds: of.holds, ...(hold ? { hold } : {}) }, of);
       this.flash(r.detail ?? action);
     };
     const running = ['working', 'needs you', 'idle'].includes(n.status) || isQuiet(n) || !!n.holds?.length;
@@ -2214,9 +2232,8 @@ export class CanvasApp {
     if (n.type === 'shell' && (running || stopped)) items.push({ label: 'Retry the command', run: call('retry') });
     if (n.type === 'wait' && stopped) items.push({ label: 'Wait again (for a new signal)', run: call('retry') });
     if (n.type !== 'gate') for (const port of n.manual_ports ?? []) items.push({ label: `Complete manually → fire "${port}" (logged as an override)`, run: call('complete', port) });
-    const moveHold = n.holds?.find((h) => h.reason === 'base_moved');
-    if (moveHold) {
-      items.push({ label: 'Re-integrate on the new base', run: call('reintegrate', undefined, undefined, moveHold.id) });
+    if (n.holds?.some((h) => h.reason === 'base_moved')) {
+      items.push({ label: 'Re-integrate on the new base', run: call('reintegrate') });
       items.push({ label: 'Stop the run', run: () => this.askStop({ ...of, node: null }) });
     }
     // Clearing an attach delivery-safety hold is consent to type the task into exactly that process.
@@ -2229,7 +2246,7 @@ export class CanvasApp {
     // Next to such a hold, a plain Clear names its hold so it never doubles as that consent. A plain
     // Clear never clears a delivery-safety hold that replaced the one shown meanwhile (the daemon skips
     // those without their id), so consent is only ever given by the item naming its pid.
-    if (other.length === holds.length && other.length) items.push({ label: 'Clear the hold (I fixed it)', run: call('clear', undefined, undefined, other.length === 1 ? other[0]!.id : undefined) });
+    if (other.length === holds.length && other.length) items.push({ label: 'Clear the hold (I fixed it)', run: call('clear') });
     else for (const h of other) items.push({ label: `Clear the ${h.reason} hold (I fixed it)`, run: call('clear', undefined, h.id) });
     if (!items.length) return this.flash(n.type === 'gate' ? 'gates are decided, not recovered (Enter)' : 'nothing to recover here', true);
     this.touch();

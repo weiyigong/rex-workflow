@@ -4,6 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { writeFileAtomic } from './fsutil.ts';
 import { ITER_FILES } from './paths.ts';
+import { readText } from './runFiles.ts';
+
+/** Far more than there is in the files that the wrapper writes. The command can put anything in their place. */
+const SMALL = 4096;
 
 /** Either a command line for `sh -c`, or a program with its arguments, which no shell reads. */
 export type ShellCommandSpec = { cmd: string; argv?: undefined } | { argv: readonly string[]; cmd?: undefined };
@@ -92,15 +96,18 @@ export function startShell(spec: ShellSpec): ShellHandle {
   fs.rmSync(exitFile, { force: true });
   fs.rmSync(path.join(spec.iterDir, ITER_FILES.shellPid), { force: true });
   const failed = (e: Error) => {
-    fs.appendFileSync(log, `\n[rex-wf] failed to start: ${e.message}\n`);
+    addTo(log, `\n[rex-wf] failed to start: ${e.message}\n`);
     writeFileAtomic(exitFile, '127\n'); // no wrapper is there to do it
     return { exitCode: 127, timedOut: false };
   };
   const argv = spec.argv && (spec.argv[0]?.startsWith('-') ? [...NO_PROGRAM, spec.argv[0]] : spec.argv);
   const { REX_WF_SHELL_CMD: _, ...env } = spec.env;
   const token = shellToken(spec.iterDir);
+  // An earlier step can have left a link or a pipe there: it is always a new file. A folder is kept beside it.
+  if (fs.lstatSync(log, { throwIfNoEntry: false })?.isDirectory()) fs.renameSync(log, `${log}.replaced-${Date.now()}`);
+  fs.rmSync(log, { force: true });
   // To append: several write to it, and none may write over what another one said.
-  const out = fs.openSync(log, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_APPEND, 0o644);
+  const out = fs.openSync(log, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_APPEND, 0o644);
   let child: ChildProcess;
   try {
     child = spawn('/bin/sh', argv ? ['-c', wrapper(token, RUN_ARGV, spec.timeoutSec), 'rex-wf', ...argv] : ['-c', wrapper(token, RUN_CMD, spec.timeoutSec)], {
@@ -142,6 +149,22 @@ export function startShell(spec: ShellSpec): ShellHandle {
   return { pid: child.pid ?? -1, done };
 }
 
+/** Says something more in a log, if a log is what is there: the command could have put a link or a pipe in its place. */
+function addTo(log: string, text: string): void {
+  const { O_WRONLY, O_APPEND, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  let fd: number;
+  try {
+    fd = fs.openSync(log, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK);
+  } catch {
+    return;
+  }
+  try {
+    if (fs.fstatSync(fd).isFile()) fs.writeSync(fd, text);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Records that the command of `iterDir` ran out of time, unless its outcome is there already. False when it
  * ended by itself before: then there is nothing to end, and its status counts.
@@ -157,7 +180,7 @@ export function recordTimeout(iterDir: string, sec: number): boolean {
       if (fs.existsSync(file)) return readShellExit(iterDir)?.timedOut ?? true;
       fs.renameSync(tmp, file);
     }
-    fs.appendFileSync(path.join(iterDir, ITER_FILES.shellLog), `\n${timedOutText(sec)}\n`);
+    addTo(path.join(iterDir, ITER_FILES.shellLog), `\n${timedOutText(sec)}\n`);
   } catch {
     /* its folder is gone: it is to end all the same */
   } finally {
@@ -189,7 +212,7 @@ export async function groupGone(pid: number, ms: number): Promise<boolean> {
 /** The process (and group) number the wrapper wrote down before it ran anything; null when it did not. */
 export function readShellPid(iterDir: string): number | null {
   try {
-    const [pid, token] = fs.readFileSync(path.join(iterDir, ITER_FILES.shellPid), 'utf8').trim().split(' ');
+    const [pid, token] = readText(path.join(iterDir, ITER_FILES.shellPid), undefined, SMALL).trim().split(' ');
     return token === shellToken(iterDir) && /^\d+$/.test(pid!) ? Number(pid) : null;
   } catch {
     return null;
@@ -208,7 +231,7 @@ export function voidShell(iterDir: string): boolean {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return true; // without its folder it cannot record anything, and does not run
     try {
-      return fs.readFileSync(f, 'utf8') === 'void\n';
+      return readText(f, undefined, SMALL) === 'void\n';
     } catch {
       return false;
     }
@@ -241,7 +264,7 @@ export interface ShellExit {
 /** Outcome recorded by the wrapper, if the shell finished (used on replay after a daemon crash). */
 export function readShellExit(iterDir: string): ShellExit | null {
   try {
-    const s = fs.readFileSync(path.join(iterDir, ITER_FILES.shellExit), 'utf8').trim();
+    const s = readText(path.join(iterDir, ITER_FILES.shellExit), undefined, SMALL).trim();
     if (s === TIMEOUT) return { exitCode: null, timedOut: true };
     if (s === OUTSIDE) return { exitCode: 126, timedOut: false, outside: true };
     if (!/^-?\d+$/.test(s)) return null;

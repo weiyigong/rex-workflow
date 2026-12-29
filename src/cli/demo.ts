@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { CanvasApp, type CanvasIpc, type CanvasMethod } from '../canvas/app.ts';
+import { sha256 } from '../engine/fsutil.ts';
 import { landingText } from '../engine/render.ts';
 import type { IpcMethods, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { CliError } from './workflowFiles.ts';
@@ -155,7 +156,7 @@ export class DemoDriver implements CanvasIpc {
         const tests = snap.overrides.length ? 'failed' : 'passed';
         return { ok: false, needs_confirm: {
           audit_version: version, choice, label: 'Approve', question: 'Approve', branch: 'main', base_sha: BASE_SHA, integration_sha: SHA, commit_count: 2,
-          diff_status: { status: 'ok', base_sha: BASE_SHA, head_sha: SHA, empty: false }, routes: [{ edge: 'gate.approved->land', to: 'land', kind: 'forward' }],
+          diff_status: { status: 'ok', base_sha: BASE_SHA, head_sha: SHA, file: this.diff, size: fs.statSync(this.diff).size, sha256: sha256(fs.readFileSync(this.diff)), empty: false }, routes: [{ edge: 'gate.approved->land', to: 'land', kind: 'forward' }],
           tests: { status: tests, outcomes: [{ node: 'test', status: tests }] }, overrides: [...snap.overrides], requires_ack: false,
           text: landingText('Approve', SHA, 2, 'main', tests, snap.overrides),
         } };

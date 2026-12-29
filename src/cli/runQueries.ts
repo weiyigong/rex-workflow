@@ -5,7 +5,7 @@
 import type { RunEvent } from '../schema/events.ts';
 import { agentWorkspace } from '../schema/workflow.ts';
 import type { RunCore } from '../engine/core.ts';
-import { readEvents } from '../engine/eventLog.ts';
+import { readWhole } from '../engine/eventLog.ts';
 import { revParse } from '../engine/git.ts';
 import type { RunPaths } from '../engine/paths.ts';
 import { flattenArrivals } from '../engine/render.ts';
@@ -77,24 +77,23 @@ function panesOf(events: readonly RunEvent[]): Map<string, string> {
   return out;
 }
 
-/** Which panes the other active runs use, and why each is not to be closed. `unknown`: a run whose log cannot be read, so any pane could be one of its. */
+const over = (events: readonly RunEvent[]) => events.some((e) => e.t === 'run_ended' || e.t === 'run_stopped');
+
+/** Which panes the other active runs use, and why each is not to be closed. `unknown`: a run whose log does not tell all of it, so any pane could be one of its. */
 export function paneClaims(except: string): { claims: Map<string, string>; unknown: string | null } {
   const claims = new Map<string, string>();
   let unknown: string | null = null;
   for (const e of Object.values(readRunsIndex())) {
     if (e.status !== 'active' || e.run_id === except) continue;
-    try {
-      const events = readEvents(entryPaths(e).eventsFile);
-      if (events.some((x) => x.t === 'run_ended' || x.t === 'run_stopped')) continue; // the index does not know yet
-      for (const [b, why] of panesOf(events)) claims.set(b, `run ${e.run_id} uses it: ${why}`);
-    } catch {
-      unknown = `the log of the active run ${e.run_id} cannot be read, so it may use this pane`;
-    }
+    const events = readWhole(entryPaths(e).eventsFile);
+    if (!events) unknown = `the log of the active run ${e.run_id} is missing or not whole, so it may use this pane`;
+    else if (!over(events)) for (const [b, why] of panesOf(events)) claims.set(b, `run ${e.run_id} uses it: ${why}`); // else the index does not know yet
   }
   return { claims, unknown };
 }
 
 export interface CleanReport {
+  /** Closed, or to be closed: a dry run closes nothing. */
   closed: string[];
   /** Closed before, by the user or with its tab. */
   gone: string[];
@@ -103,12 +102,23 @@ export interface CleanReport {
 }
 
 type CleanRex = Pick<RexClient, 'blockExists' | 'closeBlock' | 'sessionOf'>;
+const MOVED = 'it was moved to another session';
+
+/** The events of a run that is over, and whose panes can therefore be closed. Throws why not. */
+export function endedRun(runId: string, eventsFile: string): RunEvent[] {
+  const events = readWhole(eventsFile);
+  if (!events) throw new Error(`the log of run ${runId} is missing or not whole, so what it opened is not known: nothing was closed`);
+  if (!over(events)) throw new Error(`run ${runId} has not ended: its panes are still in use, and nothing was closed. Stop it first: rex-wf stop --run ${runId}`);
+  return events;
+}
 
 /**
- * Closes the panes that run `runId` opened, one after the other. Right before each it is looked up again whether another
- * active run uses it by now, and whether it still is where this run opened it. `self`: the pane this runs in.
+ * Closes the panes that run `runId` opened, one after the other; with `dry` it only says which. Right before each it is
+ * looked up again whether another active run uses it by now, and whether it still is where this run opened it: Rex itself
+ * closes it only there. `self`: the pane this runs in.
  */
-export async function cleanPanes(rex: CleanRex, runId: string, events: readonly RunEvent[], self: string | null = process.env.REX_BLOCK ?? null): Promise<CleanReport> {
+export async function cleanPanes(rex: CleanRex, runId: string, events: readonly RunEvent[], self: string | null = process.env.REX_BLOCK ?? null, dry = false): Promise<CleanReport> {
+  if (!over(events)) throw new Error(`run ${runId} has not ended: nothing was closed`);
   const out: CleanReport = { closed: [], gone: [], protected: [], failed: [] };
   const session = events.findLast((e) => e.t === 'rex_session')?.session_id ?? null;
   for (const block_id of cleanTargets(events)) {
@@ -122,29 +132,37 @@ export async function cleanPanes(rex: CleanRex, runId: string, events: readonly 
         out.gone.push(block_id);
         continue;
       }
-      const at = await rex.sessionOf(block_id);
-      if (at === null) throw new Error('Rex does not say which session it is in');
-      if (session !== null && at !== session) {
-        keep('it was moved to another session');
+      if (session === null) {
+        keep('the run did not write down in which session it opened it, so it may be somewhere else by now');
         continue;
       }
+      const at = await rex.sessionOf(block_id);
+      if (at === null) throw new Error('Rex does not say which session it is in');
+      if (at !== session) {
+        keep(MOVED);
+        continue;
+      }
+      // Nothing is waited for between this and the request.
       const { claims, unknown } = paneClaims(runId);
       const why = claims.get(block_id) ?? unknown;
       if (why) {
         keep(why);
         continue;
       }
-      await rex.closeBlock(block_id);
+      if (!dry) await rex.closeBlock(block_id, session);
       out.closed.push(block_id);
     } catch (e) {
-      if (e instanceof RexError && isBlockClosedError(e.stderr)) out.gone.push(block_id);
-      else out.failed.push({ block_id, why: reasonOf(e) });
+      if (!(e instanceof RexError && isBlockClosedError(e.stderr))) out.failed.push({ block_id, why: reasonOf(e) });
+      // It is not in that session any more: closed, or moved just now.
+      else if (await rex.blockExists(block_id).catch(() => true)) keep(MOVED);
+      else out.gone.push(block_id);
     }
   }
   return out;
 }
 
-export function cleanText(runId: string, r: CleanReport): string {
-  const each = (what: string, xs: CleanReport['failed']) => xs.map((x) => `  ${what} ${x.block_id}: ${x.why}\n`).join('');
-  return `${runId}: closed ${r.closed.length} pane(s), ${r.gone.length} gone, ${r.protected.length} protected, ${r.failed.length} failed (branches and worktrees are kept)\n${each('protected', r.protected)}${each('failed', r.failed)}`;
+export function cleanText(runId: string, r: CleanReport, dry = false): string {
+  const each = (what: string, xs: { block_id: string; why?: string }[]) => xs.map((x) => `  ${what} ${x.block_id}${x.why ? `: ${x.why}` : ''}\n`).join('');
+  const [does, kept] = dry ? ['would close', '; re-run with --yes to confirm (branches and worktrees are kept)'] : ['closed', ' (branches and worktrees are kept)'];
+  return `${runId}: ${does} ${r.closed.length} pane(s), ${r.gone.length} gone, ${r.protected.length} protected, ${r.failed.length} failed${kept}\n${each(does, r.closed.map((block_id) => ({ block_id })))}${each('gone', r.gone.map((block_id) => ({ block_id })))}${each('protected', r.protected)}${each('failed', r.failed)}`;
 }

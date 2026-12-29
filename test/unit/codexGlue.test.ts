@@ -355,7 +355,7 @@ describe('recover menu on attach delivery-safety holds', () => {
     const items = menu({ slot: 'main', holds: [unconfirmed] });
     expect(items.map((i) => i.label)).toEqual(['Rebind slot "main" to another pane…', 'Deliver anyway into this process (pid 4242)']);
     await items[1]!.run();
-    expect(calls).toEqual([{ method: 'recover', params: { run_id: 'r1', expected_repo: '/repo', expected_started_at: '', node: 'helper', action: 'clear', port: undefined, expected_iter: 1, hold: unconfirmed.id } }]);
+    expect(calls).toEqual([{ method: 'recover', params: { run_id: 'r1', expected_repo: '/repo', expected_started_at: '', node: 'helper', action: 'clear', port: undefined, expected_iter: 1, expected_holds: [], hold: unconfirmed.id } }]);
   });
 
   it('next to such a hold, a plain Clear names its own hold and never doubles as consent', async () => {

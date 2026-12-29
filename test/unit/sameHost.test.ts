@@ -16,6 +16,7 @@ import { type ReplyRex, captureReply } from '../../src/engine/replies.ts';
 import { type LocalHost, RexClient } from '../../src/engine/rexClient.ts';
 import { AgentDefinitionSchema } from '../../src/schema/agents.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
+import { recover } from './helpers/engine.ts';
 
 const HERE = 'host-here';
 const THERE = 'host-there';
@@ -285,16 +286,16 @@ describe('delivering the task', () => {
     await until(host, 'held', () => holds(host).length > 0);
     const [h] = holds(host);
     expect(h).toMatchObject({ node: 'helper', reason: 'missing_attach', detail: expect.stringMatching(/\(there\) runs on another host .* Rebind the slot to a pane on this host/) });
-    await expect(host.recover('helper', 'clear', {})).rejects.toThrow(/cannot be cleared: .*another host/);
-    await expect(host.recover('helper', 'clear', { hold: h!.id })).rejects.toThrow(/cannot be cleared: .*another host/);
-    await host.recover('helper', 'retry', {}); // drops the hold, and is held again
+    await expect(recover(host, 'helper', 'clear', {})).rejects.toThrow(/cannot be cleared: .*another host/);
+    await expect(recover(host, 'helper', 'clear', { hold: h!.id })).rejects.toThrow(/cannot be cleared: .*another host/);
+    await recover(host, 'helper', 'retry', {}); // drops the hold, and is held again
     await until(host, 'held again', () => holds(host).length > 0);
     rex.host = failing; // a failed lookup does not soften what is known
     await passes(host);
     expect(holds(host).map((x) => x.detail)).toEqual([expect.stringContaining('runs on another host')]);
     expect(rex.sent).toEqual([]);
     rex.host = known;
-    await host.recover('helper', 'rebind', { block_id: 'here' });
+    await recover(host, 'helper', 'rebind', { block_id: 'here' });
     await until(host, 'delivered after the rebind', () => rex.sent.length > 0);
     expect(rex.sent.map((s) => s.block)).toEqual(['here']);
     expect(holds(host)).toEqual([]);
@@ -306,7 +307,7 @@ describe('delivering the task', () => {
     const host = await run(rex, 'here');
     await until(host, 'unconfirmed hold', () => holds(host).some((h) => h.id.includes(':unconfirmed@')));
     rex.panes.here!.host_id = THERE;
-    await host.recover('helper', 'clear', { hold: holds(host)[0]!.id });
+    await recover(host, 'helper', 'clear', { hold: holds(host)[0]!.id });
     await passes(host);
     expect(rex.sent).toEqual([]);
     expect(holds(host).map((h) => h.detail)).toEqual([expect.stringContaining('runs on another host')]);
@@ -318,7 +319,7 @@ describe('delivering the task', () => {
     const host = await run(rex, 'here');
     await until(host, 'held', () => holds(host).length > 0);
     expect(holds(host)[0]!.detail).toMatch(/cannot tell which host it runs on: timed out.*checked again by itself/);
-    await host.recover('helper', 'clear', {});
+    await recover(host, 'helper', 'clear', {});
     await passes(host);
     expect(rex.sent).toEqual([]);
     expect(holds(host)).toHaveLength(1);
@@ -345,9 +346,9 @@ describe('rebinding a slot', () => {
     rex.panes.here!.state = 'working';
     const host = await run(rex, 'here');
     await passes(host, 2);
-    await expect(host.recover('helper', 'rebind', { block_id: 'there' })).rejects.toThrow(/pane there runs on another host .*pick a pane on this host/);
+    await expect(recover(host, 'helper', 'rebind', { block_id: 'there' })).rejects.toThrow(/pane there runs on another host .*pick a pane on this host/);
     rex.host = failing;
-    await expect(host.recover('helper', 'rebind', { block_id: 'here' })).rejects.toThrow(/cannot tell which host it runs on: timed out; try again/);
+    await expect(recover(host, 'helper', 'rebind', { block_id: 'here' })).rejects.toThrow(/cannot tell which host it runs on: timed out; try again/);
     expect(host.core.state.bindings.get('helper')).toBe('here');
     expect(rex.sent).toEqual([]);
   });
@@ -368,7 +369,7 @@ describe('the automatic reminder', () => {
     const { rex, host } = await delivered((r) => void (r.panes.here!.host_id = THERE));
     await until(host, 'held', () => holds(host).length > 0);
     expect(holds(host)[0]).toMatchObject({ reason: 'missing_attach', detail: expect.stringContaining('runs on another host') });
-    await expect(host.recover('helper', 'clear', {})).rejects.toThrow(/another host/);
+    await expect(recover(host, 'helper', 'clear', {})).rejects.toThrow(/another host/);
     await passes(host);
     expect(rex.sent).toHaveLength(1);
     expect(host.core.node('helper').nudged).toBeFalsy();
@@ -378,7 +379,7 @@ describe('the automatic reminder', () => {
     const { rex, host } = await delivered((r) => void (r.host = failing));
     await until(host, 'held', () => holds(host).length > 0);
     expect(holds(host)).toMatchObject([{ reason: 'missing_attach', detail: expect.stringMatching(/cannot tell which host it runs on: timed out.*checked again by itself/) }]);
-    await host.recover('helper', 'clear', {}); // no consent to type: held again
+    await recover(host, 'helper', 'clear', {}); // no consent to type: held again
     await until(host, 'held again', () => holds(host).length > 0);
     const held = holds(host);
     await passes(host);
@@ -408,7 +409,7 @@ describe('the automatic reminder', () => {
     rex.panes.here!.host_id = THERE;
     await until(host, 'told apart', () => holds(host).some((h) => h.detail.includes('runs on another host')));
     expect(holds(host)).toHaveLength(1);
-    await expect(host.recover('helper', 'clear', {})).rejects.toThrow(/cannot be cleared: .*another host/);
+    await expect(recover(host, 'helper', 'clear', {})).rejects.toThrow(/cannot be cleared: .*another host/);
     await passes(host);
     expect(rex.sent).toHaveLength(1);
   });

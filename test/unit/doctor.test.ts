@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runDoctor } from '../../src/cli/doctor.ts';
 import { renderBlock } from '../../src/cli/initLua.ts';
 import { collisions, luaBindings } from '../../src/cli/luaBindings.ts';
-import { PLUGIN_NAME, PLUGIN_VERSION } from '../../src/plugin/contract.ts';
+import { PLUGIN_NAME, PLUGIN_VERSION, RESTART_COMMAND } from '../../src/plugin/contract.ts';
 import { DAEMON_FEATURES, PROTOCOL_VERSION } from '../../src/schema/ipc.ts';
 import { APP_VERSION, buildId } from '../../src/version.ts';
 
@@ -423,13 +423,15 @@ describe('the running daemon and how a run would open', () => {
 
     it('of a native canvas with macOS alerts: fine, in both forms', async () => {
       rexWithBlocks();
+      mac();
       prefs(all);
       expect((await doctor('--json')).check('notifications')).toMatchObject({ status: 'pass', message: expect.stringContaining('gate: rex, macos') });
       expect((await doctor()).out).toContain('[PASS] notifications: gate: rex, macos;');
     });
 
-    it('of a terminal canvas with Rex only: fine', async () => {
+    it.each(['darwin', 'linux'])('of a terminal canvas with Rex only: fine (%s)', async (platform) => {
       rexWithBlocks({ plugin: null });
+      mac(platform);
       expect((await doctor('--json')).check('notifications')).toMatchObject({ status: 'pass', details: { canvas: 'terminal', silent: [] } });
     });
 
@@ -443,12 +445,21 @@ describe('the running daemon and how a run would open', () => {
       const linux = check('native', {}, 'linux');
       expect(linux).toMatchObject({ status: 'warn', hint: expect.stringMatching(/Needs You.*terminal canvas.*notification hook/) });
       expect(linux.hint).not.toContain('macos');
+      // Each event for itself: none of these three is told of, whatever else is set for it.
+      expect(check('native', { gate: ['rex', 'macos'], hold: ['sound'], finish: ['rex'] }, 'linux')).toMatchObject({
+        status: 'warn', message: expect.stringMatching(/OSC 7501.*macos and sound do nothing here \(gate, hold\), so nothing alerts you of: gate, hold, finish$/),
+        details: { silent: ['gate', 'hold', 'finish'], off: [], effective: { gate: [], hold: [], finish: [] } },
+      });
+      expect(check('terminal', { gate: ['rex', 'macos'], hold: ['sound'], finish: [] }, 'linux')).toMatchObject({
+        status: 'warn', message: expect.stringMatching(/finish: none.*nothing alerts you of: hold$/), details: { silent: ['hold'], off: ['finish'], effective: { gate: ['rex'], hold: [], finish: [] } },
+      });
+      expect(check('native', { gate: [], hold: [], finish: [] }, 'linux')).toMatchObject({ status: 'pass', details: { silent: [], off: ['gate', 'hold', 'finish'] } });
       expect(check('terminal', all, 'linux')).toMatchObject({ status: 'warn', message: expect.stringContaining('do nothing here') });
       expect(check('terminal', {}, 'linux').status).toBe('pass');
     });
   });
 
-  it.each(['0.3.1', '0.3.3'])('tells a plugin of %s from this one, without a word on which is newer', async (version) => {
+  it.each(['0.3.3'])('tells a plugin of %s from this one, without a word on which is newer', async (version) => {
     expect(PLUGIN_VERSION).toBe('0.3.2');
     rexWithBlocks({ plugin: { version } });
     const r = await doctor('--json');
@@ -456,10 +467,18 @@ describe('the running daemon and how a run would open', () => {
     expect(r.check('launch')).toMatchObject({ status: 'warn', message: `native com.rexwf.canvas: plugin version ${version} differs from this rex-wf's 0.3.2`, details: { mode: 'native' } });
   });
 
+  it.each([['0.3.1', 'is version 0.3.1'], ['0.4.0', 'is version 0.4.0'], [undefined, 'does not say its version']])('says that runs open in a terminal while a plugin of version %s runs, which refuses this daemon', async (version, is) => {
+    rexWithBlocks({ plugin: { version } });
+    const r = await doctor('--json');
+    const message = expect.stringContaining(`terminal canvas: the running plugin ${is}, and this rex-wf needs 0.3.2, or a later one of 0.3`);
+    expect(r.check('launch')).toMatchObject({ status: 'warn', message, hint: expect.stringContaining(`until the plugin is restarted: ${RESTART_COMMAND}`), details: { mode: 'terminal' } });
+    expect(r.check('plugin')).toMatchObject({ status: 'warn', message: expect.stringContaining('runs use the terminal canvas'), hint: expect.stringContaining(RESTART_COMMAND) });
+  });
+
   it.each<[string, Parameters<typeof rexWithBlocks>[0], RegExp, RegExp]>([
     ['no plugin is registered', { plugin: null }, /no "rex-wf" plugin is registered/, /config reload/],
     ['the plugin is down', { plugin: { creators: [], availability: { state: 'unavailable', message: 'it crashed' } } }, /it crashed/, /plugin_restart/],
-    ['the plugin is too old to have a canvas', { plugin: { version: '0.2.0' }, flavors: ['com.rexwf.home'] }, /does not offer com\.rexwf\.canvas; plugin version 0\.2\.0 differs from this rex-wf's 0\.3\.2/, /plugin_restart/],
+    ['the plugin is too old to have a canvas', { plugin: { version: '0.2.0' }, flavors: ['com.rexwf.home'] }, /does not offer com\.rexwf\.canvas; the running plugin is version 0\.2\.0, and this rex-wf needs 0\.3\.2/, /plugin_restart/],
     ['Rex does not offer the block', { flavors: [] }, /Rex does not offer com\.rexwf\.canvas$/, /plugin_restart/],
     ['Rex has another revision', { api: 70 }, /revision 70 was not tested/, /API 69/],
     ['the plugin has other runs', { stateDir: '/elsewhere/rex-wf' }, /running plugin has the state folder \/elsewhere\/rex-wf, and this rex-wf uses /, /same REX_WF_STATE_DIR/],

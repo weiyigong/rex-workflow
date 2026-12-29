@@ -2,10 +2,10 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { MACOS_OPT_IN, NOTIFY_EVENTS, type NotifyPrefs, readNotifyPrefs, silentEvents } from '../engine/notify.ts';
+import { NOTIFY_EVENTS, type NotifyPrefs, effectiveChannels, macosOptIn, readNotifyPrefs, silentEvents } from '../engine/notify.ts';
 import { defaultStateDir, stateDir, stateId } from '../engine/paths.ts';
 import { type ServerStatus, offersFlavor } from '../engine/rexClient.ts';
-import { CANVAS, CREATOR, NEEDS_YOU, PLUGIN_NAME, PLUGIN_VERSION, RESTART_COMMAND, TESTED_API_REVISION, flavorName } from '../plugin/contract.ts';
+import { CANVAS, CREATOR, NEEDS_YOU, PLUGIN_NAME, PLUGIN_VERSION, RESTART_COMMAND, TESTED_API_REVISION, flavorName, otherProtocol, speaksWithPlugin } from '../plugin/contract.ts';
 import { type Check, plainText, reason } from './checks.ts';
 import type { DaemonState } from './doctorDaemon.ts';
 import type { PluginCommand } from './luaBindings.ts';
@@ -84,6 +84,9 @@ export function pluginFacts(bin: string | null, env: NodeJS.ProcessEnv): PluginF
   };
 }
 
+/** It runs, and could not show the runs of this rex-wf: its canvas blocks would stay empty. The engine goes by the same. */
+const tooOld = (f: PluginFacts): boolean => f.registered && f.down === null && !speaksWithPlugin(f.version);
+
 /** Why this Rex cannot have the canvas, each by itself. They hold whatever the daemon and the state folder are. */
 function blockersOf(f: PluginFacts): string[] {
   return [
@@ -91,12 +94,13 @@ function blockersOf(f: PluginFacts): string[] {
     ...(f.registered ? [] : [`no "${PLUGIN_NAME}" plugin is registered`]),
     ...(f.down === null ? [] : [`the plugin does not run: ${f.down}`]),
     ...(f.offered.yes === false ? [f.offered.why] : []),
+    ...(tooOld(f) ? [otherProtocol(f.version)] : []),
   ];
 }
 
-/** Which of the two is newer is not said: nobody knows from here, and a run opens in the block of either. */
+/** Which of the two is newer is not said: nobody knows from here. This is for one that a run can open in, or that does not run. */
 const versionNote = (f: PluginFacts): string | null =>
-  !f.registered || f.version === PLUGIN_VERSION || (f.version === null && f.down !== null) ? null
+  !f.registered || tooOld(f) || f.version === PLUGIN_VERSION || (f.version === null && f.down !== null) ? null
   : f.version === null ? `the plugin does not say its version, and this rex-wf has ${PLUGIN_VERSION}`
   : `plugin version ${f.version} differs from this rex-wf's ${PLUGIN_VERSION}`;
 
@@ -104,6 +108,7 @@ const versionNote = (f: PluginFacts): string | null =>
 function hintFor(f: PluginFacts, configured: boolean): string | undefined {
   if (f.revision !== null && f.revision !== TESTED_API_REVISION) return `Runs use the terminal canvas there. ${NEEDS}.`;
   if (!f.registered) return configured ? `Run rex config reload. Until then runs use the terminal canvas.${f.revision === null ? ` ${NEEDS}.` : ''}` : undefined;
+  if (tooOld(f)) return `Runs use the terminal canvas until the plugin is restarted: ${RESTART_COMMAND}`;
   if (f.down !== null || f.offered.yes !== true) return `Runs use the terminal canvas meanwhile. To try again: ${RESTART_COMMAND}`;
   return undefined;
 }
@@ -205,18 +210,21 @@ export function notificationCheck(checks: Check[], prefs: NotifyPrefs = readNoti
   const mode = checks.find((c) => c.name === 'launch')?.details as { mode?: string } | undefined;
   const mac = platform === 'darwin';
   const native = mode?.mode === 'native';
-  const silent = silentEvents(prefs);
+  // Where it is not known how a run opens, what counts is what holds in both.
+  const silent = silentEvents(prefs, { native, platform });
+  const inBlock = silentEvents(prefs, { native: true, platform });
   const dead = mac ? [] : NOTIFY_EVENTS.filter((e) => prefs[e].some((c) => c !== 'rex'));
   const list = NOTIFY_EVENTS.map((e) => `${e}: ${prefs[e].join(', ') || 'none'}`).join('; ');
   const push = (status: Check['status'], message: string, hint?: string) =>
-    void checks.push({ name: 'notifications', status, message: `${list}${message}`, ...(hint ? { hint } : {}), details: { channels: prefs, canvas: mode?.mode ?? 'unknown', silent: native ? silent : [] } });
+    void checks.push({ name: 'notifications', status, message: `${list}${message}`, ...(hint ? { hint } : {}), details: { channels: prefs, effective: Object.fromEntries(NOTIFY_EVENTS.map((e) => [e, effectiveChannels(prefs, e, { native, platform })])), canvas: mode?.mode ?? 'unknown', silent, off: NOTIFY_EVENTS.filter((e) => !prefs[e].length) } });
   const needsYou = `Needs You lists what waits (rex block new ${flavorName(NEEDS_YOU)})`;
   const others = `${needsYou}. For alerts: run with a terminal canvas, whose Activity Rex shows, or give the workflow a notification hook.`;
-  if (dead.length) return push('warn', `. macos and sound do nothing here (${dead.join(', ')})`, others);
-  if (native && silent.length) {
-    return push('warn', `. A native Canvas block cannot tell Rex's Activity (OSC 7501), so nothing alerts you of: ${silent.join(', ')}`,
-      mac ? `${needsYou}. To be alerted: ${MACOS_OPT_IN}. Alerts name the workflow, the run and the step, never the task.` : others);
+  if (silent.length) {
+    const why = [...(native ? ["A native Canvas block cannot tell Rex's Activity (OSC 7501)"] : []), ...(dead.length ? [`macos and sound do nothing here (${dead.join(', ')})`] : [])];
+    return push('warn', `. ${why.join('; ')}, so nothing alerts you of: ${silent.join(', ')}`,
+      mac ? `${needsYou}. To be alerted: ${macosOptIn(silent)}. Alerts name the workflow, the run and the step, never the task.` : others);
   }
-  if (mode?.mode === 'unknown' && silent.length) return push('pass', `. rex alone alerts you only where the run opens in a terminal canvas`, mac ? `If it opens as a native Canvas: ${MACOS_OPT_IN}` : undefined);
+  if (dead.length) return push('warn', `. macos and sound do nothing here (${dead.join(', ')})`, others);
+  if (mode?.mode === 'unknown' && inBlock.length) return push('pass', `. rex alone alerts you only where the run opens in a terminal canvas`, mac ? `If it opens as a native Canvas: ${macosOptIn(inBlock)}` : undefined);
   push('pass', NOTIFY_EVENTS.some((e) => prefs[e].includes('macos')) ? '. macOS must also allow them, for Script Editor, in System Settings › Notifications' : '');
 }

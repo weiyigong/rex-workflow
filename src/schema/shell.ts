@@ -2,7 +2,8 @@
  * What a `shell` step runs, read from its fields alone: whether a test step does anything, which part of
  * it a shell will read, and which script files it names. Pure: nothing here looks at the disk.
  */
-import { NONE, isNoopTestCmd, parseTemplate, renderParamsOnly } from './template.ts';
+import { MASK, maskParams, redactArgs, redactSecrets } from './redact.ts';
+import { NONE, isNoopTestCmd, parseTemplate, renderParams, renderParamsOnly } from './template.ts';
 
 /** The fields these questions are about: a parsed step or the editor's raw JSON. */
 export interface ShellCommand {
@@ -44,6 +45,20 @@ export function commandText(n: ShellCommand): string {
   if (!argv) return typeof n.cmd === 'string' ? n.cmd : '';
   // A variable needs no quotes to be read as one argument here.
   return argv.map((a) => (/^(\{\{[^{}]*\}\}|[A-Za-z0-9_@%+=:,./-])+$/.test(a) ? a : shellQuote(a))).join(' ');
+}
+
+/** Arguments as they may be shown, in one line. */
+export const shownArgs = (argv: readonly string[]): string =>
+  redactArgs(argv).map((a) => (a.includes(MASK) && !/\s/.test(a) ? a : commandText({ argv: [a] }))).join(' ');
+
+/**
+ * The command of a step for people to read, wherever that is: with the params that are known, without what is secret in it.
+ * A secret param is masked before it is filled in: nothing in the finished command would say what it was. Never to be run.
+ */
+export function displayCommand(n: ShellCommand, params: Readonly<Record<string, string>>): string {
+  const safe = maskParams(params);
+  const argv = argvOf(n);
+  return argv ? shownArgs(argv.map((a) => renderParams(a, safe))) : redactSecrets(renderParams(String(n.cmd ?? ''), safe));
 }
 
 // -----------------------------------------------------------------------------

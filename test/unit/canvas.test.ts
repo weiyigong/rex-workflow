@@ -479,7 +479,7 @@ describe('CanvasApp', () => {
       expect(calls).toEqual([]);
       later();
       await a.onKey(ch('y'));
-      expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo' } }]);
+      expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo', expected_started_at: '' } }]);
       expect(a.mode.kind).toBe('normal');
       expect(a.message.text).toBe('g: Approve');
     }

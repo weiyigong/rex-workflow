@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Usage } from '../../schema/events.ts';
-import type { LaunchContext, ProviderAdapter } from './types.ts';
+import { AUTO, type Grant, type GrantContext, type LaunchContext, type ProviderAdapter } from './types.ts';
 
 export function codexHome(): string {
   return process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex');
@@ -135,6 +135,10 @@ export function parseCodexUsage(text: string): Usage {
   return u;
 }
 
+const profile = (a: LaunchContext['agent']): Grant[] =>
+  a.native ? [{ args: ['--profile', a.native], says: `works by your Codex profile ${a.native}${a.mode === 'auto' ? ', but for when it asks' : ''}` }] : [];
+const nodesDir = (ctx: GrantContext): Grant => ({ args: ['--add-dir', ctx.nodesDir], says: "may write in the run's folder of steps" });
+
 export const codexAdapter: ProviderAdapter = {
   id: 'codex',
   binary: 'codex',
@@ -147,6 +151,10 @@ export const codexAdapter: ProviderAdapter = {
   nativeInstructionFiles: ['AGENTS.md'], // M0-S7 verified
   processNames: ['codex'],
 
+  grants(ctx) {
+    return [...profile(ctx.agent), ...(ctx.agent.mode === 'auto' ? [{ args: [...this.autoArgs], says: AUTO }] : []), nodesDir(ctx)];
+  },
+
   /**
    * `--no-daemon` is required: without it tool shells run under the user's shared app-server daemon with
    * its env and version (M0-6). Pointer goes right after the subcommand (only `-i` is variadic).
@@ -157,12 +165,12 @@ export const codexAdapter: ProviderAdapter = {
     if (ctx.forkFromSessionId) argv.push('fork', ctx.forkFromSessionId, ctx.pointer, '-C', ctx.cwd);
     else if (ctx.resumeSessionId) argv.push('resume', ctx.resumeSessionId, ctx.pointer);
     else argv.push(ctx.pointer);
-    if (a.native) argv.push('--profile', a.native);
+    argv.push(...profile(a).flatMap((g) => g.args));
     if (a.mode === 'auto') argv.push(...this.autoArgs); // overrides a profile's approval/sandbox (M0-6b)
     argv.push('--no-daemon');
     if (a.model) argv.push('--model', a.model);
     argv.push(...a.extra_args);
-    argv.push('--add-dir', ctx.nodesDir);
+    argv.push(...nodesDir(ctx).args);
     return argv;
   },
 

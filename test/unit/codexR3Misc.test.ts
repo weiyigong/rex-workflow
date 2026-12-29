@@ -147,11 +147,11 @@ describe('abandonRun when the daemon does not answer', () => {
 
   it('a daemon that holds its lock but did not answer: nothing is written, the user is told to stop the run', async () => {
     const repo = makeRepo();
-    await newRun(repo, 'r-busy');
+    const { started_at } = await newRun(repo, 'r-busy');
     const daemonLock = tryLock(daemonPidFile()); // stands in for a live, unresponsive daemon
     expect(daemonLock).not.toBeNull();
     try {
-      const msg = await abandonRun(repo, 'r-busy', refused);
+      const msg = await abandonRun(repo, 'r-busy', started_at, refused);
       expect(msg).toMatch(/could not confirm the run was stopped.*run rex-wf stop --run r-busy/);
       expect(readRunsIndex()['r-busy']!.status).toBe('active');
       expect(readEvents(new RunPaths(repo, 'r-busy').eventsFile).some((e) => e.t === 'run_stopped')).toBe(false);
@@ -162,8 +162,8 @@ describe('abandonRun when the daemon does not answer', () => {
 
   it('no daemon: the run is stopped on disk under the daemon lock, which is released afterwards', async () => {
     const repo = makeRepo();
-    await newRun(repo, 'r-gone');
-    expect(await abandonRun(repo, 'r-gone', refused)).toMatch(/run r-gone was stopped/);
+    const { started_at } = await newRun(repo, 'r-gone');
+    expect(await abandonRun(repo, 'r-gone', started_at, refused)).toMatch(/run r-gone was stopped/);
     expect(readRunsIndex()['r-gone']!.status).toBe('ended');
     expect(readEvents(new RunPaths(repo, 'r-gone').eventsFile).some((e) => e.t === 'run_stopped')).toBe(true);
     const fd = tryLock(daemonPidFile()); // a daemon could start now

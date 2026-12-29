@@ -419,6 +419,22 @@ export class RexClient {
     return this.viewerCall(viewer, 'reload', {});
   }
 
+  /**
+   * Which file is on screen in a viewer that was given `count` of them: the user may have gone on to another one there. Rex
+   * has no call for that, but the first line that the viewer draws says it (`shell.log · 1 of 3`). Null: it cannot be told,
+   * as also where nobody has looked at the viewer yet.
+   */
+  async viewerIndex(viewer: string, count: number): Promise<number | null> {
+    if (count === 1) return 0;
+    try {
+      const out = await this.run(['block', 'call', '-s', viewer, '-b', viewer, 'format', '{"trim":true}'], undefined, VIEWER_TIMEOUT_MS);
+      const at = / · (\d+) of (\d+)(?:\s|$)/.exec(((JSON.parse(out) as { content?: string } | null)?.content ?? '').trimStart().split('\n')[0]!);
+      return at && Number(at[2]) === count && Number(at[1]) >= 1 && Number(at[1]) <= count ? Number(at[1]) - 1 : null;
+    } catch {
+      return null;
+    }
+  }
+
   private async viewerCall(viewer: string, method: 'open' | 'reload', params: Record<string, unknown>): Promise<ViewerAnswer> {
     try {
       const out = (await this.run(['block', 'call', '-s', viewer, '-b', viewer, method, JSON.stringify(params)], undefined, VIEWER_TIMEOUT_MS)).trim();
@@ -431,8 +447,9 @@ export class RexClient {
     }
   }
 
-  async closeBlock(blockId: string): Promise<void> {
-    const session = await this.sessionOf(blockId);
+  /** `at`: the session that it is known to be in. Rex refuses when it is not there any more. */
+  async closeBlock(blockId: string, at?: string): Promise<void> {
+    const session = at ?? (await this.sessionOf(blockId));
     await this.api('block.close', { session_id: session ?? undefined, block_id: blockId }, session ?? undefined);
   }
 

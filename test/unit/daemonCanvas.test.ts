@@ -114,7 +114,7 @@ describe('a decision for another run that had the same id', () => {
   it('is refused, and the one for this run is recorded', async () => {
     const { repo: where, started_at } = host().snapshot();
     const gate = () => host().snapshot().nodes.find((n) => n.id === 'gate')!.status;
-    for (const other of [{ expected_started_at: '2020-01-01T00:00:00.000Z' }, { expected_repo: '/other' }, { expected_repo: where, expected_started_at: '2020-01-01T00:00:00.000Z' }]) {
+    for (const other of [{ expected_repo: '/other', expected_started_at: started_at }, { expected_repo: where, expected_started_at: '2020-01-01T00:00:00.000Z' }]) {
       await expect(decide(other)).rejects.toThrow('a different run now has the id');
       expect(gate()).toBe('waiting on you');
     }
@@ -123,8 +123,10 @@ describe('a decision for another run that had the same id', () => {
     expect(gate()).not.toBe('waiting on you');
   });
 
-  it('of a client that names neither is taken as before', async () => {
-    expect(await decide({})).toMatchObject({ ok: true });
+  it('of a client that does not say which run it saw is refused', async () => {
+    const { repo: where, started_at } = host().snapshot();
+    for (const half of [{}, { expected_repo: where }, { expected_started_at: started_at }]) await expect(decide(half)).rejects.toThrow('which run "r1" is meant was not said');
+    expect(host().snapshot().nodes.find((n) => n.id === 'gate')!.status).toBe('waiting on you');
   });
 });
 

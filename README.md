@@ -184,12 +184,16 @@ It has the commit, not what you had changed yourself. An older commit may not ha
 runs open in a terminal canvas, before and after.
 
 An older version may not know a step or an event that a newer one wrote: it is meant for new runs, not to go on with
-those of the newer one. So before you go back from 0.3.2 (daemon protocol 5), finish or stop every run in which it recorded a decision: a
-decision and what follows from it are one record there, and an older daemon would wait at that gate again. The other way is fine:
-0.3.2 goes on with the runs of every version before it.
+those of the newer one. What counts is the commit, or the protocol of the daemon that `rex-wf doctor` shows. The version of the
+package (`rex-wf --version`) has been 0.1.0 all along, and that of the Rex plugin (0.3.2 here) says nothing about the daemon.
+Protocol 5 writes a decision and what follows from it as one record, which an older daemon does not know: it would wait at that
+gate again. A run in which one was written says so, and an older daemon refuses to open it. So before you go back to a commit with
+protocol 4 or less, finish or stop every active run. The other way is fine: protocol 5 goes on with the runs of every version
+before it, by the rules (such as the file modes) that they were started with.
 
 A client and a daemon with different protocols refuse each other, and say which of the two to restart. Protocol 5 came with
-the checks that must not be dropped in silence: what a landing confirms, and which run a control is meant for. If the checkout or `node` moved, run `rex-wf init-lua --update` with the options you use.
+the checks that must not be dropped in silence: what a landing confirms, and which run a control is meant for. The daemon
+changes nothing for a connection that did not say that it speaks the same one. If the checkout or `node` moved, run `rex-wf init-lua --update` with the options you use.
 
 ## Quickstart
 
@@ -218,7 +222,8 @@ rex-wf run solo --input "Add a --verbose flag to the CLI" --param test_cmd="npm 
 `commands` run once in each new checkout. Give a real `test_cmd` too: its default, `true`, tests nothing, and the run then
 says that the tests were SKIPPED. If a checkout needs files that are not committed, `"copy_untracked": ["<path>"]` beside
 `commands` copies the listed paths from your own checkout. A path starts at the top of the checkout: an absolute one, one with
-`..`, and a link that leads out of either checkout are refused. In a folder that is copied, such links are left out, with a warning.
+`..` or `\`, and a link that leads out of either checkout are refused. In a folder that is copied, such links are left out, with a
+warning. Nothing is removed for a copy: where the new checkout has a file and yours a folder, or the other way round, the step stops.
 It copies files whether or not Git ignores them, and only warns when it does not: an agent could then commit them. Agents can read what you list, so think twice about secrets such as `.env`.
 
 `run` freezes a copy of the workflow and creates a Rex session for the run, with the canvas in the
@@ -293,7 +298,7 @@ rex-wf canvas --edit <workflow>          # author a workflow on the canvas (crea
 rex-wf signal --run <id> [--started-at <iso>] --node <id> --iter <n> --signal-id <unique> [--data k=v]...   # tell a Wait step to go on
 rex-wf pause|resume|stop [--run <id>] [--started-at <iso>]    # stop never kills running agents
 rex-wf recover [--run <id>] [--started-at <iso>] [--iter <n>] <node> <action>    # see Recovery
-rex-wf clean [--run <id>] [--yes]        # close the panes that the run opened; keeps branches, worktrees, attached panes, and panes that another active run uses
+rex-wf clean [--run <id>] [--yes]        # close the panes that a run that is over opened; keeps branches, worktrees, attached panes, and panes that another active run uses
 rex-wf ref <node> | refs <join> | branch <node>   # snapshot SHAs and branches (inside a run)
 rex-wf panes [--json] [--session S] [--any-host]  # open agent panes an attach slot can bind to (--any-host: also those only replies can read)
 rex-wf replies --out <folder> <block>... # copy what open agents already answered (they are sent nothing)
@@ -303,9 +308,11 @@ rex-wf replies --out <folder> <block>... # copy what open agents already answere
 daemon refuses them if another run has the id by now, or if the step is in another iteration. In a script, take `started_at`
 from `rex-wf status --json` and give it as `--started-at`, so that a run that took the id in the meantime is left alone.
 
-`clean` without `--yes` only says what it would close. With it, it says of each pane whether it was `closed`, was already
-`gone`, is `protected` (another active run uses it, you moved it to another session, or the command runs in it) or
-`failed`, with the reason. It exits with 1 if one could not be closed.
+`clean` is for a run that has ended or was stopped, and refuses any other. It says of each pane whether it was `closed`, was
+already `gone`, is `protected` or `failed`, with the reason. Without `--yes` it says the same of what it would do, and closes
+nothing. A pane is protected if another active run uses it, if you moved it to another session, if the command runs in it,
+and also if that cannot be told: the run did not record its session, or the log of any active run is missing or not whole.
+It exits with 1 if one could not be closed.
 
 ### Preview, and running a template without saving it
 
@@ -322,7 +329,8 @@ each role, every test step, attach slots and any problems, and exits 1 when the 
 an agent CLI that is not installed, a repo with no commits, an unknown `--param`, an attach slot that
 is unbound or whose pane is gone. It also lists what the run executes and may change: each shell command and where it runs, the
 setup and the copied files of a new checkout, what each agent may do without asking, and the notification hooks. Values that look
-like a token, a password or a header are shown as `***`; that is a help, no guarantee. `no managed merge` means that rex-wf
+like a token, a password or a header are shown as `***`, and so is a param whose name says that it is one (`api_token`, `db_password`);
+that is a help, no guarantee, and `--json` still has the params and the workflow with their values. `no managed merge` means that rex-wf
 itself merges nothing at the end, not that nothing changes: a command or an agent can still change files. Tests count as skipped only when every test step is a no-op
 (`true`, an empty command); one real command among them is the plan. `--json` prints the same as a
 `version: 1` object, including the exact `workflow_json` that `run` would start, each test step
@@ -468,6 +476,8 @@ rex-wf notify --gate rex --finish rex                 # back to the default: Rex
 `rex` is the Activity sidebar and needs an open canvas in a terminal: Rex takes no status from a Canvas block. Where runs
 open in one, you see what waits in the **Workflow: Needs You** block, agents that wait still show in the sidebar by their own
 panes, and `macos` or `sound` tells you the rest. For all of it: `rex-wf notify --gate rex,macos --hold rex,macos --finish rex,macos`.
+`rex-wf run` says so when a run opens there, a new Canvas block has it in its last row until you do something in it, and `rex-wf doctor` lists
+each event that nothing tells you of.
 An alert names the workflow, the run and the step, never the task or what an agent wrote. On Linux there is no `macos` or
 `sound`: use Needs You, a terminal canvas with Rex's Activity, or a [hook](#notification-hooks). `macos` (a notification) and `sound` are off until
 you turn them on; they come from the background process, so they also work with the canvas closed, and
@@ -691,7 +701,7 @@ for you.
 Whatever it waits for says so with one command, for example at the end of the job script:
 
 ```sh
-rex-wf signal --run <id> --node job --iter 1 --signal-id "$JOB_ID" --data energy=-12.4 --summary "converged"
+rex-wf signal --run <id> --started-at <iso> --node job --iter 1 --signal-id "$JOB_ID" --data energy=-12.4 --summary "converged"
 ```
 
 `rex-wf status`, the canvas (`Enter` on the step) and the Monitor block show that command for the step that waits.
@@ -703,8 +713,10 @@ It starts the daemon if none runs, and has to be run on the same machine.
 - **Once**: give each signal an id of its own. The same id for the same iteration again answers `duplicate`,
   exits 0 and changes nothing, so a sender may repeat it. The same id for another step or iteration is refused.
 - **Never the wrong run**: the command that is shown has `--started-at`, the time at which the run began. With it,
-  a signal is refused when a later run has the same id by then. It may be left out: then the run that has the id
-  now is meant.
+  a signal is refused when a later run has the same id by then. Copy it from there. A script that leaves it out
+  signals **whichever run has the id now**, also a later one than it was written for: `rex-wf signal` then warns on
+  stderr, and sends it. Every other control (`pause`, `resume`, `stop`, `recover`, a decision) always goes to the
+  very run that was seen.
 - **Never the wrong round**: a signal for an iteration that does not wait now (not reached yet, over, timed out)
   is refused with the reason and a nonzero exit. It is not kept for later.
 - **Data** is checked against `data_schema`. Without one, any key goes that matches `^[a-z][a-z0-9_]{0,31}$`: a
@@ -1168,13 +1180,14 @@ plugin knows only the runs of its own state folder, and says so. The editor (`re
 **When the plugin goes away under a run**, its Canvas block is empty until the plugin is back, which takes a restarted one a
 second or two. rex-wf puts a terminal canvas beside it, but not at once: it looks every few seconds for as long as the run is active,
 whether steps work, are held, a gate waits or a report is done, and the plugin has to be gone for 10 seconds from the first look
-that finds it missing (which can be 10 seconds late). It does so once, and not if the run has another canvas open. It does not
-when Rex does not answer, or once the run has ended. You need not wait: `rex-wf canvas --run <id>` opens the canvas in any
+that finds it missing (which can be 10 seconds late). Only time in which Rex says that the plugin is missing counts. It does so
+once, and not if the run has another canvas open, also one that you open meanwhile, or once the run has ended. You need not wait: `rex-wf canvas --run <id>` opens the canvas in any
 terminal, also over SSH and outside Rex. This is only for a block that lost its plugin: a canvas that you closed yourself
 comes back when a gate waits or a report is done, and not before.
 
 After you update rex-wf, restart the plugin and the daemon: see [Upgrade and roll back](#upgrade-and-roll-back). A plugin from
-before 0.3.0 has no Canvas block, so runs open in a terminal until then.
+before 0.3.2 runs on after the update, but it cannot talk to this daemon: until you restart it, runs open in a terminal, a run
+that has a Canvas block gets a terminal canvas beside it, and `rex-wf doctor` says so.
 
 `rex-wf doctor` reports the state of the plugin once it is configured, and how a run would open now. To remove it, run
 `rex-wf init-lua --update` without `--plugin`, and with the other options you use.

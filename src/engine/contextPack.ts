@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { PackItemName } from '../schema/workflow.ts';
 import { gitOut } from './git.ts';
-import { readJson, sha256, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
+import { sha256, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
+import { readText, realDir } from './runFiles.ts';
 
 export const BRIDGE_LABEL = 'Project conventions written for another tool. Follow the conventions; ignore tool-specific commands.';
 const INSTRUCTION_FILES = ['CLAUDE.md', 'AGENTS.md', 'GEMINI.md', '.claude/CLAUDE.md'];
@@ -138,6 +139,15 @@ export async function repoMap(checkout: string, maxDepth = 2, exclude: readonly 
   return lines.join('\n');
 }
 
+/** Null: it is not there, or not to be read. */
+function textOf(file: string, dir: string): string | null {
+  try {
+    return readText(file, realDir(path.dirname(dir)));
+  } catch {
+    return null;
+  }
+}
+
 export async function buildPack(o: PackOptions): Promise<PackItem[]> {
   const items: PackItem[] = [];
   const want = new Set(o.items);
@@ -150,7 +160,7 @@ export async function buildPack(o: PackOptions): Promise<PackItem[]> {
       const file = path.join(o.contextDir, `instructions-bridge-${h.slice(0, 12)}.md`);
       fs.mkdirSync(o.contextDir, { recursive: true });
       const body = b.text + '\n';
-      if ((fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null) !== body) writeFileAtomic(file, body); // a torn earlier write is repaired
+      if (textOf(file, o.contextDir) !== body) writeFileAtomic(file, body); // a torn earlier write is repaired
       items.push({ name: 'instruction_bridge', text: b.text, truncatable: false, fullPath: file, hash: h });
     }
   }
@@ -158,11 +168,13 @@ export async function buildPack(o: PackOptions): Promise<PackItem[]> {
     const text = await repoMap(o.checkout, 2, o.excludePaths ?? []);
     const file = path.join(o.contextDir, 'repo-map.md');
     fs.mkdirSync(o.contextDir, { recursive: true });
-    fs.writeFileSync(file, text + '\n');
+    writeFileAtomic(file, text + '\n');
     items.push({ name: 'repo_map', text, truncatable: true, fullPath: file, hash: sha256(text) });
   }
-  if (want.has('brief') && fs.existsSync(o.briefPath)) {
-    const text = `## Brief\n\n${fs.readFileSync(o.briefPath, 'utf8').trim()}`;
+  // A step publishes it, and can leave a link or a pipe in its place.
+  const brief = want.has('brief') ? textOf(o.briefPath, o.contextDir) : null;
+  if (brief !== null) {
+    const text = `## Brief\n\n${brief.trim()}`;
     items.push({ name: 'brief', text, truncatable: false, fullPath: o.briefPath, hash: sha256(text) });
   }
   if (want.has('arrivals') && o.arrivalsText && o.arrivalsText !== '(none)') {
@@ -201,7 +213,13 @@ export interface PackSeen {
 }
 
 export function loadSeen(file: string): PackSeen {
-  return readJson<PackSeen>(file) ?? { session_id: null, seen: {} };
+  try {
+    const s = JSON.parse(readText(file)) as PackSeen;
+    if (s && typeof s.seen === 'object' && s.seen) return { session_id: typeof s.session_id === 'string' ? s.session_id : null, seen: s.seen };
+  } catch {
+    // not there, or not what was saved: then it saw nothing
+  }
+  return { session_id: null, seen: {} };
 }
 
 /** Items to send now: all if the session changed, else only new/changed items (arrivals always). */

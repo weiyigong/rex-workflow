@@ -6,12 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BlockPresentationHost, type HostRexClient, type PresentedRun, TerminalPresentationHost, canvasLayout, pluginCapability } from '../../src/engine/presentationHost.ts';
 import { stateId } from '../../src/engine/paths.ts';
 import { RexError, type ServerStatus } from '../../src/engine/rexClient.ts';
-import { OTHER_STATE } from '../../src/plugin/contract.ts';
+import { OTHER_STATE, RESTART_COMMAND } from '../../src/plugin/contract.ts';
 import { attentionNode } from '../../src/schema/attention.ts';
 import type { CanvasFocus, CanvasFocusResult, RunSnapshot } from '../../src/schema/ipc.ts';
 
 const run: PresentedRun = { run_id: 'r1', repo: '/repo', session: 'session:s', canvas: 'block:canvas', bin: '/bin/rex-wf', path: '/tools' };
-const healthy: ServerStatus = { api_revision: 69, plugins: [{ name: 'rex-wf', pid: 5, version: '0.1.0', creators: ['com.rexwf'] }] };
+const healthy: ServerStatus = { api_revision: 69, plugins: [{ name: 'rex-wf', pid: 5, version: '0.3.2', creators: ['com.rexwf'] }] };
 const place = { session: 's', tab: '1', pane: 'p' };
 
 function fakeRex(over: Partial<Record<keyof HostRexClient, unknown>> = {}) {
@@ -172,7 +172,7 @@ describe('the block host', () => {
   it('opens a run in a canvas block, and nothing beside it', async () => {
     const f = withCanvas();
     const host = new BlockPresentationHost({ rex: f.rex });
-    expect(await host.probe()).toEqual({ ok: true, version: '0.1.0' });
+    expect(await host.probe()).toEqual({ ok: true, version: '0.3.2' });
     expect(await host.open(run, { title: 't', key: 'k' })).toEqual({ session: 'session:s', canvas: 'block:canvas' });
     expect(f.calls.filter((c) => c[0] === 'createSession')).toEqual([['createSession', 't', { label: 'workflow', layout: native({ run: 'r1' }) }, 'k']]);
     expect(f.names()).toEqual(['serverStatus', 'serverStatus', 'offers', 'createSession']);
@@ -199,13 +199,24 @@ describe('the block host', () => {
     expect(layouts(f)).toEqual([canvasLayout(f.rex, run), canvasLayout(f.rex, run, gate)]);
   });
 
-  it.each([['has none', () => false], ['cannot be asked', () => { throw new Error('timed out'); }]])('is the terminal host where a healthy but older plugin %s', async (_n, offers) => {
-    const f = withCanvas({ serverStatus: () => ({ ...healthy, plugins: [{ ...healthy.plugins![0]!, version: '0.2.0' }] }), offers });
+  it.each([['has none', () => false], ['cannot be asked', () => { throw new Error('timed out'); }]])('is the terminal host where Rex %s of a canvas block, whatever the plugin says', async (_n, offers) => {
+    const f = withCanvas({ offers });
     const host = new BlockPresentationHost({ rex: f.rex });
-    expect(await host.probe()).toEqual({ ok: true, version: '0.2.0' });
+    expect(await host.probe()).toEqual({ ok: true, version: '0.3.2' });
     await host.open(run, { title: 't', key: 'k' });
     expect(f.calls).toContainEqual(['offers', 'com.rexwf.canvas']);
     expect(layouts(f, 'createSession')).toEqual([canvasLayout(f.rex, run)]);
+  });
+
+  it.each(['0.2.0', '0.3.1', '0.4.0', undefined])('is the terminal host while a plugin of version %s still runs, which refuses this daemon', async (version) => {
+    let is = version;
+    const f = withCanvas({ serverStatus: () => ({ ...healthy, plugins: [{ ...healthy.plugins![0]!, version: is }] }) });
+    const host = new BlockPresentationHost({ rex: f.rex });
+    expect(await host.probe()).toEqual({ ok: false, why: expect.stringContaining(`Restart it: ${RESTART_COMMAND}`) });
+    await host.open(run, { title: 't', key: 'k' });
+    is = '0.3.3';
+    await host.open(run, { title: 't', key: 'k2' });
+    expect(layouts(f, 'createSession')).toEqual([canvasLayout(f.rex, run), native({ run: 'r1' })]);
   });
 
   it.each(['serverStatus', 'offers'])('does not wait for a Rex that never answers (%s)', async (what) => {
@@ -426,6 +437,60 @@ describe('the block host', () => {
       });
       return { f, host: new BlockPresentationHost({ rex: f.rex }), revive: () => (up = true) };
     };
+    /** Each look at the canvas by itself: what Rex says of the plugin and of the pane, and how long after the one before. */
+    const looks = async (...rows: { status: ServerStatus | null | 'fails' | 'late'; pane?: boolean | 'fails'; after?: number }[]) => {
+      let row = rows[0]!;
+      const f = withCanvas({
+        serverStatus: () => { if (row.status === 'fails') throw new Error('timed out'); return row.status === 'late' ? new Promise(() => {}) : row.status; },
+        blockExists: () => { if (row.pane === 'fails') throw new Error('timed out'); return row.pane ?? true; },
+        listBlocks: () => [{ block_id: 'block:canvas', flavor: 'com.rexwf.canvas' }],
+      });
+      const host = new BlockPresentationHost({ rex: f.rex });
+      await host.find(run); // it knows what kind of a pane it is
+      (host as any).looked.clear();
+      const out: string[] = [];
+      for (row of rows) {
+        later(row.after ?? 5000);
+        const lost = await host.lost(run);
+        out.push(`${lost ? 'lost' : 'not lost'}, ${(await host.find(run)) ? 'there' : 'not there'}`);
+      }
+      return out;
+    };
+    const gone: ServerStatus = { api_revision: 69, plugins: [{ name: 'rex-wf', creators: [], availability: { state: 'unavailable' } }] };
+    const old: ServerStatus = { ...healthy, plugins: [{ ...healthy.plugins![0]!, version: '0.3.1' }] };
+    const NOT = 'not lost, there';
+
+    it.each([['nothing', null], ['an error', 'fails'], ['nothing in time', 'late']] as const)('is not lost while Rex answers with %s, however long that is', async (_n, status) => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      const done = looks({ status }, { status }, { status }, { status, after: 600_000 });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await done).toEqual([NOT, NOT, NOT, NOT]);
+    });
+
+    it('is lost after ten seconds in which Rex said that its plugin is gone; the time in which it said nothing is not one of them', async () => {
+      expect(await looks({ status: gone }, { status: gone }, { status: gone })).toEqual([NOT, NOT, 'lost, not there']);
+      expect(await looks({ status: gone }, { status: null }, { status: gone }, { status: gone }, { status: gone })).toEqual([NOT, NOT, NOT, NOT, 'lost, not there']);
+      expect(await looks({ status: gone }, { status: healthy }, { status: gone, after: 11_000 }, { status: gone })).toEqual([NOT, NOT, NOT, NOT]);
+    });
+
+    it('is lost under a plugin that runs on from before an upgrade, and gets a terminal', async () => {
+      expect(await looks({ status: old }, { status: old }, { status: old })).toEqual([NOT, NOT, 'lost, not there']);
+      const f = withCanvas({ serverStatus: () => old, listBlocks: () => [{ block_id: 'block:canvas', flavor: 'com.rexwf.canvas' }] });
+      const host = new BlockPresentationHost({ rex: f.rex });
+      expect(await host.restore(run, { key: 'k' })).toBeNull();
+      later(10_000);
+      expect(await host.lost(run)).toBe(true);
+      expect(await host.restore(run, { key: 'k' })).toEqual({ session: 'session:s', canvas: 'block:new' });
+      expect(layouts(f)).toEqual([canvasLayout(f.rex, run)]);
+    });
+
+    it('is not lost when the user closed it, also if Rex cannot always say so', async () => {
+      const closed = { status: gone, pane: false } as const;
+      const unsure = { status: gone, pane: 'fails' } as const;
+      expect(await looks({ status: gone }, closed, unsure, closed, unsure)).toEqual([NOT, 'not lost, not there', NOT, 'not lost, not there', NOT]);
+      expect(await looks(unsure, unsure, unsure, unsure)).toEqual([NOT, NOT, NOT, NOT]);
+    });
+
     const later = (ms: number) => void vi.setSystemTime(Date.now() + ms);
 
     it('gets one terminal in its place, and nothing is typed into the pane that is dead', async () => {

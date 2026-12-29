@@ -62,7 +62,7 @@ export const BASE = 'ba5e000000000000000000000000000000000000';
 export function needs({ test_status = 'passed', ack_required = false, ...over }: Partial<ConfirmInfo> & { test_status?: ConfirmInfo['tests']['status']; ack_required?: boolean } = {}): { ok: false; needs_confirm: ConfirmInfo } {
   const info = {
     audit_version: AUDIT, choice: 'approved', label: 'Approve', question: 'Land changes onto main?', branch: 'main', base_sha: BASE, integration_sha: SHA as string | null, commit_count: 3,
-    diff_status: { status: 'ok' as const, base_sha: BASE, head_sha: over.integration_sha ?? SHA, empty: false }, routes: [{ edge: 'land_gate.approved->land', to: 'land', kind: 'forward' as const }],
+    diff_status: { status: 'ok' as const, base_sha: BASE, head_sha: over.integration_sha ?? SHA, file: '/r/engine/integration.diff', sha256: 'd'.repeat(64), size: 9, empty: false }, routes: [{ edge: 'land_gate.approved->land', to: 'land', kind: 'forward' as const }],
     tests: { status: test_status, outcomes: [] }, overrides: [], requires_ack: ack_required, ...over,
   };
   return { ok: false, needs_confirm: { ...info, text: over.text ?? landingText(info.question, info.integration_sha, info.commit_count, 'main', info.tests.status, info.overrides, info.requires_ack) } };

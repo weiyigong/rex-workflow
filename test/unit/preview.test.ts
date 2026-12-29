@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { previewLines } from '../../src/canvas/launchBox.ts';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import {
@@ -32,7 +32,9 @@ import { createRun } from '../../src/engine/reconciler.ts';
 import { PROVIDERS, type Provider } from '../../src/schema/agents.ts';
 import { validateWorkflow } from '../../src/schema/validate.ts';
 import { redactSecrets, redactUrl } from '../../src/schema/redact.ts';
+import { adapterFor } from '../../src/engine/providers/index.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
+import type { LaunchPreview } from '../../src/cli/preview.ts';
 
 const BIN = path.join(import.meta.dirname, '..', '..', 'bin', 'rex-wf');
 let tmp = '';
@@ -179,6 +181,100 @@ describe('what a run executes and may change', () => {
 
   it.each(['curl -H "Authorization: Bearer $TOKEN" https://x.test', 'tool --token {{params.token}}', 'npm test -- --grep author', 'make all && rm -rf dist'])('%s has none, and stays as it is', (cmd) => {
     expect(redactSecrets(cmd)).toBe(cmd);
+  });
+
+  it.each([
+    ['curl -H "Authorization: Custom s3cretvalue id=s3cretvalue" x', 'curl -H "Authorization: ***" x'],
+    ['curl -H "Authorization: Digest username=\\"s3cretvalue\\", response=\\"s3cretvalue\\"" x', 'curl -H "Authorization: ***" x'],
+    ['curl -H "Authorization: Bearer "s3cretvalue x', 'curl -H "Authorization: ***" x'],
+    ["curl -H 'Cookie: a=s3cretvalue; b=s3cretvalue' x && rm -rf dist", "curl -H 'Cookie: ***' x && rm -rf dist"],
+    ['Set-Cookie: a=s3cretvalue; b=s3cretvalue', 'Set-Cookie: ***'],
+    ['Authorization: Custom s3cretvalue s3cretvalue', 'Authorization: ***'],
+    ['tool --api-key="s3cretvalue s3cretvalue" x', 'tool --api-key=*** x'],
+    ['TOKEN=s3cretvalue\\ s3cretvalue make', 'TOKEN=*** make'],
+    ['docker run -e "TOKEN=s3cretvalue s3cretvalue" img', 'docker run -e "TOKEN=***" img'],
+    ["sh -c 'tool --token '\\''s3cretvalue s3cretvalue'\\'' && rm -rf dist'", "sh -c 'tool --token *** && rm -rf dist'"],
+    ['sh -c "TOKEN=s3cretvalue make all"', 'sh -c "TOKEN=*** make all"'],
+    ['echo $(tool --token s3cretvalue)', 'echo $(tool --token ***)'],
+    [`curl -d '{"token":"s3cretvalue","n":1}' x`, `curl -d '{"token":"***","n":1}' x`],
+    ['curl https://x.test/a?api-secret=s3cretvalue&page=2&x-goog-signature=s3cretvalue', 'curl https://x.test/a?api-secret=***&page=2&x-goog-signature=***'],
+    ['curl https://x.test/a?key=s3cretvalue#top', 'curl https://x.test/a?key=***#top'],
+    ['curl https://hooks.x.test/hooks/catch/s3cretvalue', 'curl https://hooks.x.test/hooks/***/***'],
+  ])('%s keeps nothing of it, and hides nothing else', (cmd, shows) => {
+    expect(redactSecrets(cmd)).toBe(shows);
+    expect(redactSecrets(shows)).toBe(shows);
+  });
+
+  it.each(['tool --author bob --design x --signal TERM', 'docker login --password-stdin x.test', "echo don't", 'tool --token $(pass show x) -v', `echo "a \\"b\\" $c" 'd e'`])('%s names no secret', (cmd) => {
+    expect(redactSecrets(cmd)).toBe(cmd);
+  });
+
+  const step = (over: object, params: Record<string, string> = {}) => wf({
+    params, nodes: [{ id: 'start', type: 'start' }, { id: 'push', type: 'shell', cwd: 'integration', role: 'test', ...over }, { id: 'also', type: 'shell', cwd: 'integration', ...over }, { id: 'done', type: 'end' }],
+    edges: [{ from: 'start.out', to: 'push' }, { from: 'push.ok', to: 'also' }, { from: 'also.ok', to: 'done' }], agents: {}, notifications: [],
+  });
+  const everything = (p: LaunchPreview) => [formatPreview(p), previewLines(p).join('\n'), p.summary, ...p.diagnostics.map((d) => d.message), JSON.stringify([p.effects, p.tests.nodes, p.tests.cmd, p.tests.reason])];
+
+  it.each<[string, object, Record<string, string>, string]>([
+    ['a param whose name says that it is secret', { argv: ['tool', '{{params.api_token}}'] }, { api_token: 'HIDE_THIS' }, 'tool ***'],
+    ['one within a word', { cmd: 'tool x{{params.db_password}}y | tee log' }, { db_password: 'HIDE_THIS' }, 'tool x***y | tee log'],
+    ['a flag of a step that tests nothing', { cmd: 'true --token HIDE_THIS' }, {}, 'true --token ***'],
+    ['the same with a param', { argv: ['true', '{{params.cookie}}'] }, { cookie: 'HIDE_THIS' }, 'true ***'],
+    ['one in a param that is a whole command', { cmd: '{{params.cmd}}' }, { cmd: 'tool --token "HIDE_THIS HIDE_THIS"' }, 'tool --token ***'],
+    ['a command within an argument', { argv: ['sh', '-c', "tool --token 'HIDE_THIS HIDE_THIS'"] }, {}, "sh -c 'tool --token ***'"],
+  ])('%s is in nothing that is shown of a launch', async (_what, over, params, shows) => {
+    const p = await look(step(over, params));
+    expect(p.diagnostics.filter((d) => d.level === 'error')).toEqual([]);
+    expect(p.tests.nodes.map((t) => t.cmd)).toEqual([shows]);
+    expect(p.effects!.commands.map((c) => c.command)).toEqual([shows, shows]);
+    for (const text of everything(p)) expect(text).not.toContain('HIDE_THIS');
+    if (p.tests.status === 'skipped') expect(p.diagnostics.find((d) => d.code === 'tests_skipped')?.message).toContain(JSON.stringify(shows));
+    // What is run is not touched.
+    expect(JSON.stringify(p.workflow_json)).toContain('HIDE_THIS');
+  });
+
+  it('a param that is changed is shown without its value if its name says that it is secret', async () => {
+    const r = repo();
+    fs.writeFileSync(path.join(r, 'w.json'), JSON.stringify(step({ cmd: 'x {{params.api_token}} {{params.n}}' }, { api_token: '', n: '1' })));
+    const p = await buildPreview({ repo: r, source: { kind: 'file', path: path.join(r, 'w.json') }, params: { api_token: 'HIDE THIS', n: '2' }, detect: only('codex'), rex: noRex });
+    expect(formatPreview(p)).toContain('param api_token=***\nparam n=2');
+    for (const text of everything(p)) expect(text).not.toMatch(/HIDE|THIS\b/);
+    expect(p.params.effective.api_token).toBe('HIDE THIS');
+  });
+
+  it('what is known of a command is shown, also when only the run knows the rest', async () => {
+    const p = await look(step({ cmd: '{{params.op}} {{run.id}}' }, { op: 'make publish' }));
+    expect(p.tests).toMatchObject({ status: 'planned', cmd: 'make publish {{run.id}}' });
+    expect(p.effects!.commands[0]!.command).toBe('make publish {{run.id}}');
+    expect(formatPreview(p)).not.toContain('params.op');
+  });
+
+  it.each([[true, 'no managed merge'], [false, 'report only']])('a run that only notifies, with the hook on: %s', async (enabled, says) => {
+    for (const target of [{ type: 'command', argv: ['./tell.sh'] }, { type: 'webhook', url: 'https://x.test/h' }]) {
+      const p = await look(wf({ nodes: [{ id: 'start', type: 'start' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'done' }], agents: {}, notifications: [{ id: 'web', enabled, events: ['finish'], target }] }));
+      expect(p.diagnostics.filter((d) => d.level === 'error')).toEqual([]);
+      expect(p.summary).toContain(says);
+      for (const text of [formatPreview(p), previewLines(p).join('\n')]) expect(text.includes('report only')).toBe(!enabled);
+    }
+  });
+
+  it.each(PROVIDERS.flatMap((provider) => (['auto', 'manual'] as const).flatMap((mode) => [undefined, 'mine'].map((native) => ({ provider, mode, native })))))('$provider, $mode, as $native: the permissions that are shown are those of the launch', async (a) => {
+    vi.stubEnv('REX_WF_FAKE_AGENT', 'x'); // no agent of this machine is asked about
+    const p = await look(wf({ agents: { bot: a }, nodes: [{ id: 'start', type: 'start' }, { id: 'a', type: 'agent', agent: 'bot', prompt: 'x' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'a' }, { from: 'a.done', to: 'done' }] })).finally(() => vi.unstubAllEnvs());
+    expect(codes(p, 'error').filter((c) => c !== 'provider_not_installed')).toEqual([]);
+    const { grants } = p.effects!.agents[0]!;
+    const argv = adapterFor(a.provider).launchArgv({ bin: '/b/rex-wf', pointer: 'P', nodesDir: '/r/nodes', cwd: '/c', sessionId: 'S', agent: p.agents.a!, instructionsFile: null });
+    const real = (x: string) => x.replace('<run>/nodes', '/r/nodes').replace('<checkout>', '/c').replace('rex-wf', '/b/rex-wf');
+    // Every grant is in the launch as it stands, and nothing in the launch that grants something is left out.
+    let rest = argv.join('\0');
+    for (const g of grants) {
+      expect(rest).toContain(g.args.map(real).join('\0'));
+      rest = rest.replace(g.args.map(real).join('\0'), '');
+      for (const text of [formatPreview(p), previewLines(p).join('\n')]) expect(text).toContain(g.says);
+    }
+    expect(rest).not.toMatch(/--(?:add-dir|allowedTools|settings|profile|agent|mode|permission-mode|approve|sandbox|dangerously)/);
+    expect(grants.some((g) => g.says === 'works without asking')).toBe(a.mode === 'auto');
+    expect(grants.some((g) => g.says.includes('mine'))).toBe(!!a.native);
   });
 
   it('the address of a webhook shows where it is, and not what lets one in', () => {

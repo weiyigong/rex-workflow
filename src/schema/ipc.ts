@@ -15,6 +15,13 @@ import type { TestStatus } from './events.ts';
 export const PROTOCOL_VERSION = 5;
 
 /**
+ * Since this protocol one record of a run's log is a whole decision (`gate_decided` with its `completion`). An engine from
+ * before it would read such a log as if the gate still waited. So the frozen workflow of a run says `min_protocol` before
+ * the first such record is written, which those engines refuse as an unknown field.
+ */
+export const WHOLE_DECISIONS = 5;
+
+/**
  * What a daemon of this protocol may or may not do yet (`hello`). `reply_sources`: it never binds a run to
  * a tab the run's replies were copied from, even when `inputs/manifest.json` is lost. `same_host`: it never
  * types into an attached pane of another host. `shell_argv`: it knows a shell step's `argv`, `env`, `subdir`
@@ -44,6 +51,15 @@ export interface RunTarget extends RunRef {
 
 export const targetOf = (s: Pick<RunSnapshot, 'run_id' | 'repo'> & { started_at: string | null }): RunTarget => ({ run_id: s.run_id, expected_repo: s.repo, expected_started_at: s.started_at ?? '' });
 
+/** One hold, as it was raised at one time: raised again it has another `seq`. */
+export interface SeenHold {
+  id: string;
+  seq: number;
+}
+
+/** What the user of a snapshot saw of the run's holds, for `recover`. */
+export const seenHolds = (s: Pick<RunSnapshot, 'holds'>): SeenHold[] => s.holds.map((h) => ({ id: h.id, seq: h.seq ?? -1 }));
+
 export interface FocusTarget {
   node_id: string;
   iter: number;
@@ -63,7 +79,8 @@ export type CanvasFocusResult = { status: 'current' | 'stale'; handled: string[]
 export type IpcMethods = {
   hello: { params: { protocol: number; client: string }; result: { protocol: number; pid: number; version: string; /** Absent from daemons older than the first one. */ features?: string[]; /** `buildId` of the code it runs (absent from older daemons). */ build?: string } };
   wake: { params: { run_id?: string; reason?: string }; result: { ok: true } };
-  start_run: { params: { repo: string; run_id: string }; result: { ok: true } };
+  /** `expected_started_at`: when the run began that is to start. Refused when another one has the id by now. */
+  start_run: { params: { repo: string; run_id: string; expected_started_at?: string }; result: { ok: true } };
   status: { params: { run_id?: string; repo?: string }; result: { runs: RunSnapshot[] } };
   pause: { params: RunTarget; result: { ok: true } };
   resume: { params: RunTarget; result: { ok: true } };
@@ -73,24 +90,26 @@ export type IpcMethods = {
      * `audit_version`: of the ConfirmInfo that the user read and accepts. A choice that needs a confirm is decided only
      * on the version that still holds, and with its commit (`confirm_sha`).
      * `ack_untested`: the SHA whose skipped tests the user acknowledged (ConfirmInfo.requires_ack).
-     * `expected_*`: of the run that the user saw. The daemon refuses when another one has the id now.
      */
-    params: RunRef & { node: string; iter: number; choice: string; note?: string | null; confirm_sha?: string | null; audit_version?: string | null; ack_untested?: string | null; expected_repo?: string | null; expected_started_at?: string | null };
+    params: RunTarget & { node: string; iter: number; choice: string; note?: string | null; confirm_sha?: string | null; audit_version?: string | null; ack_untested?: string | null };
     result: GateAnswer;
   };
   /**
-   * `expected_iter`: the iteration that the user saw. Refused when the step is in another one now.
-   * `expected_hold`: the hold that the user saw and means to get rid of. Refused when the step is not held by it any more.
+   * `expected_iter`: the iteration that the user saw (0: the step had not begun, which only a rebind can be meant for).
+   * Refused when the step is in another one now. `expected_holds`: every hold of the run that the user saw (`seenHolds`),
+   * each with the number of the event that raised it. Refused when this would get rid of any other one, or when one that
+   * it is about is gone. `hold`: do it to this one alone. None but `hold`, `port` and `block_id` may be left out.
    */
   recover: {
-    params: RunTarget & { node: string; action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate'; port?: string; block_id?: string; hold?: string; provider?: string; expected_iter?: number | null; expected_hold?: string | null };
+    params: RunTarget & { node: string; action: 'resume' | 'restart' | 'retry' | 'complete' | 'rebind' | 'clear' | 'reintegrate'; port?: string; block_id?: string; hold?: string; provider?: string; expected_iter: number; expected_holds: SeenHold[] };
     result: { ok: true; detail?: string };
   };
   /** Send notifications again that failed or whose outcome is unknown: `delivery_id`, or all of them. Answers once that is on disk. */
   hook_retry: { params: RunRef & { delivery_id?: string; all?: boolean }; result: { ok: true; queued: string[] } };
   /**
    * Something outside has happened that iteration `iter` of a wait step waits for. `duplicate`: it was told that before, by this very `signal_id`.
-   * `expected_started_at`: when the run began that the sender means. Refused when another run has the id now.
+   * `expected_started_at`: when the run began that the sender means. Refused when another run has the id now. Left out,
+   * the signal is for whichever run has the id: the commands that rex-wf itself writes down never leave it out.
    */
   signal: {
     params: RunRef & { node: string; iter: number; signal_id: string; data?: Record<string, string>; summary?: string | null; expected_started_at?: string | null };
@@ -114,10 +133,11 @@ export type IpcResponse = { id: number; ok: true; result: unknown } | { id: numb
 
 /**
  * What became of the diff that a gate shows for review. An empty one (`empty`: nothing changed) is a result like any
- * other; `failed` means that Git could not make it, so that nobody can have reviewed the commit.
+ * other; `failed` means that Git could not make it, so that nobody can have reviewed the commit. What is approved is the
+ * very text in `file`, told by its digest.
  */
 export type DiffStatus =
-  | { status: 'ok'; base_sha: string; head_sha: string; empty: boolean }
+  | { status: 'ok'; base_sha: string; head_sha: string; file: string; sha256: string; size: number; empty: boolean }
   | { status: 'failed'; base_sha: string; head_sha: string; error: string };
 
 /** Where a choice leads now: over which edge, to which step, and for a loop how often that was taken (`exhausted`: it is used up, so the run goes on to `to` instead, or nowhere: null). */
@@ -216,9 +236,19 @@ export type NodeView = {
   artifact?: string | null;
   /** Extra artifacts (diff.patch, gate.md) for the viewer. */
   artifacts?: string[];
-  /** What is in the place of an artifact and is not to be opened (a link out of the run, not a file). Neither of the two above names it. */
-  refused_artifacts?: { file: string; why: string }[];
+  /**
+   * What is in the place of an artifact and is not to be opened (a link out of the run, not a file). Neither of the two
+   * above names it. `at`: its place among all of them (`orderedArtifacts`).
+   */
+  refused_artifacts?: { file: string; why: string; at?: number }[];
 };
+
+/** All files of a step in their order, the main one first, also those that are refused: each where it would be if it was not. */
+export function orderedArtifacts(n: Pick<NodeView, 'artifact' | 'artifacts' | 'refused_artifacts'>): string[] {
+  const out = [...new Set([n.artifact, ...(n.artifacts ?? [])].filter((f): f is string => !!f))];
+  for (const r of [...(n.refused_artifacts ?? [])].sort((a, b) => (a.at ?? 0) - (b.at ?? 0))) if (!out.includes(r.file)) out.splice(r.at ?? 0, 0, r.file);
+  return out;
+}
 
 /**
  * `pending`: not begun. `attempting`: begun, and how it ends is not known yet. `failed`: it did not get there.

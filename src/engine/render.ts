@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Arrival } from '../schema/events.ts';
 import { NONE, renderTemplate, type TemplateRef } from '../schema/template.ts';
-import { FAILURE_PORT, type WorkflowNode, agentWorkspace, isJsonShell } from '../schema/workflow.ts';
-import type { RunCore } from './core.ts';
+import { FAILURE_PORT, type GateNode, type WorkflowNode, agentWorkspace, gateChoices, isJsonShell } from '../schema/workflow.ts';
+import type { RunCore, RunState } from './core.ts';
 import { discussionOf, exchangesText } from './discussion.ts';
 import { ITER_FILES, type RunPaths } from './paths.ts';
-import { readChecked, realDir } from './runFiles.ts';
+import { readChecked, readText, realDir } from './runFiles.ts';
 
 /** Info about the latest completed iteration of a node, as exposed to templates / input.json. */
 export interface NodeInfo {
@@ -42,12 +42,38 @@ export function nodeInfo(core: RunCore, paths: RunPaths, id: string): NodeInfo |
   };
 }
 
-/** The file a back-edge source leaves as feedback (SPEC §2.4 `{{feedback}}`). */
-export function feedbackFile(core: RunCore, paths: RunPaths, a: Arrival): string | null {
+/** What feedback.md of a decision says. The log has all of it. */
+export function feedbackText(def: GateNode, d: RunState['gateDecisions'][number]): string {
+  const label = gateChoices(def).find((x) => x.id === d.choice)?.label ?? d.choice;
+  return `# ${d.feedback?.source ?? `${def.id}: ${label}`}\n\n${(d.feedback?.note ?? d.note)?.trim() || '(no note)'}\n`;
+}
+
+/**
+ * What was said at an iteration of a gate: its feedback.md, but only while that says what was decided. Where it cannot be
+ * written, or something else is in its place, whoever comes next is given the words themselves, as the log has them.
+ */
+function gateFeedback(core: RunCore, paths: RunPaths, def: GateNode, iter: number): { file: string } | { text: string } | null {
+  const d = core.state.gateDecisions.findLast((x) => x.node === def.id && x.iter === iter);
+  if (!d) return null;
+  const file = path.join(paths.iterDir(def.id, iter), ITER_FILES.feedback);
+  const text = feedbackText(def, d);
+  try {
+    if (readText(file, realDir(paths.runDir)) === text) return { file };
+  } catch {
+    // not to be read: the log is
+  }
+  return { text: text.trim() };
+}
+
+/** What a back-edge source leaves as feedback (SPEC §2.4 `{{feedback}}`): the path of its file, or the words of a decision that has none. */
+export function feedbackOf(core: RunCore, paths: RunPaths, a: Arrival): string | null {
   const def = core.def(a.from);
   if (def.type === 'wait') return null; // it leaves no file: what a signal said is in the arrivals
   const dir = paths.iterDir(a.from, a.iter);
-  if (def.type === 'gate') return path.join(dir, ITER_FILES.feedback);
+  if (def.type === 'gate') {
+    const said = gateFeedback(core, paths, def, a.iter);
+    return said && ('file' in said ? said.file : said.text);
+  }
   if (def.type === 'shell') return path.join(dir, ITER_FILES.shellLog);
   return path.join(dir, ITER_FILES.output);
 }
@@ -108,8 +134,9 @@ export function formatArrivals(core: RunCore, paths: RunPaths, arrivals: Arrival
       if (def.type === 'agent') {
         lines.push(`  - output: ${path.join(dir, ITER_FILES.output)}`);
         if (agentWorkspace(def) === 'worktree') lines.push(`  - diff: ${path.join(dir, ITER_FILES.diff)}`);
-        const result = readResultSummary(path.join(dir, ITER_FILES.result));
-        const handoff = handoffOf(path.join(dir, ITER_FILES.output), paths.runDir, maxBytesEach) ?? result;
+        // As the log has it: by now anything can be where the result was.
+        const said = core.node(a.from).history.find((h) => h.iter === a.iter)?.summary;
+        const handoff = handoffOf(path.join(dir, ITER_FILES.output), paths.runDir, maxBytesEach) ?? (said ? bounded(said, maxBytesEach, paths.eventsFile) : null);
         if (handoff) lines.push(indent(`handoff:\n${handoff}`, '    '));
       } else if (def.type === 'shell') {
         lines.push(`  - log: ${path.join(dir, ITER_FILES.shellLog)}`);
@@ -120,21 +147,12 @@ export function formatArrivals(core: RunCore, paths: RunPaths, arrivals: Arrival
         const summary = signalSummary(core, a);
         if (summary) lines.push(indent(`summary:\n${bounded(summary, maxBytesEach, paths.eventsFile)}`, '    '));
       } else if (def.type === 'gate') {
-        const fb = path.join(dir, ITER_FILES.feedback);
-        if (fs.existsSync(fb)) lines.push(`  - human note: ${fb}`);
+        const said = gateFeedback(core, paths, def, a.iter);
+        if (said) lines.push('file' in said ? `  - human note: ${said.file}` : indent(`human note:\n${bounded(said.text, maxBytesEach, paths.eventsFile)}`, '    '));
       }
       return lines.join('\n');
     })
     .join('\n');
-}
-
-function readResultSummary(file: string): string | null {
-  try {
-    const r = JSON.parse(fs.readFileSync(file, 'utf8')) as { summary?: string | null };
-    return r.summary ?? null;
-  } catch {
-    return null;
-  }
 }
 
 function indent(s: string, pad: string): string {
@@ -216,7 +234,7 @@ export function resolver(ctx: RenderContext): (ref: TemplateRef) => string | nul
         return formatArrivals(core, paths, ctx.arrivals);
       case 'feedback': {
         const loopArrival = flattenArrivals(ctx.arrivals).find((a) => a.loop || a.exhausted) ?? (ctx.iter > 1 ? flattenArrivals(ctx.arrivals)[0] : undefined);
-        return loopArrival ? feedbackFile(core, paths, loopArrival) : null;
+        return loopArrival ? feedbackOf(core, paths, loopArrival) : null;
       }
       case 'nodes': {
         const info = nodeInfo(core, paths, ref.node);

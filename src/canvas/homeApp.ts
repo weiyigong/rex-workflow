@@ -18,7 +18,7 @@ import type { ProviderProbe } from '../engine/providers/detect.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { type Capture, type ReplyRex, captureReply, dropDraft, newDraftDir, saveReplies } from '../engine/replies.ts';
 import { RexClient } from '../engine/rexClient.ts';
-import { copyForPager } from '../engine/runFiles.ts';
+import { PAGER_COPY_SH, copyForPager } from '../engine/runFiles.ts';
 import { MAX_REPLIES } from '../engine/runInputs.ts';
 import { type RunIndexEntry, entryPaths, readRunsIndex, sameDir } from '../engine/runsIndex.ts';
 import { type AgentDefinitionInput, PROVIDERS } from '../schema/agents.ts';
@@ -1488,10 +1488,9 @@ export function defaultHomeSteps(o: { repo: string | null; bin: string; stdin?: 
       await new EditorApp({ file, name: path.basename(file, '.json'), repo, bin: o.bin, vopts }).run();
     },
     pager(files, root) {
-      const pager = process.env.PAGER || 'less -R';
       const { dir, names } = copyForPager(files, root);
       try {
-        foreground(() => spawnSync('/bin/sh', ['-c', `${pager} "$@"`, 'sh', ...names], { stdio: 'inherit', cwd: dir }));
+        foreground(() => spawnSync('/bin/sh', ['-c', PAGER_COPY_SH, 'sh', dir, ...names], { stdio: 'inherit', cwd: dir }));
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
