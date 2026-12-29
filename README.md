@@ -109,7 +109,8 @@ this runs it in a new Git repository of its own, and changes no other one:
 1. The run gets a Rex session of its own, `zero-token-smoke …`, with the canvas in it. Go there, or run the
    `rex-wf canvas --run …` that the command printed.
 2. Select **Look at the result**, the gate that waits for you, and press `v` to read its files: `gate.md`, `output.md` and
-   `shell.log`. With Rex 1.1 they open in its [file viewer](#files-beside-the-canvas) beside the canvas, and else in a pager.
+   `shell.log`. They open beside the canvas in the [file viewer](#files-beside-the-canvas) of Rex 1.1
+   (`com.superlogical.viewer.file`) if its file methods are on, that is without `--no-fs`, and else in a pager.
 3. Press `d` to decide. `y` finishes with a report. `n` stops the run: it opens a note, which may stay empty, and
    `Ctrl-S` sends it. Until then nothing is decided.
 4. `git status` in the smoke repository is still clean. The files of the run are in its `.rex-wf/runs/`, which Git
@@ -387,7 +388,9 @@ from the landing page or the note to the choices, to the graph, and to following
 ### Files beside the canvas
 
 In Rex 1.1 or later, a file that you pick (`Enter` or a click in the Inspector, `v`, or a file on the decision
-card) opens in Rex's file viewer, in a split on the right. The keyboard stays in the canvas.
+card) opens in Rex's file viewer (`com.superlogical.viewer.file`), in a split on the right. The keyboard stays in the
+canvas. This needs the file methods of the Rex server: one that was started with `--no-fs` has none, and the files open
+in a pager.
 
 - There is one viewer for each canvas. The next file that you pick takes its place, together with the other files of that step
   (`[` and `]` in the viewer). Selecting another step changes nothing in it.
@@ -402,7 +405,7 @@ card) opens in Rex's file viewer, in a split on the right. The keyboard stays in
   is not read again: the viewer keeps what it had.
 - Close the viewer when you like. It opens again only with the next file that you pick.
 
-In an older Rex the files open in a floating pager, and outside Rex in the canvas. The demo always uses those.
+In an older Rex, or with `--no-fs`, the files open in a floating pager, and outside Rex in the canvas. The demo always uses those.
 
 ### Decide a gate
 

@@ -133,8 +133,10 @@ describe.skipIf(!ok)('UX.2 acceptance (isolated Rex)', () => {
     await p.click('worker');
     await p.click('▸ Outputs & routing');
     await p.shows('↺ at most');
+    // Until the form is gone: an `x` right behind Escape would be read as Alt+x.
+    await p.shows('[ Apply ]');
     p.key('escape');
-    await waitFor('form closed', () => !p.text().includes('worker · agent  ·  Ctrl-S'), 5000);
+    await waitFor('form closed', () => !p.text().includes('[ Apply ]'), 5000);
     p.type('x');
     await p.shows('Lines of worker');
     const row = p.find('worker.redo->worker');
