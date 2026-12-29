@@ -11,6 +11,7 @@ import { Daemon } from '../../src/engine/daemon.ts';
 import { readEvents, startedAtOf } from '../../src/engine/eventLog.ts';
 import { type RunHost, createRun } from '../../src/engine/reconciler.ts';
 import { readRunsIndex, updateRunsIndex } from '../../src/engine/runsIndex.ts';
+import { groupGone } from '../../src/engine/shellRunner.ts';
 import { runControl as blockControl } from '../../src/plugin/control.ts';
 import { type RunSnapshot, seenHolds, targetOf } from '../../src/schema/ipc.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
@@ -20,12 +21,14 @@ import { asked, events, fakeRex, git, newRepo, newRun, pending, recover, until, 
 let tmp = '';
 let repo = '';
 let d: any;
+/** Every host of a test, also one that something else has replaced. */
+const hosts = new Set<any>();
 const flow = () => WorkflowSchema.parse({
   version: 1, name: 'ctl',
   nodes: [
     { id: 'start', type: 'start' },
     { id: 'work', type: 'shell', cwd: 'repo', cmd: 'exit 3' },
-    { id: 'slow', type: 'shell', cwd: 'repo', role: 'test', cmd: `while [ -d ${tmp} ]; do sleep 0.1; done` },
+    { id: 'slow', type: 'shell', cwd: 'repo', role: 'test', cmd: `while [ -d ${tmp} ] && [ ! -f ${tmp}/over ]; do sleep 0.1; done` },
     { id: 'gate', type: 'gate', choices: [{ id: 'yes', label: 'Yes' }] },
     { id: 'done', type: 'end' },
   ],
@@ -46,6 +49,7 @@ const raise = (id: string, detail = 'something else') => d.hosts.get('r1').emit(
 async function start(at = repo): Promise<void> {
   await createRun({ repo: at, runId: 'r1', workflow: flow(), agents: {}, source: null, input: '', params: {}, bindings: {}, worktreesRoot: path.join(tmp, 'wt') });
   await d.handle('start_run', { repo: at, run_id: 'r1' }, null);
+  hosts.add(d.hosts.get('r1'));
   await vi.waitFor(() => expect(snap().nodes.find((n) => n.id === 'work')!.holds?.length).toBe(1), { timeout: 10_000 });
 }
 /** Another run takes the id, in the same repository or in another one. */
@@ -69,9 +73,18 @@ beforeEach(async () => {
   meanwhile = null;
   await start();
 });
-afterEach(() => {
+/** A command outlives its run (SPEC §3), and writes its exit code in the run's folder: it is over before that is removed. */
+async function commandsOver(): Promise<void> {
+  fs.writeFileSync(path.join(tmp, 'over'), '');
+  await vi.waitFor(() => expect([...hosts].filter((h) => h.running)).toEqual([]), { timeout: 10_000 });
+  const pids: number[] = [...hosts].flatMap((h) => [...h.shells.values()]);
+  expect(await Promise.all(pids.map((pid) => groupGone(pid, 10_000)))).toEqual(pids.map(() => true));
+}
+afterEach(async () => {
   for (const w of d.watchers.values()) w.close();
-  for (const h of d.hosts.values()) h.dispose();
+  for (const h of [...hosts, ...d.hosts.values()]) h.dispose();
+  await commandsOver();
+  hosts.clear();
   vi.unstubAllEnvs();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -270,7 +283,10 @@ describe('what goes on while a recovery waits', () => {
   let host: RunHost;
   let rex: FakePanes;
   let at = '';
-  afterEach(() => host?.dispose());
+  afterEach(() => {
+    host?.dispose();
+    if (host) hosts.add(host);
+  });
   const work = () => host.core.node('work');
   const begin = async (over: object = {}, bindings: Record<string, string> = {}) => {
     ({ repo: at, host } = await agentRun(path.join(tmp, 'agents'), 'r-ctl', AGENT(over), rex, bindings));

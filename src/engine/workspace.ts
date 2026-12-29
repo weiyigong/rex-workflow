@@ -12,17 +12,27 @@ const inside = (root: string, real: string): boolean => {
 
 const lstat = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false });
 
-/** Where `file` leads, every link on the way followed; null: nowhere. */
+/**
+ * Where `file` (absolute) leads, every link on the way followed; null: nowhere. The system says whether it leads anywhere.
+ * `realpathSync` itself takes the `..` in a link as text, also after a link, where the system does not.
+ */
 function realOf(file: string): string | null {
   try {
-    return fs.realpathSync(file);
+    fs.realpathSync.native(file);
   } catch {
     return null;
   }
+  return leadsTo(path.parse(file).root, file);
 }
 
-/** Where `text`, the content of a link in the folder `from`, leads, also if there is nothing there (yet). Null: in circles. */
-function leadsTo(from: string, text: string): string | null {
+/** The content of the link `file`; null: it is none. */
+const linkOf = (file: string): string | null => (lstat(file)?.isSymbolicLink() ? fs.readlinkSync(file) : null);
+
+/**
+ * Where `text`, the content of a link in the folder `from`, leads, also if there is nothing there (yet). `link`: what each
+ * link on the way says, null for what is none, and undefined for one that is not to be used. Null: in circles, or over such a one.
+ */
+function leadsTo(from: string, text: string, link: (file: string) => string | null | undefined = linkOf): string | null {
   let at = from;
   const left = [text];
   for (let links = 0; left.length; ) {
@@ -34,12 +44,12 @@ function leadsTo(from: string, text: string): string | null {
       continue;
     }
     const next = path.join(at, head);
-    if (!lstat(next)?.isSymbolicLink()) {
+    const to = link(next);
+    if (to === null) {
       at = next;
       continue;
     }
-    if (++links > 40) return null;
-    const to = fs.readlinkSync(next);
+    if (to === undefined || ++links > 40) return null;
     if (path.isAbsolute(to)) at = path.parse(to).root;
     left.push(to);
   }
@@ -47,104 +57,179 @@ function leadsTo(from: string, text: string): string | null {
 }
 
 /** One thing to make in the new checkout. `to`: its real path there. */
-type CopyStep = { is: 'folder'; to: string; mode: number } | { is: 'file'; from: string; to: string } | { is: 'link'; from: string; to: string; text: string };
+type CopyStep = { is: 'folder'; to: string; mode: number } | { is: 'file'; from: string; to: string } | { is: 'link'; to: string; text: string };
 
-interface Copied {
-  /** Left out, and why. */
-  left: { name: string; why: string }[];
-  /** The links that were made. */
-  links: { name: string; at: string }[];
-}
+/** Left out, and why. */
+interface Left { name: string; why: string }
 
 const NOT_OURS = 'a link that leads out of the main checkout, or no file';
 const NOT_THERE = 'a link that would lead out of the new checkout';
 
-/** Where `rel` goes in the checkout `root`, by its real path: each folder on the way is looked at itself, and what it leads to if it is a link. */
-function placeIn(root: string, rel: string): string {
+/**
+ * The new checkout as it will be: what is there, and over it what is planned for all of `copy_untracked`. Nothing is made
+ * before all of it is known, so that no link is there for a moment that leads out: what is on its way may be planned last.
+ */
+class Planned {
+  readonly root: string;
+  private readonly steps = new Map<string, { step: CopyStep; rel: string; name: string }>();
+  /** The places of the links that are not made. */
+  private readonly out = new Set<string>();
+  private readonly foldsCase: boolean;
+
+  constructor(dir: string) {
+    this.root = fs.realpathSync(dir);
+    const [git, same] = ['.git', '.GIT'].map((n) => lstat(path.join(this.root, n)));
+    this.foldsCase = !!git && git.ino === same?.ino;
+  }
+
+  /** One name for all that the disk takes for the same. */
+  private key(file: string): string {
+    const name = process.platform === 'darwin' ? file.normalize('NFD') : file;
+    return this.foldsCase ? name.toUpperCase().toLowerCase().normalize('NFD') : name;
+  }
+
+  is(file: string): 'folder' | 'link' | 'file' | null {
+    const planned = this.steps.get(this.key(file));
+    if (planned) return planned.step.is;
+    const at = lstat(file);
+    return !at ? null : at.isDirectory() ? 'folder' : at.isSymbolicLink() ? 'link' : 'file';
+  }
+
+  /** Where `text` leads from the folder `from`; null: nowhere, or over a link that is not made. */
+  leadsTo(from: string, text: string): string | null {
+    return leadsTo(from, text, (file) => {
+      const key = this.key(file);
+      if (this.out.has(key)) return undefined;
+      const step = this.steps.get(key)?.step;
+      return !step ? linkOf(file) : step.is === 'link' ? step.text : null;
+    });
+  }
+
+  has(rel: string): boolean {
+    const at = this.leadsTo(this.root, rel);
+    return at !== null && this.is(at) !== null;
+  }
+
+  /** `rel`: the entry of `copy_untracked` that it is for, which goes to `base`. */
+  add(rel: string, base: string, plan: CopyStep[]): void {
+    for (const step of plan) {
+      const key = this.key(step.to);
+      if (step.is === 'folder' && this.steps.get(key)?.step.is === 'folder') continue;
+      this.steps.set(key, { step, rel, name: `${rel}${step.to.slice(base.length)}` });
+    }
+  }
+
+  /** Takes out each link that would lead out, in circles or over one that is taken out, until none is left. Returns them. */
+  dropEscaping(): { rel: string; name: string }[] {
+    const dropped: { rel: string; name: string }[] = [];
+    for (let again = true; again; ) {
+      again = false;
+      for (const [key, { step, rel, name }] of this.steps) {
+        if (step.is !== 'link' || this.out.has(key)) continue;
+        const to = this.leadsTo(path.dirname(step.to), step.text);
+        if (to !== null && inside(this.root, to)) continue;
+        this.out.add(key);
+        dropped.push({ rel, name });
+        again = true; // another one may lead over it
+      }
+    }
+    return dropped;
+  }
+
+  /** Makes it all, the links last. What is at the place of a link that is left out stays. Returns the links. */
+  make(): { rel: string; name: string; at: string }[] {
+    const all = [...this.steps].filter(([key]) => !this.out.has(key)).map(([, x]) => x);
+    /** Is what the plan has looked at still the folder that it goes in? */
+    const sure = ({ step, rel }: (typeof all)[number]) => {
+      const folder = path.dirname(step.to);
+      if (realOf(folder) !== folder || (folder !== this.root && !inside(this.root, folder))) throw new Error(`copy_untracked: ${rel} is not copied: its folder in the new checkout changed meanwhile`);
+    };
+    // What is there itself, never what it leads to; a folder is not unlinked.
+    const clear = (file: string) => void (lstat(file) && fs.unlinkSync(file));
+    for (const x of all) {
+      if (x.step.is === 'link') continue;
+      sure(x);
+      if (x.step.is === 'folder') {
+        if (!lstat(x.step.to)) fs.mkdirSync(x.step.to, { mode: x.step.mode });
+        continue;
+      }
+      clear(x.step.to);
+      fs.copyFileSync(x.step.from, x.step.to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+    }
+    const links = all.flatMap((x) => (x.step.is === 'link' ? [{ ...x, step: x.step }] : []));
+    // First all that they replace: over an old link, a new one could lead out until the next is made.
+    for (const x of links) {
+      sure(x);
+      clear(x.step.to);
+    }
+    return links.map((x) => {
+      sure(x);
+      fs.symlinkSync(x.step.text, x.step.to);
+      return { rel: x.rel, name: x.name, at: x.step.to };
+    });
+  }
+}
+
+/** Where `rel` goes in the new checkout, by its real path: each folder on the way is looked at itself, and what it leads to if it is a link. Those that are missing go in the plan. */
+function placeIn(target: Planned, rel: string, plan: CopyStep[]): string {
+  const { root } = target;
   const names = rel.split('/');
   const last = names.pop()!;
   let at = root;
   for (const name of names) {
     const next = path.join(at, name);
-    const is = lstat(next);
-    if (is?.isSymbolicLink()) {
-      const real = realOf(next);
-      if (!real || !inside(root, real) || inside(path.join(root, '.git'), real)) throw new Error(`copy_untracked: ${rel} is not copied: its folder in the new checkout is a link that leads out of it`);
+    if (target.is(next) === 'link') {
+      const real = target.leadsTo(at, name);
+      if (!real || !target.is(real) || !inside(root, real) || inside(path.join(root, '.git'), real)) throw new Error(`copy_untracked: ${rel} is not copied: its folder in the new checkout is a link that leads out of it`);
       at = real;
     } else at = next;
-    if (lstat(at) && !lstat(at)!.isDirectory()) throw new Error(`copy_untracked: ${rel} is not copied: ${path.relative(root, at)} in the new checkout is not a folder`);
+    const is = target.is(at);
+    if (is && is !== 'folder') throw new Error(`copy_untracked: ${rel} is not copied: ${path.relative(root, at)} in the new checkout is not a folder`);
+    if (!is) plan.push({ is: 'folder', to: at, mode: 0o777 });
   }
   return path.join(at, last);
 }
 
 /** What copying `from` to `to` takes. Everything is looked at before anything is changed: where a folder and something else meet, nothing is removed for the other. */
-function planCopy(repo: string, from: string, to: string, name: string, plan: CopyStep[], left: Copied['left']): void {
+function planCopy(repo: string, from: string, target: Planned, to: string, name: string, plan: CopyStep[], left: Left[]): void {
   const is = fs.lstatSync(from);
-  const at = lstat(to);
+  const at = target.is(to);
   if (is.isDirectory()) {
-    if (at && !at.isDirectory()) throw new Error(`copy_untracked: ${name} is not copied: it is a folder, and ${at.isSymbolicLink() ? 'a link' : 'something else'} in the new checkout`);
+    if (at && at !== 'folder') throw new Error(`copy_untracked: ${name} is not copied: it is a folder, and ${at === 'link' ? 'a link' : 'something else'} in the new checkout`);
     plan.push({ is: 'folder', to, mode: (is.mode & 0o777) | 0o700 });
-    for (const x of fs.readdirSync(from)) planCopy(repo, path.join(from, x), path.join(to, x), `${name}/${x}`, plan, left);
+    for (const x of fs.readdirSync(from)) planCopy(repo, path.join(from, x), target, path.join(to, x), `${name}/${x}`, plan, left);
     return;
   }
   const real = is.isSymbolicLink() ? realOf(from) : from;
   if (!real || !inside(repo, real) || !(is.isFile() || is.isSymbolicLink())) return void left.push({ name, why: NOT_OURS });
-  if (at?.isDirectory()) throw new Error(`copy_untracked: ${name} is not copied: it is a folder in the new checkout`);
+  if (at === 'folder') throw new Error(`copy_untracked: ${name} is not copied: it is a folder in the new checkout`);
   if (is.isFile()) return void plan.push({ is: 'file', from, to });
   const link = fs.readlinkSync(from);
-  plan.push({ is: 'link', from, to, text: path.isAbsolute(link) ? path.relative(path.dirname(from), real) : link }); // to its place in the copy
+  plan.push({ is: 'link', to, text: path.isAbsolute(link) ? path.relative(path.dirname(from), real) : link }); // to its place in the copy
 }
 
-/** Copies `rel` (a `checkoutPath`) of the checkout `repo` into the checkout `dir`. Throws, with nothing changed, if either end is not in its checkout. */
-function copyUntracked(repo: string, dir: string, rel: string): Copied {
-  const [ours, root] = [fs.realpathSync(repo), fs.realpathSync(dir)];
+/** Plans the copy of `rel` (a `checkoutPath`) of the checkout `repo`. Returns what is left out. Throws, with nothing planned, if either end is not in its checkout. */
+function planEntry(repo: string, target: Planned, rel: string): Left[] {
+  const ours = fs.realpathSync(repo);
   const from = realOf(path.join(ours, rel));
   if (!from || !inside(ours, from)) throw new Error(`copy_untracked: ${rel} is not copied: it is a link that leads out of the main checkout`);
   const plan: CopyStep[] = [];
-  const out: Copied = { left: [], links: [] };
-  const to = placeIn(root, rel);
-  planCopy(ours, from, to, rel, plan, out.left);
-  /** Is what the plan has looked at still the folder that `file` goes in? */
-  const sure = (file: string) => {
-    const folder = path.dirname(file);
-    if (realOf(folder) !== folder || (folder !== root && !inside(root, folder))) throw new Error(`copy_untracked: ${rel} is not copied: its folder in the new checkout changed meanwhile`);
-  };
-  fs.mkdirSync(path.dirname(to), { recursive: true });
-  for (const x of plan) {
-    sure(x.to);
-    if (x.is === 'folder') {
-      if (!lstat(x.to)) fs.mkdirSync(x.to, { mode: x.mode });
-      continue;
-    }
-    if (lstat(x.to)) fs.unlinkSync(x.to); // what is there itself, never what it leads to; a folder is not unlinked
-    if (x.is === 'file') fs.copyFileSync(x.from, x.to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
-    else {
-      fs.symlinkSync(x.text, x.to);
-      out.links.push({ name: `${rel}${x.to.slice(to.length)}`, at: x.to });
-    }
-  }
-  return out;
+  const left: Left[] = [];
+  const to = placeIn(target, rel, plan);
+  planCopy(ours, from, target, to, rel, plan, left);
+  target.add(rel, to, plan);
+  return left;
 }
 
-/**
- * Removes the copied links that lead out of the checkout `dir`, and returns them. That is told only once all is copied:
- * what is on their way there may be other than in the main checkout, and may be what was copied last.
- */
-function dropEscaping(dir: string, links: Copied['links']): Copied['links'] {
-  const root = fs.realpathSync(dir);
-  const out: Copied['links'] = [];
-  for (let again = true; again; ) {
-    again = false;
-    for (const l of links) {
-      if (out.includes(l) || !lstat(l.at)?.isSymbolicLink()) continue;
-      const to = leadsTo(path.dirname(l.at), fs.readlinkSync(l.at));
-      if (to !== null && inside(root, to)) continue;
-      fs.unlinkSync(l.at);
-      out.push(l);
-      again = true; // another one may have led through it
-    }
-  }
-  return out;
+/** Removes those of the links just made that lead out of the checkout `root` all the same, because something else changed it meanwhile. Returns them. */
+function removeEscaping<T extends { at: string }>(root: string, links: T[]): T[] {
+  return links.filter((l) => {
+    const text = linkOf(l.at);
+    const to = text === null ? l.at : leadsTo(path.dirname(l.at), text);
+    if (to !== null && inside(root, to)) return false;
+    fs.unlinkSync(l.at);
+    return true;
+  });
 }
 
 /**
@@ -164,26 +249,27 @@ export async function setupCheckout(wf: Workflow, paths: RunPaths, dir: string):
     /* not a linked worktree */
   }
   const done = fs.existsSync(markerPath);
-  const copied = new Map<string, Copied>();
+  const target = new Planned(dir);
+  const copied = new Map<string, Left[]>();
   try {
     for (const given of wf.workspace_setup.copy_untracked) {
       const bad = checkoutPathProblem(given);
       if (bad) throw new Error(`copy_untracked: ${JSON.stringify(given)} is not copied: it ${bad}`);
       const rel = checkoutPath(given);
       // Re-copied when missing (a scratch re-point runs `git clean`, which removes non-ignored copies).
-      if (done && fs.existsSync(path.join(dir, rel))) continue;
+      if (done && target.has(rel)) continue;
       if (!fs.existsSync(path.join(paths.repo, rel))) {
         warnings.push(`copy_untracked: ${rel} does not exist in the main checkout`);
         continue;
       }
       if (!done && !(await isIgnored(paths.repo, rel))) warnings.push(`copy_untracked: ${rel} is not gitignored in the main repo`);
-      copied.set(rel, copyUntracked(paths.repo, dir, rel));
+      copied.set(rel, planEntry(paths.repo, target, rel));
     }
   } finally {
-    // Also when one of them is refused: what was copied before it stays.
-    const escaping = dropEscaping(dir, [...copied.values()].flatMap((c) => c.links));
-    for (const [rel, c] of copied) {
-      const left = [...c.left, ...c.links.filter((l) => escaping.includes(l)).map((l) => ({ name: l.name, why: NOT_THERE }))];
+    // Also when one of them is refused: those before it are copied.
+    const escaping = [...target.dropEscaping(), ...removeEscaping(target.root, target.make())];
+    for (const [rel, ours] of copied) {
+      const left = [...ours, ...escaping.filter((l) => l.rel === rel).map((l) => ({ name: l.name, why: NOT_THERE }))];
       for (const why of [NOT_OURS, NOT_THERE]) {
         const names = left.filter((l) => l.why === why).map((l) => l.name);
         if (names.length) warnings.push(`copy_untracked: ${rel} was copied without ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}: ${why}`);

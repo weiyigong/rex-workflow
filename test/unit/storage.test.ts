@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventLog, readEvents } from '../../src/engine/eventLog.ts';
 import { pidAlive, readJson, tryLock, writeFileAtomic, writeJsonAtomic } from '../../src/engine/fsutil.ts';
 import { commitCount, currentBranch, diffRange, ensureBranchWorktree, ensureScratch, headSha, revParse, snapshot, workingTree } from '../../src/engine/git.ts';
@@ -703,6 +703,108 @@ describe('workspace', () => {
       fs.symlinkSync(outside, path.join(dir, 'real', 'x'));
       const warnings = (await copy('first', 'later')).filter((w) => w.includes('would lead out'));
       expect([fs.readdirSync(path.join(dir, 'first')), fs.readdirSync(path.join(dir, 'later')), warnings.length]).toEqual([[], [], 2]);
+    });
+
+    /** Every link that is made while `what` goes on, by its place in `dir`, and where each link there leads right after. */
+    const watched = async (dir: string, what: () => Promise<string[]>) => {
+      const root = fs.realpathSync(dir);
+      const real = fs.symlinkSync;
+      const made: string[] = [];
+      const out: string[] = [];
+      const spy = vi.spyOn(fs, 'symlinkSync').mockImplementation((text, at, type) => {
+        real(text, at, type);
+        made.push(path.relative(root, String(at)));
+        for (const l of made) {
+          let to = root;
+          try {
+            to = fs.realpathSync.native(path.join(root, l));
+          } catch { /* nowhere, yet */ }
+          if (to !== root && !to.startsWith(`${root}/`)) out.push(`${l} → ${to}`);
+        }
+      });
+      try {
+        return { warnings: (await what()).filter((w) => w.includes('would lead out')), made: made.sort(), out };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    it('never makes a link that would lead out, not for a moment, nor one over such a link or in circles', async () => {
+      const { repo, dir, outside, copy } = await checkout();
+      write(repo, 'target/key', 'ours');
+      write(repo, 'links/own', 'ours');
+      const link = (text: string, name: string) => fs.symlinkSync(text, path.join(repo, 'links', name));
+      link('../target/key', 'escapes');
+      link('escapes', 'a-over'); // looked at before the one that it leads over, and after it
+      link('escapes', 'z-over');
+      link('own', 'fine');
+      link('fine', 'over-fine');
+      link('../later/own', 'later');
+      write(repo, 'later/own', 'ours');
+      write(repo, 'round/key', 'ours');
+      link('../round/key', 'circle');
+      fs.mkdirSync(path.join(dir, 'round'));
+      fs.symlinkSync('../links/circle', path.join(dir, 'round', 'key'));
+      fs.symlinkSync(outside, path.join(dir, 'target'));
+      const was = tree(outside);
+      const { warnings, made, out } = await watched(dir, () => copy('links', 'later'));
+      expect([made, out]).toEqual([['links/fine', 'links/later', 'links/over-fine'], []]);
+      expect(fs.readdirSync(path.join(dir, 'links')).sort()).toEqual(['fine', 'later', 'over-fine', 'own']);
+      for (const l of ['fine', 'later', 'over-fine']) expect(fs.readFileSync(path.join(dir, 'links', l), 'utf8')).toBe('ours');
+      expect(warnings).toEqual(['copy_untracked: links was copied without links/a-over, links/circle, links/escapes and 1 more: a link that would lead out of the new checkout']);
+      expect([tree(outside), fs.readFileSync(path.join(outside, 'key'), 'utf8')]).toEqual([was, 'NOT YOURS']);
+    });
+
+    it('nor where an entry that comes later, or is written in other letters, makes it lead out', async () => {
+      const { repo, dir, copy } = await checkout();
+      write(repo, 'p/q/file', 'ours');
+      write(repo, 'file', 'ours');
+      write(repo, 'deep/a/b/own', 'ours');
+      fs.symlinkSync('../deep/a/b', path.join(repo, 'p', 'way'));
+      fs.mkdirSync(path.join(repo, 'first'));
+      fs.symlinkSync('../p/way/../../../file', path.join(repo, 'first', 'ok'));
+      write(dir, 'top/own', 'theirs');
+      fs.mkdirSync(path.join(dir, 'p'));
+      fs.symlinkSync('../top', path.join(dir, 'p', 'way')); // over this one, first/ok is outside
+      const one = await watched(dir, () => copy('first', 'p', 'deep', 'file'));
+      expect([one.made, one.out, fs.readFileSync(path.join(dir, 'first', 'ok'), 'utf8')]).toEqual([['first/ok', 'p/way'], [], 'ours']);
+
+      const two = await checkout();
+      const folds = fs.existsSync(path.join(two.repo, '.GIT'));
+      write(two.repo, 'top/own', 'ours');
+      write(two.repo, 'x/file', 'ours');
+      fs.mkdirSync(path.join(two.repo, 'x', 'Way'));
+      fs.mkdirSync(path.join(two.repo, 'x', 'links'));
+      if (folds) fs.symlinkSync('../../X/WAY/../file', path.join(two.repo, 'x', 'links', 'case'));
+      write(two.dir, 'x/file', 'theirs');
+      fs.symlinkSync(two.outside, path.join(two.dir, 'x', 'Way'));
+      const cased = await watched(two.dir, () => two.copy('x/links'));
+      expect([cased.made, cased.out, cased.warnings.length]).toEqual([[], [], folds ? 1 : 0]);
+    });
+
+    it('a later entry goes where a link that is copied before it leads', async () => {
+      const { repo, dir, copy } = await checkout();
+      write(repo, 'real/key', 'ours');
+      write(repo, 'real/other', 'not asked for');
+      fs.symlinkSync('real', path.join(repo, 'way'));
+      fs.mkdirSync(path.join(repo, 'holds'));
+      fs.symlinkSync('../real', path.join(repo, 'holds', 'way'));
+      await copy('real/key', 'holds', 'holds/way/key');
+      expect([fs.readlinkSync(path.join(dir, 'holds', 'way')), fs.readdirSync(path.join(dir, 'real')), fs.readFileSync(path.join(dir, 'holds/way/key'), 'utf8')]).toEqual(['../real', ['key'], 'ours']);
+    });
+
+    it('follows a link as the system does: `..` after a folder that is a link is the parent of where that leads', async () => {
+      const { repo, dir, copy } = await checkout();
+      write(repo, 'top/own', 'ours');
+      write(repo, 'a/b/own', 'ours');
+      fs.symlinkSync('../../top', path.join(repo, 'a', 'b', 'way'));
+      // As text this is a/key of the checkout; it is `key` beside the checkout.
+      write(path.dirname(repo), 'key', 'NOT YOURS');
+      fs.symlinkSync('way/../../key', path.join(repo, 'a', 'b', 'leak'));
+      write(repo, 'a/key', 'ours');
+      const warnings = await copy('a', 'top');
+      expect(fs.readdirSync(path.join(dir, 'a', 'b')).sort()).toEqual(['own', 'way']);
+      expect(warnings.join()).toContain('was copied without a/b/leak: a link that leads out of the main checkout');
     });
 
     it('leaves such a link out of a folder, and says so', async () => {
