@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PLUGIN_VERSION } from '../../src/plugin/contract.ts';
 import type { RunEvent } from '../../src/schema/events.ts';
 import { COLS, type Listed, blockServer } from './blockServer.ts';
-import { BIN, type Env, SERVER, cli, daemonPid, events, git, ipc, isolatedServerOk, makeEnv, status, teardown, template, waitFor } from './harness.ts';
+import { BIN, type Env, SERVER, cli, daemonPid, events, git, ipc, isolatedServerOk, makeEnv, status, stopDaemon, teardown, template, waitFor } from './harness.ts';
 
 const ok = isolatedServerOk();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -138,9 +138,11 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
 
   afterAll(async () => {
     // Rex first: a canvas that is still open there would start another daemon in place of the one that stops.
-    await r.stop();
-    const pid = daemonPid(e);
-    if (pid) process.kill(pid, 'SIGTERM');
+    try {
+      await r.stop();
+    } finally {
+      if (e) await stopDaemon(e);
+    }
     console.log(`UX.4b evidence in ${base}`);
   }, 30_000);
 

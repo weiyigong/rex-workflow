@@ -2,7 +2,7 @@
  * What became of the test cases that somebody asked for, from Vitest's JSON report.
  *
  * The report says `skipped` of a case that skipped itself and of one that `-t` left out alike. Only the first is a
- * failure here, so the names are matched again, the way Vitest does it: the titles are joined with " > ". The `fullName`
+ * failure here, so the names are matched again, the way Vitest 5 does it: the titles are joined with " > ". The `fullName`
  * of the report has spaces there, and would match other cases.
  *
  *   node scripts/caseReport.ts <results.json> [pattern]     exit 1: something that was asked for did not run
@@ -39,21 +39,26 @@ export interface CaseResult extends CaseCounts {
   problems: string[];
 }
 
-/** The name that `-t` is matched with. */
-export const caseName = (t: Pick<VitestCase, 'ancestorTitles' | 'title'>): string => [...t.ancestorTitles, t.title].filter(Boolean).join(' > ');
+/** The name that `-t` is matched with. A title that is empty has its place in it too. */
+export const caseName = (t: Pick<VitestCase, 'ancestorTitles' | 'title'>): string => [...t.ancestorTitles, t.title].join(' > ');
 
 export function readCases(report: VitestReport, pattern?: string): CaseResult {
   const wanted = pattern === undefined ? null : new RegExp(pattern);
   const r: CaseResult = { requested: 0, executed: 0, passed: 0, failed: 0, skipped: 0, unexercised: 0, failures: [], skips: [], gaps: [], problems: [] };
+  /** Those that ran although the pattern does not match them: then Vitest and this do not mean the same by it. */
+  const strays: string[] = [];
+  let good = 0;
   for (const file of report.testResults) {
     for (const t of file.assertionResults) {
       const name = caseName(t);
-      // One that ran was selected, whatever its name looks like from here.
       const ran = t.status === 'passed' || t.status === 'failed';
-      if (!ran && wanted && !wanted.test(name)) continue;
+      const meant = !wanted || wanted.test(name);
+      if (!ran && !meant) continue;
+      if (!meant) strays.push(name);
       r.requested++;
       if (ran) r.executed++;
       const why = t.meta?.unexercised;
+      if (meant && t.status === 'passed') good++;
       if (t.status === 'failed') r.failed++, r.failures.push(name);
       else if (!ran) r.skipped++, r.skips.push(name);
       else if (why) r.unexercised++, r.gaps.push({ name, why: String(why) });
@@ -64,7 +69,8 @@ export function readCases(report: VitestReport, pattern?: string): CaseResult {
   }
   if (r.failed) r.problems.push(`${r.failed} of ${r.requested} cases failed: ${r.failures.join('; ')}`);
   if (r.skipped) r.problems.push(`${r.skipped} of ${r.requested} cases did not run: ${r.skips.join('; ')}`);
-  if (!r.passed && !r.unexercised) r.problems.push(`no case passed${pattern === undefined ? '' : ` that matches ${pattern}`}`);
+  if (strays.length) r.problems.push(`${strays.length} cases ran that ${pattern} does not match: ${strays.join('; ')}`);
+  if (!good) r.problems.push(`no case passed${pattern === undefined ? '' : ` that matches ${pattern}`}`);
   return r;
 }
 

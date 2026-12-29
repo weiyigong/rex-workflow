@@ -6,7 +6,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { type VitestCase, caseName, readCases } from '../../scripts/caseReport.ts';
 
-const E2E = path.resolve(import.meta.dirname, '..', 'e2e');
+const ROOT = path.resolve(import.meta.dirname, '..', '..');
+const E2E = path.join(ROOT, 'test', 'e2e');
 const [UX7, UX8, UX4A] = ['ux7', 'ux8', 'ux4a'].map((n) => path.join(E2E, `${n}.test.ts`)) as [string, string, string];
 let dir: string;
 beforeEach(() => {
@@ -58,14 +59,24 @@ it('refuses either of them with anything else', () => {
 });
 
 describe('a case that skips itself', () => {
-  /** Only Vitest's own folder is searched for tests. It is gone before anyone else looks. */
-  let cases: string;
+  /** A checkout of its own, with the runner and one test file: these cases skip themselves on purpose, and nobody else may find them. */
+  let own: string;
   beforeEach(() => {
-    cases = fs.mkdtempSync(path.join(import.meta.dirname, '.cases-'));
-    fs.writeFileSync(path.join(cases, 'some.test.ts'), `
+    own = path.join(dir, 'checkout');
+    fs.mkdirSync(path.join(own, 'test', 'e2e'), { recursive: true });
+    fs.mkdirSync(path.join(own, 'scripts'));
+    fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(own, 'node_modules'));
+    for (const f of ['test/e2e/run-project-cases.sh', 'scripts/caseReport.ts']) fs.copyFileSync(path.join(ROOT, f), path.join(own, f));
+    fs.writeFileSync(path.join(own, 'package.json'), '{"type":"module"}');
+    fs.writeFileSync(path.join(own, 'vitest.config.ts'), `export default { cacheDir: '.cache', test: { include: ['test/e2e/*.test.ts'] } };\n`);
+    for (const f of ['ux7', 'ux8']) fs.writeFileSync(path.join(own, 'test', 'e2e', `${f}.test.ts`), '');
+    fs.writeFileSync(path.join(own, 'test', 'e2e', 'some.test.ts'), `
       import { describe, expect, it } from 'vitest';
       describe('group', () => {
-        it('alpha runs', () => { expect(process.env.REXWF_E2E_INSTANCE).toBe('stand-in'); });
+        it('alpha runs', () => {
+          expect(process.env.REXWF_E2E_INSTANCE).toBe('stand-in');
+          expect(Object.keys(process.env).filter((k) => /^GIT_|^REX_WF_(BIN|REX_BIN|NODE_BIN|RUN)$/.test(k))).toEqual([]);
+        });
         it.skipIf(true)('alpha needs more', () => {});
         it.skip('beta is off', () => {});
         it('beta finds out late', (ctx) => { ctx.skip('not here'); });
@@ -76,6 +87,8 @@ describe('a case that skips itself', () => {
       });
       describe.skipIf(true)('elsewhere', () => { it('epsilon', () => {}); });
       it('epsilon runs', () => {});
+      describe('numbers', () => { it('5.0 now', () => {}); it('n5', () => {}); it('1x0', () => {}); });
+      describe('outer', () => { describe('', () => { it.skip('unnamed off', () => {}); it('unnamed runs', () => {}); }); });
     `);
     // A server that is there, and says who it is.
     fs.writeFileSync(path.join(dir, 'rex'), `#!/bin/sh
@@ -85,12 +98,12 @@ case "$*" in
 esac
 `, { mode: 0o755 });
   });
-  afterEach(() => fs.rmSync(cases, { recursive: true, force: true }));
 
   function ask(...pattern: string[]) {
-    const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
+    // As from a Git hook, in a pane of another rex-wf.
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${dir}:${process.env.PATH}`, GIT_DIR: '/elsewhere/.git', GIT_INDEX_FILE: '/elsewhere/index', GIT_CONFIG_COUNT: '0', REX_WF_BIN: '/elsewhere/rex-wf', REX_WF_RUN: 'r1' };
     for (const k of Object.keys(env)) if (k.startsWith('VITEST')) delete env[k];
-    const r = spawnSync('/bin/sh', [path.join(E2E, 'run-project-cases.sh'), path.join(cases, 'some.test.ts'), ...pattern], { encoding: 'utf8', env, timeout: 60_000 });
+    const r = spawnSync('/bin/sh', [path.join(own, 'test', 'e2e', 'run-project-cases.sh'), 'test/e2e/some.test.ts', ...pattern], { encoding: 'utf8', env, timeout: 60_000 });
     const work = /^Project case evidence in (\/\S*\/rex-wf-cases\.\w+)$/m.exec(r.stdout)?.[1];
     if (work) fs.rmSync(work, { recursive: true, force: true });
     return r;
@@ -104,6 +117,7 @@ esac
       [['-t', 'gamma runs|finds out late'], 'group > beta finds out late'],
       [['-t', 'delta'], 'group > delta is to come'],
       [['-t', 'epsilon'], 'elsewhere > epsilon'],
+      [['-t', '^outer >  > unnamed'], 'outer >  > unnamed off'],
     ] as const) {
       const r = ask(...args);
       expect(r.stdout, args.join(' ')).toMatch(/Tests .*1 passed/);
@@ -114,17 +128,28 @@ esac
   it('lets the run pass when only cases that the pattern does not match were left out, and says what was not checked', () => {
     const r = ask('-t', 'runs$');
     expect([r.status, r.stderr]).toEqual([0, '']);
-    expect(r.stdout).toMatch(/Tests .*4 passed/);
+    expect(r.stdout).toMatch(/Tests .*5 passed/);
     const half = ask('--testNamePattern', 'gamma');
     expect(half.status, half.stderr).toBe(0);
     expect(half.stdout).toContain('unexercised: group > gamma sees half: no graphics');
+  }, 60_000);
+
+  it('takes a pattern that looks like a number for a pattern', () => {
+    const some = ask('-t', '5.0');
+    expect([some.status, some.stderr]).toEqual([0, '']);
+    expect(some.stdout).toMatch(/Tests .*1 passed/);
+    const any = ask('-t', '1.0'); // a point is any character, and `1` alone is no match
+    expect([any.status, any.stderr]).toEqual([0, '']);
+    expect(any.stdout).toMatch(/Tests .*1 passed/);
+    const none = ask('-t', '7'); // Vitest would run all of them for a number that it takes for none
+    expect([none.status, none.stderr]).toEqual([1, expect.stringContaining('no case passed that matches 7')]);
   }, 60_000);
 
   it('fails a run in which nothing matches, and one without a pattern', () => {
     const none = ask('-t', 'group alpha'); // Vitest joins the names with " > "
     expect([none.status, none.stderr]).toEqual([1, expect.stringContaining('no case passed that matches group alpha')]);
     const all = ask();
-    expect([all.status, all.stderr]).toEqual([1, expect.stringContaining('5 of 10 cases did not run')]);
+    expect([all.status, all.stderr]).toEqual([1, expect.stringContaining('6 of 15 cases did not run')]);
   }, 60_000);
 });
 
@@ -134,11 +159,14 @@ describe('the report', () => {
 
   it('matches the names as Vitest does, and counts each case once', () => {
     expect(caseName(one('a', 'passed'))).toBe('g > a');
+    expect(caseName(one('a', 'passed', { ancestorTitles: ['g', ''] }))).toBe('g >  > a');
     const r = readCases(report(one('a', 'passed'), one('b', 'failed'), one('c', 'skipped'), one('d', 'todo'), one('e', 'passed', { meta: { unexercised: 'why' } }), one('f', 'pending')));
     expect(r).toMatchObject({ requested: 6, executed: 3, passed: 1, failed: 1, skipped: 3, unexercised: 1, failures: ['g > b'], skips: ['g > c', 'g > d', 'g > f'], gaps: [{ name: 'g > e', why: 'why' }] });
     expect(r.passed + r.failed + r.skipped + r.unexercised).toBe(r.requested);
     expect(readCases(report(one('a', 'passed'), one('b', 'skipped')), 'g > a').problems).toEqual([]);
     expect(readCases(report(one('a', 'passed'), one('b', 'skipped')), 'g a|a$').problems).toEqual([]);
+    expect(readCases(report(one('n1', 'passed'), one('other', 'passed'), one('0', 'passed')), '0').problems).toEqual(['2 cases ran that 0 does not match: g > n1; g > other']);
+    expect(readCases(report(one('n1', 'passed')), '1.0').problems).toEqual(['1 cases ran that 1.0 does not match: g > n1', 'no case passed that matches 1.0']);
   });
 
   it('is no success without a case that passed, or with a file that did not load', () => {

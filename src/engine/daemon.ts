@@ -321,7 +321,8 @@ export class Daemon {
   }
 
   private async handle<M extends IpcMethod>(method: M, params: IpcMethods[M]['params'], sock: net.Socket): Promise<unknown> {
-    this.lastBusy = Date.now();
+    // A look at it is no work: who asks again and again whether it has gone would keep it from going.
+    if (!(method === 'hello' && (params as IpcMethods['hello']['params'] | undefined)?.client === 'doctor')) this.lastBusy = Date.now();
     switch (method) {
       case 'hello':
         return { protocol: PROTOCOL_VERSION, pid: process.pid, version: APP_VERSION, build: this.build, features: [...DAEMON_FEATURES] };

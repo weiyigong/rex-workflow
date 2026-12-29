@@ -13,7 +13,7 @@ import { shellBlock } from '../../src/engine/rexClient.ts';
 import { OTHER_STATE, PLUGIN_NAME } from '../../src/plugin/contract.ts';
 import type { RunEvent } from '../../src/schema/events.ts';
 import { blockServer } from './blockServer.ts';
-import { BIN, type Env, SERVER, cli, daemonPid, events, git, ipc, isolatedServerOk, linear, makeEnv, status, teardown, template, waitFor } from './harness.ts';
+import { BIN, type Env, SERVER, cli, events, git, ipc, isolatedServerOk, linear, makeEnv, status, stopDaemon, teardown, template, waitFor } from './harness.ts';
 
 const ok = isolatedServerOk();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -132,15 +132,6 @@ async function isCanvasOf(x: Env, run: string, b: string): Promise<void> {
   await waitFor(`the daemon to know the canvas of ${run}`, () =>
     ipc<{ handled?: string[] }>(x, 'canvas_focus', { run_id: run, canvas_id: b, node_id: step!.id, iter: step!.iter, any_state: true }).handled?.includes(b), 15_000, 200);
 }
-/** What this test started, and nobody else: asked to stop, and made to if it does not. */
-async function stopDaemon(x: Env): Promise<void> {
-  const pid = daemonPid(x);
-  if (!pid) return;
-  process.kill(pid, 'SIGTERM');
-  await waitFor('the daemon to stop', () => daemonPid(x) !== pid, 10_000, 100).catch(() => {
-    if (daemonPid(x) === pid) process.kill(pid, 'SIGKILL');
-  });
-}
 async function restartPlugin(): Promise<void> {
   const { pid } = await plugin();
   await api('server.plugin_restart', { name: PLUGIN_NAME });
@@ -172,9 +163,12 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
 
   afterAll(async () => {
     // Rex first: a canvas that is still open there would start another daemon in place of the one that stops.
-    await r.stop();
-    if (e) await stopDaemon(e);
-    console.log(`UX.8 evidence in ${base}`);
+    try {
+      await r.stop();
+    } finally {
+      if (e) await stopDaemon(e);
+      console.log(`UX.8 evidence in ${base}`);
+    }
   }, 40_000);
 
   it('ux8.1 · a run opens in a canvas block of its own, goes on by itself there, and is landed in its Inspector in two steps', async () => {

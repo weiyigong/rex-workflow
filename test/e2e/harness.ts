@@ -2,13 +2,14 @@
  * End-to-end harness: real daemon, real Rex panes, fake agent. Runs ONLY against an isolated Rex
  * server given by REXWF_E2E_SERVER (e.g. unix:///…/iso/rex.sock); never the live server.
  */
-import { execFile, execFileSync } from 'node:child_process';
+import { type ChildProcess, execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { RunEvent } from '../../src/schema/events.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
 import { equalSplit } from '../../src/engine/rexClient.ts';
+import { withoutGit } from '../../src/version.ts';
 
 export const ROOT = path.resolve(import.meta.dirname, '..', '..');
 export const BIN = path.join(ROOT, 'bin', 'rex-wf');
@@ -69,16 +70,17 @@ export function makeEnv(name: string, workflow: object, plan: object = {}, extra
   const dir = path.join(base, `${name}-${process.pid}-${Date.now().toString(36)}`);
   const repo = path.join(dir, 'repo');
   fs.mkdirSync(path.join(repo, '.rex-wf', 'workflows'), { recursive: true });
-  const git = (...a: string[]) => execFileSync('git', a, { cwd: repo, stdio: 'ignore' });
+  const git = (...a: string[]) => execFileSync('git', a, { cwd: repo, env: withoutGit(), stdio: 'ignore' });
   git('init', '-q', '-b', 'main');
   fs.writeFileSync(path.join(repo, 'a.txt'), 'hello\n');
   fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'wf.json'), JSON.stringify(workflow, null, 2));
   prep?.(repo);
   git('add', '-A');
-  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init'], { cwd: repo });
+  execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init'], { cwd: repo, env: withoutGit() });
   const fakeLog = path.join(dir, 'fake.log');
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...withoutGit(), // the daemon and the agents commit in the repository of the test, and in no other
+    REX_WF_BIN: BIN,
     REX_WF_STATE_DIR: path.join(dir, 'state'),
     REX_WF_REX_SERVER: SERVER,
     REX_SERVER: SERVER,
@@ -168,6 +170,40 @@ export function daemonPid(e: Env): number | null {
   }
 }
 
+/** Asks a program that the test started to stop, and makes it. Returns when it is gone, and fails when it does not go. */
+export async function stopChild(child: ChildProcess, signal: NodeJS.Signals = 'SIGTERM', patienceMs = 10_000): Promise<void> {
+  const over = () => child.pid === undefined || child.exitCode !== null || child.signalCode !== null; // one that a signal ended has no exit code
+  if (over()) return;
+  let timer: NodeJS.Timeout | undefined;
+  const gone = new Promise<true>((resolve) => child.once('exit', () => resolve(true)));
+  const late = () => new Promise<false>((resolve) => (timer = setTimeout(resolve, patienceMs, false)));
+  try {
+    for (const s of [signal, 'SIGKILL'] as const) {
+      child.kill(s); // false: it is gone already, and its exit is on the way
+      const waited = await Promise.race([gone, late()]);
+      clearTimeout(timer);
+      if (waited || over()) return;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+  throw new Error(`process ${child.pid} does not stop`);
+}
+
+/** Stops the daemon of `e` and waits until it is gone. Also one that a canvas, which is still open, starts in its place meanwhile. */
+export async function stopDaemon(e: Env): Promise<void> {
+  for (let i = 0; i < 5; i++) {
+    const pid = daemonPid(e);
+    if (!pid) return;
+    process.kill(pid, 'SIGTERM');
+    await waitFor('the daemon to stop', () => daemonPid(e) !== pid, 10_000, 100).catch(() => {
+      if (daemonPid(e) === pid) process.kill(pid, 'SIGKILL');
+    });
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  if (daemonPid(e)) throw new Error('the daemon comes back each time that it is stopped');
+}
+
 /** Stop the daemon and remove the run's Rex session from the isolated server. */
 export async function teardown(e: Env, runId: string): Promise<void> {
   const st = await status(e, runId).catch(() => null);
@@ -212,7 +248,7 @@ export function ipc<T = Record<string, unknown>>(e: Env, method: string, params:
 }
 
 export function git(e: Env, ...args: string[]): string {
-  return execFileSync('git', args, { cwd: e.repo, encoding: 'utf8' }).trim();
+  return execFileSync('git', args, { cwd: e.repo, env: e.env, encoding: 'utf8' }).trim();
 }
 
 export function template(name: string): Record<string, unknown> {

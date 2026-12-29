@@ -142,10 +142,42 @@ describe('daemon protocol negotiation', () => {
     const r = await runCli(stateDir, ['doctor', '--json', '--config', path.join(stateDir, 'init.lua')]);
     // cliEnv has no rex binary. Check the daemon result independently.
     const check = JSON.parse(r.stdout).checks.find((c: { name: string }) => c.name === 'daemon');
-    expect(check.status).toBe(protocol === PROTOCOL_VERSION ? 'pass' : 'fail');
+    expect(check.status).toBe(protocol === PROTOCOL_VERSION ? 'warn' : 'fail'); // the stand-in does not say its build
     expect(check.message).toContain(`protocol ${protocol}`);
     expect(methods).toEqual(['hello']);
     expect(fs.readdirSync(stateDir)).toEqual(['daemon.sock']);
+  });
+
+  it('a daemon that is only looked at by doctor still goes when it is idle', async () => {
+    const d = new Daemon({ idleExitMs: 0 } as never);
+    const hello = (client: string) => d['handle']('hello', { client, protocol: PROTOCOL_VERSION }, null as never);
+    d['lastBusy'] = 1;
+    for (let i = 0; i < 3; i++) await hello('doctor');
+    expect(d['lastBusy']).toBe(1);
+    await hello('cli'); // somebody is about to ask for something
+    expect(d['lastBusy']).toBeGreaterThan(1);
+  });
+
+  it('status --all asks for all runs, also in the shell of a run that has ended', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const run = (run_id: string, state: string) => ({ run_id, name: run_id, repo: '/r', state, nodes: [], holds: [] });
+    const asked: unknown[] = [];
+    await fakeDaemon(PROTOCOL_VERSION, 4242, (method, params) => {
+      if (method !== 'status') return {};
+      asked.push(params);
+      return { runs: (params as { run_id?: string }).run_id ? [run('finished', 'completed')] : [run('busy', 'running')] };
+    }, [...DAEMON_FEATURES]);
+    const ids = async (...args: string[]) => {
+      const r = await runCli(stateDir, ['status', '--json', ...args], { REX_WF_RUN: 'finished' });
+      expect(r.code, r.stderr).toBe(0);
+      return JSON.parse(r.stdout).map((s: { run_id: string }) => s.run_id);
+    };
+    expect(await ids()).toEqual(['finished']);
+    expect(await ids('--all')).toEqual(['busy']);
+    expect(asked).toEqual([{ run_id: 'finished' }, {}]);
+    const both = await runCli(stateDir, ['status', '--all', '--run', 'finished']);
+    expect([both.code, both.stderr]).toEqual([2, expect.stringContaining('cannot combine --all with --run')]);
+    expect(asked).toHaveLength(2);
   });
 
   it('refuses daemons that cannot find runs outside Git (protocol 3)', async ({ skip }) => {

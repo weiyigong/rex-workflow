@@ -9,7 +9,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { checkHost } from '../../src/engine/sameHost.ts';
 import { RexClient } from '../../src/engine/rexClient.ts';
-import { FAKE, SERVER, attachedPanes, cli, events, fakeLog, isolatedServerOk, makeEnv, serverBase, status, teardown, waitFor } from './harness.ts';
+import { FAKE, SERVER, attachedPanes, cli, events, fakeLog, isolatedServerOk, makeEnv, serverBase, status, stopChild, teardown, waitFor } from './harness.ts';
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -33,8 +33,7 @@ async function otherHost(): Promise<string> {
   for (const k of Object.keys(env)) if (/^REX_(SERVER|BLOCK|SESSION|CONFIG)$/.test(k)) delete env[k];
   const child: ChildProcess = spawn('rex', ['server', 'run', '--config', path.join(dir, 'init.lua'), '--restore=false', '--no-fs', '--listen', server, '--state-dir', path.join(dir, 'state')], { env, stdio: 'ignore' });
   cleanups.push(async () => {
-    const gone = new Promise((r) => child.once('exit', r));
-    if (child.exitCode === null && child.kill('SIGTERM')) await gone;
+    await stopChild(child);
     fs.rmSync(dir, { recursive: true, force: true });
   });
   await waitFor('the second server', () => !!api(server, 'server.status', {}), 15_000, 200);

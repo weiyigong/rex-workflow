@@ -56,6 +56,10 @@ export REXWF_E2E_SERVER="unix://$work/rex.sock" REXWF_E2E_DIR="$work/runs" REXWF
 export REXWF_E2E_BASES="$work/bases"
 # Of what the calling terminal has set for its own Rex and its own run, nothing gets in.
 unset REX_SERVER REX_SESSION REX_BLOCK REX_CONFIG REX_WF_REX_SERVER REX_WF_STATE_DIR REX_WF_NODE REX_WF_RUN
+# Nor the programs of another rex-wf: that of this checkout is tested, with the rex and the node on PATH.
+unset REX_WF_BIN REX_WF_REX_BIN REX_WF_NODE_BIN
+# Nor what a Git hook, or a shell that works on another repository, has set: the tests make repositories and commit in them.
+for name in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$name"; done
 # The server, the tests, the daemons and the panes all have this home, not that of the user.
 mkdir "$work/home" "$work/runs"
 printf '[user]\n\tname = t\n\temail = t@t\n' > "$work/home/.gitconfig" # who commits in the test repositories
@@ -100,7 +104,8 @@ done
 REXWF_E2E_INSTANCE=$(rex -S "$REXWF_E2E_SERVER" --autostart=false whoami --json | node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).instance_id')
 export REXWF_E2E_INSTANCE
 
-[ "$some" -eq 0 ] || set -- "$@" "--testNamePattern=$pattern"
+# In a group, or Vitest takes a pattern like 5.0 for the number 5.
+[ "$some" -eq 0 ] || set -- "$@" "--testNamePattern=(?:$pattern)"
 node_modules/.bin/vitest run --reporter=verbose --reporter=json --outputFile.json="$work/results.json" "$@"
 # With a pattern the other cases are left out on purpose. Those that it matches have to have run.
 if [ "$some" -eq 0 ]; then set -- "$work/results.json"; else set -- "$work/results.json" "$pattern"; fi

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DAEMON_FEATURES, PROTOCOL_VERSION } from '../../src/schema/ipc.ts';
-import { APP_VERSION, buildId, readBuildId, readVersion, versionLine } from '../../src/version.ts';
+import { APP_VERSION, buildId, checkoutGit, isVerifiedBuild, readBuildId, readVersion, versionLine, withoutGit } from '../../src/version.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..', '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
@@ -22,7 +22,7 @@ function code(root: string): string {
   for (const [rel, text] of Object.entries({ 'package.json': '{"version":"1.2.3"}', 'bin/rex-wf': 'x', 'src/a.ts': 'a', 'src/deep/b.ts': 'b', 'README.md': 'r' })) write(root, rel, text);
   return root;
 }
-const git = (root: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+const git = (root: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, env: withoutGit(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 function commit(root: string): string {
   git(root, 'init', '-q', '-b', 'main');
   git(root, 'add', '-A');
@@ -112,7 +112,86 @@ describe('the build', () => {
     expect(readVersion(path.join(dir, 'gone'))).toBe('unknown');
     write(dir, 'package.json', '{ broken');
     expect(readVersion(dir)).toBe('unknown');
-    expect(readBuildId(path.join(dir, 'gone'))).toMatch(/^src-/);
+    const gone = readBuildId(path.join(dir, 'gone'));
+    expect(gone).toMatch(/^src-.*-unverified$/);
+    expect(isVerifiedBuild(gone)).toBe(false);
+  });
+
+  it('follows no link: it has where one points to, and says that it does not have what is there', () => {
+    const outside = path.join(dir, 'outside.ts');
+    fs.writeFileSync(outside, 'one');
+    const root = code(path.join(dir, 'export'));
+    const plain = readBuildId(root);
+    expect(isVerifiedBuild(plain)).toBe(true);
+    fs.symlinkSync(outside, path.join(root, 'src', 'link.ts'));
+    const linked = readBuildId(root);
+    expect(linked).toMatch(/^src-[0-9a-f]{12}-unverified$/);
+    expect(linked).not.toContain(plain);
+    fs.writeFileSync(outside, 'two');
+    expect(readBuildId(root)).toBe(linked);
+    fs.rmSync(path.join(root, 'src', 'link.ts'));
+    fs.symlinkSync(`${outside}.other`, path.join(root, 'src', 'link.ts'));
+    const broken = readBuildId(root); // it leads nowhere, and so hides nothing
+    expect([isVerifiedBuild(broken), broken === linked, broken === plain]).toEqual([true, false, false]);
+    fs.rmSync(path.join(root, 'src', 'link.ts'));
+    fs.symlinkSync('a.ts', path.join(root, 'src', 'link.ts')); // the code that it leads to is in the hash itself
+    const within = readBuildId(root);
+    expect(isVerifiedBuild(within)).toBe(true);
+    write(root, 'src/a.ts', 'changed');
+    expect(readBuildId(root)).not.toBe(within);
+  });
+
+  it('comes to an end with links that go in a circle, a FIFO and a folder that it may not read, and still tells one tree from another', () => {
+    const root = code(path.join(dir, 'export'));
+    const ids = [readBuildId(root)];
+    const next = (verified: boolean) => {
+      const id = readBuildId(root);
+      expect(readBuildId(root)).toBe(id);
+      expect(ids).not.toContain(id);
+      expect(isVerifiedBuild(id), id).toBe(verified);
+      ids.push(id);
+    };
+    execFileSync('mkfifo', [path.join(root, 'src', 'pipe')]);
+    next(true);
+    fs.symlinkSync('self', path.join(root, 'src', 'self'));
+    fs.symlinkSync('..', path.join(root, 'src', 'deep', 'up'));
+    next(false);
+    write(root, 'src/a.ts', 'edited'); // the ids of two broken trees are not one
+    next(false);
+    const head = commit(root);
+    write(root, 'src/a.ts', 'edited again');
+    next(false);
+    expect(ids.at(-1)).toMatch(new RegExp(`^${head}-dirty\\.[0-9a-f]{12}-unverified$`));
+    if (process.getuid!() === 0) return;
+    fs.chmodSync(path.join(root, 'src', 'deep'), 0);
+    try {
+      next(false);
+    } finally {
+      fs.chmodSync(path.join(root, 'src', 'deep'), 0o755);
+    }
+  });
+
+  it('reads the version of a regular package.json only', () => {
+    write(dir, 'other.json', '{"version":"6.6.6"}');
+    fs.symlinkSync('other.json', path.join(dir, 'package.json'));
+    expect(readVersion(dir)).toBe('unknown');
+    fs.rmSync(path.join(dir, 'package.json'));
+    execFileSync('mkfifo', [path.join(dir, 'package.json')]);
+    expect(readVersion(dir)).toBe('unknown'); // and does not wait for somebody to write to it
+  });
+
+  it('is no proof when it says so itself, or is one that older versions gave without a hash', () => {
+    for (const id of ['5b2652f49bf3', '5b2652f49bf3-dirty.0123456789ab', 'src-0123456789ab']) expect(isVerifiedBuild(id), id).toBe(true);
+    for (const id of ['unknown', '', undefined, null, '5b2652f49bf3-dirty', 'src-', 'src-0123456789ab-unverified', '5b2652f49bf3-dirty.0123456789ab-unverified']) expect(isVerifiedBuild(id), String(id)).toBe(false);
+  });
+
+  it('asks Git about this checkout alone', () => {
+    const inner = code(path.join(dir, 'outer', 'inner'));
+    const head = commit(path.join(dir, 'outer'));
+    expect(checkoutGit(path.join(dir, 'outer'), ['rev-parse', 'HEAD'])?.slice(0, 12)).toBe(head);
+    expect(checkoutGit(inner, ['rev-parse', 'HEAD'])).toBeNull();
+    fs.mkdirSync(path.join(inner, '.git'));
+    expect(checkoutGit(inner, ['rev-parse', 'HEAD'])).toBeNull();
   });
 });
 

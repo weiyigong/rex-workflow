@@ -89,23 +89,32 @@ run history untouched.
 ## A first real run with zero tokens
 
 [examples/zero-token-smoke.json](examples/zero-token-smoke.json) is a real run on the real daemon: a command writes a
-file, a gate shows it to you, you decide, and a report ends the run. It has no agent and no merge. Try it in a
-repository that you can throw away, from a shell in Rex:
+file, a gate shows it to you, you decide, and a report ends the run. It has no agent and no merge. From a shell in Rex,
+this runs it in a new Git repository of its own, and changes no other one:
 
 ```sh
-mkdir -p /tmp/rexwf-smoke && cd /tmp/rexwf-smoke
-git init -q && git -c user.name=me -c user.email=me@example.com commit -q --allow-empty -m init
-rex-wf doctor                    # "launch" says whether the canvas will be a native block or a terminal
-rex-wf run ~/src/rex-workflow/examples/zero-token-smoke.json
+(
+  set -e
+  for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done   # no other repository
+  smoke_dir=$(mktemp -d "${TMPDIR:-/tmp}/rexwf-smoke.XXXXXX")
+  cd "$smoke_dir"
+  git init -q
+  git -c user.name=me -c user.email=me@example.com commit -q --allow-empty -m init
+  rex-wf doctor || true          # "launch" says whether the canvas will be a native block or a terminal
+  rex-wf run ~/src/rex-workflow/examples/zero-token-smoke.json
+  echo "The smoke repository is $smoke_dir"
+)
 ```
 
 1. The run gets a Rex session of its own, `zero-token-smoke …`, with the canvas in it. Go there, or run the
    `rex-wf canvas --run …` that the command printed.
-2. **Look at the result** waits for you. Select **Write a result** and press `v` to read `output.md` and `shell.log`. With
-   Rex 1.1 they open in its file viewer (`com.superlogical.viewer.file`) beside the canvas.
-3. Press `d` to decide: `y` finishes with a report, `n` stops the run.
-4. `git status` is still clean. The files of the run are in `.rex-wf/runs/`, which Git ignores through
-   `.git/info/exclude`. Delete the folder when you are done.
+2. Select **Look at the result**, the gate that waits for you, and press `v` to read its files: `gate.md`, `output.md` and
+   `shell.log`. With Rex 1.1 they open in its [file viewer](#files-beside-the-canvas) beside the canvas, and else in a pager.
+3. Press `d` to decide. `y` finishes with a report. `n` stops the run: it opens a note, which may stay empty, and
+   `Ctrl-S` sends it. Until then nothing is decided.
+4. `git status` in the smoke repository is still clean. The files of the run are in its `.rex-wf/runs/`, which Git
+   ignores through `.git/info/exclude`.
+5. When the run has ended, close its Rex session and delete the folder that the last line named, and only that one.
 
 `doctor` may still fail on `providers` when no agent CLI is installed. This run does not need one.
 
@@ -116,10 +125,14 @@ permissions, `runs.json`, the running daemon, Lua actions, recorded executables 
 shortcut conflicts. It changes nothing and never starts either server.
 
 - **daemon** warns when the daemon that runs now is not of this checkout: another version or build, or one from
-  before native canvases. It goes on with its old code until it restarts, so new runs may open as they did then.
-- **launch** says how a run that you start now would open, `native com.rexwf.canvas` or `terminal canvas`, and every
-  reason for a terminal: an older daemon, a plugin that is not registered, not running or too old, a Rex with another
-  API revision, a Canvas block that Rex does not offer, or a plugin with another state folder.
+  before they were announced. It goes on with its old code until it restarts. It also warns when nobody can tell which
+  build the daemon has.
+- **launch** says how a run that you start now would open:
+  - `native com.rexwf.canvas`;
+  - `terminal canvas`, with every reason that is known: a Rex with another API revision, a plugin that is not
+    registered or does not run, a Canvas block that Rex does not offer, or a plugin that runs with another state folder;
+  - `unconfirmed`, with what could not be found out. A daemon that does not say `native_canvas` may open either, and
+    so may a run whose plugin cannot be asked for its state folder.
 
 See [Upgrade and roll back](#upgrade-and-roll-back) for what to do about the first two.
 
@@ -142,7 +155,8 @@ check fails. The installer uses the same protection for validation.
 The daemon and the plugin go on with the code that they were started from, but the panes of a run start new programs
 from the checkout. So finish what is active first, and do not change the checkout under a run:
 
-1. `rex-wf status --all`: let the active runs finish, or stop them.
+1. `env -u REX_WF_RUN rex-wf status --all`: let the active runs of every repository finish, or stop them. (Before 5.0
+   `--all` alone showed one run only in a shell that has `REX_WF_RUN`, such as the one that a canvas leaves behind.)
 2. Close the canvases and the rex-wf blocks, which keep the daemon running. It exits after about 10 minutes without
    them and without a run. To stop it at once, when **no run is active**: `kill <pid>`, with
    the pid that `rex-wf doctor` shows under `daemon` (`daemon.pid` may name a daemon that is long gone).
@@ -158,11 +172,16 @@ from the checkout. So finish what is active first, and do not change the checkou
    rex api call server.plugin_restart '{"name":"rex-wf"}'
    ```
 5. Open Home, Needs You, Monitor and Canvas blocks from before again. They keep their old list of actions until then.
-6. `rex-wf --version` and `rex-wf doctor`: `daemon`, `plugin` and `launch` should pass.
+6. `rex-wf --version` names the commit, and in `rex-wf doctor` `daemon` and `launch` should pass. There is a `plugin` line
+   only with the native blocks in `init.lua`, and it should pass too.
 
-To **roll back**, do the same with the commit that you noted. An older version may not know a step or an event that a
-newer one wrote: it is meant for new runs, not to go on with those of the newer one. If the checkout or `node` moved, run
-`rex-wf init-lua --update` with the options you use.
+To **roll back**, do steps 1 to 5 with the commit that you noted, and check with `git rev-parse HEAD` that it is that one.
+It has the commit, not what you had changed yourself. An older commit may not have `rex-wf --version`, or the `launch` line in
+`doctor`: that is no failed rollback. It has `rex-wf --help` and the other lines of `doctor`. Without the native blocks
+runs open in a terminal canvas, before and after.
+
+An older version may not know a step or an event that a newer one wrote: it is meant for new runs, not to go on with
+those of the newer one. If the checkout or `node` moved, run `rex-wf init-lua --update` with the options you use.
 
 ## Quickstart
 
@@ -171,20 +190,27 @@ Run these in the git repo you want the agents to work on:
 ```sh
 cd ~/code/my-app
 rex-wf new solo --out .rex-wf/workflows/solo.json
+```
+
+**Now tell it how to install.** Agents work in new Git worktrees, and the tests run in another one. These have only what is
+committed: no `node_modules`, no virtual environment. In a project with dependencies `npm test` fails there until the workflow
+installs them. Add this to `.rex-wf/workflows/solo.json`, with the commands of your project:
+
+```json
+"workspace_setup": { "commands": ["npm ci"] }
+```
+
+Then check it and start it:
+
+```sh
 rex-wf validate solo
 rex-wf run solo --input "Add a --verbose flag to the CLI" --param test_cmd="npm test"
 ```
 
-**Tell it how to install and test first.** Agents work in new Git worktrees, and the tests run in another one. These have
-only what is committed: no `node_modules`, no virtual environment, no `.env`. In a project with dependencies `npm test`
-fails there until the workflow installs them. Add this to `.rex-wf/workflows/solo.json`, with the commands of your project:
-
-```json
-"workspace_setup": { "commands": ["npm ci"], "copy_untracked": [".env"] }
-```
-
-`commands` run once in each new checkout. `copy_untracked` copies files that Git ignores from your own checkout. Give a real
-`test_cmd` too: its default, `true`, tests nothing, and the run then says that the tests were SKIPPED.
+`commands` run once in each new checkout. Give a real `test_cmd` too: its default, `true`, tests nothing, and the run then
+says that the tests were SKIPPED. If a checkout needs files that are not committed, `"copy_untracked": ["<path>"]` beside
+`commands` copies the listed paths from your own checkout. It copies them whether or not Git ignores them, and only warns
+when it does not: an agent could then commit them. Agents can read what you list, so think twice about secrets such as `.env`.
 
 `run` freezes a copy of the workflow and creates a Rex session for the run, with the canvas in the
 first tab. Then it starts scheduling. It prints the run id, the Rex session's name and id, and how
@@ -251,7 +277,7 @@ Day-to-day commands:
 
 ```sh
 rex-wf                                   # Home: needs you, running, workflows, create, recent (in a terminal)
-rex-wf status [--run <id>] [--json]      # runs, node states, holds, token usage
+rex-wf status [--run <id> | --all] [--json]  # runs, node states, holds, token usage (--all: every active run, also where REX_WF_RUN is set)
 rex-wf canvas [--run <id>]               # open the canvas (text mode with --once / --text); Home unless exactly one run is active
 rex-wf canvas --run <id> --node <id> --iter <n>  # select an exact pending item
 rex-wf canvas --edit <workflow>          # author a workflow on the canvas (created if missing)
@@ -329,7 +355,7 @@ for the cheat sheet:
 | `v` | read the files of the step in use [beside the canvas](#files-beside-the-canvas), if it has any |
 | `r` | [recovery menu](#recovery) |
 | `p` / `S` | pause or resume scheduling / stop the run |
-| `q` | in a terminal: quit the canvas (the run keeps going, and the canvas comes back in that pane when a gate waits). In a [Canvas block](#optional-blocks-for-rex-11): nothing, close the pane instead |
+| `q` | in a terminal: quit the canvas (the run keeps going; while it is active and a gate waits or a report is done, rex-wf tries to bring the canvas back, and `rex-wf canvas --run <id>` always opens it). In a [Canvas block](#optional-blocks-for-rex-11): nothing, close the pane instead |
 
 A click acts when you release the button on the same node. Dragging, scrolling, resizing or leaving
 the pane cancels it. If the agent's pane is closed, the canvas offers its output (`v`) and recovery
@@ -1114,8 +1140,8 @@ whose Canvas block Rex cannot make, and for one that you start with another `REX
 plugin knows only the runs of its own state folder, and says so. The editor (`rex-wf canvas --edit`) is always a terminal program.
 
 **When the plugin goes away under a run**, its Canvas block is empty until the plugin is back, which takes a restarted one a
-second or two. rex-wf puts a terminal canvas beside it, but not at once and not always: it looks only while a gate
-waits or after a report, every few seconds, and the plugin has to be gone for 10 seconds from the first look that
+second or two. rex-wf tries to put a terminal canvas beside it, but not at once and not always: it looks only while the run is
+active and a gate waits or a report is done, every few seconds, and the plugin has to be gone for 10 seconds from the first look that
 finds it missing (which can be 10 seconds late). A run that works, or that is held, gets none until then. You need not wait:
 `rex-wf canvas --run <id>` opens the canvas in any terminal, also over SSH and outside Rex.
 

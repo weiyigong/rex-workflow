@@ -61,7 +61,7 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf validate <workflow.json>
   rex-wf panes [--json] [--session S] [--any-host]   (open agent panes an attach slot can bind to;
                              --any-host: also those on other hosts, which replies can only read)
-  rex-wf status [--run <id>] [--json]
+  rex-wf status [--run <id> | --all] [--json]   (--all: the active runs of every folder, also where REX_WF_RUN is set)
   rex-wf notify [--gate rex,macos,sound|none] [--hold ...] [--finish ...]   (how you are told; no flags: show)
   rex-wf hooks [--run <id>] [--json] | hooks retry [--run <id>] <delivery_id | --all>
                              (what became of the workflow's notification hooks; send those again that failed or are unknown)
@@ -79,7 +79,7 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf ref <node> | refs <join> | branch <node>   (inside a run: REX_WF_RUN or --run)
   rex-wf clean [--run <id>] [--yes]
   rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--state-dir <dir>] [--plugin] [--update | --uninstall | --rollback [backup-path]]
-  rex-wf plugin              (the Rex 1.1 blocks: Home, Needs You, Monitor; Rex starts it, see init-lua --plugin)
+  rex-wf plugin              (the Rex 1.1 blocks: Home, Needs You, Monitor, Canvas; Rex starts it, see init-lua --plugin)
   rex-wf daemon
   rex-wf --version | -V      The version and build of this rex-wf (starts nothing)
 `;
@@ -362,13 +362,12 @@ async function main(argv: string[]): Promise<number> {
 
     case 'status': {
       const { values } = parseArgs({ args: rest, options: { run: { type: 'string' }, json: { type: 'boolean' }, all: { type: 'boolean' } } });
+      if (values.all && values.run !== undefined) throw new CliError('cannot combine --all with --run', 2);
       const c = await connectDaemon();
-      let runs: RunSnapshot[];
-      if (values.run || process.env.REX_WF_RUN) runs = (await c.call('status', { run_id: values.run ?? process.env.REX_WF_RUN })).runs;
-      else {
-        const repo = values.all ? undefined : await repoRoot(process.cwd()).catch(() => undefined);
-        runs = (await c.call('status', { repo })).runs;
-      }
+      // The shell that a canvas leaves behind has REX_WF_RUN. All runs are all runs there too: somebody may be about to stop the daemon.
+      const run = values.all ? undefined : values.run || process.env.REX_WF_RUN;
+      const about = run ? { run_id: run } : values.all ? {} : { repo: await repoRoot(process.cwd()).catch(() => undefined) };
+      const { runs }: { runs: RunSnapshot[] } = await c.call('status', about);
       c.close();
       if (values.json) process.stdout.write(JSON.stringify(runs, null, 2) + '\n');
       else if (!runs.length) process.stdout.write('no active runs\n');

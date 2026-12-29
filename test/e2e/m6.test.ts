@@ -293,7 +293,7 @@ async function pixelCheck(
   await sleep(300);
   // No Kitty graphics on this server: the editor stays in cells (decoupled tier); nothing to check.
   if (/[╭╮╰╯]/.test(capture(ed))) {
-    return 'the pixel check at the end: this server has no Kitty graphics, so the editor stayed in cells';
+    return 'the pixel check at the end: the editor stayed in cells on this server';
   }
   const s = titleCell(ed, 'start');
   const d = titleCell(ed, 'done');

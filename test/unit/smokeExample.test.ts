@@ -10,6 +10,7 @@ import type { RexClient } from '../../src/engine/rexClient.ts';
 import { gitNeeds } from '../../src/schema/gitNeeds.ts';
 import { validateWorkflow } from '../../src/schema/validate.ts';
 import { type ShellNode, type Workflow, WorkflowSchema } from '../../src/schema/workflow.ts';
+import { withoutGit } from '../../src/version.ts';
 import { happy, simulate } from '../helpers.ts';
 
 const FILE = path.resolve(import.meta.dirname, '..', '..', 'examples', 'zero-token-smoke.json');
@@ -79,7 +80,7 @@ describe('a run of it, by the engine', () => {
   it('writes its result, shows it at the gate, and ends with a report; the repository is as it was', async () => {
     const repo = path.join(tmp, 'a repo');
     fs.mkdirSync(repo);
-    const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: repo, encoding: 'utf8' });
+    const git = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: repo, env: withoutGit(), encoding: 'utf8' });
     git('init', '-q', '-b', 'main');
     fs.writeFileSync(path.join(repo, 'a.txt'), 'hello\n');
     git('add', '-A');

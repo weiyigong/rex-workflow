@@ -247,9 +247,10 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
       p.type('g');
       await p.shows(/pixel tier|cells tier/);
       if (p.text().includes('pixel tier unavailable')) {
-        task.meta.unexercised = 'the pixel half: this server has no Kitty graphics';
-        expect(cells).toBe(true);
-        return;
+        task.meta.unexercised = 'the pixel half: the editor says that the pixel tier is unavailable on this server';
+        expect(cells, `${mode} without pixels`).toBe(true);
+        p.close();
+        continue; // the other modes stay in cells too, and the file is as it was
       }
       if (mode === '1') {
         expect(cells, 'REX_WF_PIXELS=1 starts in pixels').toBe(false);

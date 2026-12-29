@@ -12,7 +12,7 @@ import { PLUGIN_VERSION } from '../../src/plugin/contract.ts';
 import { DAEMON_FEATURES, PROTOCOL_VERSION } from '../../src/schema/ipc.ts';
 import { APP_VERSION, buildId } from '../../src/version.ts';
 import { blockServer } from './blockServer.ts';
-import { BIN, type Env, ROOT, cli, daemonPid, events, fakeLog, git, ipc, isolatedServerOk, makeEnv, status, waitFor } from './harness.ts';
+import { BIN, type Env, ROOT, cli, daemonPid, events, fakeLog, git, isolatedServerOk, makeEnv, status, stopDaemon, waitFor } from './harness.ts';
 
 const ok = isolatedServerOk();
 const r = blockServer('p50', ok, 40);
@@ -29,12 +29,6 @@ async function doctor(x: Env): Promise<(name: string) => Check> {
 }
 /** What Git knows of the repository. `.git/info/exclude`, which gets a line for the runs, is no part of it. */
 const facts = (x: Env) => [git(x, 'status', '--porcelain', '--untracked-files=all'), git(x, 'for-each-ref'), git(x, 'worktree', 'list'), git(x, 'log', '--oneline', '--all'), git(x, 'stash', 'list')];
-async function stopDaemon(x: Env): Promise<void> {
-  const pid = daemonPid(x);
-  if (!pid) return;
-  process.kill(pid, 'SIGTERM');
-  await waitFor('the daemon to stop', () => daemonPid(x) !== pid, 10_000, 100);
-}
 /** The canvas shows that, or the error has what it shows instead. */
 const shows = (block: string, what: string | RegExp) => waitFor(`${what} in the canvas`, async () => {
   const t = await text(block);
@@ -48,8 +42,11 @@ describe.skipIf(!ok)('Phase 5.0 acceptance (isolated Rex 1.1)', { timeout: 120_0
   }, 60_000);
   afterAll(async () => {
     // Rex first: a canvas that is still open there would start another daemon in place of the one that stops.
-    await r.stop();
-    if (e) await stopDaemon(e);
+    try {
+      await r.stop();
+    } finally {
+      if (e) await stopDaemon(e);
+    }
   }, 40_000);
 
   it('5.0.1 · the launcher says its version through a link on PATH, from a folder outside the checkout, and starts no daemon', () => {
@@ -86,7 +83,9 @@ describe.skipIf(!ok)('Phase 5.0 acceptance (isolated Rex 1.1)', { timeout: 120_0
     await call(b, 'resize', { columns: 140, rows: 40 });
     await shows(b, 'd decide');
     await call(b, 'select', { key: 'review' });
-    expect((await call(b, 'list')).files.map((f: { file: string }) => f.file)).toContain(output);
+    const files: string[] = (await call(b, 'list')).files.map((f: { file: string }) => f.file);
+    expect(files).toContain(output);
+    expect(files.map((x) => path.basename(x))).toEqual(['gate.md', 'output.md', 'shell.log']); // what the README tells to read
 
     // Keys of a person, through the client that has the block. `rex send` alone decides nothing.
     fs.writeFileSync(at('keys.lua'), `local a = rex.args
@@ -121,7 +120,7 @@ end
   });
 
   it('5.0.3 · without the plugin the same smoke runs in a terminal canvas, and can be stopped at the gate', async () => {
-    const t = makeEnv('p50-term', JSON.parse(fs.readFileSync(SMOKE, 'utf8')));
+    const t = makeEnv('p50-term', JSON.parse(fs.readFileSync(SMOKE, 'utf8')), {}, { PAGER: 'less -R', LESSHISTFILE: '-' });
     const plain = (...args: string[]) => execFileSync('rex', ['-S', t.env.REX_SERVER!, '--autostart=false', ...args], { encoding: 'utf8', timeout: 20_000 });
     let session: string | null = null;
     try {
@@ -135,50 +134,85 @@ end
         return x.canvas_block && x.nodes.some((n) => n.id === 'review' && n.status === 'waiting on you') ? x : null;
       });
       const b = v.canvas_block!;
-      const on = (what: string) => waitFor(`${what} on the screen`, () => plain('capture', '-s', b, '-b', b).includes(what), 20_000, 200);
+      const screen = (at = b) => plain('capture', '-s', at, '-b', at);
+      const on = (what: string, at = b) => waitFor(`${what} on the screen`, () => screen(at).includes(what), 20_000, 200).catch((err: Error) => { throw new Error(`${err.message}\n${screen(at)}`); });
+      const key = (k: string, at = b) => plain('send-key', '-s', at, '-b', at, k);
+      const blocks = (): string[] => JSON.parse(plain('api', 'call', 'session.list_blocks', JSON.stringify({ session_id: session }))).blocks.map((x: { block_id: string }) => x.block_id);
+      const undecided = () => expect(events(t, 'term').filter((x) => x.t === 'gate_decided')).toEqual([]);
+      // As the README says it: read the files of the gate, then d, n and Ctrl-S. The canvas has the gate selected by itself.
       await on('d decide');
-      plain('send-key', '-s', b, '-b', b, 'd');
+      await on('Look at the result');
+      key('v');
+      // This server has no file viewer, so they come in a pager: the three of the gate, in the order of the README.
+      const pager = await waitFor('the pager', () => blocks().find((x) => x !== b), 10_000, 200);
+      await on('# Gate Look at the result', pager);
+      for (const text of ['# Zero-token smoke', 'wrote output.md (8 lines)']) {
+        plain('send', '-s', pager, '-b', pager, ':n');
+        await on(text, pager);
+      }
+      key('q', pager);
+      await waitFor('the pager to close', () => blocks().length === 1, 10_000, 200);
+      await on('d decide');
+      key('d');
       await on('Stop');
-      ipc(t, 'gate_decide', { run_id: 'term', node: 'review', iter: 1, choice: 'stop', note: 'enough', confirm_sha: null });
+      undecided();
+      key('n');
+      await on('Ctrl-S sends');
+      undecided(); // the note is optional, but the choice is not sent without this
+      key('ctrl+s');
       await waitFor('the end', () => events(t, 'term').some((x) => x.t === 'run_ended'), 30_000);
+      expect(events(t, 'term').filter((x) => x.t === 'gate_decided')).toMatchObject([{ node: 'review', iter: 1, choice: 'stop' }]);
       expect(events(t, 'term').at(-1)).toMatchObject({ t: 'run_ended', outcome: 'stopped' });
+      expect(fs.existsSync(path.join(t.repo, '.rex-wf', 'runs', 'term', 'nodes', 'report'))).toBe(false);
       expect(fakeLog(t)).toEqual([]);
       expect(facts(t)).toEqual(before);
     } finally {
-      await stopDaemon(t);
-      if (session) plain('kill', session);
-      await stopDaemon(t); // the canvas may have started another one meanwhile
+      try {
+        await stopDaemon(t);
+        if (session) plain('kill', session);
+      } finally {
+        await stopDaemon(t); // the canvas may have started another one meanwhile
+      }
     }
   });
 
-  it('5.0.4 · an older daemon makes doctor warn and name the terminal fallback, with a plugin that is up to date', async () => {
+  it('5.0.4 · an older daemon makes doctor warn, and leaves open how a run opens unless something else decides it; a plugin of other runs does', async () => {
     expect(await plugin()).toMatchObject({ version: PLUGIN_VERSION });
-    const old: Env = { ...e, env: { ...e.env, REX_WF_STATE_DIR: at('old'), REX_CONFIG: at('old.lua') } };
-    // The plugin has to be of the same state folder, or that would be a reason of its own.
-    const lua = fs.readFileSync(at('init.lua'), 'utf8');
-    fs.writeFileSync(at('old.lua'), lua.replaceAll(at('wf'), at('old')));
-    fs.mkdirSync(at('old'));
+    // In the place of the real daemon, so that the running plugin is the one of this state folder.
+    await stopDaemon(e);
     let hello: object = {};
     const daemon = net.createServer((sock) => sock.on('error', () => {}).on('data', (d) => {
-      const { id } = JSON.parse(String(d));
-      sock.write(`${JSON.stringify({ id, ok: true, result: { protocol: PROTOCOL_VERSION, pid: process.pid, version: APP_VERSION, ...hello } })}\n`);
+      // The plugin asks here as well, as long as a block of it is open.
+      for (const line of String(d).split('\n').filter(Boolean)) {
+        const { id, method } = JSON.parse(line);
+        sock.write(`${JSON.stringify(method === 'hello' ? { id, ok: true, result: { protocol: PROTOCOL_VERSION, pid: process.pid, version: APP_VERSION, ...hello } } : { id, ok: false, error: 'only hello here' })}\n`);
+      }
     }));
-    await new Promise<void>((resolve, reject) => daemon.once('error', reject).listen(at('old', 'daemon.sock'), resolve));
+    const listen = (file: string) => new Promise<void>((resolve, reject) => daemon.once('error', reject).listen(file, resolve));
+    fs.rmSync(at('wf', 'daemon.sock'), { force: true });
+    fs.rmSync(at('wf', 'daemon.pid'), { force: true });
+    await listen(at('wf', 'daemon.sock'));
     try {
-      hello = { features: DAEMON_FEATURES.filter((f) => f !== 'native_canvas') }; // as at 0605d0f
-      const stale = await doctor(old);
+      hello = { features: DAEMON_FEATURES.filter((f) => f !== 'native_canvas') }; // as 5b2652f, which opens native canvases, and as older ones, which do not
+      const stale = await doctor(e);
       expect(stale('plugin').status).toBe('pass');
-      expect(stale('daemon')).toMatchObject({ status: 'warn', message: expect.stringMatching(/predates this checkout.*native_canvas/), hint: expect.stringMatching(/active runs finish/) });
-      expect(stale('launch')).toMatchObject({ status: 'warn', message: expect.stringMatching(/^terminal canvas: the running daemon/), details: { mode: 'terminal', reasons: [expect.any(String)] } });
-      const said = await cli(old, ['doctor']);
-      expect([said.code, said.stdout]).toEqual([0, expect.stringMatching(/\[WARN\] daemon: [\s\S]*\[WARN\] launch: terminal canvas/)]);
+      expect(stale('daemon')).toMatchObject({ status: 'warn', message: expect.stringMatching(/may predate this checkout.*native_canvas/), hint: expect.stringMatching(/active runs finish/) });
+      expect(stale('launch')).toMatchObject({ status: 'warn', message: expect.stringMatching(/^unconfirmed: running daemon \(pid \d+\) does not advertise `native_canvas`; it may open a native block or fall back to a terminal canvas$/), details: { mode: 'unknown', reasons: [expect.any(String)] } });
+      const said = await cli(e, ['doctor']);
+      expect(said.stdout).toMatch(/\[WARN\] daemon: [\s\S]*\[WARN\] launch: unconfirmed/);
 
       hello = { features: [...DAEMON_FEATURES], build: '0123456789ab' };
-      const other = await doctor(old);
+      const other = await doctor(e);
       expect(other('daemon')).toMatchObject({ status: 'warn', message: expect.stringContaining(`it is build 0123456789ab, and this rex-wf is ${buildId()}`) });
       hello = { features: [...DAEMON_FEATURES], build: buildId() };
-      const same = await doctor(old);
+      const same = await doctor(e);
       expect([same('daemon').status, same('launch').status]).toEqual(['pass', 'pass']);
+
+      // init.lua and the shell name another state folder by now, and Rex still runs the plugin of the first.
+      fs.writeFileSync(at('other.lua'), fs.readFileSync(at('init.lua'), 'utf8').replaceAll(at('wf'), at('other')));
+      const moved = await doctor({ ...e, env: { ...e.env, REX_WF_STATE_DIR: at('other'), REX_CONFIG: at('other.lua') } });
+      expect(moved('daemon').message).toMatch(/^Not running/);
+      expect(moved('launch')).toMatchObject({ status: 'warn', message: expect.stringContaining(`terminal canvas: the command line of the running plugin has the state folder ${at('wf')}, and this rex-wf uses ${at('other')}`), details: { mode: 'terminal' } });
     } finally {
       await new Promise((done) => daemon.close(done));
     }

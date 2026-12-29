@@ -6,7 +6,7 @@ import { type ChildProcess, execFile, execFileSync, spawn } from 'node:child_pro
 import fs from 'node:fs';
 import path from 'node:path';
 import { PLUGIN_NAME, PLUGIN_VERSION } from '../../src/plugin/contract.ts';
-import { BIN, serverBase, waitFor } from './harness.ts';
+import { BIN, serverBase, stopChild, waitFor } from './harness.ts';
 
 export const COLS = 100;
 
@@ -74,13 +74,7 @@ export function blockServer(name: string, ok: boolean, rows = 20, files = false)
     stop: async (signal: NodeJS.Signals = 'SIGTERM'): Promise<void> => {
       const s = server;
       server = null;
-      if (!s || s.exitCode !== null) return;
-      const gone = new Promise((r) => s.once('exit', r));
-      s.kill(signal);
-      // One that does not stop by itself is not left behind.
-      const late = setTimeout(() => s.kill('SIGKILL'), 10_000);
-      await gone;
-      clearTimeout(late);
+      if (s) await stopChild(s, signal);
     },
     plugin, pluginReady,
     focusedBlock: async (session: string): Promise<string> => {

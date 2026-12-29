@@ -76,7 +76,7 @@ describe.skipIf(!ok)('M3b acceptance (isolated Rex server)', () => {
     const msg = await waitFor('toggle message', () => capture(ed).match(/pixel tier \(g: back to cells\)|pixel tier unavailable/)?.[0], 5000);
     expect(Date.now() - t0).toBeLessThan(3000); // "instant" from the user's side (CLI round-trips included)
     if (msg.startsWith('pixel tier unavailable')) {
-      task.meta.unexercised = 'the pixel tier: this server has no Kitty graphics, so there are cells only (decoupled tier)';
+      task.meta.unexercised = 'the pixel tier: the editor says that it is unavailable on this server, so there are cells only (decoupled tier)';
       return;
     }
 

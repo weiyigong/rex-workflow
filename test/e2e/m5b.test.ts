@@ -106,7 +106,7 @@ describe.skipIf(!ok)('M5b acceptance (isolated Rex)', () => {
     cleanups.push(async () => {
       for (const id of Object.keys(runsIndex(e))) await teardown(e, id);
     });
-    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: e.repo, encoding: 'utf8' }).trim();
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: e.repo, env: e.env, encoding: 'utf8' }).trim();
     const wt = e.env.REX_WF_WORKTREES!;
 
     // The shared preview: every role on Codex, tests skipped, nothing written.
@@ -125,7 +125,7 @@ describe.skipIf(!ok)('M5b acceptance (isolated Rex)', () => {
     const cancelled = act(mine, 'workflow_run', { cwd: e.repo, preset: 'solo', input: 'add a line', confirm: 'cancel' });
     expect(cancelled.cancelled).toBe(true);
     expect(fs.existsSync(path.join(e.repo, '.rex-wf'))).toBe(false);
-    expect(execFileSync('git', ['status', '--porcelain', '--ignored'], { cwd: e.repo, encoding: 'utf8' })).toBe('');
+    expect(execFileSync('git', ['status', '--porcelain', '--ignored'], { cwd: e.repo, env: e.env, encoding: 'utf8' })).toBe('');
     expect(fs.existsSync(wt)).toBe(false);
     expect(Object.keys(runsIndex(e))).toEqual([]);
     expect(fs.existsSync(path.join(e.env.REX_WF_STATE_DIR!, 'choices.json'))).toBe(false);
@@ -148,7 +148,7 @@ describe.skipIf(!ok)('M5b acceptance (isolated Rex)', () => {
     expect(Object.values(frozen.workflow.agents).map((a) => a.provider)).toEqual(['codex']);
     const gateMd = path.join(e.repo, '.rex-wf', 'runs', runId, 'nodes', 'land_gate', 'iter-1', 'gate.md');
     expect(await waitFor('gate.md', () => fs.existsSync(gateMd) && fs.readFileSync(gateMd, 'utf8'))).toContain('Tests at this SHA: SKIPPED');
-    expect(execFileSync('git', ['rev-parse', 'main'], { cwd: e.repo, encoding: 'utf8' }).trim()).toBe(head); // nothing landed
+    expect(execFileSync('git', ['rev-parse', 'main'], { cwd: e.repo, env: e.env, encoding: 'utf8' }).trim()).toBe(head); // nothing landed
 
     // The choice is remembered for this repo, without any pane ids.
     const choices = JSON.parse(fs.readFileSync(path.join(e.env.REX_WF_STATE_DIR!, 'choices.json'), 'utf8')) as Record<string, { source: string }>;

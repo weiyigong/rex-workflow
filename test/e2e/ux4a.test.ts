@@ -11,7 +11,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PLUGIN_VERSION } from '../../src/plugin/contract.ts';
 import { COLS, type Listed, blockServer } from './blockServer.ts';
-import { type Env, SERVER, cli, daemonPid, ipc, isolatedServerOk, linear, makeEnv, status, teardown, template, waitFor } from './harness.ts';
+import { type Env, SERVER, cli, daemonPid, ipc, isolatedServerOk, linear, makeEnv, status, stopDaemon, teardown, template, waitFor } from './harness.ts';
 
 const ok = isolatedServerOk();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -53,9 +53,11 @@ describe.skipIf(!ok)('UX.4a: the blocks in Rex 1.1', { timeout: 90_000 }, () => 
 
   afterAll(async () => {
     // Rex first: a canvas that is still open there would start another daemon in place of the one that stops.
-    await stopServer();
-    const pid = daemonPid(e);
-    if (pid) process.kill(pid, 'SIGTERM');
+    try {
+      await stopServer();
+    } finally {
+      if (e) await stopDaemon(e);
+    }
     console.log(`UX.4a evidence in ${base}`);
   }, 30_000);
 
