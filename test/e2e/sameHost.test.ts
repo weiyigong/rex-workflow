@@ -9,7 +9,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { checkHost } from '../../src/engine/sameHost.ts';
 import { RexClient } from '../../src/engine/rexClient.ts';
-import { FAKE, SERVER, attachedPanes, cli, events, fakeLog, isolatedServerOk, makeEnv, status, teardown, waitFor } from './harness.ts';
+import { FAKE, SERVER, attachedPanes, cli, events, fakeLog, isolatedServerOk, makeEnv, serverBase, status, teardown, waitFor } from './harness.ts';
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -26,7 +26,7 @@ function canSplitToHost(): boolean {
 
 /** A second isolated server, listed as a host of the first one. Returns the host's label. */
 async function otherHost(): Promise<string> {
-  const dir = fs.realpathSync(fs.mkdtempSync('/tmp/rexwf-host-')); // short: a socket path has a length limit
+  const dir = serverBase('host');
   const server = `unix://${dir}/rex.sock`;
   fs.writeFileSync(path.join(dir, 'init.lua'), '');
   const env = { ...process.env };

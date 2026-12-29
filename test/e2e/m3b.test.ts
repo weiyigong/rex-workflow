@@ -40,7 +40,7 @@ const WF = {
 };
 
 describe.skipIf(!ok)('M3b acceptance (isolated Rex server)', () => {
-  it('g toggles pixels; text stays in cells; a 3-edge node drags in pixel mode; g back restores cells', async () => {
+  it('g toggles pixels; text stays in cells; a 3-edge node drags in pixel mode; g back restores cells', async ({ task }) => {
     const e = makeEnv('m3b', { version: 1, name: 'wf', nodes: [{ id: 'start', type: 'start' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'done' }] }, {}, {}, (repo) =>
       fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'pix.json'), JSON.stringify(WF, null, 2)),
     );
@@ -75,7 +75,10 @@ describe.skipIf(!ok)('M3b acceptance (isolated Rex server)', () => {
     typeKeys(ed, 'g');
     const msg = await waitFor('toggle message', () => capture(ed).match(/pixel tier \(g: back to cells\)|pixel tier unavailable/)?.[0], 5000);
     expect(Date.now() - t0).toBeLessThan(3000); // "instant" from the user's side (CLI round-trips included)
-    if (msg.startsWith('pixel tier unavailable')) return; // no Kitty graphics on this server: cells only (decoupled tier)
+    if (msg.startsWith('pixel tier unavailable')) {
+      task.meta.unexercised = 'the pixel tier: this server has no Kitty graphics, so there are cells only (decoupled tier)';
+      return;
+    }
 
     // Pixel mode: borders and edge lines are sprites; every label is still cell text.
     await waitFor('borders gone', () => borders() === 0, 5000);

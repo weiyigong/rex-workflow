@@ -64,8 +64,10 @@ export function luaBindings(source: string) {
       if (key) bindings.push({ key, action: strings[Number(entry[2])] ?? entry[1]! });
     }
   }
-  const plugins = [...code.matchAll(/\brex\s*\.\s*plugin\s*\(?\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g)]
-    .map((m) => strings[Number(/\bname\s*=\s*#(\d+)/.exec(m[1]!.replace(/\{[^{}]*\}/g, '{}'))?.[1])])
-    .filter((name) => name !== undefined);
-  return { paths, loaded, bindings, plugins };
+  const pluginCommands = [...code.matchAll(/\brex\s*\.\s*plugin\s*\(?\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g)].flatMap((m) => {
+    const name = strings[Number(/\bname\s*=\s*#(\d+)/.exec(m[1]!.replace(/\{[^{}]*\}/g, '{}'))?.[1])];
+    const command = [...(/\bcommand\s*=\s*\{([^{}]*)\}/.exec(m[1]!)?.[1] ?? '').matchAll(/#(\d+)/g)].map((s) => strings[Number(s[1])]!);
+    return name === undefined ? [] : [{ name, command }];
+  });
+  return { paths, loaded, bindings, plugins: pluginCommands.map((p) => p.name), pluginCommands };
 }

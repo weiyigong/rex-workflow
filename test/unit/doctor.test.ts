@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +8,8 @@ import { runDoctor } from '../../src/cli/doctor.ts';
 import { renderBlock } from '../../src/cli/initLua.ts';
 import { collisions, luaBindings } from '../../src/cli/luaBindings.ts';
 import { PLUGIN_NAME, PLUGIN_VERSION } from '../../src/plugin/contract.ts';
+import { DAEMON_FEATURES, PROTOCOL_VERSION } from '../../src/schema/ipc.ts';
+import { APP_VERSION, buildId } from '../../src/version.ts';
 
 vi.mock('node:child_process', async (original) => ({ ...await original<typeof import('node:child_process')>(), spawnSync: vi.fn() }));
 
@@ -33,6 +36,7 @@ beforeEach(() => {
       case '--version': return 'rex 1.0';
       case 'whoami': return '{"instance_id":"isolated","rex_version":"1.0","api_revision":41}';
       case 'keymap': return '{"bindings":[]}';
+      case 'api': return '{"api_revision":41}';
       case 'config': return '{"diagnostics":[],"actions":[{"name":"workflow_open"}]}';
       default: return null;
     }
@@ -54,7 +58,7 @@ async function doctor(...args: string[]) {
   const write = vi.spyOn(process.stdout, 'write').mockImplementation((s) => (out += s, true));
   try {
     const code = await runDoctor(args);
-    const checks: { name: string; status: string; message: string; hint?: string }[] = args.includes('--json') ? JSON.parse(out).checks : [];
+    const checks: { name: string; status: string; message: string; hint?: string; details?: { mode?: string; reasons?: string[] } }[] = args.includes('--json') ? JSON.parse(out).checks : [];
     return { code, out, checks, check: (name: string) => checks.find((c) => c.name === name) };
   } finally {
     write.mockRestore();
@@ -80,7 +84,8 @@ describe('read-only doctor', () => {
       expect(args).toContain('--autostart=false');
       return args.slice(args.indexOf('--autostart=false') + 1);
     });
-    expect(commands).toEqual([['--version'], ['whoami', '--json'], ['keymap', '--json'], ['config', 'check', '--json', config]]);
+    expect(commands).toEqual([['--version'], ['whoami', '--json'], ['keymap', '--json'], ['api', 'call', 'server.status'], ['config', 'check', '--json', config]]);
+    expect(r.check('launch')).toMatchObject({ message: 'terminal canvas: no "rex-wf" plugin is registered', hint: expect.stringMatching(/^This is fine\. Optional/) });
   });
 
   it('warns on an offline server, a single provider and missing optional init.lua', async () => {
@@ -170,10 +175,11 @@ describe('the opt-in plugin', () => {
   };
   const plugin = (more: object = {}) => ({ api_revision: 69, plugins: [{ name: PLUGIN_NAME, pid: 77, version: PLUGIN_VERSION, creators: ['com.rexwf'], ...more }] });
 
-  it('is not mentioned, and not asked about, when it is not configured', async () => {
+  it('is not mentioned when it is not configured, but runs still open in its canvas while Rex has it', async () => {
     answering(plugin());
-    expect((await doctor('--json')).check('plugin')).toBeUndefined();
-    expect(vi.mocked(spawnSync).mock.calls.some(([, argv]) => (argv as string[]).includes('server.status'))).toBe(false);
+    const r = await doctor('--json');
+    expect(r.check('plugin')).toBeUndefined();
+    expect(r.check('launch')).toMatchObject({ status: 'pass', message: `native com.rexwf.canvas (plugin ${PLUGIN_VERSION})` });
   });
 
   it('passes when Rex runs this version', async () => {
@@ -215,5 +221,130 @@ describe('the opt-in plugin', () => {
     const r = await doctor('--json');
     expect(r.check('plugin')).toMatchObject({ status: 'warn', message: expect.stringMatching(message), hint: expect.stringMatching(hint) });
     expect(r.code).toBe(0);
+  });
+});
+
+describe('the running daemon and how a run would open', () => {
+  /** Rex with the blocks, installed for the state folder of this doctor unless `other` names one. */
+  function rexWithBlocks(o: { plugin?: object | null; api?: number; flavors?: string[]; stateDir?: string } = {}) {
+    fs.writeFileSync(config, renderBlock({ root: dir, bin: process.execPath, node: process.execPath, keys: 'none', plugin: true, stateDir: o.stateDir ?? state }));
+    const normal = response;
+    const plugins = o.plugin === null ? [] : [{ name: PLUGIN_NAME, pid: 77, version: PLUGIN_VERSION, creators: ['com.rexwf'], ...o.plugin }];
+    response = (args) => args[0] === 'api' ? JSON.stringify({ api_revision: o.api ?? 69, plugins })
+      : args[0] === 'block' ? JSON.stringify({ creators: [{ creator: 'com.rexwf', flavors: (o.flavors ?? ['com.rexwf.home', 'com.rexwf.canvas']).map((flavor) => ({ flavor })) }] }) : normal(args);
+  }
+
+  let daemon: net.Server | null = null;
+  let asked: string[] = [];
+  afterEach(async () => {
+    if (daemon) await new Promise((r) => daemon!.close(r));
+    daemon = null;
+  });
+  /** Answers `hello` as a daemon does. The fields of `more` replace those of this build; `undefined` leaves one out. */
+  async function running(more: object = {}) {
+    fs.mkdirSync(state, { recursive: true });
+    asked = [];
+    daemon = net.createServer((sock) => {
+      sock.on('error', () => {}).on('data', (d) => {
+        const { id, method } = JSON.parse(String(d));
+        asked.push(method);
+        sock.write(`${JSON.stringify({ id, ok: true, result: { protocol: PROTOCOL_VERSION, pid: 4242, version: APP_VERSION, build: buildId(), features: [...DAEMON_FEATURES], ...more } })}\n`);
+      });
+    });
+    await new Promise<void>((resolve, reject) => daemon!.once('error', reject).listen(path.join(state, 'daemon.sock'), resolve));
+  }
+  const before = (feature: string) => DAEMON_FEATURES.filter((f) => f !== feature);
+
+  it('passes both when all are of this build, with a daemon and without one', async () => {
+    rexWithBlocks();
+    const native = { status: 'pass', message: `native com.rexwf.canvas (plugin ${PLUGIN_VERSION})`, details: { mode: 'native', reasons: [] } };
+    expect((await doctor('--json')).check('launch')).toMatchObject(native);
+    await running();
+    const files = () => fs.readdirSync(dir, { recursive: true, encoding: 'utf8' }).sort();
+    const was = files();
+    const r = await doctor('--json');
+    expect(r.check('daemon')).toMatchObject({ status: 'pass', message: `pid 4242, protocol 4, version ${APP_VERSION} (build ${buildId()})` });
+    expect(r.check('launch')).toMatchObject(native);
+    expect(asked).toEqual(['hello']);
+    expect(files()).toEqual(was);
+  });
+
+  it('warns of a daemon from before native canvases, however new the plugin is, and stops nothing', async () => {
+    rexWithBlocks();
+    await running({ build: undefined, features: before('native_canvas') });
+    const kill = vi.spyOn(process, 'kill');
+    const r = await doctor('--json');
+    expect(r.code).toBe(0);
+    expect(r.check('daemon')).toMatchObject({ status: 'warn', message: expect.stringMatching(/pid 4242.*predates this checkout.*native_canvas.*legacy\) presentation host until it restarts/), hint: expect.stringMatching(/^Let its active runs finish.*exits by itself.*Doctor stops nothing/) });
+    expect(r.check('plugin')?.status).toBe('pass');
+    expect(r.check('launch')).toMatchObject({ status: 'warn', message: expect.stringMatching(/^terminal canvas: the running daemon \(pid 4242\)/), details: { mode: 'terminal', reasons: [expect.any(String)] } });
+    expect((await doctor()).out).toMatch(/\[WARN\] daemon: [\s\S]*\[WARN\] launch: terminal canvas/);
+    expect(kill).not.toHaveBeenCalled();
+    expect(asked).toEqual(['hello', 'hello']);
+  });
+
+  it.each([
+    ['build', { build: '0123456789ab' }, /not started from this checkout as it is now: it is build 0123456789ab, and this rex-wf is /],
+    ['version', { version: '9.9.9', build: undefined }, /it is version 9\.9\.9, and this rex-wf is /],
+  ])('warns of a daemon of another %s, which still knows the canvas', async (_name, more, message) => {
+    rexWithBlocks();
+    await running(more);
+    const r = await doctor('--json');
+    expect(r.check('daemon')).toMatchObject({ status: 'warn', message: expect.stringMatching(message) });
+    expect(r.check('launch')?.details?.mode).toBe('native');
+  });
+
+  it('compares no build with a daemon that does not say one', async () => {
+    await running({ build: undefined });
+    expect((await doctor('--json')).check('daemon')?.status).toBe('pass');
+  });
+
+  it('tells a plugin of 0.3.0, from before the last fixes, from this one', async () => {
+    expect(PLUGIN_VERSION).toBe('0.3.1');
+    rexWithBlocks({ plugin: { version: '0.3.0' } });
+    const r = await doctor('--json');
+    expect(r.check('plugin')).toMatchObject({ status: 'warn', message: 'Rex runs version 0.3.0, and this rex-wf has 0.3.1', hint: expect.stringMatching(/plugin_restart/) });
+    expect(r.check('launch')).toMatchObject({ status: 'warn', message: expect.stringMatching(/^native com\.rexwf\.canvas, drawn by older code/), details: { mode: 'native' } });
+  });
+
+  it.each<[string, Parameters<typeof rexWithBlocks>[0], RegExp, RegExp]>([
+    ['no plugin is registered', { plugin: null }, /no "rex-wf" plugin is registered/, /config reload/],
+    ['the plugin is down', { plugin: { creators: [], availability: { state: 'unavailable', message: 'it crashed' } } }, /it crashed/, /plugin_restart/],
+    ['the plugin is too old to have a canvas', { plugin: { version: '0.2.0' }, flavors: ['com.rexwf.home'] }, /does not offer com\.rexwf\.canvas; Rex runs plugin 0\.2\.0, and this rex-wf has 0\.3\.1/, /plugin_restart/],
+    ['Rex does not offer the block', { flavors: [] }, /Rex does not offer com\.rexwf\.canvas$/, /plugin_restart/],
+    ['Rex has another revision', { api: 70 }, /revision 70 was not tested/, /API 69/],
+    ['the plugin has other runs', { stateDir: '/elsewhere/rex-wf' }, /with the state folder \/elsewhere\/rex-wf, and this rex-wf uses /, /same REX_WF_STATE_DIR/],
+  ])('says why a run opens in a terminal when %s', async (_name, o, message, hint) => {
+    rexWithBlocks(o);
+    const r = await doctor('--json');
+    expect(r.code).toBe(0);
+    expect(r.check('launch')).toMatchObject({ status: 'warn', message: expect.stringMatching(message), hint: expect.stringMatching(hint), details: { mode: 'terminal' } });
+    expect(r.check('launch')!.message).toMatch(/^terminal canvas: /);
+  });
+
+  it('names every reason at once', async () => {
+    rexWithBlocks({ plugin: null, stateDir: '/elsewhere' });
+    await running({ features: [] });
+    expect((await doctor('--json')).check('launch')?.details?.reasons).toEqual([expect.stringMatching(/running daemon/), expect.stringMatching(/no "rex-wf" plugin/), expect.stringMatching(/elsewhere/)]);
+  });
+
+  it('claims no mode that it cannot know', async () => {
+    rexWithBlocks();
+    const normal = response;
+    response = (args) => (args[0] === 'api' ? null : normal(args));
+    expect((await doctor('--json')).check('launch')).toMatchObject({ status: 'warn', message: 'Unknown: unavailable', details: { mode: 'unknown' } });
+    await running({ protocol: 3 });
+    const r = await doctor('--json');
+    expect(r.check('daemon')?.status).toBe('fail');
+    expect(r.check('launch')).toMatchObject({ status: 'warn', message: expect.stringMatching(/no run can start/), details: { mode: 'unknown' } });
+  });
+
+  it('takes a Rex without server.status for one without plugins', async () => {
+    vi.mocked(spawnSync).mockImplementation(((_cmd: string, argv: string[]) => {
+      const args = argv.slice(argv.indexOf('--autostart=false') + 1);
+      const out = args[0] === 'api' ? null : response(args);
+      return { status: out == null ? 1 : 0, stdout: out ?? '', stderr: out == null ? 'error: method_not_found' : '' };
+    }) as typeof spawnSync);
+    expect((await doctor('--json')).check('launch')).toMatchObject({ status: 'pass', details: { mode: 'terminal' } });
   });
 });

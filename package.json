@@ -5,6 +5,7 @@
   "license": "MIT",
   "description": "Native-in-Rex visual workflow orchestration for CLI coding agents",
   "type": "module",
+  "packageManager": "pnpm@12.18.0",
   "engines": {
     "node": ">=26"
   },
@@ -14,7 +15,8 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json",
-    "check": "pnpm typecheck && pnpm test"
+    "check": "pnpm typecheck && pnpm test",
+    "verify:release": "node scripts/verify-release.mjs"
   },
   "dependencies": {
     "zod": "^4.6.7"

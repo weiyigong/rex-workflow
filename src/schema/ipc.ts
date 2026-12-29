@@ -19,9 +19,10 @@ export const PROTOCOL_VERSION = 4;
  * and every `cwd`; an older one cannot read a workflow that has them. `shell_result_json`: likewise a shell
  * step's `result_mode: "json"`, and data fields that are numbers or booleans. `notify_hooks`: likewise a
  * workflow's `notifications`; it also has `hook_retry`. `wait_signal`: likewise a `wait` step; it also has
- * `signal`.
+ * `signal`. `native_canvas`: it opens a run in a `com.rexwf.canvas` block where Rex has one; an older one may open a
+ * terminal with a Monitor below it, whatever the plugin can do.
  */
-export const DAEMON_FEATURES = ['notify', 'reply_sources', 'same_host', 'shell_argv', 'shell_result_json', 'notify_hooks', 'wait_signal'] as const;
+export const DAEMON_FEATURES = ['notify', 'reply_sources', 'same_host', 'shell_argv', 'shell_result_json', 'notify_hooks', 'wait_signal', 'native_canvas'] as const;
 export type DaemonFeature = (typeof DAEMON_FEATURES)[number];
 
 export interface RunRef {
@@ -45,7 +46,7 @@ export type CanvasFocus = FocusTarget & (
 export type CanvasFocusResult = { status: 'current' | 'stale'; handled: string[] };
 
 export type IpcMethods = {
-  hello: { params: { protocol: number; client: string }; result: { protocol: number; pid: number; version: string; /** Absent from daemons older than the first one. */ features?: string[] } };
+  hello: { params: { protocol: number; client: string }; result: { protocol: number; pid: number; version: string; /** Absent from daemons older than the first one. */ features?: string[]; /** `buildId` of the code it runs (absent from older daemons). */ build?: string } };
   wake: { params: { run_id?: string; reason?: string }; result: { ok: true } };
   start_run: { params: { repo: string; run_id: string }; result: { ok: true } };
   status: { params: { run_id?: string; repo?: string }; result: { runs: RunSnapshot[] } };

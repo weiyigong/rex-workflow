@@ -16,7 +16,7 @@ import { generateWorkflow } from '../../src/cli/new.ts';
 import { Daemon } from '../../src/engine/daemon.ts';
 import { DaemonVersionError, IpcClient, connectDaemon } from '../../src/engine/ipcClient.ts';
 import { daemonLogFile, daemonSocket } from '../../src/engine/paths.ts';
-import { PROTOCOL_VERSION, type RunSnapshot } from '../../src/schema/ipc.ts';
+import { DAEMON_FEATURES, PROTOCOL_VERSION, type RunSnapshot } from '../../src/schema/ipc.ts';
 
 const BIN = path.join(import.meta.dirname, '..', '..', 'bin', 'rex-wf');
 
@@ -138,7 +138,7 @@ describe('daemon protocol negotiation', () => {
   for (const protocol of [PROTOCOL_VERSION, PROTOCOL_VERSION - 1]) it(`doctor sends only hello to a running protocol ${protocol} daemon`, async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
     const methods: string[] = [];
-    await fakeDaemon(protocol, 4242, (method) => methods.push(method));
+    await fakeDaemon(protocol, 4242, (method) => methods.push(method), [...DAEMON_FEATURES]);
     const r = await runCli(stateDir, ['doctor', '--json', '--config', path.join(stateDir, 'init.lua')]);
     // cliEnv has no rex binary. Check the daemon result independently.
     const check = JSON.parse(r.stdout).checks.find((c: { name: string }) => c.name === 'daemon');

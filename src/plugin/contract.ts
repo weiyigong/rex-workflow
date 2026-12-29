@@ -6,7 +6,7 @@ export const TESTED_API_REVISION = 69;
 /** `rex.plugin{ name = … }`, and what `server.plugin_restart` takes. */
 export const PLUGIN_NAME = 'rex-wf';
 /** Reported to Rex. Raise it with every change of the plugin, so that `doctor` can tell when Rex still runs an old one. */
-export const PLUGIN_VERSION = '0.3.0';
+export const PLUGIN_VERSION = '0.3.1';
 
 export const CREATOR = 'com.rexwf';
 export const NEEDS_YOU = 'needs_you';

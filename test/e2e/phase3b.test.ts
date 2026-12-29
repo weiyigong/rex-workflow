@@ -232,7 +232,7 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     await waitFor('run ended', () => events(e, run).some((x) => x.t === 'run_ended'), 30_000);
   }, 120_000);
 
-  it('3b.4 · REX_WF_PIXELS: 0 and auto start in cells, 1 in pixels; g switches any of them, text always stays', async () => {
+  it('3b.4 · REX_WF_PIXELS: 0 and auto start in cells, 1 in pixels; g switches any of them, text always stays', async ({ task }) => {
     const e = makeEnv('p3b-px', plain, {}, {}, (repo) => fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', 'duo.json'), JSON.stringify(generateWorkflow('solo', {}), null, 2)));
     const file = path.join(e.repo, '.rex-wf', 'workflows', 'duo.json');
     const bytes = fs.readFileSync(file, 'utf8');
@@ -247,7 +247,7 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
       p.type('g');
       await p.shows(/pixel tier|cells tier/);
       if (p.text().includes('pixel tier unavailable')) {
-        console.warn('phase3b: this server has no Kitty graphics: pixel half skipped');
+        task.meta.unexercised = 'the pixel half: this server has no Kitty graphics';
         expect(cells).toBe(true);
         return;
       }

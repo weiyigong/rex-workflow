@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "name": "zero-token-smoke",
+  "description": "A real run with no agent, no merge and no change to the repository: a command writes a result, you look at it and decide.",
+  "nodes": [
+    { "id": "start", "type": "start" },
+    {
+      "id": "smoke",
+      "type": "shell",
+      "label": "Write a result",
+      "argv": [
+        "/bin/sh",
+        "-eu",
+        "-c",
+        "printf '%s\\n' '# Zero-token smoke' '' 'A shell step wrote this file into its own folder of the run.' 'No agent was started, and nothing in the repository was changed.' '' '## Next' '' 'Choose Finish or Stop at the gate.' > \"$1\"\nlines=$(($(wc -l < \"$1\")))\necho \"wrote $1 ($lines lines)\"\nprintf '{\"verdict\":\"pass\",\"data\":{\"artifact\":\"%s\",\"lines\":%s},\"summary\":\"wrote %s, %s lines\"}\\n' \"$1\" \"$lines\" \"$1\" \"$lines\" > \"$WF_RESULT_FILE.tmp\"\nmv \"$WF_RESULT_FILE.tmp\" \"$WF_RESULT_FILE\"",
+        "smoke",
+        "output.md"
+      ],
+      "cwd": "iteration",
+      "timeout_sec": 60,
+      "result_mode": "json",
+      "verdicts": { "pass": { "requires_data": ["artifact", "lines"], "requires_files": ["output.md"] } },
+      "data_schema": { "artifact": { "type": "string" }, "lines": { "type": "number" } }
+    },
+    {
+      "id": "review",
+      "type": "gate",
+      "label": "Look at the result",
+      "show": [
+        { "node": "smoke", "artifact": "output" },
+        { "node": "smoke", "artifact": "log" }
+      ],
+      "choices": [
+        { "id": "finish", "label": "Finish", "key": "y" },
+        { "id": "stop", "label": "Stop", "key": "n", "note": "optional" }
+      ]
+    },
+    {
+      "id": "report",
+      "type": "report",
+      "template": "# Zero-token smoke ({{run.id}})\n\nYou chose Finish.\n\n- Log: {{nodes.smoke.log}}\n- Result: {{nodes.smoke.data.artifact}} beside it ({{nodes.smoke.data.lines}} lines)\n\nNo agent was started and nothing was merged.\n"
+    },
+    { "id": "done", "type": "end", "outcome": "completed" },
+    { "id": "stopped", "type": "end", "outcome": "stopped" },
+    { "id": "broken", "type": "end", "outcome": "failed" }
+  ],
+  "edges": [
+    { "from": "start.out", "to": "smoke" },
+    { "from": "smoke.pass", "to": "review" },
+    { "from": "smoke.fail", "to": "broken" },
+    { "from": "review.finish", "to": "report" },
+    { "from": "review.stop", "to": "stopped" },
+    { "from": "report.out", "to": "done" }
+  ]
+}

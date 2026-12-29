@@ -6,7 +6,7 @@ import { type ChildProcess, execFile, execFileSync, spawn } from 'node:child_pro
 import fs from 'node:fs';
 import path from 'node:path';
 import { PLUGIN_NAME, PLUGIN_VERSION } from '../../src/plugin/contract.ts';
-import { BIN, waitFor } from './harness.ts';
+import { BIN, serverBase, waitFor } from './harness.ts';
 
 export const COLS = 100;
 
@@ -15,7 +15,7 @@ export interface Listed { link: string; selected: string | null; filter: string;
 
 /** `ok`: whether this may run here. Without it nothing is made. `files`: with the file methods, so that Rex has a file viewer. */
 export function blockServer(name: string, ok: boolean, rows = 20, files = false) {
-  const base = ok ? fs.realpathSync(fs.mkdtempSync(`/tmp/rexwf-${name}-`)) : '';
+  const base = ok ? serverBase(name) : '';
   const at = (...p: string[]) => path.join(base, ...p);
   const address = `unix://${at('rex.sock')}`;
   const env: NodeJS.ProcessEnv = {

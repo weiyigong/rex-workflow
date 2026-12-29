@@ -50,6 +50,20 @@ export interface Env {
   fakeLog: string;
 }
 
+declare module 'vitest' {
+  interface TaskMeta {
+    /** Why a case that passed could not check what it is there for (scripts/caseReport.ts counts it apart). */
+    unexercised?: string;
+  }
+}
+
+/** A folder for a server that a test starts for itself. Short: a socket path has a length limit. */
+export function serverBase(name: string): string {
+  const base = fs.realpathSync(fs.mkdtempSync(`/tmp/rexwf-${name}-`));
+  if (process.env.REXWF_E2E_BASES) fs.appendFileSync(process.env.REXWF_E2E_BASES, `${base}\n`);
+  return base;
+}
+
 export function makeEnv(name: string, workflow: object, plan: object = {}, extraEnv: Record<string, string> = {}, prep?: (repo: string) => void): Env {
   const base = process.env.REXWF_E2E_DIR ?? path.join(ROOT, '.e2e');
   const dir = path.join(base, `${name}-${process.pid}-${Date.now().toString(36)}`);

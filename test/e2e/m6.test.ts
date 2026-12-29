@@ -99,7 +99,7 @@ function emptyCell(b: string, o: { minX?: number; maxX?: number } = {}): Cell {
 }
 
 describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
-  it('M6 acceptance (isolated Rex server): authors start→agent→shell→gate→report→done by mouse, inserts on an edge, pans/fits, opens a form, undoes, redoes, validates and runs', async () => {
+  it('M6 acceptance (isolated Rex server): authors start→agent→shell→gate→report→done by mouse, inserts on an edge, pans/fits, opens a form, undoes, redoes, validates and runs', async ({ task }) => {
     const e = makeEnv('m6', { version: 1, name: 'wf', nodes: [{ id: 'start', type: 'start' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'done' }] }, { agent_1: { delay: 0.3 } });
     const env = Object.fromEntries(Object.entries({ ...e.env, REX_WF_DOUBLE_CLICK_MS: '1500' }).filter(([k, v]) => v !== undefined && /^(REX_WF_|REX_SERVER|FAKE_|PATH|HOME|SHELL|TERM|USER|LANG)/.test(k))) as Record<string, string>;
     const open = (name: string, extra: Record<string, string> = {}) => {
@@ -275,7 +275,8 @@ describe.skipIf(!ok)('M6 acceptance (isolated Rex server)', () => {
     expect((spawned as { argv: string[] }).argv[0]).toMatch(/fake-agent\.mjs$/);
 
     // 11. Pixel tier: the toolbox drop works and the idle screen has no line glyphs above the rule.
-    await pixelCheck(e, open, ev);
+    const gap = await pixelCheck(e, open, ev);
+    if (gap) task.meta.unexercised = gap;
   }, 300_000);
 });
 
@@ -283,7 +284,7 @@ async function pixelCheck(
   e: Env,
   open: (name: string, extra?: Record<string, string>) => { session: string; ed: string },
   ev: (s: string, b: string, action: 'press' | 'motion' | 'release', c: Cell) => string,
-): Promise<void> {
+): Promise<string | null> {
   const { session, ed } = open('m6p', { REX_WF_PIXELS: '1' });
   const file = path.join(e.repo, '.rex-wf', 'workflows', 'm6p.json');
   await waitFor('pixel editor up', () => capture(ed).includes('m6p · editing'), 20_000);
@@ -292,8 +293,7 @@ async function pixelCheck(
   await sleep(300);
   // No Kitty graphics on this server: the editor stays in cells (decoupled tier); nothing to check.
   if (/[╭╮╰╯]/.test(capture(ed))) {
-    console.warn('m6 pixel sub-check: pixel tier unavailable on this server (editor stayed in cells), skipped');
-    return;
+    return 'the pixel check at the end: this server has no Kitty graphics, so the editor stayed in cells';
   }
   const s = titleCell(ed, 'start');
   const d = titleCell(ed, 'done');
@@ -312,4 +312,5 @@ async function pixelCheck(
   const above = screen.trimEnd().split('\n').slice(2, -2).join('\n');
   expect(above).toContain('◉ agent_1');
   expect(above).not.toMatch(/[─│┌┐└┘▶▲]{2,}|[─│]/);
+  return null;
 }

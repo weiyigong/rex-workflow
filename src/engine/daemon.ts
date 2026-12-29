@@ -17,8 +17,7 @@ import { BlockPresentationHost } from './presentationHost.ts';
 import { RunHost, type Timing } from './reconciler.ts';
 import { RexClient, RexEventStream } from './rexClient.ts';
 import { entryPaths, indexedRunRepo, readRunsIndex, sameDir } from './runsIndex.ts';
-
-const VERSION = '0.1.0';
+import { APP_VERSION, buildId } from '../version.ts';
 
 export interface DaemonOptions {
   tickMs?: number;
@@ -87,6 +86,8 @@ export class Daemon {
   private stopping = false;
   private readonly opts: DaemonOptions;
   private readonly notifier: Notifier;
+  /** Of the code that this process runs, which the checkout may be past by the time somebody asks. */
+  private readonly build = buildId();
 
   constructor(opts: DaemonOptions = {}) {
     this.opts = opts;
@@ -323,7 +324,7 @@ export class Daemon {
     this.lastBusy = Date.now();
     switch (method) {
       case 'hello':
-        return { protocol: PROTOCOL_VERSION, pid: process.pid, version: VERSION, features: [...DAEMON_FEATURES] };
+        return { protocol: PROTOCOL_VERSION, pid: process.pid, version: APP_VERSION, build: this.build, features: [...DAEMON_FEATURES] };
       case 'wake': {
         const p = params as IpcMethods['wake']['params'];
         if (p.run_id) {

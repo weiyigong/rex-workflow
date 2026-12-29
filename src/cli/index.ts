@@ -25,6 +25,7 @@ import { PANEL_SLOT, runNew } from './new.ts';
 import { runInitLua } from './initLua.ts';
 import { runSignal } from './signal.ts';
 import { type Workflow, WorkflowSchema, isJsonShell } from '../schema/workflow.ts';
+import { versionLine } from '../version.ts';
 import { cleanTargets, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
 import { abandonRun } from './runStart.ts';
 import { choiceFor, expandLastArgs, rememberChoice } from './choices.ts';
@@ -80,6 +81,7 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf init-lua [--print] [--yes] [--config <path>] [--keys none|leader|direct] [--leader <key>] [--node <path>] [--server <addr>] [--state-dir <dir>] [--plugin] [--update | --uninstall | --rollback [backup-path]]
   rex-wf plugin              (the Rex 1.1 blocks: Home, Needs You, Monitor; Rex starts it, see init-lua --plugin)
   rex-wf daemon
+  rex-wf --version | -V      The version and build of this rex-wf (starts nothing)
 `;
 
 function readStdin(): Promise<string> {
@@ -171,6 +173,11 @@ async function main(argv: string[]): Promise<number> {
     case '--help':
     case 'help':
       process.stdout.write(USAGE);
+      return 0;
+
+    case '-V':
+    case '--version':
+      process.stdout.write(`${versionLine()}\n`);
       return 0;
 
     case 'new':
