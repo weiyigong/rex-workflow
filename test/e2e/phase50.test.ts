@@ -47,11 +47,9 @@ describe.skipIf(!ok)('Phase 5.0 acceptance (isolated Rex 1.1)', { timeout: 120_0
     e = makeEnv('p50', { version: 1, name: 'unused', nodes: [{ id: 'start', type: 'start' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'done' }] }, {}, r.runEnv);
   }, 60_000);
   afterAll(async () => {
-    try {
-      if (e) await stopDaemon(e);
-    } finally {
-      await r.stop();
-    }
+    // Rex first: a canvas that is still open there would start another daemon in place of the one that stops.
+    await r.stop();
+    if (e) await stopDaemon(e);
   }, 40_000);
 
   it('5.0.1 · the launcher says its version through a link on PATH, from a folder outside the checkout, and starts no daemon', () => {
@@ -149,6 +147,7 @@ end
     } finally {
       await stopDaemon(t);
       if (session) plain('kill', session);
+      await stopDaemon(t); // the canvas may have started another one meanwhile
     }
   });
 

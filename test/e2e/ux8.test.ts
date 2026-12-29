@@ -171,12 +171,10 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
   }, 90_000);
 
   afterAll(async () => {
-    try {
-      if (e) await stopDaemon(e);
-    } finally {
-      await r.stop();
-      console.log(`UX.8 evidence in ${base}`);
-    }
+    // Rex first: a canvas that is still open there would start another daemon in place of the one that stops.
+    await r.stop();
+    if (e) await stopDaemon(e);
+    console.log(`UX.8 evidence in ${base}`);
   }, 40_000);
 
   it('ux8.1 · a run opens in a canvas block of its own, goes on by itself there, and is landed in its Inspector in two steps', async () => {
@@ -445,6 +443,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
           await stopDaemon(t); // first, or it would bring the canvases back
         } finally {
           for (const s of mine) await rex('kill', s).catch(() => undefined);
+          await stopDaemon(t); // a terminal canvas may have started another one meanwhile
         }
       }
     };

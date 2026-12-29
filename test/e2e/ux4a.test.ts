@@ -52,9 +52,10 @@ describe.skipIf(!ok)('UX.4a: the blocks in Rex 1.1', { timeout: 90_000 }, () => 
   }, 90_000);
 
   afterAll(async () => {
+    // Rex first: a canvas that is still open there would start another daemon in place of the one that stops.
+    await stopServer();
     const pid = daemonPid(e);
     if (pid) process.kill(pid, 'SIGTERM');
-    await stopServer();
     console.log(`UX.4a evidence in ${base}`);
   }, 30_000);
 

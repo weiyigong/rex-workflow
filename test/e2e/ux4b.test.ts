@@ -137,9 +137,10 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
   }, 90_000);
 
   afterAll(async () => {
+    // Rex first: a canvas that is still open there would start another daemon in place of the one that stops.
+    await r.stop();
     const pid = daemonPid(e);
     if (pid) process.kill(pid, 'SIGTERM');
-    await r.stop();
     console.log(`UX.4b evidence in ${base}`);
   }, 30_000);
 
