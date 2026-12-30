@@ -196,8 +196,12 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     await shows(b, 'd decide');
     await press(b, s, letter('d'));
     await shows(b, '◇ your decision');
-    // Held down, y takes the first step only.
-    await press(b, s, { ...letter('y'), action: 'press' } as Press, { wait: 800 }, ...Array.from({ length: 12 }, () => ({ ...letter('y'), action: 'repeat' }) as Press));
+    // Held down, y selects only, and the next time takes the first step only.
+    const held = [{ ...letter('y'), action: 'press' } as Press, { wait: 800 }, ...Array.from({ length: 12 }, () => ({ ...letter('y'), action: 'repeat' }) as Press)];
+    await press(b, s, ...held);
+    await shows(b, /Enter · \S/);
+    expect(await text(b)).not.toContain('step 2 of 2');
+    await press(b, s, { ...letter('y'), text: '', action: 'release' } as Press, ...held);
     await shows(b, 'step 2 of 2');
     expect((await text(b)).split('\n').map((l) => l.slice(l.lastIndexOf('│') + 1).trim()).join('')).toContain(head);
     await sleep(1000);
@@ -230,7 +234,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     // A draft on the card, which is nobody's business after a restart.
     await press(b, s, letter('d'));
     await until(b, 'the card', (l) => l.deciding === 'files/land_gate@1');
-    await press(b, s, letter('n'), ...[...'xyzzy'].map(letter));
+    await press(b, s, letter('n'), letter('n'), ...[...'xyzzy'].map(letter));
     await shows(b, 'xyzzy');
     await waitFor('Rex to save the block', () => states(b).some((x) => x.viewerBlockId === v), 20_000, 200);
     await restartPlugin();
@@ -275,7 +279,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     expect(await go(needs, 'open_selected')).toMatchObject({ status: 'focused', block_id: b });
     expect(await focusedBlock(s)).toBe(b);
     expect((await list(b)).deciding).toBe(key);
-    await press(b, s, letter('y'));
+    await press(b, s, letter('y'), letter('y'));
     await shows(b, 'This card opened by itself');
     await press(b, s, ESC);
     await until(b, 'no card', (l) => l.deciding === null);
@@ -294,7 +298,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     expect(await focusedBlock(s)).toBe(made.block_id);
     expect((await list(made.block_id)).deciding).toBe(key);
     await size(made.block_id);
-    await press(made.block_id, s, letter('y'));
+    await press(made.block_id, s, letter('y'), letter('y'));
     await shows(made.block_id, 'This card opened by itself');
     await sleep(6000); // the daemon looks for the canvas every 3 s, and this one is enough for it
     expect((await blocksOf(s)).filter((x) => x.flavor === CANVAS).map((x) => x.block_id)).toEqual([made.block_id]);
@@ -362,7 +366,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
       await press(b, s, letter('L'), letter('a'));
       expect(await list(b)).toMatchObject({ view: 'list', all_routes: false });
       await press(b, s, letter('x'));
-      await press(b, s, letter('d'), letter('n'), ...[...'xLaivdq'].map(letter));
+      await press(b, s, letter('d'), letter('n'), letter('n'), ...[...'xLaivdq'].map(letter));
       await shows(b, 'xLaivdq');
       expect(await list(b)).toMatchObject({ view: 'graph', all_routes: false, inspector: { on: true }, deciding: `signing/sign@${n}` });
       await expect(call(b, 'toggle_view')).rejects.toThrow(/close it there first/);
@@ -392,7 +396,10 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     expect(await call(b, 'decide_selected')).toEqual({ status: 'shown', key: `signing/sign@${n}` });
     for (const m of ['decide_selected', 'open_file', 'focus_node']) await expect(call(b, m, { ...(m === 'focus_node' ? { node: 'sign' } : {}), choice: 'approved' }), m).rejects.toThrow(/does not take choice/);
     for (const m of ['decide', 'gate_decide', 'pause', 'resume', 'stop', 'recover']) await expect(call(b, m, { choice: 'approved' }), m).rejects.toThrow();
-    await type(b, 'y'); // a program that types: this is the guarded first key, and no other comes
+    await type(b, 'y'); // a program that types: this only selects
+    await shows(b, 'Enter · ');
+    await sleep(2100); // pressed again, not held down
+    await type(b, 'y'); // this is the guarded first key, and no other comes
     await shows(b, 'This card opened by itself');
     await idle(b);
     await type(b, 'p');
@@ -487,6 +494,9 @@ describe.skipIf(!ok)('UX.8 on a Rex that never had the plugin', { timeout: 60_00
       await on('Approve');
       await sleep(700);
       plain('send-key', '-s', c, '-b', c, 'y');
+      await on('Enter · ');
+      expect(events(t, 'plain').filter((x) => x.t === 'gate_decided')).toEqual([]);
+      plain('send-key', '-s', c, '-b', c, 'enter');
       await waitFor('the end', () => events(t, 'plain').some((x) => x.t === 'run_ended'), 20_000);
       expect(events(t, 'plain').filter((x) => x.t === 'gate_decided')).toMatchObject([{ node: 'sign', iter: 1, choice: 'approved' }]);
     } finally {

@@ -171,7 +171,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await shows(b, `Your decision · sign · iter ${n}`);
     expect((await list(b)).deciding).toBe(`signing/sign@${n}`);
     await expect(call(b, 'open_selected')).rejects.toThrow(/close it there first/);
-    await press(b, s, letter('u'), { wait: 800 });
+    await press(b, s, letter('u'), letter('u'), { wait: 800 });
     await shows(b, 'Publish it?');
     await press(b, s, ESC);
     await shows(b, `Your decision · sign · iter ${n}`);
@@ -183,12 +183,17 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await listed(b, 'no card again', (l) => l.deciding === null);
     // Opened by a caller: whoever types at that moment does not decide with one key.
     await call(b, 'decide_selected');
+    await press(b, s, letter('y')); // selects it
+    await shows(b, 'Enter · ');
     await press(b, s, letter('y'));
     await shows(b, 'This card opened by itself; press y again');
     await press(b, s, ESC);
     // And by a program that types into the block: Rex says nothing of a key then.
     await type(b, 'd');
     await listed(b, 'the card', (l) => l.deciding);
+    await type(b, 'y');
+    await shows(b, 'Enter · ');
+    await sleep(2100); // pressed again, not held down
     await type(b, 'y');
     await shows(b, 'This card opened by itself; press y again');
     await press(b, s, ESC);
@@ -234,7 +239,10 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     const { b, s } = await blockOn('landing', 'needs_you', 'landing/land_gate@1');
     await press(b, s, letter('d'));
     await shows(b, 'Your decision · land_gate · iter 1');
-    // Held down, y takes only the first step.
+    // Held down, y only selects, and the next time takes only the first step.
+    await press(b, s, { key: 'key_y', text: 'y', action: 'press' }, { wait: 1200 }, ...repeats('y'), up('y'));
+    await shows(b, /Enter · \S/);
+    expect(await text(b)).not.toContain('Confirm ');
     await press(b, s, { key: 'key_y', text: 'y', action: 'press' }, { wait: 1200 }, ...Array.from({ length: 6 }, (): Press => ({ key: 'key_y', text: 'y', action: 'repeat' })));
     await shows(b, `Confirm ${head.slice(0, 10)} · tests SKIPPED`);
     await shows(b, head);
@@ -263,7 +271,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await configure('rex.bind("x", "com.rexwf.decide_selected")\nrex.bind("n", "com.rexwf.select_next")\nrex.bind("z", "com.rexwf.select", { key = "signing/check" })\n');
     await press(b, s, letter('x'));
     await shows(b, `Your decision · sign · iter ${n}`);
-    await press(b, s, letter('n'), letter('c'), letter('j'), ENTER, letter('x'), letter('z'));
+    await press(b, s, letter('n'), letter('n'), letter('c'), letter('j'), ENTER, letter('x'), letter('z'));
     await shows(b, 'Feedback for Reject');
     await shows(b, 'cj');
     // The button after the text sends it. Rex does not say when Enter is let go, so the one in the text has to be 2 s old.
@@ -317,7 +325,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     const before = decided('signing').length;
     const { b, s } = await blockOn('signing', 'home', key, { repo: e.repo });
     const write = async () => {
-      await press(b, s, letter('d'), letter('n'), ...[...SECRET].map((c): Press => (c === '-' ? { key: 'minus', text: '-' } : letter(c))));
+      await press(b, s, letter('d'), letter('n'), letter('n'), ...[...SECRET].map((c): Press => (c === '-' ? { key: 'minus', text: '-' } : letter(c))));
       await shows(b, SECRET);
     };
     await write();
@@ -337,10 +345,10 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     const fresh = async () => {
       const l = await listed(b, 'the run', (x) => x.items.some((i) => i.key === key));
       expect(l).toMatchObject({ selected: key, deciding: null });
-      await press(b, s, letter('d'), letter('n'));
+      await press(b, s, letter('d'), letter('n'), letter('n'));
       await shows(b, 'Feedback for Reject');
       expect(await text(b)).not.toContain(SECRET);
-      await press(b, s, ESC);
+      await press(b, s, ESC, ESC);
     };
     await fresh();
     await write();
@@ -414,6 +422,9 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await press(b, s, ENTER);
     await shows(b, `Your decision · sign · iter ${n}`);
     await press(b, s, letter('y'));
+    await shows(b, /Enter · \S/);
+    expect(decided('signing').filter((x) => x.iter === n)).toEqual([]);
+    await press(b, s, letter('y'));
     await ended('signing');
     expect(decided('signing').at(-1)).toMatchObject({ iter: n, choice: 'approved' });
     await listed(b, 'the run among the recent ones', (l) => l.items.some((i) => i.key === 'recent:signing') && !l.items.some((i) => i.key === 'run:signing'));
@@ -480,6 +491,9 @@ describe.skipIf(!ok)('UX.4b without the plugin', { timeout: 90_000 }, () => {
       plain('send-key', '-s', canvas, '-b', canvas, 'enter');
       await on(canvas, 'Your decision · sign · iter 1');
       plain('send-key', '-s', canvas, '-b', canvas, 'y');
+      await on(canvas, 'Enter · ');
+      await sleep(2100); // it opened with Enter, and this terminal does not say when that was let go
+      plain('send-key', '-s', canvas, '-b', canvas, 'enter');
       await waitFor('the end', () => events(t, 'plain').some((x) => x.t === 'run_ended'), 20_000);
       expect(events(t, 'plain').filter((x) => x.t === 'gate_decided')).toMatchObject([{ node: 'sign', iter: 1, choice: 'approved' }]);
       const w = JSON.parse(plain('api', 'call', 'session.new_window', JSON.stringify({ session_id: session, window_label: 'home', layout: { block: { flavor: 'com.superlogical.terminal.shell', options: { command: [BIN, 'home'], cwd: t.repo, env: { PATH: process.env.PATH, REX_WF_STATE_DIR: t.env.REX_WF_STATE_DIR, REX_SERVER: SERVER, REX_WF_REX_SERVER: SERVER } } } } })));

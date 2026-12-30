@@ -220,11 +220,11 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     await step(e, run, 'land_gate', 'waiting on you');
     const head = git(e, 'rev-parse', `wf/${run}/integration`);
     const base = git(e, 'rev-parse', 'main');
-    await p.shows('d decides');
+    await p.shows('d to choose');
     expect(p.text()).not.toContain('❯');
 
     p.press('d');
-    await p.shows(/❯ 1  \S+/);
+    await p.shows('❯ Choose an option');
     expect(p.text()).toContain('◇ your decision');
     expect(p.text()).not.toContain('Your decision · land_gate'); // no card over the graph
     p.press('v');
@@ -243,6 +243,9 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     }
 
     p.press('y');
+    await p.shows(/Enter · \S/);
+    expect(p.text()).not.toContain('step 2 of 2');
+    p.press('y');
     await p.shows('step 2 of 2');
     const said = inspector(p);
     for (const s of ['Land changes onto main?', 'Branch main', `Commit ${head.slice(0, 10)}`, 'Tests ✓ passed']) expect(said).toContain(s);
@@ -250,7 +253,7 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     await quiet();
     expect(decided(e, run)).toEqual([]);
     p.key('esc');
-    await p.shows('◇ your decision');
+    await p.shows(/Enter · \S/); // still selected
     expect(git(e, 'rev-parse', 'main')).toBe(base);
     await sleep(2100);
     p.press('y');
@@ -266,9 +269,9 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     const { e, run } = await start('ux7-refused', 2);
     const p = open(e, ['canvas', '--run', run]);
     await step(e, run, 'land_gate', 'waiting on you');
-    await p.shows('d decides');
+    await p.shows('d to choose');
     p.press('d');
-    await p.shows(/❯ 1  \S+/);
+    await p.shows('❯ Choose an option');
     p.press('v');
     const v = await viewerOf(p);
     await shows(v, 'Integration');
@@ -306,9 +309,11 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
 
     // A press on the choice that is dragged away.
     await sleep(2100);
-    p.press('y');
-    await sleep(2100);
-    if (!p.text().includes('step 2 of 2')) p.press('y');
+    // One press selects, one may only say that this opened by itself.
+    for (let i = 0; i < 3 && !p.text().includes('step 2 of 2'); i++) {
+      p.press('y');
+      await sleep(2100);
+    }
     await p.shows('step 2 of 2');
     await sleep(2100);
     const at = p.find('y land');
@@ -370,9 +375,9 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     const { e, run } = await start('ux7-picks', 3);
     await step(e, run, 'land_gate', 'waiting on you');
     const p = open(e, ['canvas', '--run', run]);
-    await p.shows('d decides');
+    await p.shows('d to choose');
     p.press('d');
-    await p.shows(/❯ 1  \S+/);
+    await p.shows('❯ Choose an option');
     p.press('v');
     const v = await viewerOf(p);
     await shows(v, 'Integration');
@@ -389,6 +394,8 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     const gate = path.join(e.repo, '.rex-wf', 'runs', run, 'nodes', 'land_gate', 'iter-1', 'gate.md');
     const secret = path.join(e.dir, 'outside.txt');
     fs.writeFileSync(secret, 'NOT OF THIS RUN\n');
+    p.press('y');
+    await p.shows(/Enter · \S/);
     p.press('y');
     await p.shows('step 2 of 2');
     fs.renameSync(gate, `${gate}.old`);

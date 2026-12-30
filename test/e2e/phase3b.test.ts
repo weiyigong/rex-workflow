@@ -228,6 +228,10 @@ describe.skipIf(!ok)('Phase 3b acceptance (isolated Rex)', () => {
     await sleep(500);
     expect(events(e, run).filter((x) => x.t === 'gate_decided')).toEqual([]);
     p.type('y');
+    await p.shows('Enter · ');
+    await sleep(2100); // pressed again, not held down
+    expect(events(e, run).filter((x) => x.t === 'gate_decided')).toEqual([]);
+    p.type('y');
     await waitFor('approved by key', () => events(e, run).some((x) => x.t === 'gate_decided'), 15_000);
     await waitFor('run ended', () => events(e, run).some((x) => x.t === 'run_ended'), 30_000);
   }, 120_000);

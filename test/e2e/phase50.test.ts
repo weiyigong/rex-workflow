@@ -104,6 +104,9 @@ end
     for (const what of ['Finish', 'wrote output.md', /output\.md +Write a result/]) await shows(b, what); // the file, and what the step says of it
     expect(events(e, 'smoke').some((x) => x.t === 'gate_decided')).toBe(false);
     await rex('do', at('keys.lua'), `s=${s}`, `b=${b}`, 'keys=y');
+    await shows(b, 'Enter · Finish');
+    expect(events(e, 'smoke').some((x) => x.t === 'gate_decided')).toBe(false); // selected, and no more
+    await rex('do', at('keys.lua'), `s=${s}`, `b=${b}`, 'keys=y');
     await waitFor('the end', () => events(e, 'smoke').some((x) => x.t === 'run_ended'), 30_000);
 
     const log = events(e, 'smoke');
@@ -157,6 +160,9 @@ end
       await on('Stop');
       undecided();
       key('n');
+      await on('Enter · Write feedback');
+      undecided();
+      key('enter');
       await on('Ctrl-S sends');
       undecided(); // the note is optional, but the choice is not sent without this
       key('ctrl+s');
