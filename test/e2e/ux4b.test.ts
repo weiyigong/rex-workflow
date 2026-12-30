@@ -171,7 +171,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await shows(b, `Your decision · sign · iter ${n}`);
     expect((await list(b)).deciding).toBe(`signing/sign@${n}`);
     await expect(call(b, 'open_selected')).rejects.toThrow(/close it there first/);
-    await press(b, s, letter('u'), letter('u'), { wait: 800 });
+    await press(b, s, letter('u'), letter('u'), ENTER, { wait: 800 });
     await shows(b, 'Publish it?');
     await press(b, s, ESC);
     await shows(b, `Your decision · sign · iter ${n}`);
@@ -185,8 +185,8 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await call(b, 'decide_selected');
     await press(b, s, letter('y')); // selects it
     await shows(b, 'Enter · ');
-    await press(b, s, letter('y'));
-    await shows(b, 'This card opened by itself; press y again');
+    await press(b, s, letter('y'), ENTER);
+    await shows(b, 'This card opened by itself; press Enter again');
     await press(b, s, ESC);
     // And by a program that types into the block: Rex says nothing of a key then.
     await type(b, 'd');
@@ -194,8 +194,8 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await type(b, 'y');
     await shows(b, 'Enter · ');
     await sleep(2100); // pressed again, not held down
-    await type(b, 'y');
-    await shows(b, 'This card opened by itself; press y again');
+    await type(b, '\r');
+    await shows(b, 'This card opened by itself; press Enter again');
     await press(b, s, ESC);
     await sleep(1500);
     expect(recordOf('signing')).toBe(before);
@@ -216,16 +216,18 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     const before = recordOf('signing');
     const { b, s } = await blockOn('signing', 'needs_you', `signing/sign@${await turn()}`);
     await configure('rex.bind("y", "com.rexwf.select_next")\n');
-    await press(b, s, down('y'), letter('d'), ...repeats('y', 20)); // over 2 s: Rex sends a repeat like a new y
+    await press(b, s, down('y'), letter('d'), letter('u'), ENTER, { wait: 500 }, ...repeats('y', 20)); // over 2 s: Rex sends a repeat like a new y
+    await shows(b, 'Publish it?');
     await shows(b, 'Let go of y');
-    await press(b, s, up('y'), ESC);
+    await press(b, s, up('y'), ESC, ESC);
     await listed(b, 'no card', (l) => l.deciding === null);
     await press(b, s, down('y'));
     await clickOn(b, ' decide ');
     await listed(b, 'the card', (l) => l.deciding);
-    await press(b, s, ...repeats('y'));
+    await press(b, s, ...repeats('y'), letter('u'), ENTER, { wait: 500 }, ...repeats('y'));
+    await shows(b, 'Publish it?');
     await shows(b, 'Let go of y');
-    await press(b, s, up('y'), ESC);
+    await press(b, s, up('y'), ESC, ESC);
     await sleep(1000);
     expect(recordOf('signing')).toBe(before);
     await configure();
@@ -239,15 +241,15 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     const { b, s } = await blockOn('landing', 'needs_you', 'landing/land_gate@1');
     await press(b, s, letter('d'));
     await shows(b, 'Your decision · land_gate · iter 1');
-    // Held down, y only selects, and the next time takes only the first step.
+    // Held down, y only selects, and Enter takes only the first step.
     await press(b, s, { key: 'key_y', text: 'y', action: 'press' }, { wait: 1200 }, ...repeats('y'), up('y'));
     await shows(b, /Enter · \S/);
     expect(await text(b)).not.toContain('Confirm ');
-    await press(b, s, { key: 'key_y', text: 'y', action: 'press' }, { wait: 1200 }, ...Array.from({ length: 6 }, (): Press => ({ key: 'key_y', text: 'y', action: 'repeat' })));
+    await press(b, s, { ...ENTER, action: 'press' } as Press, { wait: 1200 }, ...Array.from({ length: 6 }, () => ({ ...ENTER, action: 'repeat' }) as Press), { ...ENTER, action: 'release' } as Press);
     await shows(b, `Confirm ${head.slice(0, 10)} · tests SKIPPED`);
     await shows(b, head);
     expect(decided('landing')).toEqual([]);
-    await press(b, s, up('y'), down('y'));
+    await press(b, s, down('y'));
     await shows(b, 'No tests ran at this commit');
     expect(decided('landing')).toEqual([]);
     await press(b, s, letter('A'));
@@ -271,7 +273,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await configure('rex.bind("x", "com.rexwf.decide_selected")\nrex.bind("n", "com.rexwf.select_next")\nrex.bind("z", "com.rexwf.select", { key = "signing/check" })\n');
     await press(b, s, letter('x'));
     await shows(b, `Your decision · sign · iter ${n}`);
-    await press(b, s, letter('n'), letter('n'), letter('c'), letter('j'), ENTER, letter('x'), letter('z'));
+    await press(b, s, letter('n'), ENTER, letter('c'), letter('j'), ENTER, letter('x'), letter('z'));
     await shows(b, 'Feedback for Reject');
     await shows(b, 'cj');
     // The button after the text sends it. Rex does not say when Enter is let go, so the one in the text has to be 2 s old.
@@ -325,7 +327,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     const before = decided('signing').length;
     const { b, s } = await blockOn('signing', 'home', key, { repo: e.repo });
     const write = async () => {
-      await press(b, s, letter('d'), letter('n'), letter('n'), ...[...SECRET].map((c): Press => (c === '-' ? { key: 'minus', text: '-' } : letter(c))));
+      await press(b, s, letter('d'), letter('n'), { wait: 2100 }, ENTER, ...[...SECRET].map((c): Press => (c === '-' ? { key: 'minus', text: '-' } : letter(c))));
       await shows(b, SECRET);
     };
     await write();
@@ -345,7 +347,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     const fresh = async () => {
       const l = await listed(b, 'the run', (x) => x.items.some((i) => i.key === key));
       expect(l).toMatchObject({ selected: key, deciding: null });
-      await press(b, s, letter('d'), letter('n'), letter('n'));
+      await press(b, s, letter('d'), letter('n'), ENTER);
       await shows(b, 'Feedback for Reject');
       expect(await text(b)).not.toContain(SECRET);
       await press(b, s, ESC, ESC);
@@ -424,7 +426,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await press(b, s, letter('y'));
     await shows(b, /Enter · \S/);
     expect(decided('signing').filter((x) => x.iter === n)).toEqual([]);
-    await press(b, s, letter('y'));
+    await press(b, s, letter('y'), { wait: 2100 }, ENTER); // Enter opened the card
     await ended('signing');
     expect(decided('signing').at(-1)).toMatchObject({ iter: n, choice: 'approved' });
     await listed(b, 'the run among the recent ones', (l) => l.items.some((i) => i.key === 'recent:signing') && !l.items.some((i) => i.key === 'run:signing'));

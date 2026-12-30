@@ -7,7 +7,7 @@ import { type ChoiceRow, type DecisionModel, type Evidence, type Phase, diffWord
 import { type Screen, type Style, fit, textWidth, wrap } from './buffer.ts';
 import { DOUBLE_CLICK_MS } from './interaction.ts';
 import { HeldKeys } from './heldKeys.ts';
-import { type ControlId, NOTE_X, NOTHING_SELECTED, TESTS, actionOf, deadEnd, outcomesOf, reopens } from './inspectorDecision.ts';
+import { type ControlId, NOTE_X, NOTHING_SELECTED, TESTS, actionOf, holdOf, outcomesOf, reopens } from './inspectorDecision.ts';
 import { type Row, drawRows, squeeze } from './inspectorRows.ts';
 import type { Palette } from './renderer.ts';
 import type { Key, Mouse } from './term.ts';
@@ -59,6 +59,8 @@ export class DecisionCard {
   private up: number;
   /** When this step came up where it is now: a click before that was seen selects nothing. */
   private began: number;
+  /** When the button for what Enter does came to stand for what it does now: a click before that was seen was meant for something else. */
+  private offered = -Infinity;
   /** What a button went down on, as `bind` names it: only its release on the very same thing uses that. */
   private press: { on: string; x: number; y: number } | null = null;
   /** The last click on a file. */
@@ -103,7 +105,7 @@ export class DecisionCard {
     if (asked) this.saw({ kind: 'char', ch: o.key!, ctrl: false, alt: false });
     this.focus = asked ? `pick:${asked.id}` : ((o.on ?? null) as ControlId | null);
     if (this.focus?.startsWith('pick:')) this.last = this.focus;
-    this.follow = this.focus && 'step';
+    this.follow = 'step';
   }
 
   private sync(): void {
@@ -116,7 +118,7 @@ export class DecisionCard {
     this.auto = false;
     // Back at the choices, the one that the user came from is still selected.
     this.focus = p.kind === 'writing' ? 'text' : p.kind === 'choosing' ? this.last : null;
-    this.follow = this.focus && 'step';
+    this.follow = 'step';
     this.reveal = true;
   }
 
@@ -192,7 +194,8 @@ export class DecisionCard {
     if (c) {
       const { h } = this.body;
       const rows = Math.min(c.y + c.h, this.scroll + h) - Math.max(c.y, this.scroll);
-      if (this.scroll !== this.drawn || c.y < this.scroll || rows < Math.min(c.h, h)) {
+      // One that is taller than the page is in sight when it fills it.
+      if (this.scroll !== this.drawn || rows < Math.min(c.h, h)) {
         this.follow = 'user';
         return this.model.notice ? null : this.say('That was out of sight: look, then press it again');
       }
@@ -209,7 +212,6 @@ export class DecisionCard {
     }
     if (step === 'choosing') {
       const c = m.choiceFor(k.ch);
-      if (c && this.focus === `pick:${c.id}`) return this.first(k) ? null : this.activate();
       if (c) return this.select(`pick:${c.id}`);
     }
     if (m.phase.kind === 'confirming') {
@@ -225,7 +227,7 @@ export class DecisionCard {
     return this.read();
   }
 
-  /** Selecting a choice sends nothing, so it takes no guard from the card either. */
+  /** Selecting a choice sends nothing, also when it is selected already, so it takes no guard from the card either. */
   private select(id: ControlId): null {
     this.last = id;
     this.since = this.up = -Infinity;
@@ -233,9 +235,9 @@ export class DecisionCard {
     return null;
   }
 
-  /** Would a click on `on` only select it? */
+  /** Would a click on `on` only select it? On a choice it never does more: what goes on is a button of its own. */
   private selects(on: string): boolean {
-    return this.model.phase.kind === 'choosing' && on.startsWith('pick:') && on !== this.focus;
+    return this.model.phase.kind === 'choosing' && on.startsWith('pick:');
   }
 
   /** The first there is to read. */
@@ -290,7 +292,7 @@ export class DecisionCard {
       }
       return null;
     }
-    if (c.id === 'act' || (step === 'choosing' && c.id.startsWith('pick:'))) return this.activate();
+    if (c.id === 'act') return this.activate();
     // While the note is written in the Inspector it keeps the keyboard: a file opens beside it.
     if (!(this.inline && step === 'writing' && c.id.startsWith('see:'))) this.focus = c.id;
     this.auto = false;
@@ -301,7 +303,7 @@ export class DecisionCard {
   hintMouse(m: Mouse, does: HintAction | null): CardEvent {
     this.sync();
     const step = this.model.phase.kind;
-    if (!this.rect || m.wheel || !this.pointer(m, does && `key ${actionId(does)}`) || !does) return null;
+    if (!this.rect || m.wheel || !this.pointer(m, does && `key ${actionId(does)}`, does?.action === 'use') || !does) return null;
     if (does.action === 'back') return this.leave();
     if (step === 'sending' || step === 'decided') return null;
     switch (does.action) {
@@ -319,9 +321,10 @@ export class DecisionCard {
    * comes through here, as each may give consent: it takes a press and a release on one thing, which must not have changed
    * meanwhile in anything that it stands for, and no less than a double click after the last such step. A file is only
    * read: the next one may be clicked at once, and neither click starts that time again. The second click of a double
-   * click on one does nothing, whatever is under it by then. Selecting another choice needs only that the step was seen.
+   * click on one does nothing, whatever is under it by then. Selecting a choice needs only that the step was seen, and
+   * `acts`, which does what Enter does, that this was: another choice may have been selected with a key just before.
    */
-  private pointer(m: Mouse, on: string | null): boolean {
+  private pointer(m: Mouse, on: string | null, acts = on === 'act'): boolean {
     const { press } = this;
     if (m.drag) {
       if (press && (m.x !== press.x || m.y !== press.y)) this.press = null;
@@ -333,7 +336,7 @@ export class DecisionCard {
     if (!m.release) {
       const { opened } = this;
       const twice = opened && this.now() - opened.at < DOUBLE_CLICK_MS && (opened.on === on || (opened.x === m.x && opened.y === m.y));
-      if (!twice && this.now() - (this.selects(on) ? this.began : this.since) >= DOUBLE_CLICK_MS) this.press = { on: this.bind(on), x: m.x, y: m.y };
+      if (!twice && this.now() - (this.selects(on) ? this.began : acts ? Math.max(this.since, this.offered) : this.since) >= DOUBLE_CLICK_MS) this.press = { on: this.bind(on), x: m.x, y: m.y };
       return false;
     }
     if (press?.on !== this.bind(on)) return false;
@@ -380,6 +383,7 @@ export class DecisionCard {
   }
 
   private go(id: ControlId, follow: 'step' | 'user' = 'user'): void {
+    if (id.startsWith('pick:') && id !== this.focus) this.offered = this.now();
     this.focus = id;
     this.auto = false;
     this.follow = follow;
@@ -476,6 +480,7 @@ export class DecisionCard {
     return this.model.evidence.length > 0 && !this.model.choiceFor('v');
   }
 
+  /** The way out is always in the same place, so that nothing else ever comes under a pointer that is on it. */
   private footer(W: number): Control[] {
     const p = this.model.phase;
     const labels: [ControlId, string][] =
@@ -485,22 +490,23 @@ export class DecisionCard {
       : p.kind === 'stale' ? [['close', 'Close']] : [];
     const last = labels.at(-1);
     const left = last ? W - textWidth(button(last[1])) - 1 : W;
-    const wide = labels.length < 2 || left >= Math.min(14, textWidth(button(labels[0]![1])));
-    let x = 0;
-    return labels.map(([id, label], y) => {
-      const face = button(label, wide && labels.length > 1 && !y ? left : W);
-      const c = { id, face: [face], x: wide ? x : 0, y: wide ? 0 : y, w: textWidth(face), h: 1 };
-      x += c.w + 1;
-      return c;
+    // Of the choices, one may be selected next: the room for its button is there before.
+    const choosing = p.kind === 'choosing';
+    const wide = (labels.length < 2 && !choosing) || left >= (choosing ? 14 : Math.min(14, textWidth(button(labels[0]![1]))));
+    return labels.map(([id, label], i) => {
+      const out = i === labels.length - 1;
+      const face = button(label, wide && !out ? left : W);
+      return { id, face: [face], x: wide && !out ? W - left : 0, y: !wide && out ? 1 : 0, w: textWidth(face), h: 1 };
     });
   }
 
-  private layout(W: number, room: number, o: { tall: boolean; gaps: boolean; first: string | null }): { words: Word[]; controls: Control[]; height: number } {
+  private layout(W: number, room: number, o: { tall: boolean; gaps: boolean; first: string | null }): { words: Word[]; controls: Control[]; height: number; none: number | null } {
     const { tall, gaps, first } = o;
     const m = this.model;
     const p = m.phase.kind === 'sending' ? m.phase.from : m.phase;
     const words: Word[] = [];
     const controls: Control[] = [];
+    let none: number | null = null;
     let y = 0;
     const say = (text: string, tone: Tone = 'fg', { x = 0, bold = false } = {}) => {
       for (const t of wrap(text, W - x)) words.push({ x, y: y++, text: t, tone, bold });
@@ -554,7 +560,7 @@ export class DecisionCard {
         y += face.length;
       }
       read();
-      return { words, controls, height: y };
+      return { words, controls, height: y, none };
     }
 
     if (p.kind === 'stale') {
@@ -576,9 +582,9 @@ export class DecisionCard {
     gap();
     // Nothing is selected: the mark is on the words that say so, and later on the choice, whose rows stay where they are.
     if (p.kind === 'choosing') {
-      const none = this.focus === null;
-      if (none) words.push({ x: 0, y, text: '❯', tone: 'fg', bold: true });
-      words.push({ x: 2, y: y++, text: this.focus?.startsWith('pick:') ? 'Choices' : NOTHING_SELECTED, tone: none ? 'fg' : 'dim', bold: none });
+      const on = this.focus === null;
+      if (on) words.push({ x: 0, y: (none = y), text: '❯', tone: 'fg', bold: true });
+      words.push({ x: 2, y: y++, text: this.focus?.startsWith('pick:') ? 'Choices' : NOTHING_SELECTED, tone: on ? 'fg' : 'dim', bold: on });
     }
     const rows = m.choices.map((c) => ({ c, face: button(choiceFace(c), W - 2), says: choiceHint(m, c) }));
     const col = 2 + Math.max(0, ...rows.map((r) => textWidth(r.face))) + 2;
@@ -586,13 +592,13 @@ export class DecisionCard {
     for (const { c, face, says } of rows) {
       const text = !says ? [] : beside ? [says] : wrap(says, W - 4);
       const h = beside ? 1 : 1 + text.length;
-      controls.push({ id: `pick:${c.id}`, face: [face], says: { text, col: beside ? col : null, warns: !!deadEnd(m, c) }, x: 0, y, w: W, h });
+      controls.push({ id: `pick:${c.id}`, face: [face], says: { text, col: beside ? col : null, warns: !!holdOf(m, c) }, x: 0, y, w: W, h });
       y += h;
     }
     if (last) read();
     if (p.kind === 'writing') {
       gap();
-      const warns = deadEnd(m, p.choice);
+      const warns = holdOf(m, p.choice);
       if (warns) say(warns, 'needs', { bold: true });
       say(`Feedback for ${p.choice.label} (${p.choice.feedback})`, 'accent');
       const h = Math.min(Math.max(1, room - 1), Math.max(TEXT_ROWS[0], Math.min(TEXT_ROWS[1], textRows(this.edit.text, W - 1).length)));
@@ -603,7 +609,7 @@ export class DecisionCard {
       say('What you wrote', 'accent');
       say(m.draft.trimEnd());
     }
-    return { words, controls, height: y };
+    return { words, controls, height: y, none };
   }
 
   /**
@@ -630,7 +636,9 @@ export class DecisionCard {
       if (row.id === undefined || row.id === 'none') return;
       const id = row.id as ControlId;
       const same = this.controls.find((c) => c.id === id);
-      if (same) same.h = y + 1 - same.y;
+      // A button is its words, and nothing beside or under them.
+      if (id === 'act') this.controls.push({ id, face: [], y, h: 1, x: 3, w: row.l.slice(1).reduce((n, t) => n + textWidth(t.text), 0) });
+      else if (same) same.h = y + 1 - same.y;
       else this.controls.push({ id, face: [], y, h: 1, ...(id === 'text' ? { x: 1 + NOTE_X, w: textW } : { x: 0, w: box.w }) });
     });
     const has = (id: ControlId | null) => id !== null && this.controls.some((c) => c.id === id);
@@ -645,7 +653,11 @@ export class DecisionCard {
     this.place(on);
     // With the note, the choice that it is for.
     const top = on?.id === 'text' && phase.kind === 'writing' ? (this.controls.find((c) => c.id === `pick:${phase.choice.id}`) ?? on) : on;
-    if (on && top && this.follow) this.scroll = top === this.controls[0] ? Math.max(0, on.y + on.h - r.h) : Math.max(on.y + on.h - r.h, Math.min(this.scroll, top.y));
+    const none = rows.findIndex((row) => row.id === 'none');
+    if (on && top && this.follow) {
+      const end = on.y + Math.min(on.h, r.h) - r.h;
+      this.scroll = top === this.controls.find((c) => c.id !== 'act') ? Math.max(0, end) : Math.max(end, Math.min(this.scroll, top.y));
+    } else if (this.follow && none >= 0) this.scroll = Math.max(none + 1 - r.h, Math.min(this.scroll, none));
     this.follow = null;
     this.scroll = this.drawn = Math.max(0, Math.min(this.scroll, rows.length - r.h));
     const writing = from.kind === 'writing' ? `pick:${from.choice.id}` : null;
@@ -675,6 +687,8 @@ export class DecisionCard {
     if (this.guard) this.guard.key = null;
     if (this.auto) this.focus = null;
     this.auto = false;
+    // The rows are others there, so how far it was scrolled says nothing any more.
+    if (this.model.phase.kind === 'choosing') this.follow = 'step';
   }
 
   /** Scroll the text in its field `on`. In a field of another size the cursor stays in sight if it was. */
@@ -708,7 +722,7 @@ export class DecisionCard {
     this.textW = W;
     const most = scr.rows - (tall ? 2 : 1);
     const foot = this.footer(W);
-    const footH = Math.max(1, ...foot.map((c) => c.y + 1));
+    const footH = Math.max(1, ...foot.map((c) => c.y + c.h));
     const chrome = 3 + footH + (tall ? 2 : 0);
     let says = m.notice ? wrap(m.notice.text, W) : [fit(this.hint(), W)];
     const long = says.length > Math.max(1, Math.floor((most - chrome) / 2));
@@ -742,6 +756,7 @@ export class DecisionCard {
     const on = L.controls.find((c) => c.id === this.focus);
     this.place(on);
     if (on && (this.follow === 'user' || (this.follow === 'step' && !long))) this.scroll = Math.max(on.y + Math.min(on.h, b.h) - b.h, Math.min(this.scroll, on.y - (on.id === 'text' ? 1 : 0)));
+    else if (this.follow && !long && L.none !== null) this.scroll = Math.max(L.none + 1 - b.h, Math.min(this.scroll, L.none));
     this.follow = null;
     this.scroll = this.drawn = Math.max(0, Math.min(this.scroll, L.height - b.h));
     const shows = (ry: number) => ry >= this.scroll && ry < this.scroll + b.h;
@@ -763,7 +778,7 @@ export class DecisionCard {
       if (c.says) {
         const at = { x: b.x + c.x, y: top + c.y };
         for (let i = 0; i < c.h; i++) if (shows(c.y + i)) drawChoice(scr, p, c, { ...at, y: at.y + i }, i, live(c.id) && (c.id === this.focus || c.id === writes), live(c.id));
-      } else if (c.id === 'text') drawEdit(scr, p.sel, { x: b.x + c.x, y: top + c.y, w: c.w, h: c.h }, this.edit, { multiline: true, focused: this.focus === 'text' && live('text'), bg: p.selBg, fg: live('text') ? p.fg : p.dim, clip: b });
+      } else if (c.id === 'text') drawEdit(scr, p.sel, { x: b.x + c.x, y: top + c.y, w: c.w, h: c.h }, this.edit, { multiline: true, focused: this.focus === 'text' && live('text'), bg: p.selBg, fg: live('text') ? p.sel.fg : p.sel.dim, clip: b });
       else draw(c, { x: b.x, y: top }, shows);
     }
     for (const c of this.foot) draw(c, { x: 0, y: 0 }, () => true);

@@ -402,7 +402,7 @@ status, elapsed time and live blocking reason. Use the wheel, arrow keys or `j` 
 Open a **Needs you** row in Home to jump to the exact node iteration, or use
 `rex-wf canvas --run <id> --node <id> --iter <n>`. A stale target shows a notice. After an exact
 jump to a gate its decision card is open. That card opened by itself, so it asks you to press the
-first choice key again. A canvas in a terminal also shows pending gates and holds in Rex’s Activity sidebar (OSC 7501).
+first key that goes on, such as `Enter`, again. A canvas in a terminal also shows pending gates and holds in Rex’s Activity sidebar (OSC 7501).
 A [Canvas block](#optional-blocks-for-rex-11) cannot: see [Notifications](#notifications).
 
 ### The Inspector
@@ -449,11 +449,12 @@ A pending gate opens a card with a summary of the review, buttons for the files 
 choices with where each one leads.
 
 - Select a choice with `1`–`9`, with its letter, with the arrow keys or with a click. This sends nothing: the choice is
-  filled and marked with `❯`, and a button names what `Enter` does with it, for example `Enter · Accept`. Then press
-  `Enter` or `Space`, press the key of the choice again, or click the choice or the button. A letter that the
+  filled and marked with `❯`, and a button names what `Enter` does with it, for example `Enter · Accept`. Its key or a
+  click on it again changes nothing. To go on, press `Enter` or `Space`, or click the button. A letter that the
   canvas uses itself (`a`, `d`, `i`, `p`, `r`, `v`) is never the key of a choice: use its number.
 - A choice that goes back says how often it still can. One with no reopens or retries left warns before you write a note:
-  it stops the run on a hold, and the note starts nothing.
+  it stops the run on a hold, and the note starts nothing. If the choice has other ways that go on all the same, it names
+  them too.
 - Some choices take feedback. Write it on the card, on as many lines as you need, and press `Ctrl-S`
   to send it. On the card, `Tab` goes to its buttons and files. Closing the card keeps your text until the gate is
   decided or moves on.
@@ -462,7 +463,7 @@ choices with where each one leads.
   you are asked to review it again. A second click right after one that went a step further does nothing.
 - A key that you hold down takes one step only. To use the same key for the next step, let go and press
   it again. Where the terminal does not report that you let go (Rex does not for the main `Enter` key),
-  wait 2 seconds first or use another way to choose, for example `1`, the arrow keys or the mouse.
+  wait 2 seconds first or go on another way, for example with `Space` or the mouse.
 - `v` opens the review file. `Esc` goes back from the confirm step, and closes the card from the
   choices. Neither decides anything.
 

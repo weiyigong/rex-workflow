@@ -341,8 +341,8 @@ describe('canvas_focus', () => {
     const t = await canvas([plan(2)], { submit });
     expect(await t.link.focus(plan(2), { node_id: 'plan', iter: 2, pending_gate: true })).toBe(true);
     expect((await t.b.list())).toMatchObject({ selected: 'r1/plan@2', deciding: 'r1/plan@2' });
-    for (let i = 0; i < 2; i++) {
-      await t.key('1');
+    for (const k of ['1', '1', '\r']) {
+      await t.key(k);
       expect(submit).not.toHaveBeenCalled();
     }
     expect(t.b.screen()).toContain('This card opened by itself');
@@ -637,16 +637,15 @@ describe('decisions', () => {
     const t = await atGate();
     await t.keys('d', 'y');
     later();
-    t.b.stream.frame(5, '{}');
-    t.b.stream.frame(1, 'y');
-    await settle();
-    for (let i = 0; i < 5; i++) {
-      t.b.stream.frame(5, '{}');
-      t.b.stream.frame(1, '\x1b[121;1:2u');
-      t.b.stream.frame(1, 'y');
-      await settle();
+    for (const [key, repeat, sent] of [['y', '\x1b[121;1:2u', 0], ['\r', '\x1b[13;1:2u', 1], ['y', '\x1b[121;1:2u', 1]] as const) {
+      for (let i = 0; i < 5; i++) {
+        t.b.stream.frame(5, '{}');
+        t.b.stream.frame(1, i ? repeat : key);
+        t.b.stream.frame(1, key);
+        await settle();
+      }
+      expect(t.sent.filter((x) => x.method), key).toHaveLength(sent);
     }
-    expect(t.sent.filter((x) => x.method)).toHaveLength(1);
   });
 
   it('a key that is bound to opening them, and held down, is not their first key', async () => {
@@ -667,12 +666,18 @@ describe('decisions', () => {
     later();
     const y = t.b.lines().findIndex((l) => /\[?1\]? *Approve|Approve/.test(l.slice(100))) + 1;
     expect(y).toBeGreaterThan(0);
-    for (const sent of [0, 1]) { // the first one selects, and the next one goes on
+    for (let i = 0; i < 2; i++) { // it selects, however often
       await t.b.click(112, y);
       await t.b.click(112, y);
-      expect(t.sent.filter((x) => x.method)).toHaveLength(sent);
+      expect(t.app().card().using).toBe('pick:approved');
+      expect(t.sent).toEqual([]);
       later();
     }
+    const at = t.b.lines().findIndex((l) => l.includes('Enter · Approve'));
+    const x = t.b.lines()[at]!.indexOf('Enter · Approve') + 2;
+    await t.b.click(x, at + 1);
+    await t.b.click(x, at + 1);
+    expect(t.sent.filter((s) => s.method)).toHaveLength(1);
   });
 
   it('end when the gate moves on, also in the same iteration', async () => {
@@ -1143,7 +1148,7 @@ describe('what a person did not do changes nothing', () => {
       const s = landing();
       const two = { ...s, nodes: [...s.nodes, stuck({ id: 'other', label: 'Other', iter: 1 }) as NodeView] };
       const t = await canvas([two], { control: c.connect, size });
-      await t.keys('d', choice, choice);
+      await t.keys('d', choice, '\r');
       for (const k of 'my ') await t.b.press(k);
       expect(await t.link.focus(two, { node_id: 'other', iter: 1 })).toBe(true);
       for (const k of 'pSyr2p') await t.b.press(k);
@@ -1154,7 +1159,7 @@ describe('what a person did not do changes nothing', () => {
       await t.keys(ESC, 'p');
       expect(c.sent).toEqual(['pause r1']);
       await t.b.call('select', { key: 'land_gate' });
-      await t.keys('d', choice, choice);
+      await t.keys('d', choice, '\r');
       expect(t.b.screen()).toContain('my');
     }
   });

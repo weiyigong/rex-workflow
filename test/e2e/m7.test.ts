@@ -129,9 +129,8 @@ load().setup({ bin = ${lua(BIN)}, node = ${lua(process.execPath)}, state_dir = $
     await shows(block, 'press one at a time');
     send(block, 'y');
     await shows(block, 'Enter · '); // selected, which decides nothing
-    await new Promise((r) => setTimeout(r, 2100)); // pressed again, not held down
-    send(block, 'y');
-    await shows(block, 'This card opened by itself; press y again');
+    send(block, ' ');
+    await shows(block, 'This card opened by itself; press Space again');
     expect(events(e, 'm7-b').filter((ev) => ev.t === 'gate_decided')).toEqual([]);
     key(block, 'esc');
     await waitFor('card closed', () => selected(block).startsWith('Second Gate') && !capture(block).includes('Your decision'));
@@ -159,7 +158,7 @@ load().setup({ bin = ${lua(BIN)}, node = ${lua(process.execPath)}, state_dir = $
     send(block, 'n');
     await shows(block, 'Enter · Write feedback');
     await new Promise((r) => setTimeout(r, 2100)); // pressed again, not held down
-    send(block, 'n');
+    send(block, ' ');
     await shows(block, 'Feedback for');
     send(block, '\x13'); // Ctrl-S
     await waitFor('second gate no longer waiting', () => events(e, 'm7-b').some((ev) => ev.t === 'gate_decided' && ev.node === 'second'));

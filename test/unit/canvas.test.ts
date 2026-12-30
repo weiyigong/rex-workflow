@@ -479,10 +479,8 @@ describe('CanvasApp', () => {
       expect(calls).toEqual([]);
       later();
       await a.onKey(ch('y')); // it was selected already where this key opened the card
-      if (key.kind === 'key') {
-        expect(calls).toEqual([]);
-        await a.onKey(named('enter', { fresh: true }));
-      }
+      expect(calls).toEqual([]);
+      await a.onKey(named('enter', { fresh: true }));
       expect(calls).toEqual([{ method: 'gate_decide', params: { run_id: 'r1', node: 'g', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo', expected_started_at: '' } }]);
       expect(a.mode.kind).toBe('normal');
       expect(a.message.text).toBe('g: Approve');
@@ -494,7 +492,7 @@ describe('CanvasApp', () => {
     a.update(snap([gate()]));
     await a.onKey(ch('n'));
     later();
-    await a.onKey(ch('n'));
+    await a.onKey(named('enter'));
     for (const c of 'mine') await a.onKey(ch(c));
     a.update(snap([gate({ iter: 2 })]));
     expect(shown(a)).toContain('STALE · this gate moved on to iter 2');
@@ -587,6 +585,8 @@ describe('CanvasApp', () => {
     expect(a.mode.card.using).toBe('pick:approved');
     later();
     await a.onKey(ch('y'));
+    expect(calls).toEqual([]);
+    await a.onKey(named('enter'));
     expect(calls).toHaveLength(1);
   });
 
@@ -623,8 +623,8 @@ describe('CanvasApp', () => {
     const s = snap(['a', 'b'].map((id) => gate({ id, iter: 2 })));
     a.update(s);
     await a.onKey(ch('L'));
-    for (const key of 'nn!') {
-      await a.onKey(ch(key));
+    for (const key of [ch('n'), named('enter'), ch('!')]) {
+      await a.onKey(key);
       later();
     }
     expect(a.focusTarget({ node_id: 'b', iter: 2 }, s)).toBe(true);
@@ -632,23 +632,23 @@ describe('CanvasApp', () => {
     expect(shown(a)).toContain('Your decision · b · iter 2');
     await a.onKey(ch('y'));
     later();
-    await a.onKey(ch('y'));
+    await a.onKey(ch(' '));
     expect(calls).toEqual([]);
-    expect(shown(a)).toContain('This card opened by itself; press y again');
+    expect(shown(a)).toContain('This card opened by itself; press Space again');
     const { card } = a.mode;
     expect(a.focusTarget({ node_id: 'a', iter: 1 }, s)).toBe(false);
     expect(a.mode.card).toBe(card);
     expect(a.view.selected).toBe('b');
     expect(shown(a)).toContain('Stale target: a');
-    await a.onKey(ch('1')); // another key than the one that it asked for
+    await a.onKey(named('enter')); // another key than the one that it asked for
     expect(calls).toEqual([]);
     later();
-    await a.onKey(ch('1'));
+    await a.onKey(named('enter'));
     expect(calls).toMatchObject([{ method: 'gate_decide', params: { node: 'b', iter: 2 } }]);
     // What was written on the card that focus closed is still there.
     a.focusTarget({ node_id: 'a', iter: 2 }, s);
-    for (const key of 'nnn') {
-      await a.onKey(ch(key));
+    for (const key of [ch('n'), named('enter'), named('enter')]) {
+      await a.onKey(key);
       later();
     }
     expect(shown(a)).toMatch(/│ ! /);
@@ -662,11 +662,11 @@ describe('CanvasApp', () => {
     a.focusTarget({ node_id: 'review', iter: 1 }, s);
     for (const key of ['s', 'a', 'y', '9', 'r', '1']) await a.onKey(ch(key));
     later();
-    await a.onKey(ch('1'));
+    await a.onKey(named('enter'));
     expect(calls).toEqual([]);
-    expect(shown(a)).toContain('press 1 again');
+    expect(shown(a)).toContain('press Enter again');
     later();
-    await a.onKey(ch('1'));
+    await a.onKey(named('enter'));
     expect(calls).toMatchObject([{ method: 'gate_decide', params: { node: 'review', iter: 1 } }]);
   });
 
@@ -677,8 +677,8 @@ describe('CanvasApp', () => {
     a.focusTarget({ node_id: 'review', iter: 1 }, first);
     await a.onKey(ch('y'));
     later();
-    await a.onKey(ch('y'));
-    expect(shown(a)).toContain('press y again');
+    await a.onKey(named('enter'));
+    expect(shown(a)).toContain('press Enter again');
 
     const next = snap([gate({ id: 'review', iter: 2 })]);
     if (event === 'focus') {
@@ -688,13 +688,13 @@ describe('CanvasApp', () => {
       a.update(next);
       expect(shown(a)).toContain('STALE · this gate moved on to iter 2');
     }
-    for (let i = 0; i < 2; i++) {
+    for (const key of [ch('y'), named('enter')]) {
       later();
-      await a.onKey(ch('y'));
+      await a.onKey(key);
       expect(calls).toEqual([]);
     }
     later();
-    await a.onKey(ch('y'));
+    await a.onKey(named('enter'));
     expect(calls).toHaveLength(event === 'focus' ? 1 : 0);
     if (event === 'focus') expect(calls).toMatchObject([{ params: { node: 'review', iter: 2 } }]);
   });
@@ -705,8 +705,8 @@ describe('CanvasApp', () => {
     const s = snap([gate({ id: 'review' })]);
     a.update(s);
     if (what === 'menu') a.mode = { kind: 'menu', title: 'Recover', items: [] };
-    else for (const key of what === 'confirm' ? 'yy' : 'nnkeep') {
-      await a.onKey(ch(key));
+    else for (const key of what === 'confirm' ? [ch('y'), named('enter')] : [ch('n'), named('enter'), ...[...'keep'].map((c) => ch(c))]) {
+      await a.onKey(key);
       later();
     }
     const before = a.mode;
@@ -723,7 +723,7 @@ describe('CanvasApp', () => {
     a.update(s);
     await a.onKey(ch('n'));
     later();
-    await a.onKey(ch('n'));
+    await a.onKey(named('enter'));
     for (const key of '19ynA') {
       a.focusTarget(target, { ...s });
       await a.onKey(ch(key));
@@ -755,9 +755,9 @@ describe('CanvasApp', () => {
     expect(shown(a)).toContain('Your decision · Review');
     await a.onKey(ch('y'));
     later();
-    await a.onKey(ch('y'));
+    await a.onKey(named('enter'));
     expect(calls).toEqual([]);
-    expect(shown(a)).toContain('This card opened by itself; press y again');
+    expect(shown(a)).toContain('This card opened by itself; press Enter again');
   });
 
   it('drops the advice to press again once the card goes on', async () => {
@@ -770,12 +770,13 @@ describe('CanvasApp', () => {
       a.focusTarget({ node_id: 'g2', iter: 1 }, s);
       await a.onKey(ch(key));
       later();
-      await a.onKey(ch(key));
-      expect(shown(a)).toContain(`press ${key} again`);
+      await a.onKey(named('enter'));
+      expect(shown(a)).toContain('press Enter again');
       later();
-      await a.onKey(ch(key));
+      await a.onKey(named('enter'));
       expect(shown(a)).toContain(step);
-      expect(shown(a)).not.toContain(`press ${key} again`);
+      expect(shown(a)).not.toContain('press Enter again');
+      later();
     }
   });
 
@@ -806,22 +807,23 @@ describe('CanvasApp', () => {
     a.update(s);
     await a.onKey(ch('y'));
     later();
-    void a.onKey(ch('y'));
+    void a.onKey(named('enter'));
+    later();
     expect(a.focusTarget({ node_id: 'b', iter: 1 }, s)).toBe(true);
     replies[0]!(needs());
     await settle();
     expect(shown(a)).toContain('Your decision · b');
-    for (let i = 0; i < 2; i++) {
-      await a.onKey(ch('y')); // still guarded
+    for (const key of [ch('y'), named('enter')]) {
+      await a.onKey(key); // still guarded
       expect(replies).toHaveLength(1);
       later();
     }
     // Closed while it was under way, and opened again: the same question, not a second one.
-    void a.onKey(ch('y'));
+    void a.onKey(named('enter'));
     await a.onKey(named('esc'));
-    await a.onKey(named('enter'));
-    later();
     await a.onKey(ch('y'));
+    later();
+    await a.onKey(named('enter'));
     expect(shown(a)).toContain('Sending your decision');
     expect(replies).toHaveLength(2);
     replies[1]!({ ok: true });
@@ -840,12 +842,13 @@ describe('CanvasApp', () => {
       const at = Date.now();
       for (let ms = 500; ms <= 3500; ms += 30) {
         vi.setSystemTime(at + ms);
-        await a.onKey(ch('y'));
+        await a.onKey(first);
       }
       expect(calls).toEqual([]);
-      expect(shown(a)).toContain('Let go of y, wait 2 s, then press it again');
+      expect(a.mode.card.using).toBe('pick:approved');
+      if (first.kind === 'key') expect(shown(a)).toContain('Let go of Enter, wait 2 s, then press it again');
       later();
-      await a.onKey(ch('y'));
+      await a.onKey(named('enter'));
       expect(shown(a)).toContain('Confirm 1a2b3c4d5e');
       later();
       await a.onKey(ch('y'));
@@ -927,7 +930,7 @@ describe('CanvasApp', () => {
     await a.onKey(ch('y'));
     later();
     await a.onKey(named('enter'));
-    for (const s of ['Confirm 1a2b3c4d5e · tests FAILED', '3 commits over main', 'manual_complete test @ 1a2b3c4d5e: completed', 'manually via port pass', 'y confirms · n goes back', '[ Confirm: Approve ] [ Back ]']) expect(shown(a)).toContain(s);
+    for (const s of ['Confirm 1a2b3c4d5e · tests FAILED', '3 commits over main', 'manual_complete test @ 1a2b3c4d5e: completed', 'manually via port pass', 'y confirms · n goes back', '[ Back ] [ Confirm: Approve ]']) expect(shown(a)).toContain(s);
   });
 });
 

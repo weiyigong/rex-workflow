@@ -263,11 +263,11 @@ describe('a decision in a pane of 100 × 30', () => {
 
   it('a key that is held down goes one step and lands nothing', async () => {
     const t = await start();
-    const hold = async (n = 30) => { for (let i = 0; i < n; i++) (vi.setSystemTime(Date.now() + 40), await t.press('y')); };
-    await hold();
+    const hold = async (k: Parameters<typeof t.press>[0], n = 30) => { for (let i = 0; i < n; i++) (vi.setSystemTime(Date.now() + 40), await t.press(k)); };
+    await hold('y');
     expect([t.a.mode.card.model.phase.kind, t.a.mode.card.using, t.sent]).toEqual(['choosing', 'pick:accept', []]);
     later();
-    await hold();
+    await hold(key('enter'));
     expect(t.a.mode.card.model.phase.kind).toBe('confirming');
     expect(t.sent.filter((s) => s.params.confirm_sha)).toEqual([]);
     later();

@@ -245,7 +245,7 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     p.press('y');
     await p.shows(/Enter · \S/);
     expect(p.text()).not.toContain('step 2 of 2');
-    p.press('y');
+    p.key('enter');
     await p.shows('step 2 of 2');
     const said = inspector(p);
     for (const s of ['Land changes onto main?', 'Branch main', `Commit ${head.slice(0, 10)}`, 'Tests ✓ passed']) expect(said).toContain(s);
@@ -256,7 +256,7 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     await p.shows(/Enter · \S/); // still selected
     expect(git(e, 'rev-parse', 'main')).toBe(base);
     await sleep(2100);
-    p.press('y');
+    p.key('enter');
     await p.shows('step 2 of 2');
     await sleep(2100);
     p.press('y');
@@ -307,14 +307,27 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     await none('the first key, in the Inspector');
     expect(p.text()).not.toContain('step 2 of 2');
 
-    // A press on the choice that is dragged away.
-    await sleep(2100);
-    // One press selects, one may only say that this opened by itself.
-    for (let i = 0; i < 3 && !p.text().includes('step 2 of 2'); i++) {
+    // Each press takes its one step: nothing is selected, it is, what goes on is asked for twice, and then it goes on.
+    expect(p.text()).toContain('❯ Choose an option');
+    expect(p.text()).not.toMatch(/Enter · \S/);
+    for (let i = 0; i < 2; i++) {
       p.press('y');
-      await sleep(2100);
+      await p.shows(/Enter · \S/);
+      await none('a choice that is selected');
+      expect(p.text()).not.toContain('❯ Choose an option');
+      expect(p.text()).not.toContain('step 2 of 2');
     }
+    await sleep(2100);
+    p.key('enter');
+    await p.shows('opened by itself');
+    await none('the first key that would go on');
+    expect(p.text()).toMatch(/Enter · \S/);
+    expect(p.text()).not.toContain('step 2 of 2');
+    await sleep(2100);
+    p.key('enter');
     await p.shows('step 2 of 2');
+    await none('the step that asks to confirm');
+    // A press on the choice that is dragged away.
     await sleep(2100);
     const at = p.find('y land');
     p.mouse('press', at.x, at.y);
@@ -396,7 +409,7 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     fs.writeFileSync(secret, 'NOT OF THIS RUN\n');
     p.press('y');
     await p.shows(/Enter · \S/);
-    p.press('y');
+    p.key('enter');
     await p.shows('step 2 of 2');
     fs.renameSync(gate, `${gate}.old`);
     cleanups.push(() => { fs.rmSync(gate, { force: true }); fs.renameSync(`${gate}.old`, gate); });

@@ -170,12 +170,13 @@ describe('a card that opened by itself', () => {
     const c = show({ guarded: true });
     c.press('x', '9', 'v', 'enter', 'y');
     expect(c.sent).toEqual([]);
+    expect(c.card.using).toBe('pick:approved'); // selecting sends nothing, so it is not guarded
     c.wait();
-    c.press('y');
+    c.press('enter');
     expect(c.sent).toEqual([]);
-    expect(c.text()).toContain('This card opened by itself; press y again');
+    expect(c.text()).toContain('This card opened by itself; press Enter again');
     c.wait();
-    c.press('y');
+    c.press('enter');
     expect(c.sent).toEqual([approved]);
   });
 
@@ -428,9 +429,10 @@ describe('a key held down', () => {
     const c = show();
     hold(c, key);
     expect([c.sent, c.card.using, c.model.phase.kind]).toEqual([[], 'pick:approved', 'choosing']);
-    expect(c.text()).toContain(`Let go of ${key}, wait 2 s, then press it again`);
     c.wait();
-    c.press(key);
+    c.press(key, char(key, { fresh: true }));
+    expect(c.sent).toEqual([]);
+    c.press('enter');
     expect(c.sent).toEqual([approved]);
   });
 
@@ -555,9 +557,9 @@ describe('a key held down', () => {
   });
 
   it('is no matter where the terminal reports that it was let go', () => {
-    const c = show({ key: 'y' });
+    const c = show({ key: 'enter' });
     c.wait(500);
-    c.press(char('y', { fresh: true }));
+    c.press('y', named('enter', { fresh: true }));
     c.answer();
     c.press(char('y', { fresh: true }));
     expect(c.last()).toEqual({ ...approved, audit_version: AUDIT, confirm_sha: SHA });
@@ -576,14 +578,16 @@ describe('a key held down', () => {
     expect(c.last()).toEqual({ ...approved, audit_version: AUDIT, confirm_sha: SHA, ack_untested: SHA });
   });
 
-  it.each([{ key: 'y' }, { guarded: true }])('picks nothing on a card that it opened, or that opened under it: %j', (o) => {
-    const c = show(o);
-    if (o.key) c.wait(500); // the press itself went to the canvas
-    hold(c, 'y');
-    expect(c.sent).toEqual([]);
-    expect(c.text()).toContain('Let go of y, wait 2 s, then press it again');
-    c.wait();
+  it.each([{ key: 'enter' }, { guarded: true }])('picks nothing on a card that it opened, or that opened under it: %j', (o) => {
+    const c = show({ guarded: o.guarded });
     c.press('y');
+    if (o.key) c.card.saw(named('enter')); // the press itself went to the canvas
+    c.wait(500);
+    hold(c, 'enter');
+    expect(c.sent).toEqual([]);
+    expect(c.text()).toContain('Let go of Enter, wait 2 s, then press it again');
+    c.wait();
+    c.press('enter');
     expect(c.sent).toEqual([approved]);
   });
 
@@ -617,6 +621,11 @@ describe('the mouse', () => {
     expect([c.sent, c.card.using]).toEqual([[], 'pick:approved']);
     c.wait();
     c.click('[ 1 Approve (y) ]');
+    expect(c.sent).toEqual([]);
+    c.click('[ Enter · Approve ]');
+    expect(c.sent).toEqual([]);
+    c.wait();
+    c.click('[ Enter · Approve ]');
     c.answer();
     c.wait(300);
     c.click('[ Confirm: Approve ]');

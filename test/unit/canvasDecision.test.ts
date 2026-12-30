@@ -95,7 +95,8 @@ describe('files read from the card', () => {
     const c = app({ artifact: put('gate.md', 'x'), artifacts: [put('notes.txt', 'one\x1b[2J\x07\n\ttwo\u{202e}\n')] });
     await c.press('n');
     vi.advanceTimersByTime(3000);
-    await c.press('n', 'o', 'k', 'backtab');
+    await c.press('enter', 'o', 'k', 'backtab');
+    vi.advanceTimersByTime(3000);
     const { mode } = c.a;
     await c.press('backtab', 'enter'); // from the note up to the last file but one: no other choice is between them
     expect(c.a.mode.kind).toBe('file');
@@ -211,7 +212,7 @@ it('a key held down since the canvas used it itself takes no step on the card th
   c.a.ipc.call = (_: string, params: Record<string, unknown>) => (c.calls.push(params), new Promise((r) => { answer = r; }));
   await c.press('y');
   vi.advanceTimersByTime(3000);
-  const sent = c.press('y');
+  const sent = c.press('enter');
   await settle();
   vi.advanceTimersByTime(3000);
   await c.press('esc', 'y'); // opens the card that still waits for its answer

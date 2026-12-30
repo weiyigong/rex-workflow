@@ -175,7 +175,10 @@ describe('clicks', () => {
     await click(t, [x, y]);
     expect([t.sent, t.a.mode.card.using]).toEqual([[], 'pick:stop']);
     wait(1000);
-    await click(t, at(t, 'Stop here'));
+    await click(t, [x, y]);
+    expect([t.sent, t.a.mode.card.using]).toEqual([[], 'pick:stop']);
+    wait(1000);
+    await click(t, at(t, 'Enter · Stop here'));
     expect(t.sent.map((s) => s.params.choice)).toEqual(['stop']);
   });
 

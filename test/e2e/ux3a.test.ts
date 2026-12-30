@@ -61,11 +61,13 @@ function open(e: Env, args: string[], o: { size?: { columns: number; rows: numbe
     key: (k: string) => rex(['send-key', '-s', b, '-b', b, k]),
     /** A letter or digit pressed and let go. `action`: only that part of it. */
     press: (c: string, action?: 'press' | 'repeat' | 'release') => rex(['send-key', '-s', b, '-b', b, ...(action ? ['--action', action] : []), /[A-Z]/.test(c) ? `shift+${c.toLowerCase()}` : c]),
-    /** Selects a choice by its key, which decides nothing: the same key goes on. */
+    /** Selects a choice by its key, which decides nothing: `go` goes on with it. */
     async pick(c: string) {
       this.press(c);
       await this.shows(/Enter · \S/);
     },
+    /** Space: Rex says when it is let go, as it does not of Enter. */
+    go: () => rex(['send-key', '-s', b, '-b', b, 'space']),
     click: async (what: string) => {
       await apart(); // never a double click with the one before, nor the first moment of a card
       const { x, y } = find(what);
@@ -160,18 +162,20 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     p.press('y');
     await p.shows('Enter · Approve');
     p.press('y');
-    await p.shows('This card opened by itself; press y again');
+    p.go();
+    await p.shows('This card opened by itself; press Space again');
     // The same from the command line, in a canvas of its own.
-    const q = open(e, ['canvas', '--run', run, '--node', 'sign', '--iter', '1']);
+    const q = open(e, ['canvas', '--run', run, '--node', 'sign', '--iter', '1', '--pending-gate']);
     await q.shows(CARD);
     q.press('1');
     await q.shows('Enter · Approve');
     q.press('1');
-    await q.shows('This card opened by itself; press 1 again');
+    q.go();
+    await q.shows('This card opened by itself; press Space again');
     await quiet();
     expect(decided(e, run)).toEqual([]);
 
-    p.press('y');
+    p.go();
     await ended(e, run);
     expect(decided(e, run)).toMatchObject([{ node: 'sign', iter: 1, choice: 'approved', note: null }]);
     await p.gone(CARD);
@@ -208,8 +212,10 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await p.shows('Your decision · sign · iter 2');
     expect(decided(e, run)).toHaveLength(1);
     await p.pick('y');
-    expect(decided(e, run)).toHaveLength(1);
     p.press('y');
+    await quiet();
+    expect(decided(e, run)).toHaveLength(1);
+    p.go();
     await ended(e, run);
     expect(decided(e, run).map((x) => [x.iter, x.choice])).toEqual([[1, 'rejected'], [2, 'approved']]);
   }, 120_000);
@@ -226,7 +232,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     p.key('enter');
     await p.shows(CARD);
     await p.pick('u');
-    p.press('u');
+    p.go();
     await p.shows('[ Confirm: Publish ]');
     expect(p.text()).toContain('Publish it?');
     p.key('esc');
@@ -269,7 +275,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     p.key('enter');
     await p.shows(CARD);
     await p.pick('n');
-    p.press('n');
+    p.go();
     await p.shows('Feedback for Reject (optional)');
     p.type('half a thought');
     await p.shows('half a thought');
@@ -306,6 +312,9 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await p.click('[ 2 Reject (n) ]');
     await p.shows('Enter · Write feedback');
     await p.click('[ 2 Reject (n) ]');
+    await sleep(1000);
+    expect(p.text()).not.toContain('Feedback for');
+    await p.click('[ Enter · Write feedback ]');
     await p.shows('Feedback for Reject (optional)');
     for (const c of '1. yes') p.type(c);
     p.key('enter');
@@ -331,7 +340,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     p.key('enter');
     await p.shows('Your decision · land_gate · iter 1');
     await p.pick('y');
-    p.press('y');
+    p.go();
     await p.shows(`Confirm ${head.slice(0, 10)} · tests passed`);
     expect(p.text()).toContain(head);
     expect(p.text()).toContain('Land changes onto main?');
@@ -352,7 +361,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     p.key('enter');
     await p.shows('Your decision · land_gate · iter 1');
     await p.pick('y');
-    p.press('y');
+    p.go();
     await p.shows(`Confirm ${head.slice(0, 10)}`);
     const moved = git(e, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit-tree', `${head}^{tree}`, '-p', head, '-m', 'behind their back');
     git(e, 'update-ref', `refs/heads/${branch}`, moved);
@@ -362,7 +371,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     expect(p.text()).toContain('Your decision · land_gate · iter 1');
     await p.shows(`Integration: ${moved.slice(0, 10)}`); // the review file of the new commit
     await apart();
-    p.press('y');
+    p.go();
     await p.shows('was never tested');
     await quiet();
     expect(decided(e, run)).toEqual([]);
@@ -376,7 +385,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     p.key('enter');
     await p.shows('Your decision · land_gate · iter 1');
     await p.pick('y');
-    p.press('y');
+    p.go();
     await p.shows(`Confirm ${head.slice(0, 10)} · tests SKIPPED`);
     expect(p.text()).toContain(`[ ] Land untested code at ${head.slice(0, 10)}`);
     await apart();
@@ -402,12 +411,14 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
       for (let i = 0; i < 8; i++) p.press(key, 'repeat');
     };
     await hold('y');
-    await p.shows('Let go of y');
+    await p.shows('Enter · Approve');
     expect(p.text()).toContain('Your decision · land_gate · iter 1');
     p.press('y', 'release');
+    await hold('space');
+    await p.shows('[ ] Land untested code');
+    p.press('space', 'release');
     await hold('y');
-    await p.shows('Let go of y');
-    expect(p.text()).toContain('[ ] Land untested code');
+    await p.shows('No tests ran at this commit');
     p.press('y', 'release');
     await hold('A');
     p.press('A', 'release');
@@ -431,11 +442,11 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await p.shows('Your decision · Review diff · iter 1');
     await p.click('[ 1 Approve (y) ]');
     await p.shows('Enter · Approve');
-    await p.click('[ 1 Approve (y) ]');
+    await p.click('[ Enter · Approve ]');
     await p.shows(/Confirm [0-9a-f]{10} · tests passed/);
     await p.click('[ Back ]');
     await p.shows('Your decision · Review diff · iter 1');
-    await p.click('[ 1 Approve (y) ]');
+    await p.click('[ Enter · Approve ]');
     await p.shows(/Confirm [0-9a-f]{10} · tests passed/);
     expect(p.text()).not.toContain('ended (');
     await p.click('[ Confirm: Approve ]');
@@ -462,7 +473,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await reach(['land_gate · iter 1', '[ Review file ]', '[ Integration diff ]', '[ worker output ]', '[ test log ]', '[ 1 Approve', '[ 2 Reject'], '[ Cancel ]');
     expect(decided(e, run)).toEqual([]);
     await p.pick('y');
-    p.press('y');
+    p.go();
     await p.shows(`${head.slice(0, 10)} · `);
     await reach(['Land changes onto main?', `Commit    ${head.slice(0, 10)}`, '2 commits over main', 'Tests     ✓ passed', '[ Integration diff ]', '[ Confirm: Approve ]'], '[ Back ]');
     expect(p.text()).toContain(head.slice(0, 10)); // in the title, wherever the rest is scrolled

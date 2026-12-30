@@ -5,6 +5,7 @@
  * (node, iter) it was opened on, of the one run: another run may get the same id once the first is deleted.
  */
 import { attentionNode } from '../schema/attention.ts';
+import { roundLimit } from '../schema/rounds.ts';
 import { type AuditRoute, type ConfirmInfo, type DiffStatus, type EdgeDelivery, type FocusTarget, type IpcMethods, type NodeView, type RunSnapshot, orderedArtifacts } from '../schema/ipc.ts';
 
 type GateDecide = IpcMethods['gate_decide'];
@@ -182,11 +183,13 @@ export class DecisionModel {
     });
   }
 
-  /** If the discussion that this gate is about begins at step `id`: how many rounds it has each time. The first one comes before its loop. */
-  roundsFrom(id: string): number | null {
+  /** If the discussion that this gate is about begins at step `id`: how many rounds it has each time, where that is one number. */
+  discussionFrom(id: string): { rounds: number | null } | null {
     if (!/(^|; )discussion: /.test(this.gate?.detail ?? '')) return null;
-    const back = this.lastWaiting.edges.find((e) => e.loop && e.to === id && e.from !== this.node && !!e.on_exhausted && e.on_exhausted !== 'blocked');
-    return back ? (back.max ?? 1) + 1 : null;
+    const { nodes, edges } = this.lastWaiting;
+    if (!edges.some((e) => e.loop && e.to === id && e.from !== this.node && !!e.on_exhausted && e.on_exhausted !== 'blocked')) return null;
+    const gates = new Set(nodes.filter((n) => n.type === 'gate').map((n) => n.id));
+    return { rounds: roundLimit(edges.map((e) => ({ ...e, max: e.max ?? undefined })), id, (x) => gates.has(x)) };
   }
 
   /**
@@ -202,17 +205,18 @@ export class DecisionModel {
       const used = `${r.traversals ?? 0}/${r.max ?? 1} used`;
       if (r.kind === 'forward') return r.to === null ? 'nowhere: the run stops here' : to(r.to);
       if (r.kind === 'loop') return `↺ ${this.labelOf(r.to ?? '')} · ${used}`;
-      return r.to === null ? `no retries left (${used}): the run stops here` : `${to(r.to)}, no retries left (${used})`;
+      return r.to === null ? `no retries left (${used}): ${routes.some((x) => x.to !== null) ? 'going back stops on a hold' : 'the run stops here'}` : `${to(r.to)}, no retries left (${used})`;
     });
     return words.length ? words : ['nowhere: the run stops here'];
   }
 
   private leads(port: string): string | null {
     const back = (e: { to: string; traversals: number; max: number | null }) => `↺ ${this.labelOf(e.to)} · ${e.traversals}/${e.max ?? 1} used`;
-    const ways = this.taken(port).map(({ e, over, on }) => {
+    const taken = this.taken(port);
+    const ways = taken.map(({ e, over, on }) => {
       if (!e.loop) return `→ ${this.labelOf(e.to)}`;
       if (!over) return back(e);
-      return on ? `→ ${this.labelOf(on)} (${back(e)})` : `${back(e)}: the run stops here`;
+      return on ? `→ ${this.labelOf(on)} (${back(e)})` : `${back(e)}: ${taken.some((x) => !x.over || x.on) ? 'going back stops on a hold' : 'the run stops here'}`;
     });
     return ways.length ? ways.join(', ') : null;
   }

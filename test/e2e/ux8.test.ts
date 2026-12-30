@@ -196,17 +196,17 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     await shows(b, 'd decide');
     await press(b, s, letter('d'));
     await shows(b, '◇ your decision');
-    // Held down, y selects only, and the next time takes the first step only.
-    const held = [{ ...letter('y'), action: 'press' } as Press, { wait: 800 }, ...Array.from({ length: 12 }, () => ({ ...letter('y'), action: 'repeat' }) as Press)];
-    await press(b, s, ...held);
+    // Held down, y selects only, and Enter takes the first step only.
+    const held = (k: Press): Press[] => [{ ...k, action: 'press' } as Press, { wait: 800 }, ...Array.from({ length: 12 }, () => ({ ...k, action: 'repeat' }) as Press)];
+    await press(b, s, ...held(letter('y')));
     await shows(b, /Enter · \S/);
     expect(await text(b)).not.toContain('step 2 of 2');
-    await press(b, s, { ...letter('y'), text: '', action: 'release' } as Press, ...held);
+    await press(b, s, { ...letter('y'), text: '', action: 'release' } as Press, ...held(ENTER));
     await shows(b, 'step 2 of 2');
     expect((await text(b)).split('\n').map((l) => l.slice(l.lastIndexOf('│') + 1).trim()).join('')).toContain(head);
     await sleep(1000);
     expect([decided('landing'), git(e, 'rev-parse', 'main')]).toEqual([[], main]);
-    await press(b, s, { ...letter('y'), text: '', action: 'release' } as Press, { wait: 2100 }, letter('y'));
+    await press(b, s, { ...ENTER, action: 'release' } as Press, { wait: 2100 }, letter('y'));
     await waitFor('the end', () => events(e, 'landing').some((x) => x.t === 'run_ended'), 60_000);
     expect(decided('landing')).toMatchObject([{ node: 'land_gate', iter: 1, choice: 'approved', approved_sha: head, confirmed: true }]);
     expect(git(e, 'rev-parse', 'main')).toBe(head);
@@ -234,7 +234,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     // A draft on the card, which is nobody's business after a restart.
     await press(b, s, letter('d'));
     await until(b, 'the card', (l) => l.deciding === 'files/land_gate@1');
-    await press(b, s, letter('n'), letter('n'), ...[...'xyzzy'].map(letter));
+    await press(b, s, letter('n'), ENTER, ...[...'xyzzy'].map(letter));
     await shows(b, 'xyzzy');
     await waitFor('Rex to save the block', () => states(b).some((x) => x.viewerBlockId === v), 20_000, 200);
     await restartPlugin();
@@ -279,7 +279,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     expect(await go(needs, 'open_selected')).toMatchObject({ status: 'focused', block_id: b });
     expect(await focusedBlock(s)).toBe(b);
     expect((await list(b)).deciding).toBe(key);
-    await press(b, s, letter('y'), letter('y'));
+    await press(b, s, letter('y'), letter('y'), ENTER);
     await shows(b, 'This card opened by itself');
     await press(b, s, ESC);
     await until(b, 'no card', (l) => l.deciding === null);
@@ -298,7 +298,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     expect(await focusedBlock(s)).toBe(made.block_id);
     expect((await list(made.block_id)).deciding).toBe(key);
     await size(made.block_id);
-    await press(made.block_id, s, letter('y'), letter('y'));
+    await press(made.block_id, s, letter('y'), letter('y'), ENTER);
     await shows(made.block_id, 'This card opened by itself');
     await sleep(6000); // the daemon looks for the canvas every 3 s, and this one is enough for it
     expect((await blocksOf(s)).filter((x) => x.flavor === CANVAS).map((x) => x.block_id)).toEqual([made.block_id]);
@@ -366,7 +366,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
       await press(b, s, letter('L'), letter('a'));
       expect(await list(b)).toMatchObject({ view: 'list', all_routes: false });
       await press(b, s, letter('x'));
-      await press(b, s, letter('d'), letter('n'), letter('n'), ...[...'xLaivdq'].map(letter));
+      await press(b, s, letter('d'), letter('n'), ENTER, ...[...'xLaivdq'].map(letter));
       await shows(b, 'xLaivdq');
       expect(await list(b)).toMatchObject({ view: 'graph', all_routes: false, inspector: { on: true }, deciding: `signing/sign@${n}` });
       await expect(call(b, 'toggle_view')).rejects.toThrow(/close it there first/);
@@ -399,7 +399,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     await type(b, 'y'); // a program that types: this only selects
     await shows(b, 'Enter · ');
     await sleep(2100); // pressed again, not held down
-    await type(b, 'y'); // this is the guarded first key, and no other comes
+    await type(b, '\r'); // this is the guarded first key, and no other comes
     await shows(b, 'This card opened by itself');
     await idle(b);
     await type(b, 'p');

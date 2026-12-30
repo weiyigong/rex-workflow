@@ -20,7 +20,7 @@ const CHOICES = [
 const NEUTRAL = 'Choose an option · nothing selected';
 
 /** A gate with these choices; the loop of the second one was used `used` times out of two. */
-function waiting(o: { used?: number; detail?: string } = {}): Run {
+function waiting(o: { used?: number; detail?: string; also?: string } = {}): Run {
   const run = gatedRun();
   Object.assign(run.node('review_gate'), { choices: CHOICES, detail: o.detail ?? 'discussion: agreed after 2 rounds' });
   const { edges } = run.snap;
@@ -28,6 +28,7 @@ function waiting(o: { used?: number; detail?: string } = {}): Run {
   const edge = (port: string, to: string, over: object = {}) => edges.push({ id: `review_gate.${port}->${to}`, from: 'review_gate', port, to, loop: false, max: null, traversals: 0, on_exhausted: null, ...over } as never);
   edge('approve', 'land');
   edge('another_round', 'planner', { loop: true, max: 2, traversals: o.used ?? 0, on_exhausted: 'blocked' });
+  if (o.also) edge('another_round', o.also);
   edge('stop', 'aborted');
   return run;
 }
@@ -112,6 +113,69 @@ describe.each(SIZES)('in %s of %i × %i', (where, cols, rows) => {
     await vi.waitFor(() => expect(t.sent.map((s) => s.params)).toMatchObject([{ node: 'review_gate', iter: 1, choice: 'approve' }]));
   });
 
+  it('no key and no click on a choice does more than select it, however it was selected before', async () => {
+    const t = await open(cols, rows);
+    const { x, w } = (t.a.mode.card.rect && !t.a.inline ? t.a.mode.card.rect : t.a.dock()) as { x: number; w: number };
+    const none = () => {
+      t.a.render();
+      expect([using(t), phase(t), t.calls, t.sent]).toEqual(['pick:approve', 'choosing', [], []]);
+      later();
+    };
+    await t.press(key('down'));
+    none();
+    for (const k of ['1', '1', 'y', 'y', '1']) {
+      await t.press(k);
+      none();
+    }
+    const y = row(t, 'Accept synthesis');
+    const at = t.screen()[y]!.indexOf('Accept') + 1;
+    for (const to of [at, at, x + w - 5, at]) { // the words, and the room beside them
+      t.click(to, y);
+      none();
+    }
+    for (const ms of [0, 100, 600]) { // a double click, and a third one
+      vi.advanceTimersByTime(ms);
+      t.click(at, y);
+    }
+    none();
+    await t.press(key('down'), '1');
+    t.click(at, y);
+    none();
+    await t.press(' ');
+    await vi.waitFor(() => expect(t.sent.map((s) => (s.params as any).choice)).toEqual(['approve']));
+  });
+
+  it('only the words of the button for Enter are the button', async () => {
+    const t = await open(cols, rows);
+    await t.press('1');
+    later();
+    const label = 'Enter · Accept synthesis';
+    const y = t.screen().findIndex((l) => l.includes(label));
+    const from = t.screen()[y]!.indexOf(label);
+    const { x, w } = (t.a.inline ? t.a.dock() : t.a.mode.card.rect) as { x: number; w: number };
+    if (t.a.inline) {
+      expect(t.screen()[y + 1]!.slice(x + 1, x + w - 1).trim()).toBe(''); // it only keeps the place of a second line
+      for (let i = x + 1; i < x + w - 1; i++) t.click(i, y + 1);
+      for (const i of [from - 1, from + label.length, x + w - 2]) t.click(i, y);
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    expect([phase(t), t.calls, t.sent]).toEqual(['choosing', [], []]);
+    t.click(from + label.length - 1, y);
+    await vi.waitFor(() => expect(t.sent).toHaveLength(1));
+  });
+
+  it('a click that was on its way when the button came up is not for it, but the next key is', async () => {
+    const t = await open(cols, rows);
+    await t.press(key('down'));
+    const y = t.screen().findIndex((l) => l.includes('Enter · Accept synthesis'));
+    const x = t.screen()[y]!.indexOf('Enter ·') + 2;
+    vi.advanceTimersByTime(200);
+    t.click(x, y);
+    expect([phase(t), t.calls, t.sent]).toEqual(['choosing', [], []]);
+    await t.press({ kind: 'key', name: 'enter', shift: false, fresh: true });
+    await vi.waitFor(() => expect(t.sent).toHaveLength(1));
+  });
+
   it('a gate that moves on under a selected choice takes no decision for it any more', async () => {
     const t = await open(cols, rows);
     await t.press('1');
@@ -157,6 +221,75 @@ describe('what stays selected', () => {
     t.a.render();
     expect(using(t)).toBeNull();
     expect(flat(t)).toContain(NEUTRAL);
+  });
+});
+
+describe('the way out of a card', () => {
+  it.each([[96, 30], [100, 29], [60, 20], [30, 12]] as const)('is in the same place in %i × %i whatever is selected, and a click there never decides', async (cols, rows) => {
+    const at = (t: OpenRun) => {
+      const y = t.screen().findIndex((l) => l.includes('[ Cancel ]'));
+      return [t.screen()[y]!.indexOf('[ Cancel ]'), y];
+    };
+    const t = await open(cols, rows);
+    const [x, y] = at(t) as [number, number];
+    for (const k of ['down', 'down', 'down'] as const) {
+      vi.advanceTimersByTime(500);
+      await t.press(key(k));
+      expect(at(t)).toEqual([x, y]);
+    }
+    for (let i = 0; i < '[ Cancel ]'.length; i++) {
+      const o = await open(cols, rows);
+      vi.advanceTimersByTime(500);
+      await o.press(key('down'));
+      vi.advanceTimersByTime(500);
+      o.click(x + i, y);
+      expect([o.a.mode.kind, o.calls, o.sent]).toEqual(['normal', [], []]);
+    }
+  });
+});
+
+describe('a page that is higher than what shows it', () => {
+  it('a choice of more lines than the Inspector has goes on with Enter once it fills it', async () => {
+    const run = waiting();
+    run.node('review_gate').choices = [{ ...CHOICES[0]!, label: `Accept ${'and all of what it says '.repeat(60)}` }, ...CHOICES.slice(1)] as never;
+    const t = await open(100, 30, run);
+    expect(t.a.inline).toBe(true);
+    await t.press('1');
+    expect(row(t, 'Accept')).toBeGreaterThan(0); // from its first line
+    await t.press(key('enter'));
+    await vi.waitFor(() => expect(t.sent.map((s) => (s.params as any).choice)).toEqual(['approve']));
+  });
+
+  it('opens where it says that nothing is selected, also below many files', async () => {
+    const run = waiting();
+    const files = Array.from({ length: 22 }, (_, i) => `/r/nodes/a_step_with_a_long_name_of_its_own_${i}/iter-1/output.md`);
+    Object.assign(run.node('review_gate'), { artifact: files[0], artifacts: files });
+    const t = await open(96, 30, run);
+    expect(t.a.inline).toBe(false);
+    expect(flat(t)).toContain(NEUTRAL);
+    // Whoever scrolls away from it stays there.
+    const { x, y } = t.a.mode.card.rect;
+    for (let i = 0; i < 30; i++) t.mouse(x + 5, y + 5, { wheel: -1 });
+    t.a.render();
+    expect(flat(t)).not.toContain(NEUTRAL);
+    t.update(run);
+    t.a.render();
+    expect(flat(t)).not.toContain(NEUTRAL);
+  });
+
+  it('shows the selected one of nine choices after it changes between the card and the Inspector', async () => {
+    const run = waiting();
+    run.node('review_gate').choices = Array.from({ length: 9 }, (_, i) => ({ id: `c${i + 1}`, label: `Choice number ${i + 1}`, note: 'none', landing: false })) as never;
+    for (const n of [1, 5, 9]) {
+      const t = await open(96, 30, run);
+      await t.press(String(n));
+      for (const cols of [100, 96, 100]) {
+        t.a.scr.resize(cols, 30);
+        t.a.render();
+        expect(t.a.inline).toBe(cols === 100);
+        expect(row(t, `Choice number ${n}`), `${n} in ${cols}`).toBeGreaterThan(0);
+      }
+    }
   });
 });
 
@@ -245,6 +378,18 @@ describe('a way back that is used up, and one that is not', () => {
     await ok.press('2', key('enter'));
     expect(flat(ok)).not.toContain('a note starts nothing');
   });
+
+  it.each(SIZES)('in %s of %i × %i the ways that go on all the same are named, and the note is for them', async (_where, cols, rows) => {
+    const t = await open(cols, rows, waiting({ used: 2, also: 'land' }));
+    const to = waiting().node('land').label;
+    if (t.a.inline) expect(flat(t)).toContain(`${to} · no retries left: going back stops on a hold`);
+    else expect(flat(t)).toContain('2/2 used: going back stops on a hold');
+    await t.press('2', key('enter'));
+    expect(phase(t)).toBe('writing');
+    expect(flat(t)).toContain(`No retries left (2/2 used): going back stops on a hold, but "Run another round" still goes on to ${to}.`);
+    expect(flat(t)).not.toContain('starts nothing');
+    expect(flat(t)).not.toContain('the run stops here');
+  });
 });
 
 describe('a gate about a discussion', () => {
@@ -265,6 +410,15 @@ describe('a gate about a discussion', () => {
     await over.press('2', key('enter'));
     expect(flat(over)).toContain('No reopens left (2/2 used)');
     expect(over.calls).toEqual([]);
+  });
+
+  it('says no number of rounds where two loops go on with it', async () => {
+    const run = discussed(0);
+    const back = run.snap.edges.find((e) => e.loop && e.to === 'agent_a' && e.from !== 'gate')!;
+    run.snap.edges.push({ ...back, id: 'synthesize.done->agent_a', from: 'synthesize', port: 'done', max: 7 });
+    const said = flat(await open(180, 45, run));
+    expect(said).toContain('2 reopens left');
+    expect(said).not.toMatch(/up to \d+ rounds/);
   });
 });
 
@@ -313,6 +467,24 @@ describe.each(['dark', 'light'] as const)('what is selected can be seen (%s)', (
     const other = o.screen().findIndex((l) => l.includes('Run another round'));
     expect(o.a.scr.back[other * cols + o.screen()[other]!.indexOf('Run another')].sgr).not.toMatch(/^1;/);
   });
+});
+
+it.each(['dark', 'light'] as const)('a note that is being sent can still be read on the choice it is for (%s)', async (theme) => {
+  const t = await open(96, 30);
+  const tokens = TOKENS[theme];
+  t.a.setTheme({ dark: theme === 'dark', fg: hexRgb(tokens.text), bg: hexRgb(tokens.canvas) });
+  t.a.ipc.call = () => new Promise(() => {});
+  await t.press('2', key('enter'), ...'xylophone');
+  void t.a.onKey({ kind: 'char', ch: 's', ctrl: true, alt: false });
+  t.a.render();
+  expect(phase(t)).toBe('sending');
+  const y = t.screen().findIndex((l) => l.includes('xylophone'));
+  const { sgr } = t.a.scr.back[y * 96 + t.screen()[y]!.indexOf('xylophone')];
+  const ink = (layer: 3 | 4) => {
+    const [r, g, b] = new RegExp(`(?:^|;)${layer}8;2;(\\d+);(\\d+);(\\d+)`).exec(sgr)!.slice(1).map(Number) as [number, number, number];
+    return { r, g, b };
+  };
+  expect(contrast(ink(3), ink(4))).toBeGreaterThanOrEqual(4.5);
 });
 
 it('a landing is still confirmed in a step of its own', async () => {

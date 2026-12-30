@@ -92,9 +92,11 @@ describe.skipIf(!ok)('Phase 5.0 acceptance (isolated Rex 1.1)', { timeout: 120_0
 assert(rex.call("session.attach", { session_id = a.s }))
 assert(rex.call("session.own_block", { session_id = a.s, block_ids = { a.b }, mode = "take" }))
 rex.sleep(0.4)
-for k in a.keys:gmatch("%a") do
+for k in a.keys:gmatch("[%a_]") do -- _ is the space bar
+  local key, text = "key_" .. k, k
+  if k == "_" then key, text = "space", " " end
   for _, action in ipairs({ "press", "release" }) do
-    assert(rex.call("client.key", { session_id = a.s, block_id = a.b, key = { action = action, key = "key_" .. k, text = action == "press" and k or "", unshifted_codepoint = string.byte(k) } }))
+    assert(rex.call("client.key", { session_id = a.s, block_id = a.b, key = { action = action, key = key, text = action == "press" and text or "", unshifted_codepoint = string.byte(text) } }))
   end
   rex.sleep(0.8)
 end
@@ -106,7 +108,7 @@ end
     await rex('do', at('keys.lua'), `s=${s}`, `b=${b}`, 'keys=y');
     await shows(b, 'Enter · Finish');
     expect(events(e, 'smoke').some((x) => x.t === 'gate_decided')).toBe(false); // selected, and no more
-    await rex('do', at('keys.lua'), `s=${s}`, `b=${b}`, 'keys=y');
+    await rex('do', at('keys.lua'), `s=${s}`, `b=${b}`, 'keys=y_');
     await waitFor('the end', () => events(e, 'smoke').some((x) => x.t === 'run_ended'), 30_000);
 
     const log = events(e, 'smoke');

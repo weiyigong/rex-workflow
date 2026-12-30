@@ -84,14 +84,13 @@ describe.skipIf(!ok)('M8 acceptance (isolated Rex)', () => {
     await screen(/Your decision · Review diff · iter 1/);
     await send('y');
     await screen(/Enter · Approve/);
-    await apart();
-    await send('y');
+    await send(' ');
     await screen(/Confirm [0-9a-f]{10} · tests passed/);
     await send('n');
     await screen(/Your decision · Review diff · iter 1/);
     await record('gate/gate');
     await apart();
-    await send('y'); // still selected
+    await send(' '); // still selected
     await screen(/Confirm [0-9a-f]{10} · tests passed/);
     await apart();
     await send('y');

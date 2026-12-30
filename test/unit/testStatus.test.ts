@@ -603,7 +603,7 @@ async function confirm(a: any, info: Parameters<typeof needs>[0]): Promise<void>
   a.ipc.call = async () => ({ ok: false, needs_confirm: needs({ question: 'Approve', integration_sha: SHA, commit_count: 1, ...info }).needs_confirm });
   await a.onKey(ch('1'));
   later();
-  await a.onKey(ch('1'));
+  await a.onKey({ kind: 'key', name: 'enter', shift: false });
   a.ipc.call = call;
 }
 
