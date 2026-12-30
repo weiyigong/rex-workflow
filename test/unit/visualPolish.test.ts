@@ -1,6 +1,7 @@
 /** What a look at the real pixels found: text cut without a word, and fills that stop short or stick out. */
 import { describe, expect, it } from 'vitest';
-import { Screen } from '../../src/canvas/buffer.ts';
+import { Screen, wrap } from '../../src/canvas/buffer.ts';
+import { signalHelp } from '../../src/schema/signal.ts';
 import { editorLayout } from '../../src/canvas/chrome.ts';
 import { DecisionCard } from '../../src/canvas/decisionCard.ts';
 import { DecisionModel } from '../../src/canvas/decisionModel.ts';
@@ -334,9 +335,9 @@ describe('the Monitor', () => {
     }
   });
 
-  it('46×13: the signal and the time that is left both show, selected or not', async () => {
+  it('46×17: the signal and the time that is left both show, selected or not', async () => {
     const t = await setupBlocks([run('r1', [waiting(), waiting({ id: 'other', label: 'Other' })])], { now: () => NOW });
-    const b = await t.open('small', 'monitor', { run: 'r1' }, 46, 13);
+    const b = await t.open('small', 'monitor', { run: 'r1' }, 46, 17);
     const row = (name: string) => b.lines()[b.line(name) - 1]!;
     expect(row('CI checks')).toMatch(/^› ◷ CI checks ci\.green · 2m47s left +canvas$/);
     expect(row('Other')).toMatch(/Other ci\.green · 2m47s left/);
@@ -395,8 +396,9 @@ describe('the Monitor', () => {
   it('a scroll mark is never put over the time that is left', async () => {
     const working = (id: string): Partial<NodeView> => ({ id, label: id, status: 'working', started_at: '2026-01-01T00:00:00.000Z' });
     const t = await setupBlocks([run('r1', [working('first'), waiting({}, 'deployment.production.eu-west-1.finished'), working('last')])], { now: () => NOW });
+    const help = signalHelp(waiting().wait!);
     // Its own command is below it: only a block with room for that and one step more has it at the top.
-    for (const [rows, select, mark] of [[4, 'first', '↓'], [commandLines(COMMAND, 40).length + 4, 'last', '↑']] as const) {
+    for (const [rows, select, mark] of [[4, 'first', '↓'], [commandLines(help.command, 40).length + wrap(help.fill!, 40).length + 4, 'last', '↑']] as const) {
       const b = await t.open(`b${rows}`, 'monitor', { run: 'r1' }, 46, rows);
       await b.call('select', { key: `r1/${select}` });
       expect(b.lines()[b.line('CI checks') - 1]).toMatch(new RegExp(`… · 2m47s left${mark}$`));

@@ -268,14 +268,15 @@ export function waitText(n: Pick<NodeView, 'wait'>, now: number, w = Infinity): 
 
 /**
  * `cmd` in lines of `w` columns that a shell still reads as one command, to be copied from a screen. A word that
- * is longer than a line goes on at the very start of the next one, after a `\` with no space before it.
+ * is longer than a line goes on at the very start of the next one, after a `\` with no space before it. What is
+ * in single quotes stays in one piece, however long: in there a `\` and the end of a line are text.
  */
 export function commandLines(cmd: string, w: number): string[] {
   const out: string[] = [];
-  /** As much of `s` as goes into `room` columns, but no less than one character. */
+  /** As much of `s` as goes into `room` columns, but no less than one piece of it. */
   const start = (s: string, room: number) => {
     let [n, cells] = [0, 0];
-    for (const g of graphemes(s)) {
+    for (const g of (s.match(/'[^']*'|[^']+|'/g) ?? []).flatMap((x) => (/^'.*'$/s.test(x) && x.length > 1 ? [x] : graphemes(x)))) {
       const c = textWidth(g);
       if (n && cells + c > room) break;
       n += g.length;
@@ -284,7 +285,7 @@ export function commandLines(cmd: string, w: number): string[] {
     return n;
   };
   let line = '';
-  const words = cmd.split(' ');
+  const words = cmd.match(/(?:'[^']*'|[^ ])+/g) ?? [];
   words.forEach((word, i) => {
     // What ends a line that another word follows: ` \`.
     const more = i < words.length - 1 ? 2 : 0;

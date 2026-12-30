@@ -811,6 +811,26 @@ describe('keys', () => {
     expect(told.footer().includes('alerts')).toBe(platform === 'linux');
   });
 
+  it('a run without a gate has no gate to alert of, in the footer and in the help', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    const open = async () => {
+      const t = await canvas([working()], { size: [220, 40] });
+      const footer = t.footer();
+      await t.b.call('toggle_help');
+      return { footer, help: t.b.screen() };
+    };
+    const all = await open();
+    expect(all.footer).toContain('No alerts from here (hold, finish): see Needs You');
+    expect(all.help).toMatch(/alerts +none from a Canvas block \(hold, finish\)/);
+    writeNotifyPrefs({ gate: ['rex'], hold: ['macos'], finish: ['macos'] });
+    const none = await open();
+    expect(none.footer).not.toContain('alerts');
+    expect(none.help).not.toMatch(/alerts +none/);
+    // One that is only going to come to its gate has it.
+    const later = await canvas([landing({ status: 'not reached', iter: 0 })], { size: [220, 40] });
+    expect(later.footer()).toContain('No alerts from here (gate): see Needs You');
+  });
+
   it('the help says that a block alerts nobody, for as long as that is so', async () => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
     const t = await canvas([landing()]);

@@ -1,5 +1,5 @@
 /** Phase 4d against a real Rex and a real daemon, on the isolated server only: what waits, and what tells it to go on. */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -104,7 +104,7 @@ describe.skipIf(!ok)('Phase 4d acceptance (isolated Rex)', () => {
     expect(blocks.map((b) => b.block_id)).toEqual([snap.canvas_block]); // the run's canvas, and nothing for the wait
     const said = (await cli(e, ['status', '--run', 'tell'])).stdout;
     expect(said).toContain('for signal ci.finished · no time limit');
-    expect(said).toContain(`rex-wf signal --run tell --started-at ${snap.started_at} --node ci --iter 1 --signal-id ci-1 --data build='<string>'`);
+    expect(said).toContain(`rex-wf signal --run tell --started-at ${snap.started_at} --node ci --iter 1 --signal-id ci-1 --data build --data ms --data green --data by\n      fill each --data with =VALUE (build: string, ms: number, green: boolean, by: step)\n`);
 
     await refused(signal(e, 'tell', 2, 'sig-1', ...GOOD), 'has not reached iteration 2');
     await refused(signal(e, 'tell', 1, 'sig-1', '--data', 'ms=fast'), /ci still waits: .*ms/);
@@ -122,6 +122,30 @@ describe.skipIf(!ok)('Phase 4d acceptance (isolated Rex)', () => {
     expect([signals(e, 'tell'), begun(e, 'tell', 'use'), begun(e, 'tell', 'late')]).toEqual([['sig-1@1'], 1, 0]);
     expect(read(e, 'tell', 'use', 'shell.log')).toBe('b 7|12.5|true|push\n');
     expect(read(e, 'tell', 'say', 'report.md')).toContain('ci: b 7, 12.5 ms');
+  }, 90_000);
+
+  it('4d.1 · the command that status shows, pasted into a shell, tells nothing until its data is filled in', async () => {
+    const e = makeEnv('paste', line());
+    await start(e, 'paste');
+    await waits(e, 'paste');
+    const shown = /send it: (rex-wf signal .*)/.exec((await cli(e, ['status', '--run', 'paste'])).stdout)![1]!;
+    const paste = (shell: string, command: string) => {
+      const r = spawnSync(shell, ['-c', command.replace(/^rex-wf/, `'${BIN}'`)], { cwd: e.repo, env: e.env, encoding: 'utf8', timeout: 30_000 });
+      return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+    };
+    const fill = (values: Record<string, string>) => Object.entries(values).reduce((c, [k, v]) => c.replace(`--data ${k}`, `--data ${k}=${v}`), shown);
+    for (const shell of ['/bin/sh', '/bin/bash', '/bin/zsh'].filter((s) => fs.existsSync(s))) {
+      for (const [command, key] of [[shown, 'build'], [fill({ ms: '1', green: 'true', by: 'push' }), 'build'], [fill({ build: 'x', ms: '1', green: 'true' }), 'by']] as const) {
+        expect(paste(shell, command), `${shell} ${command}`).toMatchObject({ code: 2, stdout: '', stderr: expect.stringContaining(`--data expects KEY=VALUE (got "${key}")`) });
+      }
+    }
+    expect([signals(e, 'paste'), completed(e, 'paste')]).toEqual([[], []]);
+    // A text may well look like what stood there once.
+    const sent = paste('/bin/sh', fill({ build: "'<string>'", ms: '1.5', green: 'true', by: 'push' }));
+    expect(sent, sent.stderr).toMatchObject({ code: 0, stdout: 'delivered: ci.finished to ci iteration 1 of paste\n' });
+    await ended(e, 'paste');
+    expect(completed(e, 'paste')).toMatchObject([{ verdicts: ['received'], data: { build: '<string>', ms: '1.5', green: 'true', by: 'push' } }]);
+    expect(signals(e, 'paste')).toEqual(['ci-1@1']);
   }, 90_000);
 
   it('4d.2 · a loop comes back to it: neither the signal of the last round nor its iteration counts for this one', async () => {

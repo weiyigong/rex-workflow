@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { RUN_ID_RE } from '../schema/io.ts';
+import { fit, textWidth } from '../canvas/buffer.ts';
 import { duration, waitText } from '../canvas/graphModel.ts';
 import type { HomeStart } from '../canvas/homeApp.ts';
 import type { DaemonFeature, FocusTarget, RunSnapshot } from '../schema/ipc.ts';
@@ -25,10 +26,11 @@ import { runHooks } from './hooks.ts';
 import { PANEL_SLOT, runNew } from './new.ts';
 import { runInitLua } from './initLua.ts';
 import { runSignal } from './signal.ts';
+import { signalHelp } from '../schema/signal.ts';
 import { type Workflow, WorkflowSchema, isJsonShell, parseFrozenWorkflow } from '../schema/workflow.ts';
 import { versionLine } from '../version.ts';
 import { cleanPanes, cleanText, endedRun, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
-import { abandonRun, fallbackNote, silentLaunch } from './runStart.ts';
+import { NOTES_MS, abandonRun, launchNotes } from './runStart.ts';
 import { choiceFor, expandLastArgs, rememberChoice } from './choices.ts';
 import { checkExpectedPlan, parseLaunchArgs, previewWithWorkflow, refusalCode, resolveSource, runPreviewCli, sourceSpec } from './preview.ts';
 import { CliError, WORKFLOW_NAME_RE, activeRuns, decideCanvasTarget, decideNoArgs, loadRepoAgents, newRunId, resolveWorkflowFile, validateFile } from './workflowFiles.ts';
@@ -137,10 +139,19 @@ function loadCore(repo: string, runId: string) {
   return replay(wf, readEvents(p.eventsFile));
 }
 
-/** The first line of what a step says. A report says where its file is, and a part of a path is of no use. */
+/** Text of others on one line of a terminal: what would break or reorder the line is spelled out. */
+const oneLine = (s: string): string =>
+  s.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]|\p{Bidi_Control}/gu, (c) => ({ '\n': '\\n', '\r': '\\r', '\t': '\\t' })[c] ?? `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
+/** The first line of what a step says, up to 80 columns of it, and a `…` for what is left out. A report says where its file is: a part of a path is of no use. */
 function detailText(n: Pick<RunSnapshot['nodes'][number], 'type' | 'detail'>): string {
-  const line = String(n.detail).split('\n')[0]!;
-  return n.type === 'report' || line.length <= 80 ? line : `${line.slice(0, 80)}…`;
+  const detail = String(n.detail);
+  if (n.type === 'report') return oneLine(detail);
+  const [first = '', ...rest] = detail.split(/\r?\n/);
+  const line = oneLine(first);
+  // The `…` that `fit` adds is one column more.
+  if (textWidth(line) > 80) return fit(`${line}…`, 81);
+  return rest.some((l) => l.trim()) ? `${line}…` : line;
 }
 
 function printSnapshot(s: RunSnapshot): void {
@@ -149,7 +160,10 @@ function printSnapshot(s: RunSnapshot): void {
     const tok = n.usage ? `  in ${n.usage.input} cr ${n.usage.cache_read} out ${n.usage.output}` : '';
     lines.push(`  ${n.id.padEnd(18)} ${n.type.padEnd(7)} ${String(n.status).padEnd(14)} ${n.iter ? `iter ${n.iter}` : ''}${n.provider ? `  ${n.provider}` : ''}${tok}${n.detail && !n.wait ? `  — ${detailText(n)}` : ''}`);
     for (const h of n.holds ?? []) lines.push(`      hold ${h.reason}: ${h.detail}`);
-    if (n.wait) lines.push(`      waiting ${duration(n, Date.now())} ${waitText(n, Date.now())}`, `      send it: ${n.wait.command}`);
+    if (n.wait) {
+      const { command, fill } = signalHelp(n.wait);
+      lines.push(`      waiting ${duration(n, Date.now())} ${waitText(n, Date.now())}`, `      send it: ${command}`, ...(fill ? [`      ${fill}`] : []));
+    }
   }
   lines.push(...hookLines(s).map((l) => `  ${l}`));
   for (const w of s.warnings ?? []) lines.push(`  warning: ${w}`);
@@ -324,12 +338,7 @@ async function main(argv: string[]): Promise<number> {
       // Run sessions are labelled "<workflow name> <run id>" (reconciler createSession).
       process.stdout.write(`started ${runId}${snap?.rex_session ? ` in Rex session "${wf.name} ${runId}" (${snap.rex_session})` : ''}\n`);
       process.stdout.write(`  open it: rex-wf canvas --run ${runId}\n`);
-      if (snap) {
-        const rex = new RexClient({ autostart: false });
-        const fallback = await fallbackNote(rex, snap);
-        const notes = fallback ? [fallback] : await silentLaunch(rex, snap, wf.nodes.some((n) => n.type === 'gate'));
-        for (const l of notes) process.stdout.write(`  ${l}\n`);
-      }
+      if (snap) for (const l of await launchNotes(new RexClient({ autostart: false, signal: AbortSignal.timeout(NOTES_MS) }), snap)) process.stdout.write(`  ${l}\n`);
       try {
         // An attached panel is remembered by the agents its panes ran (the panes themselves never are).
         if (source.kind === 'template' && source.name === 'panel' && source.opts.attach) {

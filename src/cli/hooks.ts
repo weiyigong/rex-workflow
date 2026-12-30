@@ -2,7 +2,7 @@
 import { parseArgs } from 'node:util';
 import { type HookDelivery, readDeliveries } from '../engine/hooks.ts';
 import { readJson } from '../engine/fsutil.ts';
-import { connectDaemon } from '../engine/ipcClient.ts';
+import { connectDaemon, replaceDaemon } from '../engine/ipcClient.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
 import type { DaemonFeature } from '../schema/ipc.ts';
 import { frozenWorkflowOf } from '../schema/workflow.ts';
@@ -62,7 +62,7 @@ export async function runHooks(args: readonly string[], io: HooksIO): Promise<nu
   let queued: string[];
   try {
     const known: DaemonFeature = 'notify_hooks';
-    if (!c.daemon.features.includes(known)) throw new CliError(`the running rex-wf daemon is an older version that does not know notification hooks. Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then try again`);
+    if (!c.daemon.features.includes(known)) throw new CliError(`the running rex-wf daemon is an older version that does not know notification hooks; ${replaceDaemon(c.daemon.pid)}, then try again`);
     ({ queued } = await c.call('hook_retry', { run_id: runId, ...(id ? { delivery_id: id } : { all: true }) }));
   } finally {
     c.close();

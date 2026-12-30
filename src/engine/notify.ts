@@ -35,29 +35,32 @@ export function readNotifyPrefs(): NotifyPrefs {
   return { gate: of('gate'), hold: of('hold'), finish: of('finish') };
 }
 
-/** What a channel depends on: Rex's Activity takes nothing from a Canvas block (`native`), and the two others are programs of macOS. */
-export interface NotifyPlace { native: boolean; platform?: string }
+/** What a channel depends on: Rex's Activity takes nothing from a Canvas block (`native`), and the two others are programs of macOS. `gates: false`: the run has none, so it never waits at one. */
+export interface NotifyPlace { native: boolean; platform?: string; gates?: boolean }
+
+/** Whether a run can ever wait for a decision, not whether it does now. */
+export const hasGates = (run: { nodes: readonly { type: string }[] } | null): boolean => !!run?.nodes.some((n) => n.type === 'gate');
 
 /** The channels of an event that do tell the user something there. */
 export const effectiveChannels = (p: NotifyPrefs, e: NotifyEvent, { native, platform = process.platform }: NotifyPlace): NotifyChannel[] =>
   p[e].filter((c) => (c === 'rex' ? !native : platform === 'darwin'));
 
 /** The events that nobody is told of there, although the user wants to be. One that they turned off (`none`) is not among them. */
-export const silentEvents = (p: NotifyPrefs, at: NotifyPlace): NotifyEvent[] => NOTIFY_EVENTS.filter((e) => p[e].length > 0 && !effectiveChannels(p, e, at).length);
+export const silentEvents = (p: NotifyPrefs, at: NotifyPlace): NotifyEvent[] => NOTIFY_EVENTS.filter((e) => (e !== 'gate' || at.gates !== false) && p[e].length > 0 && !effectiveChannels(p, e, at).length);
 
 /** Sets the notifications of macOS for these events, beside what Rex shows. */
 export const macosOptIn = (events: readonly NotifyEvent[] = NOTIFY_EVENTS): string => `rex-wf notify ${events.map((e) => `--${e} rex,macos`).join(' ')}`;
 
-/** What `rex-wf run` says of a run that opened in a Canvas block: nothing if the user is told of everything that they want to be told of. A run without a gate (`hasGates`) never waits at one. */
-export function launchAlertLines(p: NotifyPrefs, needsYou: string, hasGates: boolean, platform: string = process.platform): string[] {
-  const silent = silentEvents(p, { native: true, platform }).filter((e) => e !== 'gate' || hasGates);
+/** What `rex-wf run` says of a run that opened in a Canvas block: nothing if the user is told of everything that they want to be told of. */
+export function launchAlertLines(p: NotifyPrefs, needsYou: string, gates: boolean, platform: string = process.platform): string[] {
+  const silent = silentEvents(p, { native: true, platform, gates });
   if (!silent.length) return [];
   return [`nothing alerts you of: ${silent.join(', ')} (it opened as a Canvas block). What waits is in Needs You: ${needsYou}`, ...(platform === 'darwin' ? [`macOS alerts: ${macosOptIn(silent)}`] : [])];
 }
 
 /** The same for the last row of a Canvas block, the longest first. */
-export function canvasAlertNotes(p: NotifyPrefs, platform: string = process.platform): string[] {
-  const silent = silentEvents(p, { native: true, platform });
+export function canvasAlertNotes(p: NotifyPrefs, gates: boolean, platform: string = process.platform): string[] {
+  const silent = silentEvents(p, { native: true, platform, gates });
   if (!silent.length) return [];
   const mac = platform === 'darwin' ? ' · macOS alerts: rex-wf doctor' : '';
   return [`No alerts from here (${silent.join(', ')}): see Needs You${mac}`, `No alerts from here: see Needs You${mac}`, 'No alerts: see Needs You'];

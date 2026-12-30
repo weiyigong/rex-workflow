@@ -8,13 +8,14 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { type FocusTarget, type IpcMethods, type NodeView, PROTOCOL_VERSION, type RunSnapshot, type SeenHold, type RunTarget, seenHolds, targetOf } from '../schema/ipc.ts';
+import { signalHelp } from '../schema/signal.ts';
 import { attentionNode, isQuiet } from '../schema/attention.ts';
 import { DaemonVersionError, type IpcClient, binPath, connectDaemon } from '../engine/ipcClient.ts';
 import { runEnv } from '../cli/launch.ts';
 import { forgetReturns, rememberReturn } from '../engine/canvasReturn.ts';
 import { ITER_FILES } from '../engine/paths.ts';
 import { FILE_VIEWER, RexClient, reasonOf } from '../engine/rexClient.ts';
-import { canvasAlertNotes, readNotifyPrefs, silentEvents } from '../engine/notify.ts';
+import { canvasAlertNotes, hasGates, readNotifyPrefs, silentEvents } from '../engine/notify.ts';
 import { runInputInfos } from '../engine/runInputs.ts';
 import { runPathsOf } from '../engine/runsIndex.ts';
 import { Screen, fit, fitTail, graphemes, plainText, textWidth, wrap } from './buffer.ts';
@@ -1240,7 +1241,7 @@ export class CanvasApp {
   private drawKeysAndAlerts(y: number): HintSpot[] {
     const { scr, p } = this;
     let keys = this.keys();
-    const notes = this.host && this.mode.kind === 'normal' && !this.greeted ? canvasAlertNotes(readNotifyPrefs()) : [];
+    const notes = this.host && this.mode.kind === 'normal' && !this.greeted ? canvasAlertNotes(readNotifyPrefs(), hasGates(this.snap)) : [];
     const room = (text: string, of = keys) => scr.cols - 5 - keysWidth(of) >= textWidth(text);
     // The shortest one goes before the keys that are only for looking around, but not before the first one, or the help.
     const few = [...keys];
@@ -1335,7 +1336,7 @@ export class CanvasApp {
 
   /** A block can put nothing in Rex's Activity. Said here, where it covers nothing, for as long as nothing else tells the user either. */
   private alertNote(): string[] {
-    const silent = silentEvents(readNotifyPrefs(), { native: true });
+    const silent = silentEvents(readNotifyPrefs(), { native: true, gates: hasGates(this.snap) });
     return silent.length ? [`alerts               none from a Canvas block (${silent.join(', ')}): see Needs You${process.platform === 'darwin' ? ', or turn on macOS ones: rex-wf doctor says how' : ''}`] : [];
   }
 
@@ -1887,13 +1888,15 @@ export class CanvasApp {
     if (!n || !wait) return; // `update` closes it
     const w = Math.max(1, this.scr.cols - 8); // of drawBox
     const until = wait.deadline ? `It gives up at ${new Date(wait.deadline).toLocaleString()} and goes on over "timeout".` : 'It has no time limit.';
+    const { command, fill } = signalHelp(wait);
     const lines = [
       `${n.label} waits for signal ${wait.signal}`,
       '',
       'Whatever it waits for sends it with:',
       '',
-      ...commandLines(wait.command, w),
+      ...commandLines(command, w),
       '',
+      ...(fill ? [`${fill[0]!.toUpperCase()}${fill.slice(1)}.`, ''] : []),
       `Iteration ${n.iter}, waiting ${duration(n, Date.now())}. ${until}`,
       '',
       'Sent again with the same --signal-id it changes nothing.',

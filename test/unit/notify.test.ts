@@ -1,16 +1,18 @@
 /** 3c.4: notification preferences, and notices that are sent once however often a run is replayed. No test sends a real one. */
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanvasApp } from '../../src/canvas/app.ts';
 import { runNotify } from '../../src/cli/notify.ts';
-import { fallbackNote, silentLaunch } from '../../src/cli/runStart.ts';
+import { NOTES_MS, launchNotes } from '../../src/cli/runStart.ts';
 import { Daemon } from '../../src/engine/daemon.ts';
 import { type Notice, Notifier, canvasAlertNotes, effectiveChannels, launchAlertLines, macosArgv, noticesOf, notifyFile, readNotifyPrefs, silentEvents, writeNotifyPrefs } from '../../src/engine/notify.ts';
 import { createRun } from '../../src/engine/reconciler.ts';
+import { RexClient, TERMINAL } from '../../src/engine/rexClient.ts';
 import { type NodeView, type RunSnapshot, targetOf } from '../../src/schema/ipc.ts';
-import { PLUGIN_VERSION, RESTART_COMMAND, TESTED_API_REVISION } from '../../src/plugin/contract.ts';
+import { OTHER_STATE, PLUGIN_VERSION, TESTED_API_REVISION } from '../../src/plugin/contract.ts';
 import { needsAttention } from '../../src/schema/attention.ts';
 import { parseWorkflowOrThrow } from '../../src/schema/validate.ts';
 
@@ -110,26 +112,32 @@ describe('which of them tell anybody', () => {
     expect(launchAlertLines(p({ hold: [], finish: ['macos'] }), 'OPEN', true, 'darwin')[1]).toBe('macOS alerts: rex-wf notify --gate rex,macos');
     expect(launchAlertLines(p({}), 'OPEN', true, 'linux')).toHaveLength(1);
     expect(launchAlertLines(p({ gate: ['macos'], hold: ['sound'], finish: [] }), 'OPEN', true, 'darwin')).toEqual([]);
-    expect(canvasAlertNotes(p({}), 'linux').join()).not.toContain('macOS');
-    expect(canvasAlertNotes(p({}), 'darwin')[0]).toBe('No alerts from here (gate, hold, finish): see Needs You · macOS alerts: rex-wf doctor');
-  });
-
-  it('are only looked for where the run did open as a Canvas block', async () => {
-    const asked: string[] = [];
-    const rexWith = (flavor: string | null) => ({ listBlocks: async (s: string) => (asked.push(s), flavor === null ? Promise.reject(new Error('x')) : [{ block_id: 'b1', flavor }]) }) as never;
-    const run = { rex_session: 's1', canvas_block: 'b1' };
-    expect((await silentLaunch(rexWith('com.rexwf.canvas'), run, true, p({}), 'darwin'))[0]).toContain('rex block new com.rexwf.needs_you');
-    expect(await silentLaunch(rexWith('com.superlogical.terminal.shell'), run, true, p({}), 'darwin')).toEqual([]);
-    expect(await silentLaunch(rexWith(null), run, true, p({}), 'darwin')).toEqual([]);
-    expect(asked).toEqual(['s1', 's1', 's1']);
-    expect(await silentLaunch(rexWith('com.rexwf.canvas'), run, true, p({ gate: ['macos'], hold: [], finish: ['sound'] }), 'darwin')).toEqual([]);
-    expect(asked).toHaveLength(3);
+    expect(canvasAlertNotes(p({}), true, 'linux').join()).not.toContain('macOS');
+    expect(canvasAlertNotes(p({}), true, 'darwin')[0]).toBe('No alerts from here (gate, hold, finish): see Needs You · macOS alerts: rex-wf doctor');
   });
 });
 
 describe('a launch', () => {
   const rex: Parameters<typeof launchAlertLines>[0] = { gate: ['rex'], hold: ['rex'], finish: ['rex'] };
-  const run = { rex_session: 's1', canvas_block: 'b1' };
+  const CANVAS = 'com.rexwf.canvas';
+  const opened = (...types: string[]) => ({ rex_session: 's1', canvas_block: 'b1', nodes: types.map((type) => ({ type })) }) as unknown as Parameters<typeof launchNotes>[1];
+  const plugin = (o: object = {}) => ({ name: 'rex-wf', pid: 1, version: PLUGIN_VERSION, creators: ['com.rexwf'], ...o });
+  const plain = new RexClient({ bin: 'rex', server: '' });
+  /** A Rex where the run opened as `flavor`, with these plugins, and what it was asked. */
+  function at(plugins: unknown, o: { flavor?: string; revision?: number; offers?: boolean; client?: RexClient } & Record<string, unknown> = {}) {
+    const asked: string[] = [];
+    const call = (name: string, answer: unknown) => async () => (asked.push(name), typeof o[name] === 'function' ? (o[name] as () => unknown)() : answer);
+    const client = o.client ?? plain;
+    return {
+      asked,
+      listBlocks: call('listBlocks', [{ block_id: 'b0', flavor: CANVAS }, { block_id: 'b1', flavor: 'flavor' in o ? o.flavor : TERMINAL }]),
+      serverStatus: call('serverStatus', { api_revision: o.revision ?? TESTED_API_REVISION, plugins }),
+      offers: call('offers', o.offers ?? true),
+      shellCommand: (args: string[]) => client.shellCommand(args),
+    } as never as Parameters<typeof launchNotes>[0] & { asked: string[] };
+  }
+  const notes = (r: Parameters<typeof launchNotes>[0], run = opened('shell', 'wait')) => launchNotes(r, run, { prefs: rex, platform: 'darwin' });
+  const OLD = [plugin({ version: '0.3.0' })];
 
   it('names gates only where the workflow has one; holds and the end always', async () => {
     expect(launchAlertLines(rex, 'OPEN', false, 'darwin')).toEqual([
@@ -139,37 +147,92 @@ describe('a launch', () => {
     const onlyGate = { ...rex, hold: ['macos' as const], finish: [] };
     expect(launchAlertLines(onlyGate, 'OPEN', false, 'darwin')).toEqual([]);
     expect(launchAlertLines(onlyGate, 'OPEN', true, 'darwin')[0]).toContain('of: gate (');
-    const native = { listBlocks: async () => [{ block_id: 'b1', flavor: 'com.rexwf.canvas' }] } as never;
-    expect((await silentLaunch(native, run, false, rex, 'darwin'))[0]).toContain('of: hold, finish (');
+    expect(canvasAlertNotes(onlyGate, false, 'darwin')).toEqual([]);
+    expect(canvasAlertNotes(onlyGate, true, 'darwin')[0]).toContain('(gate)');
+    expect(canvasAlertNotes(rex, false, 'linux')[0]).toBe('No alerts from here (hold, finish): see Needs You');
+    const native = at([plugin()], { flavor: CANVAS });
+    expect((await notes(native))[0]).toBe('nothing alerts you of: hold, finish (it opened as a Canvas block). What waits is in Needs You: rex block new com.rexwf.needs_you');
+    expect((await notes(native, opened('shell', 'gate')))[0]).toContain('of: gate, hold, finish (');
+    expect(await launchNotes(native, opened('gate'), { prefs: { gate: ['macos'], hold: [], finish: ['sound'] }, platform: 'darwin' })).toEqual([]);
   });
 
-  const plugin = (o: object = {}) => ({ name: 'rex-wf', pid: 1, version: PLUGIN_VERSION, creators: ['com.rexwf'], ...o });
-  /** A Rex where the run opened as `flavor`, with these plugins. */
-  const at = (plugins: object[] | null, o: { flavor?: string; revision?: number; offers?: boolean; status?: () => Promise<never> } = {}) => ({
-    listBlocks: async () => [{ block_id: 'b1', flavor: o.flavor ?? 'com.superlogical.terminal.shell' }],
-    serverStatus: o.status ?? (async () => ({ api_revision: o.revision ?? TESTED_API_REVISION, plugins })),
-    offers: async () => o.offers ?? true,
-  }) as never;
+  it('asks for the blocks once, and for the plugin only of a run in a terminal', async () => {
+    const native = at(OLD, { flavor: CANVAS });
+    expect(await notes(native)).toHaveLength(2);
+    expect(native.asked).toEqual(['listBlocks']);
+    const terminal = at([plugin()]);
+    expect(await notes(terminal)).toHaveLength(1);
+    expect(terminal.asked).toEqual(['listBlocks', 'serverStatus', 'offers']);
+    // A type that is something else, or that Rex does not name, is not called a terminal.
+    for (const flavor of [undefined, 'com.superlogical.viewer.file']) {
+      const other = at(OLD, { flavor });
+      expect(await notes(other)).toEqual([]);
+      expect(other.asked).toEqual(['listBlocks']);
+    }
+  });
 
-  it.each<[string, never, RegExp, boolean]>([
-    ['the plugin is of another protocol', at([plugin({ version: '0.3.0' })]), /the running plugin is version 0\.3\.0, and this rex-wf needs 0\.3\.2/, true],
-    ['the plugin is down', at([plugin({ creators: [], availability: { state: 'unavailable', message: 'it\ncrashed' } })]), /block: it crashed\. /, true],
-    ['Rex does not have the block', at([plugin()], { offers: false }), /Rex does not offer com\.rexwf\.canvas/, true],
-    ['another Rex, which a restart of the plugin does not change', at([plugin()], { revision: 70 }), /Rex API revision 70 was not tested/, false],
-    ['nothing that can be told from here', at([plugin()]), /rex-wf doctor$/, false],
-  ])('in a terminal says why, on one line, and what helps: %s', async (_what, rexAt, why, restart) => {
-    const note = await fallbackNote(rexAt, run);
+  const RESTART = /rex api call server\.plugin_restart '\{"name":"rex-wf"\}'$/;
+  it.each<[string, ReturnType<typeof at>, RegExp, boolean]>([
+    ['the plugin is of another protocol', at(OLD), /the running plugin is version 0\.3\.0, and this rex-wf needs 0\.3\.2.*\. Restart the plugin: /, true],
+    ['the plugin is down', at([plugin({ creators: [], availability: { state: 'unavailable', message: 'it\ncrashed' } })]), /block: it crashed\. Once that is repaired, start the plugin again: /, true],
+    ['Rex does not have the block', at([plugin()], { offers: false }), /Rex does not offer com\.rexwf\.canvas; rex-wf doctor says more\. To try again: /, true],
+    ['another Rex, which a restart of the plugin does not change', at([plugin()], { revision: 70 }), /Rex API revision 70 was not tested.*; rex-wf doctor says more$/, false],
+    ['the same with an old plugin, too', at(OLD, { revision: 70 }), /Rex API revision 70 was not tested/, false],
+    ['the plugin has another state folder', at([plugin({ creators: [], availability: { state: 'unavailable' }, last_error: { plugin_message: `com.rexwf.canvas: ${OTHER_STATE}` } })]), /another rex-wf state folder\. Set the REX_WF_STATE_DIR that it has: rex-wf doctor/, false],
+    ['nothing that can be told from here', at([plugin()]), /the plugin runs, but did not make one; rex-wf doctor says more$/, false],
+  ])('in a terminal says why, on one line, and only what helps: %s', async (_what, r, why, restart) => {
+    const [note, ...more] = await notes(r);
+    expect(more).toEqual([]);
     expect(note).toMatch(/^opened in a terminal, not as a Canvas block: [^\n]+$/);
     expect(note).toMatch(why);
-    expect(note!.split(RESTART_COMMAND)).toHaveLength(restart ? 2 : 1);
+    if (restart) expect(note).toMatch(RESTART);
+    else expect(note).not.toContain('plugin_restart');
   });
 
-  it('says nothing of it as a Canvas block, without the plugin, or where Rex does not say', async () => {
-    expect(await fallbackNote(at([plugin({ version: '0.3.0' })], { flavor: 'com.rexwf.canvas' }), run)).toBeNull();
-    for (const none of [null, [], [{ name: 'other' }]]) expect(await fallbackNote(at(none), run)).toBeNull();
-    expect(await fallbackNote(at([], { status: async () => Promise.reject(new Error('x')) }), run)).toBeNull();
-    expect(await fallbackNote(at([plugin({ version: '0.3.0' })]), { rex_session: 's1', canvas_block: null })).toBeNull();
-    expect(await fallbackNote(at([plugin({ version: '0.3.0' })]), { rex_session: 's1', canvas_block: 'gone' })).toBeNull();
+  it('names the server that was asked, whatever the shell of the user has set', async () => {
+    const env = { REX_WF_REX_SERVER: "unix:///tmp/it's mine.sock", REX_SERVER: 'unix:///tmp/other.sock', REX_WF_REX_BIN: '/opt/my rex/rex' };
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+    try {
+      const client = new RexClient({ autostart: false });
+      const [restart] = await notes(at(OLD, { client }));
+      const [needsYou] = await notes(at([plugin()], { client, flavor: CANVAS }));
+      for (const [note, ...args] of [[restart!, 'api', 'call', 'server.plugin_restart', '{"name":"rex-wf"}'], [needsYou!, 'block', 'new', 'com.rexwf.needs_you']] as const) {
+        const command = note.slice(note.indexOf("'/opt/"));
+        // As a shell reads it.
+        expect(execFileSync('/bin/sh', ['-c', `printf '%s\\n' ${command}`], { encoding: 'utf8' }).trimEnd().split('\n')).toEqual([env.REX_WF_REX_BIN, '-S', env.REX_WF_REX_SERVER, '--autostart=false', ...args]);
+        expect(note).not.toContain('other.sock');
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('says nothing without the plugin, or of a run without a canvas', async () => {
+    for (const none of [null, undefined, [], [{ name: 'other' }]]) expect(await notes(at(none))).toEqual([]);
+    for (const run of [{ canvas_block: null }, { rex_session: null }, { canvas_block: 'gone' }]) expect(await notes(at(OLD), { ...opened(), ...run })).toEqual([]);
+  });
+
+  it('never fails, whatever Rex answers', async () => {
+    const no = () => Promise.reject(new Error('x'));
+    for (const plugins of [{}, 7, 'x', [null], [7], [plugin({ creators: 7, last_error: 'x' })], [plugin({ version: { a: 1 } })]]) expect(Array.isArray(await notes(at(plugins)))).toBe(true);
+    for (const plugins of [{}, 7, 'x', [null], [7]]) expect(await notes(at(plugins))).toEqual([]);
+    for (const what of [{ listBlocks: no }, { listBlocks: () => null }, { listBlocks: () => ({}) }, { serverStatus: no }, { serverStatus: () => null }, { serverStatus: () => 'x' }]) expect(await notes(at(OLD, what)), JSON.stringify(Object.keys(what))).toEqual([]);
+    expect(await notes(at([plugin()], { offers: no as never }))).toHaveLength(1);
+  });
+
+  it.each(['listBlocks', 'serverStatus', 'offers'])('does not wait for a Rex that never answers (%s)', async (what) => {
+    vi.useFakeTimers();
+    try {
+      let said: string[] | null = null;
+      void notes(at([plugin()], { [what]: () => new Promise(() => {}) })).then((x) => (said = x));
+      await vi.advanceTimersByTimeAsync(NOTES_MS - 1);
+      expect(said).toBeNull();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(said).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

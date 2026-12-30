@@ -5,11 +5,11 @@
 import { releaseLock, tryLock } from '../engine/fsutil.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { daemonPidFile } from '../engine/paths.ts';
-import { type NotifyPrefs, launchAlertLines, readNotifyPrefs } from '../engine/notify.ts';
+import { type NotifyPrefs, hasGates, launchAlertLines, readNotifyPrefs } from '../engine/notify.ts';
 import { pluginCapability } from '../engine/presentationHost.ts';
 import { stopRunOffline } from '../engine/reconciler.ts';
-import type { RexClient } from '../engine/rexClient.ts';
-import { CANVAS, NEEDS_YOU, PLUGIN_NAME, RESTART_COMMAND, TESTED_API_REVISION, flavorName } from '../plugin/contract.ts';
+import { type RexClient, TERMINAL } from '../engine/rexClient.ts';
+import { CANVAS, NEEDS_YOU, RESTART_ARGS, flavorName } from '../plugin/contract.ts';
 import { type RunSnapshot, targetOf } from '../schema/ipc.ts';
 import { plainText } from './checks.ts';
 
@@ -56,35 +56,53 @@ export async function abandonRun(repo: string, runId: string, startedAt: string,
   }
 }
 
-type Launched = Pick<RunSnapshot, 'rex_session' | 'canvas_block'>;
+type Launched = Pick<RunSnapshot, 'rex_session' | 'canvas_block' | 'nodes'>;
+type LaunchRex = Pick<RexClient, 'listBlocks' | 'serverStatus' | 'offers' | 'shellCommand'>;
 
-/** The canvas that a run has just opened with; undefined: it has none, or Rex does not say. */
-async function canvasOf(rex: Pick<RexClient, 'listBlocks'>, run: Launched) {
-  if (!run.rex_session || !run.canvas_block) return undefined;
-  return (await rex.listBlocks(run.rex_session).catch(() => [])).find((b) => b.block_id === run.canvas_block);
+/** For how long a launch that has worked waits for what else there is to say of it. */
+export const NOTES_MS = 2500;
+
+/**
+ * What to say of a run that has just opened: that nothing alerts the user of it, or why it is not in a Canvas block
+ * although this Rex has the plugin. The run has started, whatever Rex says or does not say now: this never throws,
+ * and has nothing to say where it cannot tell, or not in time.
+ */
+export async function launchNotes(rex: LaunchRex, run: Launched, o: { prefs?: NotifyPrefs; platform?: string } = {}): Promise<string[]> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<string[]>((resolve) => (timer = setTimeout(resolve, NOTES_MS, [])));
+  return Promise.race([notesOf(rex, run, o), late]).catch(() => []).finally(() => clearTimeout(timer));
 }
 
-/** What to say of a run that has just opened as a Canvas block, where that leaves the user without any alert. Rex is only asked if so. */
-export async function silentLaunch(rex: Pick<RexClient, 'listBlocks'>, run: Launched, hasGates: boolean, prefs: NotifyPrefs = readNotifyPrefs(), platform: string = process.platform): Promise<string[]> {
-  const lines = launchAlertLines(prefs, `rex block new ${flavorName(NEEDS_YOU)}`, hasGates, platform);
-  return lines.length && (await canvasOf(rex, run))?.flavor === flavorName(CANVAS) ? lines : [];
+async function notesOf(rex: LaunchRex, run: Launched, { prefs, platform }: { prefs?: NotifyPrefs; platform?: string }): Promise<string[]> {
+  if (!run.rex_session || !run.canvas_block) return [];
+  const flavor = (await rex.listBlocks(run.rex_session)).find((b) => b.block_id === run.canvas_block)?.flavor;
+  if (flavor === flavorName(CANVAS)) return launchAlertLines(prefs ?? readNotifyPrefs(), rex.shellCommand(['block', 'new', flavorName(NEEDS_YOU)]), hasGates(run), platform);
+  if (flavor !== TERMINAL) return [];
+  const said = await fallbackReason(rex);
+  return said ? [`opened in a terminal, not as a Canvas block: ${said}`] : [];
 }
 
-/** Why a run opened in a terminal although this Rex has the plugin. Null: it did not, or nobody asked for the plugin here. */
-export async function fallbackNote(rex: Pick<RexClient, 'listBlocks' | 'serverStatus' | 'offers'>, run: Launched): Promise<string | null> {
-  const canvas = await canvasOf(rex, run);
-  if (!canvas || canvas.flavor === flavorName(CANVAS)) return null;
-  const status = await rex.serverStatus().catch(() => null);
-  if (!status?.plugins?.some((p) => p.name === PLUGIN_NAME)) return null;
-  const note = (why: string) => `opened in a terminal, not as a Canvas block: ${why}`;
-  const restart = `. Restart the plugin: ${RESTART_COMMAND}`;
-  const can = pluginCapability(status);
-  if (!can.ok) {
-    const why = plainText(can.why);
-    if (why.includes(RESTART_COMMAND)) return note(why);
-    // A restart of the plugin does not make another Rex of this one.
-    return note(`${why}${(status.api_revision ?? 0) === TESTED_API_REVISION ? restart : ''}`);
+/** Why there is no Canvas block, and what helps against just that. Null: nobody asked for one here, or Rex does not say. */
+async function fallbackReason(rex: LaunchRex): Promise<string | null> {
+  const doctor = 'rex-wf doctor says more';
+  const restart = rex.shellCommand(RESTART_ARGS);
+  const can = pluginCapability(await rex.serverStatus());
+  if (can.ok) {
+    const offered = await rex.offers(flavorName(CANVAS)).catch(() => true);
+    return offered ? `the plugin runs, but did not make one; ${doctor}` : `Rex does not offer ${flavorName(CANVAS)}; ${doctor}. To try again: ${restart}`;
   }
-  if (!(await rex.offers(flavorName(CANVAS)).catch(() => true))) return note(`Rex does not offer ${flavorName(CANVAS)}${restart}`);
-  return note('the plugin runs, but did not make one. More: rex-wf doctor');
+  const why = plainText(can.why);
+  switch (can.cause) {
+    case 'unknown':
+    case 'unregistered':
+      return null;
+    case 'revision':
+      return `${why}; ${doctor}`; // the plugin started again meets the same Rex
+    case 'foreign':
+      return `${why}. Set the REX_WF_STATE_DIR that it has: ${doctor}`; // and here the same folder
+    case 'down':
+      return `${why}. Once that is repaired, start the plugin again: ${restart}`;
+    case 'outdated':
+      return `${why}. Restart the plugin: ${restart}`;
+  }
 }

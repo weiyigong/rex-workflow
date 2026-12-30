@@ -226,8 +226,8 @@ export type NodeView = {
   choices?: { id: string; label: string; key?: string; note: string; landing: boolean }[];
   usage?: { input: number; cache_read: number; cache_write: number; output: number } | null;
   ui?: { x?: number; y?: number; order?: number } | null;
-  /** A wait step that is waiting now: for which signal, until when (null: for as long as it takes), and what to call to send it. */
-  wait?: { signal: string; deadline: string | null; command: string };
+  /** A wait step that is waiting now: for which signal, until when (null: for as long as it takes), and what to call to send it (shown by `signalHelp`), with what type of data. */
+  wait?: { signal: string; deadline: string | null; command: string; data?: Record<string, string> };
   /** End nodes: how the run ends there (absent from older daemons). */
   outcome?: 'completed' | 'stopped' | 'failed';
   /** A gate's review diff, once it was tried (absent while it was not, for a gate without one, and from older daemons). */

@@ -6,6 +6,7 @@
 import { attentionReason, isQuiet } from '../schema/attention.ts';
 import { type DeliveryKind, type EdgeDelivery, type NodeView, type RunSnapshot, orderedArtifacts } from '../schema/ipc.ts';
 import { displayCommand } from '../schema/shell.ts';
+import { signalHelp } from '../schema/signal.ts';
 import { FAILURE_PORT, type NodeType } from '../schema/workflow.ts';
 import { stageTitle } from './calm.ts';
 import { type ControlId, commonName, decisionPage } from './inspectorDecision.ts';
@@ -188,8 +189,9 @@ export class StepInspectorModel {
     const out: Row<ItemId>[] = [];
     if (wait) {
       const until = wait.deadline ? `It gives up in ${duration({ started_at: new Date(this.o.now).toISOString(), finished_at: wait.deadline }, this.o.now)} and goes on over "timeout".` : 'It has no time limit.';
+      const { command, fill } = signalHelp(wait);
       // As it stands, a row that starts further in would cut a long word in two when it is copied.
-      out.push({ l: [piece('  Send it with', 'fg')], r: [piece('enter', 'fg', true)], id: 'signal' }, ...commandLines(wait.command, w).map((t): Row<never> => ({ l: [piece(t, 'fg')] })), GAP, ...prose(until, w));
+      out.push({ l: [piece('  Send it with', 'fg')], r: [piece('enter', 'fg', true)], id: 'signal' }, ...commandLines(command, w).map((t): Row<never> => ({ l: [piece(t, 'fg')] })), GAP, ...(fill ? [...prose(`${fill[0]!.toUpperCase()}${fill.slice(1)}.`, w), GAP] : []), ...prose(until, w));
     }
     const def = this.facts.step(n.id);
     if (n.type === 'shell' && def && (def.cmd !== undefined || def.argv)) {

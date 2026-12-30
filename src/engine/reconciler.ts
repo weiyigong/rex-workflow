@@ -15,7 +15,7 @@ import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, checkSignalData, formatTicket } from '../schema/io.ts';
 import { type ConfirmInfo, type DiffStatus, type GateAnswer, type IpcMethods, type NodeView, type RunSnapshot, WHOLE_DECISIONS } from '../schema/ipc.ts';
 import { displayCommand, runsNothing, testCommand } from '../schema/shell.ts';
-import { isoTime, signalCommand, signalIdProblem, waitDeadline } from '../schema/signal.ts';
+import { isoTime, signalCommand, signalFields, signalIdProblem, waitDeadline } from '../schema/signal.ts';
 import { SHELL_RESULT_VAR, type ShellRunVar, parseTemplate } from '../schema/template.ts';
 import { type AgentNode, type GateNode, type ShellNode, type WaitNode, type Workflow, type WorkflowNode, agentVerdicts, agentWorkspace, copiedPaths, gateChoices, isJsonShell, parseCwd, parseFrozenWorkflow, parseSession, portPriority } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
@@ -3280,7 +3280,7 @@ export class RunHost {
           : {}),
         usage: lastUsage,
         ui: (def.ui as { x?: number; y?: number } | undefined) ?? null,
-        ...(def.type === 'wait' && n.phase === 'active' && !s.ended ? { wait: { signal: def.signal, deadline: isoTime(this.deadlineOf(def)), command: signalCommand(this.runId, s.startedAt, def, n.iter) } } : {}),
+        ...(def.type === 'wait' && n.phase === 'active' && !s.ended ? { wait: { signal: def.signal, deadline: isoTime(this.deadlineOf(def)), command: signalCommand(this.runId, s.startedAt, def, n.iter), data: signalFields(def) } } : {}),
         ...(def.type === 'end' ? { outcome: def.outcome } : {}),
         ...(def.type === 'gate' && n.iter ? diffOf(this.reviewOf(def.id, n.iter)) : {}),
         ...this.artifactsOf(def.id),

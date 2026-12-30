@@ -1,7 +1,7 @@
 /** `rex-wf doctor`: who answers at the daemon's socket, and whether it is of this checkout. It says `hello` and nothing else. */
 import fs from 'node:fs';
-import { IpcClient } from '../engine/ipcClient.ts';
-import { daemonLogFile, daemonPidFile, daemonSocket } from '../engine/paths.ts';
+import { IpcClient, stopCommand } from '../engine/ipcClient.ts';
+import { daemonLogFile, daemonSocket } from '../engine/paths.ts';
 import { CANVAS, flavorName } from '../plugin/contract.ts';
 import { type DaemonFeature, PROTOCOL_VERSION } from '../schema/ipc.ts';
 import { APP_VERSION, buildId, isVerifiedBuild } from '../version.ts';
@@ -46,17 +46,6 @@ class DaemonProblem extends Error {
     this.hint = hint;
     this.status = status;
   }
-}
-
-/** The daemon writes its pid down. Another one there means that `hello` names a process that is not this daemon. */
-function stopCommand(pid: number | null): string | null {
-  if (pid === null) return null;
-  try {
-    if (fs.readFileSync(daemonPidFile(), 'utf8').trim() !== String(pid)) return null;
-  } catch {
-    /* it is not written down */
-  }
-  return `kill ${pid}`;
 }
 
 /** How a daemon that is not of this checkout is replaced, without a run that is lost. */

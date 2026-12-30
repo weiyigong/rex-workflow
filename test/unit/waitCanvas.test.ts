@@ -1,5 +1,10 @@
 /** Phase 4d as it is seen: the pill in cells and pixels, how a waiting step reads, its form, and the command to copy. */
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { parseSignalArgs } from '../../src/cli/signal.ts';
 import { CanvasApp } from '../../src/canvas/app.ts';
 import { Screen } from '../../src/canvas/buffer.ts';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
@@ -12,14 +17,22 @@ import { presetOf } from '../../src/canvas/presets.ts';
 import { ICON, buildScene, drawGraph, palette, statusStyle } from '../../src/canvas/renderer.ts';
 import { boxSize, outlinePx, sdOutline } from '../../src/canvas/shapes.ts';
 import type { NodeView } from '../../src/schema/ipc.ts';
+import { signalCommand, signalFields } from '../../src/schema/signal.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
 import { ch, editorHarness, named, opts, savedFile, toolCell } from './helpers/editorHarness.ts';
 import { run, setupBlocks } from './helpers/plugin.ts';
 
 const T0 = Date.parse('2026-01-01T00:00:00.000Z');
-const COMMAND = 'rex-wf signal --run r1 --node w --iter 1 --signal-id w-1 --data build=<string>';
+type Fields = Record<string, 'string' | 'number' | 'boolean' | 'node_ref'>;
+/** What a snapshot has of a step `w` that waits for these data. */
+const told = (fields: Fields, runId = 'r1') => {
+  const node = { id: 'w', data_schema: Object.fromEntries(Object.entries(fields).map(([k, type]) => [k, { type }])) };
+  return { command: signalCommand(runId, null, node, 1), data: signalFields(node)! };
+};
+const { command: COMMAND, data: FIELDS } = told({ build: 'string' });
+const LONG = told({ build: 'string', a_rather_long_name_for_a_field: 'string', last: 'number' });
 const waiting = (o: Partial<NodeView> = {}, deadline: string | null = '2026-01-01T01:00:00.000Z'): NodeView =>
-  ({ id: 'w', type: 'wait', label: 'CI', status: 'waiting', iter: 1, started_at: '2026-01-01T00:00:00.000Z', finished_at: null, detail: 'for signal ci.done', wait: { signal: 'ci.done', deadline, command: COMMAND }, ...o }) as NodeView;
+  ({ id: 'w', type: 'wait', label: 'CI', status: 'waiting', iter: 1, started_at: '2026-01-01T00:00:00.000Z', finished_at: null, detail: 'for signal ci.done', wait: { signal: 'ci.done', deadline, command: COMMAND, data: FIELDS }, ...o }) as NodeView;
 
 describe('its card', () => {
   const box = { type: 'wait', ...boxSize({ type: 'wait', label: 'Wait' }) };
@@ -79,6 +92,58 @@ describe('how a waiting step reads', () => {
     }
   });
 
+  it('what is in quotes stays in one piece', () => {
+    expect(commandLines("x --data continuous_integration_status='a b' y", 32)).toEqual(['x --data \\', "continuous_integration_status=\\", "'a b' y"]);
+    expect(commandLines("x 'a b c d e f g h' y", 10)).toEqual(['x \\', "'a b c d e f g h' \\", 'y']);
+    expect(commandLines("it's a b", 4)).toEqual(["it'\\", 's \\', 'a b']); // no quote ends it
+  });
+
+  /** What `rex-wf` gets as arguments when `shell` reads `text`. */
+  function argsIn(shell: string, text: string): string[] {
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-args-'));
+    try {
+      fs.writeFileSync(path.join(bin, 'rex-wf'), '#!/bin/sh\nprintf \'%s\\0\' "$@"\n', { mode: 0o755 });
+      return execFileSync(shell, ['-c', text], { encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin` } }).split('\0').slice(0, -1);
+    } finally {
+      fs.rmSync(bin, { recursive: true, force: true });
+    }
+  }
+  /** As somebody does it who types ` ='…'` after each name on the screen, wherever a line ends in it. */
+  const fillIn = (text: string, values: Record<string, string>) =>
+    Object.entries(values).reduce((t, [k, v]) => t.replace(new RegExp(`(--data (?:\\\\\\n)?${[...k].join('(?:\\\\\\n)?')})(?=[ \\n]|$)`), (at) => `${at}='${v}'`), text);
+
+  it.each(['/bin/sh', '/bin/bash', '/bin/zsh'].filter((s) => fs.existsSync(s)))('%s reads the lines of a small canvas as one command: refused as it is, right once it is filled in', (shell) => {
+    const { command } = told({ continuous_integration_status: 'string', ['k'.repeat(32)]: 'number', green: 'boolean', by: 'node_ref' }, 'nightly-1');
+    const values = { continuous_integration_status: 'ok, <all of it>', ['k'.repeat(32)]: '-12.4', green: 'true', by: 'push' };
+    const { by: _by, ...some } = values;
+    for (const w of [14, 20, 32, 40, 72]) {
+      const text = commandLines(command, w).join('\n');
+      const plain = argsIn(shell, text);
+      expect(plain, `${w}`).toEqual(command.split(' ').slice(1));
+      expect(() => parseSignalArgs(plain.slice(1)), `${w}`).toThrow(/--data expects KEY=VALUE \(got "continuous_integration_status"\)/);
+      expect(() => parseSignalArgs(argsIn(shell, fillIn(text, some)).slice(1)), `${w}`).toThrow(/--data expects KEY=VALUE \(got "by"\)/);
+      expect(parseSignalArgs(argsIn(shell, fillIn(text, values)).slice(1)), `${w}`).toMatchObject({ run_id: 'nightly-1', node: 'w', iter: 1, signal_id: 'w-1', data: values });
+      // Values that were there before the lines were made.
+      const filled = argsIn(shell, commandLines(fillIn(command, values), w).join('\n'));
+      expect(parseSignalArgs(filled.slice(1)).data, `${w}`).toEqual(values);
+    }
+  }, 60_000);
+
+  it('the command of an older daemon is shown without its placeholders, in the canvas and in the Monitor', async () => {
+    for (const q of ['', "'"]) {
+      const old = { signal: 'ci.done', deadline: null, command: `rex-wf signal --run r1 --node w --iter 1 --signal-id w-1 --data build=${q}<string>${q} --data ms=${q}<number>${q}` };
+      const { a } = canvas([waiting({ wait: old })]);
+      await a.open();
+      const t = await setupBlocks([run('r1', [waiting({ wait: old })])]);
+      const b = await t.open('m', 'monitor', { run: 'r1' }, 160, 20);
+      for (const text of [a.scr.dump(), b.screen()]) {
+        expect(text).toMatch(/--data build --data ms/);
+        expect(text).toMatch(/ill each --data with =VALUE \(build: string, ms: number\)/);
+        expect(text).not.toMatch(/=.?</);
+      }
+    }
+  });
+
   it('the words of a wait are verdicts like any other when a command or an agent says them', () => {
     const said = (status: string, type: string, finished_at: string | null = '2026-01-01T00:00:05.000Z') => waiting({ type, status, finished_at, wait: undefined } as never);
     for (const status of ['waiting', 'timeout']) for (const type of ['shell', 'agent']) {
@@ -115,13 +180,14 @@ describe('how a waiting step reads', () => {
     const text = a.scr.dump();
     expect(text).toContain('CI waits for signal ci.done');
     expect(text).toContain('rex-wf signal --run r1 --node w --iter 1');
-    expect(text).toContain('--data build=<string>');
+    expect(text).toMatch(/--data build +│/);
+    expect(text).toContain('Fill each --data with =VALUE (build: string).');
     expect(call).not.toHaveBeenCalled();
   });
 
   it('all of the command can be read in a small canvas, also in one that gets smaller meanwhile', async () => {
-    const long = `${COMMAND} --data a_rather_long_name_for_a_field=<string> --data last=<number>`;
-    const { a, key, text } = canvas([waiting({ wait: { signal: 'ci.done', deadline: null, command: long } })], 80, 14);
+    const long = LONG.command;
+    const { a, key, text } = canvas([waiting({ wait: { signal: 'ci.done', deadline: null, ...LONG } })], 80, 14);
     /** The text in the box, from its top to its bottom, a line at a time. */
     const read = async () => {
       const seen: string[] = [];
@@ -141,7 +207,7 @@ describe('how a waiting step reads', () => {
       a.scr.resize(cols, rows);
       const seen = await read();
       const from = seen.findIndex((l) => l.startsWith('rex-wf signal'));
-      const to = seen.findIndex((l) => l.endsWith('last=<number>'));
+      const to = seen.findIndex((l) => /(^| )last$/.test(l));
       expect(seen.slice(from, to + 1).map((l) => l.replace(/\\$/, '')).join(''), `${cols}x${rows}\n${seen.join('\n')}`).toBe(long);
     }
     await key('esc');
@@ -180,13 +246,14 @@ describe('how a waiting step reads', () => {
       const said = b.lines().map((l: string) => l.trim());
       for (const word of COMMAND.split(' ')) expect(said.join(' '), `${id} ${word}`).toContain(word);
       expect((await b.list()).items).toMatchObject([{ status: 'waiting', wait: { signal: 'ci.done', command: COMMAND } }]);
+      expect(said.join(' ')).toContain('fill each --data with =VALUE (build: string)');
     }
   });
 });
 
 describe('the Monitor in a small pane', () => {
-  const long = `${COMMAND} --data a_rather_long_name_for_a_field=<string> --data last=<number>`;
-  const nodes = [waiting({ wait: { signal: 'ci.done', deadline: null, command: long } }), waiting({ id: 'v', label: 'Other', wait: { signal: 'v.done', deadline: null, command: 'rex-wf signal --run r1 --node v' } })];
+  const long = LONG.command;
+  const nodes = [waiting({ wait: { signal: 'ci.done', deadline: null, ...LONG } }), waiting({ id: 'v', label: 'Other', wait: { signal: 'v.done', deadline: null, command: 'rex-wf signal --run r1 --node v' } })];
   const WHEEL = '\x1b[<65;5;3M';
 
   for (const [cols, rows] of [[80, 14], [40, 6]] as const) for (const [how, key] of [['PgDn', '\x1b[6~'], ['the wheel', WHEEL]] as const)
@@ -206,13 +273,13 @@ describe('the Monitor in a small pane', () => {
     const t = await setupBlocks([run('r1', [nodes[0]!])]);
     const b = await t.open('small', 'monitor', { run: 'r1' }, 40, 6);
     expect(b.screen()).toContain('CI');
-    expect(b.screen()).not.toContain('last=<number>');
+    expect(b.screen()).not.toContain('last: number)');
     await b.type('\x1b[F');
-    expect(b.screen()).toContain('last=<number>');
+    expect(b.screen()).toContain('last: number)');
     await b.type('\x1b[H');
-    expect(b.screen()).not.toContain('last=<number>');
+    expect(b.screen()).not.toContain('last: number)');
     for (let i = 0; i < 12; i++) await b.call('select_next');
-    expect(b.screen()).toContain('last=<number>');
+    expect(b.screen()).toContain('last: number)');
     expect((await b.list()).selected).toBe('r1/w');
     for (let i = 0; i < 12; i++) await b.call('select_previous');
     expect(b.screen()).toContain('rex-wf signal');

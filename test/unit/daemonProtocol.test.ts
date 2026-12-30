@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { Daemon } from '../../src/engine/daemon.ts';
 import { DaemonVersionError, IpcClient, connectDaemon } from '../../src/engine/ipcClient.ts';
@@ -134,6 +134,15 @@ function expectNotRegistered(repo: string, runId: string): void {
   expect(fs.existsSync(runsJson) ? fs.readFileSync(runsJson, 'utf8') : '').not.toContain(runId);
 }
 
+/**
+ * What each refusal of a daemon of another version has to say, written out here and not taken from the code: what is
+ * wrong, that its runs come first, and only then what stops it, and what to do after that.
+ */
+function drainsFirst(said: string, why: string, then = '', pid = 4242): void {
+  expect(said).toContain(`${why}; finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill ${pid} (it restarts on demand)${then}`);
+  expect(said).not.toMatch(/stop it: kill|picks its runs up/i);
+}
+
 describe('daemon protocol negotiation', () => {
   for (const protocol of [PROTOCOL_VERSION, PROTOCOL_VERSION - 1]) it(`doctor sends only hello to a running protocol ${protocol} daemon`, async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
@@ -184,12 +193,84 @@ describe('daemon protocol negotiation', () => {
     skip(!!noSockets, noSockets ?? undefined);
     const report = `/${'a-long-folder/'.repeat(12)}report.md`;
     const node = (id: string, type: string, detail: string) => ({ id, type, status: 'done', iter: 1, detail });
-    const nodes = [node('rep', 'report', report), node('long', 'agent', 'x'.repeat(81)), node('fits', 'agent', 'y'.repeat(80)), node('two', 'agent', 'first\nsecond')];
+    const more: [type: string, detail: string, shown: string][] = [
+      ['agent', `${'a'.repeat(79)}🧪`, `${'a'.repeat(79)}…`], // it is two columns wide, and stays whole or goes
+      ['agent', `${'a'.repeat(78)}🧪`, `${'a'.repeat(78)}🧪`],
+      ['agent', `${'a'.repeat(79)}e\u0301bc`, `${'a'.repeat(79)}e\u0301…`],
+      ['agent', `${'a'.repeat(78)}👩‍🔬 and more`, `${'a'.repeat(78)}👩‍🔬…`],
+      ['agent', 'one\r\ntwo', 'one…'],
+      ['agent', 'one\r\n\r\n', 'one'],
+      ['agent', 'a\x1b[31mb\rc\td\u202ee', 'a\\u001b[31mb\\rc\\td\\u202ee'],
+      ['report', '/a\nb/🧪\r/\x1b]0;x\x07/report.md', '/a\\nb/🧪\\r/\\u001b]0;x\\u0007/report.md'],
+    ];
+    const nodes = [node('rep', 'report', report), node('long', 'agent', 'x'.repeat(81)), node('fits', 'agent', 'y'.repeat(80)), node('two', 'agent', 'first\nsecond'), ...more.map(([type, detail], i) => node(`m${i}`, type, detail))];
     await fakeDaemon(PROTOCOL_VERSION, 4242, () => ({ runs: [{ run_id: 'r', workflow: 'w', state: 'running', nodes }] }), [...DAEMON_FEATURES]);
     const r = await runCli(stateDir, ['status', '--all']);
     expect(r.code, r.stderr).toBe(0);
-    expect(r.stdout.split('\n').flatMap((l) => l.split('  — ').slice(1))).toEqual([report, `${'x'.repeat(80)}…`, 'y'.repeat(80), 'first']);
+    expect(r.stdout.split('\n').flatMap((l) => l.split('  — ').slice(1))).toEqual([report, `${'x'.repeat(80)}…`, 'y'.repeat(80), 'first…', ...more.map(([, , shown]) => shown)]);
   });
+
+  it('status shows the command of a daemon from before without its placeholders, and --json what the daemon said', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const at = (id: string, command: string, more: object = {}) => ({ id, type: 'wait', status: 'waiting', iter: 1, detail: null, started_at: '2026-01-01T00:00:00.000Z', wait: { signal: 's', deadline: null, command, ...more } });
+    const nodes = [at('bare', 'rex-wf signal --node bare --data score=<number> --data status=<string>'), at('quoted', "rex-wf signal --node quoted --data status='<string>'"), at('new', 'rex-wf signal --node new --data by', { data: { by: 'step' } }), at('none', 'rex-wf signal --node none')];
+    await fakeDaemon(PROTOCOL_VERSION, 4242, () => ({ runs: [{ run_id: 'r', workflow: 'w', state: 'running', nodes }] }), [...DAEMON_FEATURES]);
+    const { stdout } = await runCli(stateDir, ['status', '--all']);
+    expect(stdout.split('\n').filter((l) => /signal --node|fill/.test(l)).map((l) => l.trim())).toEqual([
+      'send it: rex-wf signal --node bare --data score --data status', 'fill each --data with =VALUE (score: number, status: string)',
+      'send it: rex-wf signal --node quoted --data status', 'fill each --data with =VALUE (status: string)',
+      'send it: rex-wf signal --node new --data by', 'fill each --data with =VALUE (by: step)',
+      'send it: rex-wf signal --node none',
+    ]);
+    expect(JSON.parse((await runCli(stateDir, ['status', '--all', '--json'])).stdout)[0].nodes).toEqual(nodes);
+  });
+
+  it.each<[string, object]>([
+    ['plugins that are no list', { api_revision: 70, plugins: {} }],
+    ['plugins that are none', { api_revision: 69, plugins: [null, 7] }],
+    ['nothing', {}],
+  ])('a run that has started is said to have, when Rex answers with %s', async (_what, answer) => {
+    if (noSockets) return expect(noSockets).toBeNull();
+    const rex = path.join(stateDir, 'rex');
+    const answers = { 'server.status': answer, 'session.list_blocks': { blocks: [{ block_id: 'b1', flavor: 'com.superlogical.terminal.shell' }] } };
+    fs.writeFileSync(rex, `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(path.join(stateDir, 'asked'))}, process.argv.at(-2) + '\\n');\nconsole.log(JSON.stringify(${JSON.stringify(answers)}[process.argv.at(-2)] ?? {}));\n`, { mode: 0o755 });
+    const methods: string[] = [];
+    const snap = { run_id: 'late', workflow: 'w', state: 'running', rex_session: 's1', canvas_block: 'b1', nodes: [] };
+    await fakeDaemon(PROTOCOL_VERSION, 4242, (m) => (methods.push(m), { ok: true, runs: [snap] }), [...DAEMON_FEATURES]);
+    const { repo } = gitRepo();
+    try {
+      fs.writeFileSync(path.join(repo, 'wf.json'), JSON.stringify({ version: 1, name: 'w', nodes: [{ id: 'start', type: 'start' }, { id: 's', type: 'shell', cmd: 'true' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 's' }, { from: 's.ok', to: 'done' }] }));
+      const r = await runCli(repo, ['run', './wf.json', '--input', 'x', '--run-id=late'], { REX_WF_REX_BIN: rex });
+      expect([r.code, r.stderr]).toEqual([0, expect.not.stringContaining('is not a function')]);
+      expect(r.stdout).toContain('started late');
+      expect(methods.filter((m) => m === 'start_run' || m === 'stop')).toEqual(['start_run']);
+      const asked = fs.readFileSync(path.join(stateDir, 'asked'), 'utf8').split('\n');
+      expect(asked.filter((m) => m === 'session.list_blocks')).toHaveLength(1);
+      expect(asked).toContain('server.status'); // it did get that far
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('a Rex that never answers holds up no run that has started, and is not left behind', async ({ skip }) => {
+    skip(!!noSockets, noSockets ?? undefined);
+    const [rex, pids] = [path.join(stateDir, 'rex'), path.join(stateDir, 'pids')];
+    fs.writeFileSync(rex, `#!/bin/sh\necho $$ >> '${pids}'\nexec sleep 30\n`, { mode: 0o755 });
+    await fakeDaemon(PROTOCOL_VERSION, 4242, () => ({ ok: true, runs: [{ run_id: 'late', rex_session: 's1', canvas_block: 'b1', nodes: [] }] }), [...DAEMON_FEATURES]);
+    const { repo } = gitRepo();
+    try {
+      fs.writeFileSync(path.join(repo, 'wf.json'), JSON.stringify({ version: 1, name: 'w', nodes: [{ id: 'start', type: 'start' }, { id: 's', type: 'shell', cmd: 'true' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 's' }, { from: 's.ok', to: 'done' }] }));
+      const t0 = Date.now();
+      const r = await runCli(repo, ['run', './wf.json', '--input', 'x', '--run-id=late'], { REX_WF_REX_BIN: rex });
+      expect([r.code, r.stdout], r.stderr).toEqual([0, expect.stringMatching(/started late[^\n]*\n {2}open it: [^\n]*\n$/)]);
+      expect(Date.now() - t0).toBeLessThan(15_000);
+      const asked = fs.readFileSync(pids, 'utf8').trim().split('\n').map(Number);
+      expect(asked).toHaveLength(1);
+      await vi.waitFor(() => expect(() => process.kill(asked[0]!, 0)).toThrow('ESRCH'), 3000);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it('refuses daemons that would drop what a landing or a control is pinned to (protocol 4)', async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
@@ -204,15 +285,36 @@ describe('daemon protocol negotiation', () => {
     await fakeDaemon(1, 4242);
     const err = await connectDaemon().catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DaemonVersionError);
-    expect((err as Error).message).toBe(`rex-wf daemon is an older version (protocol 1, this rex-wf needs ${PROTOCOL_VERSION}); finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill 4242 (it restarts on demand)`);
+    drainsFirst((err as Error).message, `rex-wf daemon is an older version (protocol 1, this rex-wf needs ${PROTOCOL_VERSION})`);
     // startDaemonProcess() would have opened the daemon log: the old daemon holds the lock anyway.
     expect(fs.existsSync(daemonLogFile())).toBe(false);
+  });
+
+  it.each<[string, unknown, string | null, boolean]>([
+    ['no pid is written down', 4242, null, true],
+    ['that very pid is', 4242, '4242\n', true],
+    ['another pid is', 4242, '4243\n', false],
+    ['the file of the pid is empty', 4242, '', false],
+    ['it says none', null, null, false],
+    ['it says a command', '1; touch x', null, false],
+    ['it says that of a group', -4242, null, false],
+    ['it says 0', 0, '0\n', false],
+    ['it says a part of one', 1.5, null, false],
+  ])('names a process to kill only if the daemon can be that one: %s', async (_what, pid, file, sure) => {
+    if (noSockets) return expect(noSockets).toBeNull();
+    if (file !== null) fs.writeFileSync(path.join(stateDir, 'daemon.pid'), file);
+    await fakeDaemon(1, pid as number);
+    const { message } = (await connectDaemon().catch((e: unknown) => e)) as Error;
+    if (sure) return drainsFirst(message, '(protocol 1, this rex-wf needs 5)');
+    expect(message).toMatch(/; finish or stop its active runs with the rex-wf that started it first; only once no run is active: .*rex-wf doctor/);
+    expect(message).not.toMatch(/kill|touch|4242|1\.5/);
   });
 
   it('a newer daemon is refused too', async ({ skip }) => {
     skip(!!noSockets, noSockets ?? undefined);
     await fakeDaemon(PROTOCOL_VERSION + 1, 7);
-    await expect(connectDaemon()).rejects.toThrow(`rex-wf daemon is a newer version (protocol ${PROTOCOL_VERSION + 1}, this rex-wf needs ${PROTOCOL_VERSION}); finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill 7 (it restarts on demand)`);
+    const err = (await connectDaemon().catch((e: unknown) => e)) as Error;
+    drainsFirst(err.message, `rex-wf daemon is a newer version (protocol ${PROTOCOL_VERSION + 1}, this rex-wf needs ${PROTOCOL_VERSION})`, '', 7);
   });
 
   it('a daemon speaking this protocol is accepted', async ({ skip }) => {
@@ -246,7 +348,7 @@ describe('daemon protocol negotiation', () => {
     const c = await connectDaemon();
     const err = await c.call('recover', { ...PINS, expected_iter: 1, expected_holds: [], node: 'helper', action: 'rebind', block_id: 'b' }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DaemonVersionError);
-    expect((err as Error).message).toMatch(/older version.*finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill 4242 .*restarts on demand/);
+    drainsFirst((err as Error).message, "older version that does not check a pane's host");
     await c.call('recover', { ...PINS, expected_iter: 1, expected_holds: [], node: 'helper', action: 'clear' });
     c.close();
     expect(sent).toEqual(['clear']);
@@ -295,7 +397,7 @@ describe('daemon protocol negotiation', () => {
       await fakeDaemon(PROTOCOL_VERSION, 4242, (m) => void methods.push(m), ['notify']);
       const r = await runCli(dir, args(draft, true), env);
       expect(r.code).not.toBe(0);
-      expect(r.stderr).toMatch(/could not start run syn: .*older version.*finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill 4242 .*restarts on demand/);
+      drainsFirst(r.stderr, 'which tabs to keep out of when an open agent combines replies', ', then start this again; in a Git repository');
       expect(methods).toEqual(['hello']);
       expect(fs.existsSync(path.join(stateDir, 'runs', 'syn'))).toBe(false);
       expectNotRegistered(dir, 'syn');
@@ -310,7 +412,7 @@ describe('daemon protocol negotiation', () => {
       await fakeDaemon(PROTOCOL_VERSION, 4242, (m) => void methods.push(m), ['notify', 'reply_sources']);
       const r = await runCli(dir, args(draft, true), env);
       expect(r.code).not.toBe(0);
-      expect(r.stderr).toMatch(/could not start run syn: .*older version.*pane's host.*finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill 4242 .*restarts on demand/);
+      drainsFirst(r.stderr, "older version that does not check a pane's host", ', then start this again');
       expect(methods).toEqual(['hello']);
       expectNotRegistered(dir, 'syn');
       expect(fs.existsSync(draft)).toBe(true);
@@ -507,7 +609,7 @@ describe('rex-wf run starts from the base it previewed', () => {
       for (const [i, sh] of [{ argv: ['true'] }, { cmd: 'true', env: { A: '1' } }, { cmd: 'true', subdir: 'x' }, { cmd: 'true', cwd: 'run' }].entries()) {
         const r = await run(sh, `new${i}`);
         expect(r.code, JSON.stringify(sh)).not.toBe(0);
-        expect(r.stderr).toMatch(/older version that does not know how bench is to be run.*; finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill 4242/);
+        drainsFirst(r.stderr, 'older version that does not know how bench is to be run (argv, env, subdir or its cwd)', ', then start this again');
         expect(fs.existsSync(path.join(repo, '.rex-wf', 'runs', `new${i}`))).toBe(false);
       }
       // Nor is a variable that it would leave as it is written, in any text of any step.
@@ -516,7 +618,7 @@ describe('rex-wf run starts from the base it previewed', () => {
         ['say', await run({ cmd: 'true' }, 'var', { id: 'say', type: 'report', template: 'in {{ run.repo }}' })],
       ] as const) {
         expect(r.code, who).not.toBe(0);
-        expect(r.stderr).toContain(`older version that does not know {{run.repo}}, which ${who} uses; finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill 4242`);
+        drainsFirst(r.stderr, `older version that does not know {{run.repo}}, which ${who} uses`, ', then start this again');
         expectNotRegistered(repo, 'var');
       }
       expect((await run({ cmd: 'echo "{{run.input}} {{run.id}}"', cwd: 'integration' }, 'old')).stdout).toContain('started old');
@@ -543,7 +645,7 @@ describe('rex-wf run starts from the base it previewed', () => {
       for (const [i, [node, what, out]] of ([[json, 'the JSON result of bench (result_mode)'], [agent('number'), 'the number and boolean data fields of bench', 'done'], [agent('boolean'), 'the number and boolean data fields of bench', 'done']] as [object, string, string?][]).entries()) {
         const r = await run(node, `res${i}`, out);
         expect(r.code, what).not.toBe(0);
-        expect(r.stderr).toContain(`older version that does not know ${what}; finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill 4242`);
+        drainsFirst(r.stderr, `older version that does not know ${what}`, ', then start this again');
         expectNotRegistered(repo, `res${i}`);
       }
       expect((await run({ type: 'shell', cmd: 'true', result_mode: 'exit_code' }, 'plain')).stdout).toContain('started plain');
@@ -586,11 +688,11 @@ describe('rex-wf run starts from the base it previewed', () => {
       await fakeDaemon(PROTOCOL_VERSION, 4242, answer, features.filter((f) => f !== 'wait_signal'));
       const r = await run(wait, 'refused', 'received');
       expect(r.code).not.toBe(0);
-      expect(r.stderr).toContain('older version that does not know wait steps (ci); finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill 4242');
+      drainsFirst(r.stderr, 'older version that does not know wait steps (ci)', ', then start this again');
       expectNotRegistered(repo, 'refused');
       const old = await signal();
       expect(old.code).not.toBe(0);
-      expect(old.stderr).toContain('does not know wait steps. Stop it: kill 4242');
+      drainsFirst(old.stderr, 'older version that does not know wait steps', ', then send this again');
       expect(asked).toHaveLength(2);
       expect((await run({ type: 'shell', cmd: 'true' }, 'plain', 'ok')).stdout).toContain('started plain');
     } finally {
@@ -621,11 +723,11 @@ describe('rex-wf run starts from the base it previewed', () => {
       await fakeDaemon(PROTOCOL_VERSION, 4242, answer, features.filter((f) => f !== 'notify_hooks'));
       const r = await run('refused', [hook]);
       expect(r.code).not.toBe(0);
-      expect(r.stderr).toContain('older version that does not know the notification hooks of w (ping); finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill 4242');
+      drainsFirst(r.stderr, 'older version that does not know the notification hooks of w (ping)', ', then start this again');
       expectNotRegistered(repo, 'refused');
       const again = await runCli(repo, ['hooks', 'retry', '--run', 'new', '--all']);
       expect(again.code).not.toBe(0);
-      expect(again.stderr).toContain('does not know notification hooks. Stop it: kill 4242');
+      drainsFirst(again.stderr, 'older version that does not know notification hooks', ', then try again');
       expect(asked).toHaveLength(1);
       expect((await runCli(repo, ['hooks', '--run', 'new'])).stdout).toBe('nothing to tell yet\n');
       expect((await run('plain', [])).stdout).toContain('started plain');

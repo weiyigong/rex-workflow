@@ -13,7 +13,7 @@ import { readRunsIndex } from '../../src/engine/runsIndex.ts';
 import { needsAttention } from '../../src/schema/attention.ts';
 import type { RunEvent } from '../../src/schema/events.ts';
 import { gitNeeds } from '../../src/schema/gitNeeds.ts';
-import { MAX_SIGNAL_ID, isoTime, signalCommand, signalIdProblem, waitDeadline } from '../../src/schema/signal.ts';
+import { MAX_SIGNAL_ID, isoTime, signalCommand, signalFields, signalHelp, signalIdProblem, waitDeadline } from '../../src/schema/signal.ts';
 import { validateWorkflow } from '../../src/schema/validate.ts';
 import { WorkflowNodeSchema, WorkflowSchema, nodePorts } from '../../src/schema/workflow.ts';
 import { recover } from './helpers/engine.ts';
@@ -109,8 +109,20 @@ describe('what the sender and the step agree on', () => {
     expect(isoTime(waitDeadline({ timeout_sec: 90 }, '2026-01-01T00:00:00.000Z'))).toBe('2026-01-01T00:01:30.000Z');
     expect(isoTime(waitDeadline({ timeout_sec: Number.MAX_SAFE_INTEGER }, '2026-01-01T00:00:00.000Z'))).toBeNull();
   });
-  it('the command to copy names the iteration and every field', () => {
-    expect(signalCommand('r1', '2026-01-01T00:00:00.000Z', WorkflowNodeSchema.parse(wait('w', { data_schema: DATA })) as never, 3)).toBe("rex-wf signal --run r1 --started-at 2026-01-01T00:00:00.000Z --node w --iter 3 --signal-id w-3 --data build='<string>' --data ms='<number>' --data green='<boolean>' --data by='<step>'");
+  it('the command to copy names the iteration and every field, and no value', () => {
+    expect(signalCommand('r1', '2026-01-01T00:00:00.000Z', WorkflowNodeSchema.parse(wait('w', { data_schema: DATA })) as never, 3)).toBe("rex-wf signal --run r1 --started-at 2026-01-01T00:00:00.000Z --node w --iter 3 --signal-id w-3 --data build --data ms --data green --data by");
+    expect(signalCommand('r1', null, WorkflowNodeSchema.parse(wait('w')) as never, 1)).toBe('rex-wf signal --run r1 --node w --iter 1 --signal-id w-1');
+  });
+  it('beside it stands what each field takes, also for the command of an older daemon', () => {
+    const node = WorkflowNodeSchema.parse(wait('w', { data_schema: DATA })) as never;
+    const at = (command: string, data?: Record<string, string>) => signalHelp({ signal: 's', deadline: null, command, ...(data ? { data } : {}) });
+    const command = signalCommand('r1', null, node, 1);
+    const fill = 'fill each --data with =VALUE (build: string, ms: number, green: boolean, by: step)';
+    expect(at(command, signalFields(node))).toEqual({ command, fill });
+    for (const q of ['', "'"]) expect(at(`rex-wf signal --run r1 --node w --iter 1 --signal-id w-1 --data build=${q}<string>${q} --data ms=${q}<number>${q} --data green=${q}<boolean>${q} --data by=${q}<step>${q}`)).toEqual({ command, fill });
+    // Without data there is nothing to fill in, and what is no such mark is left alone.
+    expect(signalFields(WorkflowNodeSchema.parse(wait('w')) as never)).toBeUndefined();
+    for (const c of ['rex-wf signal --run r1', "x --data a='b'", 'x --data a=<other>', 'x --data a=<string>b']) expect(at(c)).toEqual({ command: c, fill: null });
   });
 });
 
@@ -194,7 +206,7 @@ describe('while it waits', () => {
     expect(s.state).toBe('running');
     expect(s.holds).toEqual([]);
     const n = view(h);
-    expect(n).toMatchObject({ status: 'waiting', detail: 'for signal w.done', manual_ports: ['received', 'timeout'], rerunnable: false, wait: { signal: 'w.done', command: expect.stringMatching(/--run r1 --started-at \S+Z --node w --iter 1 --signal-id w-1/) } });
+    expect(n).toMatchObject({ status: 'waiting', detail: 'for signal w.done', manual_ports: ['received', 'timeout'], rerunnable: false, wait: { signal: 'w.done', command: expect.stringMatching(/--run r1 --started-at \S+Z --node w --iter 1 --signal-id w-1/), data: { build: 'string', ms: 'number', green: 'boolean', by: 'step' } } });
     expect(Date.parse(n.wait!.deadline!)).toBe(Date.parse(n.started_at!) + 3_600_000);
     expect(n.block_id ?? null).toBeNull();
     expect(needsAttention(n)).toBe(false);

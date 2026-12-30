@@ -17,10 +17,14 @@ export interface Excerpt {
 /** What starts a line the user typed, and the empty input box. */
 const PROMPT: Record<Provider, RegExp> = { claude: /^[❯>](\s|$)/, codex: /^›(\s|$)/, agy: /^>(\s|$)/ };
 const TOOK = String.raw`\d+[dhms](?:\s+\d+[dhms])*`;
-/** The line under a finished turn: `✻ Baked for 13m 54s · done 11:46 AM`, `  Worked for 1s • 6:46 PM`. All of the line, or it is prose. */
+const CLOCK = String.raw`(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?`;
+/**
+ * The line under a finished turn: `✻ Baked for 13m 54s · done 11:46 AM`, `  Worked for 1s • 6:46 PM`. Only what no
+ * answer is likely to end with: not a bullet (`·`, `•`), nor a time without the clock where the CLI always has it.
+ */
 const TIMER: Partial<Record<Provider, RegExp>> = {
-  claude: new RegExp(String.raw`^[✻✽✶✳✢·]\s+\S+(?:\s+\S+)*\s+for\s+${TOOK}(?:\s+·\s.*)?\s*$`),
-  codex: new RegExp(String.raw`^\s*(?:[▸•]\s*)?Worked for\s+${TOOK}(?:\s*•\s*.+)?\s*$`),
+  claude: new RegExp(String.raw`^[✻✽✶✳✢]\s+\p{Lu}[\p{L}'-]+\s+for\s+${TOOK}(?:\s*·\s*done\s+${CLOCK})?\s*$`, 'u'),
+  codex: new RegExp(String.raw`^(?:\s+|\s*▸\s*)Worked for\s+${TOOK}\s*•\s*${CLOCK}\s*$`),
 };
 const RULE = /^\s{0,2}[─━▔▁]{10,}/;
 /** Input box and status lines together are never longer: more is text. */
@@ -40,21 +44,20 @@ export function lastAnswer(lines: readonly string[], provider: Provider | null):
   for (let i = to; i >= 0 && sent < 0; i--) if (typed(lines[i]!, prompt)) sent = i;
   // Agy's mark is also a Markdown quote's: a prompt next to a divider is one for certain, so it wins.
   if (provider === 'agy') for (let i = to; i > 0; i--) if (typed(lines[i]!, prompt) && RULE.test(lines[i - 1]!)) { sent = i; break; }
-  if (sent < 0) return { from: 0, to: aboveTimer(lines, 0, to, provider), found: false };
+  if (sent < 0) return { from: 0, to: aboveTimers(lines, 0, to, provider), found: false };
   // The prompt's further lines are indented under it; the answer starts at the margin (agy: after a gap).
   let from = sent + 1;
   if (provider === 'agy') {
     while (from <= to && !blank(lines[from]!) && !RULE.test(lines[from]!)) from++;
     while (from <= to && (blank(lines[from]!) || RULE.test(lines[from]!))) from++;
   } else while (from <= to && /^(\s|$)/.test(lines[from]!)) from++;
-  return from <= to ? { from, to: aboveTimer(lines, from, to, provider), found: true } : { from: 0, to, found: false };
+  return from <= to ? { from, to: aboveTimers(lines, from, to, provider), found: true } : { from: 0, to, found: false };
 }
 
-/** `to` without the timer line there and the gap above it; as it is when that would leave nothing. */
-function aboveTimer(lines: readonly string[], from: number, to: number, provider: Provider): number {
-  if (!TIMER[provider]?.test(lines[to]!)) return to;
-  let end = to - 1;
-  while (end >= from && blank(lines[end]!)) end--;
+/** `to` without the timer lines there and the gaps around them; as it is when that would leave nothing. */
+function aboveTimers(lines: readonly string[], from: number, to: number, provider: Provider): number {
+  let end = to;
+  while (end >= from && (blank(lines[end]!) || TIMER[provider]?.test(lines[end]!))) end--;
   return end >= from ? end : to;
 }
 

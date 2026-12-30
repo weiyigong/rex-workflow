@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BlockPresentationHost, type HostRexClient, type PresentedRun, TerminalPresentationHost, canvasLayout, pluginCapability } from '../../src/engine/presentationHost.ts';
 import { stateId } from '../../src/engine/paths.ts';
 import { RexError, type ServerStatus } from '../../src/engine/rexClient.ts';
-import { OTHER_STATE, RESTART_COMMAND } from '../../src/plugin/contract.ts';
+import { OTHER_STATE } from '../../src/plugin/contract.ts';
 import { attentionNode } from '../../src/schema/attention.ts';
 import type { CanvasFocus, CanvasFocusResult, RunSnapshot } from '../../src/schema/ipc.ts';
 
@@ -212,7 +212,7 @@ describe('the block host', () => {
     let is = version;
     const f = withCanvas({ serverStatus: () => ({ ...healthy, plugins: [{ ...healthy.plugins![0]!, version: is }] }) });
     const host = new BlockPresentationHost({ rex: f.rex });
-    expect(await host.probe()).toEqual({ ok: false, why: expect.stringContaining(`Restart it: ${RESTART_COMMAND}`) });
+    expect(await host.probe()).toEqual({ ok: false, cause: 'outdated', why: expect.stringMatching(/^the running plugin .* and this rex-wf needs 0\.3\.2, or a later one of 0\.3$/) });
     await host.open(run, { title: 't', key: 'k' });
     is = '0.3.3';
     await host.open(run, { title: 't', key: 'k2' });
@@ -564,8 +564,9 @@ describe('the block host', () => {
   });
 });
 
-it('no status is no capability', () => {
-  expect(pluginCapability(null).ok).toBe(false);
+it('no status, or one that cannot be read, is no capability, and no proof that there is no plugin', () => {
+  for (const status of [null, { plugins: {} }, { plugins: 'x' }]) expect(pluginCapability(status as never)).toMatchObject({ ok: false, cause: 'unknown' });
+  for (const plugins of [null, undefined, [], [null, 7, { name: 'other' }]]) expect(pluginCapability({ plugins } as never)).toMatchObject({ ok: false, cause: 'unregistered' });
 });
 
 it('any_state makes a step that needs nobody a valid target, but no other iteration of it', () => {

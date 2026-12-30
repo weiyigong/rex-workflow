@@ -21,6 +21,11 @@ describe('the arguments of rex-wf signal', () => {
     expect(parseSignalArgs([...ARGS, '--data', 'a=x=y z', '--data', 'b=', '--summary', 'all green', '--json'])).toMatchObject({ data: { a: 'x=y z', b: '' }, summary: 'all green', json: true });
   });
 
+  it('data without a value is refused, all of it or a part; a value that looks like a placeholder is a value', () => {
+    for (const data of [['score', '--data', 'status'], ['score=5', '--data', 'status'], ['score', '--data', 'status=ok']]) expect(refused([...ARGS, '--data', ...data])).toMatchObject({ code: 2, message: expect.stringMatching(/^--data expects KEY=VALUE \(got "(score|status)"\)/) });
+    expect(parseSignalArgs([...ARGS, '--data', 'status=<string>']).data).toEqual({ status: '<string>' });
+  });
+
   it('the run, step, iteration and id are never guessed', () => {
     for (const k of ['--run', '--node', '--iter', '--signal-id']) expect(refused(without(k)), k).toMatchObject({ code: 2, message: expect.stringMatching(new RegExp(`^${k} is needed\nusage: rex-wf signal`)) });
   });

@@ -705,6 +705,8 @@ rex-wf signal --run <id> --started-at <iso> --node job --iter 1 --signal-id "$JO
 ```
 
 `rex-wf status`, the canvas (`Enter` on the step) and the Monitor block show that command for the step that waits.
+The data that the step declares is in it by name only (`--data energy`), with the types beside it: add `=` and the value to
+each, or leave one out. Until then `rex-wf signal` refuses the command.
 In a small pane, scroll it with `↑` `↓` in the canvas, and with `PgUp` `PgDn` or the wheel in the Monitor.
 It starts the daemon if none runs, and has to be run on the same machine.
 
@@ -913,8 +915,9 @@ everything. If the agent in a tab is replaced or started again during the copy, 
 
 The run keeps the copies in its results, so its folder can only be opened by your account. Two refusals
 protect the tabs the answers came from:
-- An open agent is not started on the replies while a rex-wf daemon from before this was added is running. The
-  message says how to stop it; its runs go on once it restarts.
+- An open agent is not started on the replies while a rex-wf daemon from before this was added is running. Finish
+  or stop its active runs first, with the rex-wf that started it, and stop it only when **no run is active**: see
+  [Upgrade and roll back](#upgrade-and-roll-back).
 - A run that has lost the record of where its replies came from takes no other pane.
 
 From the command line:

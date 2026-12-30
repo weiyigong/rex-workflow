@@ -5,7 +5,7 @@
  * opt-in rex-wf plugin, the same canvas is a block of its own (`com.rexwf.canvas`) instead. The engine opens and
  * restores presentations; the plugin finds and focuses them. Both go through here.
  */
-import { CANVAS, CREATOR, OTHER_STATE, PLUGIN_NAME, RESTART_COMMAND, TESTED_API_REVISION, flavorName, otherProtocol, speaksWithPlugin } from '../plugin/contract.ts';
+import { CANVAS, CREATOR, OTHER_STATE, PLUGIN_NAME, TESTED_API_REVISION, flavorName, otherProtocol, speaksWithPlugin } from '../plugin/contract.ts';
 import type { CanvasFocus, CanvasFocusResult, FocusTarget } from '../schema/ipc.ts';
 import { stateId } from './paths.ts';
 import { type ProcRow, descendants, isShellName, psSnapshot } from './procs.ts';
@@ -38,8 +38,13 @@ export type FocusOutcome =
   /** The canvas shows the target, but the user has to go there themselves. */
   | { status: 'manual'; block_id: string; opened: boolean; reason: string; place: PanePlace };
 
-/** `unknown`: Rex did not say. That is no proof that there is no plugin. */
-export type Capability = { ok: true; version: string | null } | { ok: false; why: string; unknown?: true };
+/**
+ * What keeps the plugin from showing a run. `unknown`: Rex did not say, which is no proof that there is no plugin.
+ * `revision`: another Rex than the one that this was tested with. `foreign`: the plugin has the runs of another state
+ * folder. `down`: it does not run. `outdated`: it runs, and does not speak with this rex-wf.
+ */
+export type NoCanvas = 'unknown' | 'unregistered' | 'revision' | 'foreign' | 'down' | 'outdated';
+export type Capability = { ok: true; version: string | null } | { ok: false; cause: NoCanvas; why: string };
 export type Health = 'healthy' | 'unavailable' | 'unknown';
 
 /** What `restore` asks right before it does something that is seen: Rex may take a while to answer what comes before. */
@@ -329,19 +334,23 @@ export class TerminalPresentationHost implements PresentationHost {
   }
 }
 
+type PluginStatus = NonNullable<ServerStatus['plugins']>[number];
+
 /** Whether the rex-wf plugin is registered with, and healthy on, the Rex that answered `status`. */
 export function pluginCapability(status: ServerStatus | null): Capability {
-  if (!status) return { ok: false, why: 'Rex did not answer', unknown: true };
-  const plugin = status.plugins?.find((p) => p.name === PLUGIN_NAME);
-  if (!plugin) return { ok: false, why: `no "${PLUGIN_NAME}" plugin is registered` };
+  if (!status) return { ok: false, cause: 'unknown', why: 'Rex did not answer' };
+  const plugins: unknown = status.plugins ?? [];
+  if (!Array.isArray(plugins)) return { ok: false, cause: 'unknown', why: 'what Rex says of its plugins cannot be read' };
+  const plugin = (plugins as (PluginStatus | null)[]).find((p) => p?.name === PLUGIN_NAME);
+  if (!plugin) return { ok: false, cause: 'unregistered', why: `no "${PLUGIN_NAME}" plugin is registered` };
   const revision = status.api_revision ?? 0;
-  if (revision !== TESTED_API_REVISION) return { ok: false, why: `Rex API revision ${revision} was not tested with the plugin (${TESTED_API_REVISION} was)` };
+  if (revision !== TESTED_API_REVISION) return { ok: false, cause: 'revision', why: `Rex API revision ${revision} was not tested with the plugin (${TESTED_API_REVISION} was)` };
   if (plugin.availability?.state === 'unavailable' || !plugin.creators?.includes(CREATOR)) {
     const why = plugin.last_error?.plugin_message ?? plugin.last_error?.message ?? plugin.availability?.message;
-    return { ok: false, why: why ?? 'the plugin is not running' };
+    return { ok: false, cause: String(why).includes(OTHER_STATE) ? 'foreign' : 'down', why: String(why ?? 'the plugin is not running') };
   }
   // It runs, but its feed refuses this daemon: its blocks would stay empty.
-  if (!speaksWithPlugin(plugin.version)) return { ok: false, why: `${otherProtocol(plugin.version)}. Restart it: ${RESTART_COMMAND}` };
+  if (!speaksWithPlugin(plugin.version)) return { ok: false, cause: 'outdated', why: otherProtocol(plugin.version) };
   return { ok: true, version: plugin.version ?? null };
 }
 
@@ -368,14 +377,14 @@ export class BlockPresentationHost extends TerminalPresentationHost {
       this.pid = status?.plugins?.find((p) => p.name === PLUGIN_NAME)?.pid ?? null;
       return pluginCapability(status);
     } catch (e) {
-      return { ok: false, why: reasonOf(e), unknown: true };
+      return { ok: false, cause: 'unknown', why: reasonOf(e) };
     }
   }
 
   /** Whether Rex has the canvas block now. `unavailable` only where it said so: no answer, or a late one, tells nothing. */
   private async health(): Promise<Health> {
     const asked = this.probe().then(async (can): Promise<Health> => {
-      if (!can.ok) return can.unknown ? 'unknown' : 'unavailable';
+      if (!can.ok) return can.cause === 'unknown' ? 'unknown' : 'unavailable';
       return (await this.rex.offers(flavorName(CANVAS))) ? 'healthy' : 'unavailable';
     }).catch((): Health => 'unknown');
     let timer: NodeJS.Timeout | undefined;

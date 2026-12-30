@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { type CanvasFocusEvent, type DaemonFeature, type IpcEvent, type IpcMethod, type IpcMethods, PROTOCOL_VERSION } from '../schema/ipc.ts';
-import { daemonLogFile, daemonSocket, stateDir } from './paths.ts';
+import { daemonLogFile, daemonPidFile, daemonSocket, stateDir } from './paths.ts';
 
 /** Absolute path of the `rex-wf` launcher (no spaces, so `Bash(<abs>/rex-wf done:*)` matches literally). */
 export function binPath(): string {
@@ -134,9 +134,25 @@ export class IpcClient {
 /** The running daemon speaks another protocol or lacks a feature (e.g. it predates an update of this checkout). */
 export class DaemonVersionError extends Error {}
 
+/**
+ * What stops the daemon that says it has this `pid`. Null: that is none, or the daemon wrote down another one,
+ * and so `hello` names a process that is not this daemon.
+ */
+export function stopCommand(pid: unknown): string | null {
+  if (!Number.isSafeInteger(pid) || (pid as number) <= 0) return null;
+  try {
+    if (fs.readFileSync(daemonPidFile(), 'utf8').trim() !== String(pid)) return null;
+  } catch {
+    /* it is not written down */
+  }
+  return `kill ${pid}`;
+}
+
 /** How to replace a daemon without losing a run, as `doctor` says it. Goes after what is wrong with it. */
-export const replaceDaemon = (pid: number): string =>
-  `finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill ${pid} (it restarts on demand)`;
+export function replaceDaemon(pid: unknown): string {
+  const stop = stopCommand(pid);
+  return `finish or stop its active runs with the rex-wf that started it first; only once no run is active: ${stop ? `${stop} (it restarts on demand)` : 'stop it as rex-wf doctor says (which process it is could not be verified)'}`;
+}
 
 /** Why no pane may be attached (launch, rebind) through this daemon: an older one types into a pane on any host. */
 export function attachRefusal(daemon: IpcClient['daemon']): DaemonVersionError | null {

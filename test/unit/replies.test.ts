@@ -190,24 +190,60 @@ describe('the latest answer', () => {
     ['claude', '✻ Worked for 12s'],
     ['claude', '✶ Brewed for 1h 2m'],
     ['codex', '▸ Worked for 12m 23s • 1:34 PM'],
-    ['codex', '• Worked for 1h 2m'],
     ['codex', '  Worked for 1h 2m 3s • 6:46 PM'],
+    ['codex', '  Worked for 2d 3h • 23:59'],
+    ['claude', '✽ Crunched for 9s · done 00:07'],
   ])('%s: "%s" is such a line, and stays where there is nothing else', (p, timer) => {
     expect(kept(p, [...PROMPTED[p], '⏺ a', '', '  b', '', '', timer, ...BOX[p]])).toEqual(['⏺ a', '', '  b']);
-    expect(kept(p, [timer, ...BOX[p]])).toEqual([timer]);
-    expect(kept(p, [...PROMPTED[p], timer, ...BOX[p]])).toContain(timer);
+    // Two of them, with a gap and without one.
+    for (const gap of [[], ['']]) expect(kept(p, [...PROMPTED[p], '⏺ a', '', timer, ...gap, timer, '', ...BOX[p]])).toEqual(['⏺ a']);
+    // Nothing but such lines: all of it stays, and nothing is taken for an answer that was not found.
+    for (const only of [[timer], [timer, timer], [timer, '', timer]]) expect(lastAnswer([...only, ...BOX[p]], p)).toEqual({ from: 0, to: only.length - 1, found: false });
+    const [n, prompted] = [PROMPTED[p].length, [...PROMPTED[p], timer]];
+    // What is indented belongs to the prompt; at the margin it is where the answer starts.
+    const at = timer.startsWith(' ') ? { from: 0, to: n, found: false } : { from: n, to: n, found: true };
+    expect(lastAnswer([...prompted, ...BOX[p]], p)).toEqual(at);
+    expect(lastAnswer([...prompted, timer, ...BOX[p]], p)).toEqual({ ...at, to: n + 1 });
   });
 
   it.each<[Provider, string]>([
     ...(['claude', 'codex', 'agy'] as const).flatMap((p) => ['Worked for 5 years at Acme', '  Worked for 5 years at Acme', 'We baked for 20 minutes', '  Worked for 5s at Acme'].map((l): [Provider, string] => [p, l])),
     ['claude', '· We ran it for 5s and it passed'],
+    ['claude', '· Retry the probe for 5s'],
+    ['claude', '· Worked for 5s'],
+    ['claude', '✻ Bake for 5m · then cool'],
+    ['claude', '✻ Baked for 5m · done 25:00'],
+    ['claude', '✻ Baked for 5m · done 6:46 PM, more or less'],
+    ['claude', '✻ wait for 5s'],
+    ['claude', '✻ Ran it for 5s'],
+    ['codex', 'Worked for 5s'],
+    ['codex', '  Worked for 5s'],
+    ['codex', '• Worked for 5s'],
+    ['codex', '• Worked for 1h 2m'],
+    ['codex', '• Worked for 1s • 6:46 PM'],
+    ['codex', 'Worked for 1s • 6:46 PM'],
+    ['codex', '  Worked for 1s • failed twice'],
+    ['codex', '  Worked for 1s • 6:75 PM'],
     ['claude', '  ✻ Worked for 12s'],
     ['claude', '  Worked for 1s • 6:46 PM'],
     ['codex', '• We worked for 5s'],
     ['codex', '✻ Worked for 12s'],
     ['agy', '✻ Worked for 12s'],
   ])('%s: "%s" is prose, or another CLI\'s, and stays', (p, line) => {
-    expect(kept(p, [...PROMPTED[p], 'An answer.', '', line, ...BOX[p]])).toEqual(['An answer.', '', line]);
+    for (const answer of [['An answer.', '', line], ['An answer.', line]]) for (const before of [PROMPTED[p], []]) {
+      expect(kept(p, [...before, ...answer, ...BOX[p]])).toEqual(answer);
+    }
+  });
+
+  it('what is saved is without the timers, and with everything that only looks like one', async () => {
+    const save = async (provider: Provider, lines: string[]) => {
+      const dir = path.join(tmp, `kept-${provider}`);
+      const { rex } = fakeRex({ a: { label: 'A', fg: provider, state: 'idle', text: lines.join('\n') } });
+      await runReplies(['--out', dir, 'a'], { rex, out: () => {} });
+      return readReplies(dir)[0]!.text;
+    };
+    expect(await save('claude', [...PROMPTED.claude, '⏺ Do this:', '· Retry the probe for 5s', '', '✻ Baked for 2s · done 6:46 PM', '✻ Worked for 3s', ...BOX.claude])).toBe('⏺ Do this:\n· Retry the probe for 5s');
+    expect(await save('codex', [...PROMPTED.codex, '• Done.', '• Worked for 5s', '', '  Worked for 5s • 6:46 PM', ...BOX.codex])).toBe('• Done.\n• Worked for 5s');
   });
 
   it('a line like that in the middle of an answer stays', () => {

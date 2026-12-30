@@ -1,9 +1,10 @@
 /** The compact Monitor block: the steps under way in one run, or in all of them. */
-import { fit } from '../canvas/buffer.ts';
+import { fit, wrap } from '../canvas/buffer.ts';
 import { commandLines, duration, statesOf } from '../canvas/graphModel.ts';
 import { drawRunRow } from '../canvas/listView.ts';
 import { needsAttention } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
+import { signalHelp } from '../schema/signal.ts';
 import { type Step, isLive, isPendingGate } from './navigator.ts';
 import { byStart } from './needsYou.ts';
 import type { BlockContext } from './rexProtocol.ts';
@@ -78,7 +79,8 @@ export class MonitorBlock extends StepListBlock {
       const steps = monitorSteps(run, this.filter).flatMap((step): Line[] => {
         const entry = stepEntry(step);
         // Under a step that waits for a signal, the command that sends it: nothing else tells what to do there.
-        const how = step.node.wait ? commandLines(step.node.wait.command, this.scr.cols - 6) : [];
+        const help = step.node.wait && signalHelp(step.node.wait);
+        const how = help ? [...commandLines(help.command, this.scr.cols - 6), ...(help.fill ? wrap(help.fill, this.scr.cols - 6) : [])] : [];
         return [
           { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, this.p, r, { ...step.node, state: states.get(step.node.id) }, y, selected, this.now(), { signalFirst: true }) },
           ...how.map((text, i): Line => ({ selectable: false, entry, draw: (r, y, { selected }) => void this.scr.text(/[^ ]\\$/.test(how[i - 1] ?? '') ? r.x : r.x + 4, y, text, selected ? { fg: this.p.pillFg, bg: this.p.selBg } : { fg: this.p.dim }) })), // a word that goes on starts at the edge: a space before it would break the command

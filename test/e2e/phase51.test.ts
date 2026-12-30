@@ -308,7 +308,7 @@ describe.skipIf(!ok)('Phase 5.1, when the plugin goes away (isolated Rex 1.1)', 
       expect(done.code, done.stderr).toBe(0);
       const v = await waitFor('the canvas', async () => { const x = await status(e, run); return x.canvas_block ? x : null; });
       expect((await r.blocksOf(v.rex_session!)).map((x) => x.flavor)).toEqual([CANVAS]);
-      expect(done.stdout).toContain(`nothing alerts you of: ${wf === 'asks' ? 'gate, ' : ''}hold, finish (it opened as a Canvas block). What waits is in Needs You: rex block new com.rexwf.needs_you`);
+      expect(done.stdout).toContain(`nothing alerts you of: ${wf === 'asks' ? 'gate, ' : ''}hold, finish (it opened as a Canvas block). What waits is in Needs You: rex -S ${r.address} --autostart=false block new com.rexwf.needs_you\n`);
       return { run, s: v.rex_session!, b: v.canvas_block! };
     };
     const runs = [await begin('works', 'wf'), await begin('held', 'fails'), await begin('asks', 'asks'), await begin('reports', 'reports')];
@@ -339,7 +339,8 @@ describe.skipIf(!ok)('Phase 5.1, when the plugin goes away (isolated Rex 1.1)', 
     // One that starts now opens in a terminal, and says why.
     const late = await cli(e, ['run', 'wf', '--input', 'x', '--run-id', 'late']);
     expect(late.code, late.stderr).toBe(0);
-    expect(late.stdout).toMatch(/\n {2}opened in a terminal, not as a Canvas block: [^\n]+\. Restart the plugin: rex api call server\.plugin_restart '\{"name":"rex-wf"\}'\n/);
+    expect(late.stdout).toMatch(/\n {2}opened in a terminal, not as a Canvas block: [^\n]+\. Once that is repaired, start the plugin again: /);
+    expect(late.stdout).toContain(`: rex -S ${r.address} --autostart=false api call server.plugin_restart '{"name":"rex-wf"}'\n`);
     expect(late.stdout).not.toContain('nothing alerts you');
     fs.writeFileSync(r.at('go'), '');
     await ended(e, 'works');

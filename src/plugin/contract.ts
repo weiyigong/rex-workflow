@@ -35,5 +35,6 @@ export const CANVAS = 'canvas';
 export const OTHER_STATE = 'the plugin uses another rex-wf state folder';
 export const flavorName = (flavor: string): string => `${CREATOR}.${flavor}`;
 
-/** `rex config reload` keeps the old code of a `command` plugin running; this does not. */
+/** `rex config reload` keeps the old code of a `command` plugin running; this does not. The arguments of `rex`. */
+export const RESTART_ARGS = ['api', 'call', 'server.plugin_restart', JSON.stringify({ name: PLUGIN_NAME })];
 export const RESTART_COMMAND = `rex api call server.plugin_restart '{"name":"${PLUGIN_NAME}"}'`;

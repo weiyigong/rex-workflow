@@ -1,5 +1,6 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import readline from 'node:readline';
+import { shellQuote } from '../schema/shell.ts';
 
 /** Shell-flavor block spec for layouts (M0-8 verified shape). */
 export interface BlockSpec {
@@ -175,15 +176,23 @@ export class RexClient {
   readonly bin: string;
   readonly server: string | null;
   private readonly autostart: boolean;
+  private readonly signal: AbortSignal | undefined;
 
   /**
    * `autostart: false` never starts a missing local server, even without `server` (read-only
    * callers such as the launch preview and `rex-wf panes`: no server simply means no panes).
+   * `signal`: ends every call that is under way, and refuses later ones.
    */
-  constructor(opts: { bin?: string; server?: string | null; autostart?: boolean } = {}) {
+  constructor(opts: { bin?: string; server?: string | null; autostart?: boolean; signal?: AbortSignal } = {}) {
     this.bin = opts.bin ?? process.env.REX_WF_REX_BIN ?? 'rex';
     this.server = opts.server ?? process.env.REX_WF_REX_SERVER ?? null;
     this.autostart = opts.autostart ?? true;
+    this.signal = opts.signal;
+  }
+
+  /** `rex <args>` for a person to type: by this program, and at this server, whatever their shell has set. */
+  shellCommand(args: readonly string[]): string {
+    return [this.bin, ...(this.server ? this.baseArgs() : []), ...args].map(shellQuote).join(' ');
   }
 
   private baseArgs(): string[] {
@@ -194,7 +203,7 @@ export class RexClient {
   run(args: string[], input?: string, timeoutMs = 20_000): Promise<string> {
     const full = [...this.baseArgs(), ...args];
     return new Promise((resolve, reject) => {
-      const child = execFile(this.bin, full, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const child = execFile(this.bin, full, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, ...(this.signal ? { signal: this.signal } : {}) }, (err, stdout, stderr) => {
         if (err) return reject(new RexError(full, stderr || err.message));
         resolve(stdout);
       });

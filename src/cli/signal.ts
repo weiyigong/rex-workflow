@@ -1,6 +1,6 @@
 /** `rex-wf signal`: tells a waiting step of a run that what it waits for has happened. For scripts, CI jobs and people alike. */
 import { parseArgs } from 'node:util';
-import { connectDaemon } from '../engine/ipcClient.ts';
+import { connectDaemon, replaceDaemon } from '../engine/ipcClient.ts';
 import { findRunRepo } from '../engine/runsIndex.ts';
 import { RUN_ID_RE } from '../schema/io.ts';
 import type { DaemonFeature } from '../schema/ipc.ts';
@@ -78,7 +78,7 @@ export async function runSignal(args: readonly string[], out: (s: string) => voi
   const c = await connectDaemon();
   try {
     const known: DaemonFeature = 'wait_signal';
-    if (!c.daemon.features.includes(known)) throw new CliError(`the running rex-wf daemon is an older version that does not know wait steps. Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then send this again`);
+    if (!c.daemon.features.includes(known)) throw new CliError(`the running rex-wf daemon is an older version that does not know wait steps; ${replaceDaemon(c.daemon.pid)}, then send this again`);
     const r = await c.call('signal', req);
     if (json) out(`${JSON.stringify({ status: r.status, run_id: req.run_id, node: r.node, iter: r.iter, signal: r.signal, signal_id: req.signal_id })}\n`);
     else out(`${r.status}: ${r.status === 'duplicate' ? `${req.signal_id} had already reached` : `${r.signal} to`} ${r.node} iteration ${r.iter} of ${req.run_id}${r.status === 'duplicate' ? '; nothing changed' : ''}\n`);
