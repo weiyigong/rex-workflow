@@ -12,7 +12,7 @@ import { replay } from '../engine/core.ts';
 import { readEvents } from '../engine/eventLog.ts';
 import { readJson } from '../engine/fsutil.ts';
 import { currentBranch, repoRoot, workspaceAt } from '../engine/git.ts';
-import { attachRefusal, binPath, connectDaemon } from '../engine/ipcClient.ts';
+import { attachRefusal, binPath, connectDaemon, replaceDaemon } from '../engine/ipcClient.ts';
 import { defaultWorktreesRoot } from '../engine/paths.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { PlanDriftError, createRun, ensureRunsExcluded } from '../engine/reconciler.ts';
@@ -28,7 +28,7 @@ import { runSignal } from './signal.ts';
 import { type Workflow, WorkflowSchema, isJsonShell, parseFrozenWorkflow } from '../schema/workflow.ts';
 import { versionLine } from '../version.ts';
 import { cleanPanes, cleanText, endedRun, joinSnapshotRefs, worksInWorktree } from './runQueries.ts';
-import { abandonRun, silentLaunch } from './runStart.ts';
+import { abandonRun, fallbackNote, silentLaunch } from './runStart.ts';
 import { choiceFor, expandLastArgs, rememberChoice } from './choices.ts';
 import { checkExpectedPlan, parseLaunchArgs, previewWithWorkflow, refusalCode, resolveSource, runPreviewCli, sourceSpec } from './preview.ts';
 import { CliError, WORKFLOW_NAME_RE, activeRuns, decideCanvasTarget, decideNoArgs, loadRepoAgents, newRunId, resolveWorkflowFile, validateFile } from './workflowFiles.ts';
@@ -137,11 +137,17 @@ function loadCore(repo: string, runId: string) {
   return replay(wf, readEvents(p.eventsFile));
 }
 
+/** The first line of what a step says. A report says where its file is, and a part of a path is of no use. */
+function detailText(n: Pick<RunSnapshot['nodes'][number], 'type' | 'detail'>): string {
+  const line = String(n.detail).split('\n')[0]!;
+  return n.type === 'report' || line.length <= 80 ? line : `${line.slice(0, 80)}…`;
+}
+
 function printSnapshot(s: RunSnapshot): void {
   const lines = [`${s.run_id}  ${s.workflow}  ${s.state}${s.detail ? ` (${s.detail})` : ''}${s.workflow_changed ? '  [workflow changed since run started]' : ''}`];
   for (const n of s.nodes) {
     const tok = n.usage ? `  in ${n.usage.input} cr ${n.usage.cache_read} out ${n.usage.output}` : '';
-    lines.push(`  ${n.id.padEnd(18)} ${n.type.padEnd(7)} ${String(n.status).padEnd(14)} ${n.iter ? `iter ${n.iter}` : ''}${n.provider ? `  ${n.provider}` : ''}${tok}${n.detail && !n.wait ? `  — ${String(n.detail).split('\n')[0]!.slice(0, 80)}` : ''}`);
+    lines.push(`  ${n.id.padEnd(18)} ${n.type.padEnd(7)} ${String(n.status).padEnd(14)} ${n.iter ? `iter ${n.iter}` : ''}${n.provider ? `  ${n.provider}` : ''}${tok}${n.detail && !n.wait ? `  — ${detailText(n)}` : ''}`);
     for (const h of n.holds ?? []) lines.push(`      hold ${h.reason}: ${h.detail}`);
     if (n.wait) lines.push(`      waiting ${duration(n, Date.now())} ${waitText(n, Date.now())}`, `      send it: ${n.wait.command}`);
   }
@@ -253,7 +259,7 @@ async function main(argv: string[]): Promise<number> {
       const guard: DaemonFeature = 'reply_sources';
       if (inputs.some((x) => x.kind === 'reply') && attaches && !c.daemon.features.includes(guard)) {
         c.close();
-        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know which tabs to keep out of when an open agent combines replies. Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again; in a Git repository a new agent can combine them without that`);
+        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know which tabs to keep out of when an open agent combines replies; ${replaceDaemon(c.daemon.pid)}, then start this again; in a Git repository a new agent can combine them without that`);
       }
       const refusal = attaches ? attachRefusal(c.daemon) : null;
       if (refusal) {
@@ -266,7 +272,7 @@ async function main(argv: string[]): Promise<number> {
       if ((newer || repoVar) && !c.daemon.features.includes(argv)) {
         c.close();
         const what = newer ? `how ${newer.id} is to be run (argv, env, subdir or its cwd)` : `{{run.repo}}, which ${repoVar} uses`;
-        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know ${what}. Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
+        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know ${what}; ${replaceDaemon(c.daemon.pid)}, then start this again`);
       }
       const reports: DaemonFeature = 'shell_result_json';
       const typed = (n: Workflow['nodes'][number]) => n.type === 'agent' && Object.values(n.data_schema ?? {}).some((f) => f.type === 'number' || f.type === 'boolean');
@@ -274,18 +280,18 @@ async function main(argv: string[]): Promise<number> {
       if (structured && !c.daemon.features.includes(reports)) {
         c.close();
         const what = isJsonShell(structured) ? `the JSON result of ${structured.id} (result_mode)` : `the number and boolean data fields of ${structured.id}`;
-        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know ${what}. Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
+        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know ${what}; ${replaceDaemon(c.daemon.pid)}, then start this again`);
       }
       const hooks: DaemonFeature = 'notify_hooks';
       if (wf.notifications.length && !c.daemon.features.includes(hooks)) {
         c.close();
-        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know the notification hooks of ${wf.name} (${wf.notifications.map((h) => h.id).join(', ')}). Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
+        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know the notification hooks of ${wf.name} (${wf.notifications.map((h) => h.id).join(', ')}); ${replaceDaemon(c.daemon.pid)}, then start this again`);
       }
       const waits = wf.nodes.find((n) => n.type === 'wait');
       const signals: DaemonFeature = 'wait_signal';
       if (waits && !c.daemon.features.includes(signals)) {
         c.close();
-        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know wait steps (${waits.id}). Stop it: kill ${c.daemon.pid} (it restarts on demand and picks its runs up again), then start this again`);
+        throw new CliError(`could not start run ${runId}: the running rex-wf daemon is an older version that does not know wait steps (${waits.id}); ${replaceDaemon(c.daemon.pid)}, then start this again`);
       }
       // The base, instructions files and scripts were previewed (and confirmed) before the daemon was reached:
       // createRun refuses, registering nothing, when they changed in between.
@@ -318,7 +324,12 @@ async function main(argv: string[]): Promise<number> {
       // Run sessions are labelled "<workflow name> <run id>" (reconciler createSession).
       process.stdout.write(`started ${runId}${snap?.rex_session ? ` in Rex session "${wf.name} ${runId}" (${snap.rex_session})` : ''}\n`);
       process.stdout.write(`  open it: rex-wf canvas --run ${runId}\n`);
-      if (snap) for (const l of await silentLaunch(new RexClient({ autostart: false }), snap)) process.stdout.write(`  ${l}\n`);
+      if (snap) {
+        const rex = new RexClient({ autostart: false });
+        const fallback = await fallbackNote(rex, snap);
+        const notes = fallback ? [fallback] : await silentLaunch(rex, snap, wf.nodes.some((n) => n.type === 'gate'));
+        for (const l of notes) process.stdout.write(`  ${l}\n`);
+      }
       try {
         // An attached panel is remembered by the agents its panes ran (the panes themselves never are).
         if (source.kind === 'template' && source.name === 'panel' && source.opts.attach) {

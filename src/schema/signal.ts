@@ -20,10 +20,11 @@ export const isoTime = (ms: number | null): string | null => (ms !== null && Mat
 
 /**
  * The command that sends iteration `iter` of `node` its signal, to be copied. The id in it belongs to that
- * iteration alone, so sending it twice by mistake does no harm; each `<…>` has to be filled in first.
+ * iteration alone, so sending it twice by mistake does no harm; each `<…>` has to be filled in first. They
+ * are quoted, because a bare `<` makes a shell read a file.
  * `startedAt` tells the run from a later one that has the same id: an old job must not send that one on.
  */
 export function signalCommand(runId: string, startedAt: string | null, node: Pick<WaitNode, 'id' | 'data_schema'>, iter: number): string {
-  const data = Object.entries(node.data_schema ?? {}).map(([k, f]) => ` --data ${k}=<${f.type === 'node_ref' ? 'step' : f.type}>`);
+  const data = Object.entries(node.data_schema ?? {}).map(([k, f]) => ` --data ${k}='<${f.type === 'node_ref' ? 'step' : f.type}>'`);
   return `rex-wf signal --run ${runId}${startedAt ? ` --started-at ${startedAt}` : ''} --node ${node.id} --iter ${iter} --signal-id ${node.id}-${iter}${data.join('')}`;
 }

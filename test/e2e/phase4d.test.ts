@@ -104,7 +104,7 @@ describe.skipIf(!ok)('Phase 4d acceptance (isolated Rex)', () => {
     expect(blocks.map((b) => b.block_id)).toEqual([snap.canvas_block]); // the run's canvas, and nothing for the wait
     const said = (await cli(e, ['status', '--run', 'tell'])).stdout;
     expect(said).toContain('for signal ci.finished · no time limit');
-    expect(said).toContain(`rex-wf signal --run tell --started-at ${snap.started_at} --node ci --iter 1 --signal-id ci-1 --data build=<string>`);
+    expect(said).toContain(`rex-wf signal --run tell --started-at ${snap.started_at} --node ci --iter 1 --signal-id ci-1 --data build='<string>'`);
 
     await refused(signal(e, 'tell', 2, 'sig-1', ...GOOD), 'has not reached iteration 2');
     await refused(signal(e, 'tell', 1, 'sig-1', '--data', 'ms=fast'), /ci still waits: .*ms/);

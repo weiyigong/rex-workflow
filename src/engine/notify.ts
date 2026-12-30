@@ -48,9 +48,9 @@ export const silentEvents = (p: NotifyPrefs, at: NotifyPlace): NotifyEvent[] => 
 /** Sets the notifications of macOS for these events, beside what Rex shows. */
 export const macosOptIn = (events: readonly NotifyEvent[] = NOTIFY_EVENTS): string => `rex-wf notify ${events.map((e) => `--${e} rex,macos`).join(' ')}`;
 
-/** What `rex-wf run` says of a run that opened in a Canvas block: nothing if the user is told of everything that they want to be told of. */
-export function launchAlertLines(p: NotifyPrefs, needsYou: string, platform: string = process.platform): string[] {
-  const silent = silentEvents(p, { native: true, platform });
+/** What `rex-wf run` says of a run that opened in a Canvas block: nothing if the user is told of everything that they want to be told of. A run without a gate (`hasGates`) never waits at one. */
+export function launchAlertLines(p: NotifyPrefs, needsYou: string, hasGates: boolean, platform: string = process.platform): string[] {
+  const silent = silentEvents(p, { native: true, platform }).filter((e) => e !== 'gate' || hasGates);
   if (!silent.length) return [];
   return [`nothing alerts you of: ${silent.join(', ')} (it opened as a Canvas block). What waits is in Needs You: ${needsYou}`, ...(platform === 'darwin' ? [`macOS alerts: ${macosOptIn(silent)}`] : [])];
 }

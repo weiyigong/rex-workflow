@@ -110,7 +110,7 @@ describe('what the sender and the step agree on', () => {
     expect(isoTime(waitDeadline({ timeout_sec: Number.MAX_SAFE_INTEGER }, '2026-01-01T00:00:00.000Z'))).toBeNull();
   });
   it('the command to copy names the iteration and every field', () => {
-    expect(signalCommand('r1', '2026-01-01T00:00:00.000Z', WorkflowNodeSchema.parse(wait('w', { data_schema: DATA })) as never, 3)).toBe('rex-wf signal --run r1 --started-at 2026-01-01T00:00:00.000Z --node w --iter 3 --signal-id w-3 --data build=<string> --data ms=<number> --data green=<boolean> --data by=<step>');
+    expect(signalCommand('r1', '2026-01-01T00:00:00.000Z', WorkflowNodeSchema.parse(wait('w', { data_schema: DATA })) as never, 3)).toBe("rex-wf signal --run r1 --started-at 2026-01-01T00:00:00.000Z --node w --iter 3 --signal-id w-3 --data build='<string>' --data ms='<number>' --data green='<boolean>' --data by='<step>'");
   });
 });
 

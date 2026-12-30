@@ -134,11 +134,15 @@ export class IpcClient {
 /** The running daemon speaks another protocol or lacks a feature (e.g. it predates an update of this checkout). */
 export class DaemonVersionError extends Error {}
 
+/** How to replace a daemon without losing a run, as `doctor` says it. Goes after what is wrong with it. */
+export const replaceDaemon = (pid: number): string =>
+  `finish or stop its active runs with the rex-wf that started it first; only once no run is active: kill ${pid} (it restarts on demand)`;
+
 /** Why no pane may be attached (launch, rebind) through this daemon: an older one types into a pane on any host. */
 export function attachRefusal(daemon: IpcClient['daemon']): DaemonVersionError | null {
   const needs: DaemonFeature = 'same_host';
   if (daemon.features.includes(needs)) return null;
-  return new DaemonVersionError(`rex-wf daemon is an older version that does not check a pane's host; stop it: kill ${daemon.pid} (it restarts on demand and picks its runs up again)`);
+  return new DaemonVersionError(`rex-wf daemon is an older version that does not check a pane's host; ${replaceDaemon(daemon.pid)}`);
 }
 
 /** Connect and say hello; a daemon of another protocol is closed and refused (it holds the lock: no restart). */
@@ -154,7 +158,7 @@ async function helloDaemon(): Promise<IpcClient> {
   if (h.protocol !== PROTOCOL_VERSION) {
     c.close();
     const age = h.protocol < PROTOCOL_VERSION ? 'an older' : 'a newer';
-    throw new DaemonVersionError(`rex-wf daemon is ${age} version (protocol ${h.protocol}, this rex-wf needs ${PROTOCOL_VERSION}); stop it: kill ${h.pid} (it restarts on demand)`);
+    throw new DaemonVersionError(`rex-wf daemon is ${age} version (protocol ${h.protocol}, this rex-wf needs ${PROTOCOL_VERSION}); ${replaceDaemon(h.pid)}`);
   }
   c.daemon = { pid: h.pid, features: h.features ?? [] };
   return c;

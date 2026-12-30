@@ -144,7 +144,7 @@ describe('copying a reply', () => {
 const RULE = '─'.repeat(60);
 const SCREENS = {
   codex: { before: ['╭──────────────────╮', '│ >_ OpenAI Codex  │', '╰──────────────────╯', '', '› Old question?', '', '• Old answer.', '', '› Which parser', '  should we use?', '', '  Second paragraph.', ''], answer: ['• Ran rg parse', '  └ src/a.ts', '', '• Use a grammar.', '', '  > a quote', '  › not a prompt'], after: ['', '', '› Ask for changes', '', '  gpt-x high · 80% left · ~/repo'] },
-  claude: { before: [' ▐▛███▜▌  Claude Code', '', '❯ Old question?', '', '⏺ Old answer.', '', '❯ Which parser', '  should we use?', ''], answer: ['⏺ Use a lexer.', '', '  ❯ npm test', '', '✻ Worked for 12s'], after: ['', RULE, '❯ ', RULE, '  ⏵⏵ accept edits on', '  80% context left'] },
+  claude: { before: [' ▐▛███▜▌  Claude Code', '', '❯ Old question?', '', '⏺ Old answer.', '', '❯ Which parser', '  should we use?', ''], answer: ['⏺ Use a lexer.', '', '  ❯ npm test'], after: ['', RULE, '❯ ', RULE, '  ⏵⏵ accept edits on', '  80% context left'] },
   agy: { before: ['  Antigravity CLI', '  someone@example.com', RULE, '> Old question?', RULE, '', 'Old answer.', '', RULE, '> Which parser', '  should we use?', RULE, ''], answer: ['▸ Thought for 2s', '', 'Hand-write it.', '', '> a quote', '', 'Done.'], after: ['', RULE + ' ctx 42%', '>', RULE, '? for shortcuts    Model X'] },
 };
 
@@ -166,6 +166,53 @@ describe('the latest answer', () => {
     const table = ['❯ question', '', '⏺ A table:', RULE, '  a', RULE, '  end'];
     expect(lastAnswer(table, 'claude')).toEqual({ from: 2, to: 6, found: true });
     expect(lastAnswer(['› q', '', '• a', 'b'], 'codex')).toEqual({ from: 2, to: 3, found: true });
+  });
+
+  /** What is kept of a copied screen, as lines. */
+  const kept = (provider: Provider, lines: string[]) => { const r = lastAnswer(lines, provider); return lines.slice(r.from, r.to + 1); };
+  const BOX = { claude: ['', RULE, '❯ ', RULE, '  ⏵⏵ accept edits on'], codex: ['', '› Ask for changes', '', '  gpt-x high · 80% left · ~/repo'], agy: ['', RULE, '>', RULE, '? for shortcuts    Model X'] };
+  const PROMPTED = { claude: ['❯ Say it', ''], codex: ['› Say it', ''], agy: [RULE, '> Say it', RULE, ''] };
+
+  // Seen live: Claude Code 2.1.358, Codex 0.180.0, Agy 1.6.5.
+  it.each<[Provider, string, string | null]>([
+    ['claude', '⏺ PILOT_OK_claude', '✻ Sautéed for 1s · done 6:46 PM'],
+    ['codex', '• PILOT_OK_codex', '  Worked for 1s • 6:46 PM'],
+    ['agy', '  PILOT_OK_agy', null],
+  ])('%s: the line that says how long the turn took is not part of it', (p, answer, timer) => {
+    const screen = [answer, ...(timer ? ['', timer] : [])];
+    expect(kept(p, [...PROMPTED[p], ...screen, ...BOX[p]])).toEqual([answer]);
+    expect(kept(p, [...PROMPTED[p], ...screen])).toEqual([answer]); // no input box on it
+    expect(kept(p, [...screen, ...BOX[p]])).toEqual([answer]); // the prompt was not copied
+  });
+
+  it.each<[Provider, string]>([
+    ['claude', '✻ Baked for 13m 54s · done 11:46 AM'],
+    ['claude', '✻ Worked for 12s'],
+    ['claude', '✶ Brewed for 1h 2m'],
+    ['codex', '▸ Worked for 12m 23s • 1:34 PM'],
+    ['codex', '• Worked for 1h 2m'],
+    ['codex', '  Worked for 1h 2m 3s • 6:46 PM'],
+  ])('%s: "%s" is such a line, and stays where there is nothing else', (p, timer) => {
+    expect(kept(p, [...PROMPTED[p], '⏺ a', '', '  b', '', '', timer, ...BOX[p]])).toEqual(['⏺ a', '', '  b']);
+    expect(kept(p, [timer, ...BOX[p]])).toEqual([timer]);
+    expect(kept(p, [...PROMPTED[p], timer, ...BOX[p]])).toContain(timer);
+  });
+
+  it.each<[Provider, string]>([
+    ...(['claude', 'codex', 'agy'] as const).flatMap((p) => ['Worked for 5 years at Acme', '  Worked for 5 years at Acme', 'We baked for 20 minutes', '  Worked for 5s at Acme'].map((l): [Provider, string] => [p, l])),
+    ['claude', '· We ran it for 5s and it passed'],
+    ['claude', '  ✻ Worked for 12s'],
+    ['claude', '  Worked for 1s • 6:46 PM'],
+    ['codex', '• We worked for 5s'],
+    ['codex', '✻ Worked for 12s'],
+    ['agy', '✻ Worked for 12s'],
+  ])('%s: "%s" is prose, or another CLI\'s, and stays', (p, line) => {
+    expect(kept(p, [...PROMPTED[p], 'An answer.', '', line, ...BOX[p]])).toEqual(['An answer.', '', line]);
+  });
+
+  it('a line like that in the middle of an answer stays', () => {
+    const answer = ['⏺ It said:', '✻ Worked for 12s', '  and stopped.'];
+    expect(kept('claude', [...PROMPTED.claude, ...answer, '', '✻ Worked for 3s', ...BOX.claude])).toEqual(answer);
   });
 
   it('is what rex-wf replies copies, with the counts; --all copies everything; the limit is on what is kept', async () => {

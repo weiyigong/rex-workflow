@@ -5,11 +5,12 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CanvasApp } from '../../src/canvas/app.ts';
 import { runNotify } from '../../src/cli/notify.ts';
-import { silentLaunch } from '../../src/cli/runStart.ts';
+import { fallbackNote, silentLaunch } from '../../src/cli/runStart.ts';
 import { Daemon } from '../../src/engine/daemon.ts';
 import { type Notice, Notifier, canvasAlertNotes, effectiveChannels, launchAlertLines, macosArgv, noticesOf, notifyFile, readNotifyPrefs, silentEvents, writeNotifyPrefs } from '../../src/engine/notify.ts';
 import { createRun } from '../../src/engine/reconciler.ts';
 import { type NodeView, type RunSnapshot, targetOf } from '../../src/schema/ipc.ts';
+import { PLUGIN_VERSION, RESTART_COMMAND, TESTED_API_REVISION } from '../../src/plugin/contract.ts';
 import { needsAttention } from '../../src/schema/attention.ts';
 import { parseWorkflowOrThrow } from '../../src/schema/validate.ts';
 
@@ -101,14 +102,14 @@ describe('which of them tell anybody', () => {
   });
 
   it('are named at a launch, with what does tell, and with nothing that would do nothing', () => {
-    expect(launchAlertLines(p({}), 'OPEN', 'darwin')).toEqual([
+    expect(launchAlertLines(p({}), 'OPEN', true, 'darwin')).toEqual([
       'nothing alerts you of: gate, hold, finish (it opened as a Canvas block). What waits is in Needs You: OPEN',
       'macOS alerts: rex-wf notify --gate rex,macos --hold rex,macos --finish rex,macos',
     ]);
     // An event that is off is not turned on by the way.
-    expect(launchAlertLines(p({ hold: [], finish: ['macos'] }), 'OPEN', 'darwin')[1]).toBe('macOS alerts: rex-wf notify --gate rex,macos');
-    expect(launchAlertLines(p({}), 'OPEN', 'linux')).toHaveLength(1);
-    expect(launchAlertLines(p({ gate: ['macos'], hold: ['sound'], finish: [] }), 'OPEN', 'darwin')).toEqual([]);
+    expect(launchAlertLines(p({ hold: [], finish: ['macos'] }), 'OPEN', true, 'darwin')[1]).toBe('macOS alerts: rex-wf notify --gate rex,macos');
+    expect(launchAlertLines(p({}), 'OPEN', true, 'linux')).toHaveLength(1);
+    expect(launchAlertLines(p({ gate: ['macos'], hold: ['sound'], finish: [] }), 'OPEN', true, 'darwin')).toEqual([]);
     expect(canvasAlertNotes(p({}), 'linux').join()).not.toContain('macOS');
     expect(canvasAlertNotes(p({}), 'darwin')[0]).toBe('No alerts from here (gate, hold, finish): see Needs You · macOS alerts: rex-wf doctor');
   });
@@ -117,12 +118,58 @@ describe('which of them tell anybody', () => {
     const asked: string[] = [];
     const rexWith = (flavor: string | null) => ({ listBlocks: async (s: string) => (asked.push(s), flavor === null ? Promise.reject(new Error('x')) : [{ block_id: 'b1', flavor }]) }) as never;
     const run = { rex_session: 's1', canvas_block: 'b1' };
-    expect((await silentLaunch(rexWith('com.rexwf.canvas'), run, p({}), 'darwin'))[0]).toContain('rex block new com.rexwf.needs_you');
-    expect(await silentLaunch(rexWith('com.superlogical.terminal.shell'), run, p({}), 'darwin')).toEqual([]);
-    expect(await silentLaunch(rexWith(null), run, p({}), 'darwin')).toEqual([]);
+    expect((await silentLaunch(rexWith('com.rexwf.canvas'), run, true, p({}), 'darwin'))[0]).toContain('rex block new com.rexwf.needs_you');
+    expect(await silentLaunch(rexWith('com.superlogical.terminal.shell'), run, true, p({}), 'darwin')).toEqual([]);
+    expect(await silentLaunch(rexWith(null), run, true, p({}), 'darwin')).toEqual([]);
     expect(asked).toEqual(['s1', 's1', 's1']);
-    expect(await silentLaunch(rexWith('com.rexwf.canvas'), run, p({ gate: ['macos'], hold: [], finish: ['sound'] }), 'darwin')).toEqual([]);
+    expect(await silentLaunch(rexWith('com.rexwf.canvas'), run, true, p({ gate: ['macos'], hold: [], finish: ['sound'] }), 'darwin')).toEqual([]);
     expect(asked).toHaveLength(3);
+  });
+});
+
+describe('a launch', () => {
+  const rex: Parameters<typeof launchAlertLines>[0] = { gate: ['rex'], hold: ['rex'], finish: ['rex'] };
+  const run = { rex_session: 's1', canvas_block: 'b1' };
+
+  it('names gates only where the workflow has one; holds and the end always', async () => {
+    expect(launchAlertLines(rex, 'OPEN', false, 'darwin')).toEqual([
+      'nothing alerts you of: hold, finish (it opened as a Canvas block). What waits is in Needs You: OPEN',
+      'macOS alerts: rex-wf notify --hold rex,macos --finish rex,macos',
+    ]);
+    const onlyGate = { ...rex, hold: ['macos' as const], finish: [] };
+    expect(launchAlertLines(onlyGate, 'OPEN', false, 'darwin')).toEqual([]);
+    expect(launchAlertLines(onlyGate, 'OPEN', true, 'darwin')[0]).toContain('of: gate (');
+    const native = { listBlocks: async () => [{ block_id: 'b1', flavor: 'com.rexwf.canvas' }] } as never;
+    expect((await silentLaunch(native, run, false, rex, 'darwin'))[0]).toContain('of: hold, finish (');
+  });
+
+  const plugin = (o: object = {}) => ({ name: 'rex-wf', pid: 1, version: PLUGIN_VERSION, creators: ['com.rexwf'], ...o });
+  /** A Rex where the run opened as `flavor`, with these plugins. */
+  const at = (plugins: object[] | null, o: { flavor?: string; revision?: number; offers?: boolean; status?: () => Promise<never> } = {}) => ({
+    listBlocks: async () => [{ block_id: 'b1', flavor: o.flavor ?? 'com.superlogical.terminal.shell' }],
+    serverStatus: o.status ?? (async () => ({ api_revision: o.revision ?? TESTED_API_REVISION, plugins })),
+    offers: async () => o.offers ?? true,
+  }) as never;
+
+  it.each<[string, never, RegExp, boolean]>([
+    ['the plugin is of another protocol', at([plugin({ version: '0.3.0' })]), /the running plugin is version 0\.3\.0, and this rex-wf needs 0\.3\.2/, true],
+    ['the plugin is down', at([plugin({ creators: [], availability: { state: 'unavailable', message: 'it\ncrashed' } })]), /block: it crashed\. /, true],
+    ['Rex does not have the block', at([plugin()], { offers: false }), /Rex does not offer com\.rexwf\.canvas/, true],
+    ['another Rex, which a restart of the plugin does not change', at([plugin()], { revision: 70 }), /Rex API revision 70 was not tested/, false],
+    ['nothing that can be told from here', at([plugin()]), /rex-wf doctor$/, false],
+  ])('in a terminal says why, on one line, and what helps: %s', async (_what, rexAt, why, restart) => {
+    const note = await fallbackNote(rexAt, run);
+    expect(note).toMatch(/^opened in a terminal, not as a Canvas block: [^\n]+$/);
+    expect(note).toMatch(why);
+    expect(note!.split(RESTART_COMMAND)).toHaveLength(restart ? 2 : 1);
+  });
+
+  it('says nothing of it as a Canvas block, without the plugin, or where Rex does not say', async () => {
+    expect(await fallbackNote(at([plugin({ version: '0.3.0' })], { flavor: 'com.rexwf.canvas' }), run)).toBeNull();
+    for (const none of [null, [], [{ name: 'other' }]]) expect(await fallbackNote(at(none), run)).toBeNull();
+    expect(await fallbackNote(at([], { status: async () => Promise.reject(new Error('x')) }), run)).toBeNull();
+    expect(await fallbackNote(at([plugin({ version: '0.3.0' })]), { rex_session: 's1', canvas_block: null })).toBeNull();
+    expect(await fallbackNote(at([plugin({ version: '0.3.0' })]), { rex_session: 's1', canvas_block: 'gone' })).toBeNull();
   });
 });
 
