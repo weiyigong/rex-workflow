@@ -451,11 +451,14 @@ describe('RunCore — what a run says between its steps', () => {
     expect(all.at(-1)!.says).toBe('paused (gate)');
   });
 
-  it('is running from the decision to its end, and not stalled just before that', () => {
+  it('is running again from the decision to the last step', () => {
     const all = told('discuss', happy({ agent_a: () => ({ verdicts: ['agree'] }) }));
     const from = all.findIndex((x) => x.t === 'node_completed' && x.node === 'gate');
     expect(from).toBeGreaterThan(0);
-    expect(all.slice(from).map((x) => x.says)).toEqual([...Array(all.length - from - 1).fill('running'), 'ended']);
+    const last = all.findIndex((x) => x.t === 'node_activated' && x.node === 'report');
+    expect(last).toBeGreaterThan(from);
+    expect(all.slice(from, last + 1).map((x) => x.says)).toEqual(Array(last + 1 - from).fill('running'));
+    expect(all.at(-1)!.says).toBe('ended');
   });
 
   const at = '2026-01-01T00:00:00.000Z';

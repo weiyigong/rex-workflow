@@ -945,8 +945,7 @@ export class RunCore {
     if (s.paused) return { state: 'paused', reason: 'you paused' };
     if (gates) return { state: 'paused', reason: 'gate' };
     if (needsYou) return { state: 'paused', reason: 'needs you' };
-    // Between one step and the next, what is ready starts by itself, and a run at its end closes itself: that waits for nobody.
-    if (this.readyToEnd()) return { state: 'running', waitingOnYou: 0 };
+    // Between one step and the next, what is ready starts by itself: that waits for nobody.
     if (this.readyNodes().length && !s.endReached) return this.schedule().activate.length ? { state: 'running', waitingOnYou: 0 } : { state: 'paused', reason: 'needs you' };
     return { state: 'paused', reason: 'stalled' };
   }
