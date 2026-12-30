@@ -4,8 +4,8 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { NOTIFY_EVENTS, type NotifyPrefs, effectiveChannels, macosOptIn, readNotifyPrefs, silentEvents } from '../engine/notify.ts';
 import { defaultStateDir, stateDir, stateId } from '../engine/paths.ts';
-import { type ServerStatus, offersFlavor } from '../engine/rexClient.ts';
-import { CANVAS, CREATOR, NEEDS_YOU, PLUGIN_NAME, PLUGIN_VERSION, RESTART_COMMAND, TESTED_API_REVISION, flavorName, otherProtocol, speaksWithPlugin } from '../plugin/contract.ts';
+import { type ServerStatus, namedServer, offersFlavor, rexCommand } from '../engine/rexClient.ts';
+import { CANVAS, CREATOR, NEEDS_YOU, PLUGIN_NAME, PLUGIN_VERSION, RESTART_ARGS, TESTED_API_REVISION, flavorName, otherProtocol, speaksWithPlugin } from '../plugin/contract.ts';
 import { type Check, plainText, reason } from './checks.ts';
 import type { DaemonState } from './doctorDaemon.ts';
 import type { PluginCommand } from './luaBindings.ts';
@@ -13,6 +13,9 @@ import { readOnlyRex } from './rexCheck.ts';
 
 const NATIVE = flavorName(CANVAS);
 const NEEDS = `Canvas blocks need Rex 1.1.0-preview.4 (API ${TESTED_API_REVISION})`;
+
+/** `rex <args>` for the user to type: at the server that was asked here, also in a shell that has another one. */
+const toType = (args: readonly string[], env: NodeJS.ProcessEnv): string => rexCommand(args, { bin: env.REX_WF_REX_BIN, server: namedServer(env) });
 
 /** What is known of the plugin, each fact for itself: one that is wrong hides no other one. */
 export interface PluginFacts {
@@ -105,24 +108,24 @@ const versionNote = (f: PluginFacts): string | null =>
   : `plugin version ${f.version} differs from this rex-wf's ${PLUGIN_VERSION}`;
 
 /** The one thing to do about them. A restart changes neither the revision of Rex nor what is registered. */
-function hintFor(f: PluginFacts, configured: boolean): string | undefined {
+function hintFor(f: PluginFacts, configured: boolean, env: NodeJS.ProcessEnv): string | undefined {
   if (f.revision !== null && f.revision !== TESTED_API_REVISION) return `Runs use the terminal canvas there. ${NEEDS}.`;
   if (!f.registered) return configured ? `Run rex config reload. Until then runs use the terminal canvas.${f.revision === null ? ` ${NEEDS}.` : ''}` : undefined;
-  if (tooOld(f)) return `Runs use the terminal canvas until the plugin is restarted: ${RESTART_COMMAND}`;
-  if (f.down !== null || f.offered.yes !== true) return `Runs use the terminal canvas meanwhile. To try again: ${RESTART_COMMAND}`;
+  if (tooOld(f)) return `Runs use the terminal canvas until the plugin is restarted: ${toType(RESTART_ARGS, env)}`;
+  if (f.down !== null || f.offered.yes !== true) return `Runs use the terminal canvas meanwhile. To try again: ${toType(RESTART_ARGS, env)}`;
   return undefined;
 }
 
 /** The opt-in Rex 1.1 blocks. Everything else works without them, so nothing here is a failure. */
-export function pluginCheck(checks: Check[], f: PluginFacts): void {
+export function pluginCheck(checks: Check[], f: PluginFacts, env: NodeJS.ProcessEnv): void {
   const push = (status: Check['status'], message: string, hint?: string) => void checks.push({ name: 'plugin', status, message, ...(hint ? { hint } : {}), details: f });
   if (f.offline !== null) return push('warn', `Configured, but its state is unknown: ${f.offline}`, 'Open Rex and retry.');
   const blockers = blockersOf(f);
   const version = versionNote(f);
   const all = [...blockers, ...(f.offered.yes === null && f.registered && f.down === null ? [f.offered.why] : []), ...(version ? [version] : [])].join('; ');
-  if (blockers.length) return push('warn', `Configured, but runs use the terminal canvas: ${all}`, hintFor(f, true));
+  if (blockers.length) return push('warn', `Configured, but runs use the terminal canvas: ${all}`, hintFor(f, true, env));
   if (f.offered.yes === null) return push('warn', `Version ${f.version ?? 'unknown'} is running, but runs may use the terminal canvas: ${all}`, 'Open Rex and retry.');
-  if (version) return push('warn', all, `Restart it: ${RESTART_COMMAND}. Blocks that are open now get new actions when Rex restarts, or when you open them again.`);
+  if (version) return push('warn', all, `Restart it: ${toType(RESTART_ARGS, env)}. Blocks that are open now get new actions when Rex restarts, or when you open them again.`);
   push('pass', `Home, Needs You, Monitor and Canvas with the decision card: version ${f.version}, pid ${f.pid ?? 'unknown'}${f.restarts ? `, restarted ${f.restarts} times` : ''}`);
 }
 
@@ -194,11 +197,11 @@ export function launchCheck(checks: Check[], daemon: DaemonState, f: PluginFacts
   const seeDaemon = old ? ' See daemon above, too.' : '';
 
   if (blockers.length) {
-    const hint = !wanted ? 'This is fine. Optional, with Rex 1.1.0-preview.4 (API 69): rex-wf init-lua --plugin, then rex config reload.' : (hintFor(f, !!command) ?? same);
+    const hint = !wanted ? 'This is fine. Optional, with Rex 1.1.0-preview.4 (API 69): rex-wf init-lua --plugin, then rex config reload.' : (hintFor(f, !!command, env) ?? same);
     return push(old || wanted ? 'warn' : 'pass', 'terminal', `terminal canvas: ${reasons.join('; ')}`, reasons, hint + seeDaemon);
   }
   if (open.length) return push('warn', 'unknown', `unconfirmed: ${reasons.join('; ')}`, reasons, old ? 'See daemon above: finish its runs and let it restart.' : runs.kind === 'unsure' ? same : 'Open Rex and retry.');
-  if (notes.length) return push('warn', 'native', `native ${NATIVE}: ${notes.join('; ')}`, notes, `Restart the plugin: ${RESTART_COMMAND}`);
+  if (notes.length) return push('warn', 'native', `native ${NATIVE}: ${notes.join('; ')}`, notes, `Restart the plugin: ${toType(RESTART_ARGS, env)}`);
   push('pass', 'native', `native ${NATIVE} (plugin ${f.version})`, []);
 }
 
@@ -206,7 +209,7 @@ export function launchCheck(checks: Check[], daemon: DaemonState, f: PluginFacts
  * Whether anything tells the user of a gate, a hold or the end of a run that starts now. Whether macOS lets a notification
  * through cannot be asked, and none is sent to find out.
  */
-export function notificationCheck(checks: Check[], prefs: NotifyPrefs = readNotifyPrefs(), platform: string = process.platform): void {
+export function notificationCheck(checks: Check[], prefs: NotifyPrefs = readNotifyPrefs(), platform: string = process.platform, env: NodeJS.ProcessEnv = process.env): void {
   const mode = checks.find((c) => c.name === 'launch')?.details as { mode?: string } | undefined;
   const mac = platform === 'darwin';
   const native = mode?.mode === 'native';
@@ -217,7 +220,7 @@ export function notificationCheck(checks: Check[], prefs: NotifyPrefs = readNoti
   const list = NOTIFY_EVENTS.map((e) => `${e}: ${prefs[e].join(', ') || 'none'}`).join('; ');
   const push = (status: Check['status'], message: string, hint?: string) =>
     void checks.push({ name: 'notifications', status, message: `${list}${message}`, ...(hint ? { hint } : {}), details: { channels: prefs, effective: Object.fromEntries(NOTIFY_EVENTS.map((e) => [e, effectiveChannels(prefs, e, { native, platform })])), canvas: mode?.mode ?? 'unknown', silent, off: NOTIFY_EVENTS.filter((e) => !prefs[e].length) } });
-  const needsYou = `Needs You lists what waits (rex block new ${flavorName(NEEDS_YOU)})`;
+  const needsYou = `Needs You lists what waits (${toType(['block', 'new', flavorName(NEEDS_YOU)], env)})`;
   const others = `${needsYou}. For alerts: run with a terminal canvas, whose Activity Rex shows, or give the workflow a notification hook.`;
   if (silent.length) {
     const why = [...(native ? ["A native Canvas block cannot tell Rex's Activity (OSC 7501)"] : []), ...(dead.length ? [`macos and sound do nothing here (${dead.join(', ')})`] : [])];

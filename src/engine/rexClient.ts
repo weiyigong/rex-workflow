@@ -1,5 +1,8 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
 import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
 import { shellQuote } from '../schema/shell.ts';
 
 /** Shell-flavor block spec for layouts (M0-8 verified shape). */
@@ -168,6 +171,19 @@ export function shellBlock(b: BlockSpec): LayoutNode {
   return { block: { flavor: TERMINAL, label: b.label, options } };
 }
 
+/** `rex <args>` for a person to type, at `server` if one is named. */
+export const rexCommand = (args: readonly string[], o: { bin?: string; server?: string | null } = {}): string =>
+  [o.bin || 'rex', ...(o.server ? ['-S', o.server, '--autostart=false'] : []), ...args].map(shellQuote).join(' ');
+
+/**
+ * The server that `rex` goes to with this environment, or null for the usual one. Rex sets REX_SERVER in all its panes,
+ * so the address that the usual one has on macOS names no other server.
+ */
+export function namedServer(env: NodeJS.ProcessEnv): string | null {
+  const usual = pathToFileURL(path.join(env.HOME || os.homedir(), 'Library', 'Application Support', 'rex', 'server.sock')).href.replace(/^file:/, 'unix:');
+  return env.REX_WF_REX_SERVER || (env.REX_SERVER === usual ? null : env.REX_SERVER) || null;
+}
+
 /**
  * Thin wrapper over the `rex` CLI (never the socket directly). Every block-scoped call passes the
  * FULL block id as `-s` too, since a block id alone does not select a foreign session (M0-1).
@@ -192,7 +208,7 @@ export class RexClient {
 
   /** `rex <args>` for a person to type: by this program, and at this server, whatever their shell has set. */
   shellCommand(args: readonly string[]): string {
-    return [this.bin, ...(this.server ? this.baseArgs() : []), ...args].map(shellQuote).join(' ');
+    return rexCommand(args, this);
   }
 
   private baseArgs(): string[] {

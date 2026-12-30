@@ -245,13 +245,22 @@ describe('rex-wf init-lua', () => {
     expect((await run(['--yes', '--plugin', '--config', config])).code).toBe(1); // a change needs --update
     const r = await run(['--yes', '--plugin', '--update', '--config', config]);
     expect(r.code).toBe(0);
-    expect(r.out).toContain(`rex api call server.plugin_restart '{"name":"rex-wf"}'`);
+    expect(r.out).toContain(`(a reload does not): rex api call server.plugin_restart '{"name":"rex-wf"}'\n`);
     expect(findBlock(read(config))!.text).toContain('rex.plugin{ name = "rex-wf"');
     await run(['--yes', '--update', '--config', config]);
     expect(read(config)).not.toContain('rex.plugin');
     fs.unlinkSync(config);
     expect((await run(['--yes', '--plugin', '--config', config])).out).toContain('add these 3 lines');
     expect((await run(['--rollback', '--plugin', '--config', config])).code).toBe(2);
+  });
+
+  it.each([
+    ['unix:///iso/rex.sock', 'unix:///iso/rex.sock'],
+    [" unix:///it's mine/$(x).sock ", `'unix:///it'\\''s mine/$(x).sock'`],
+  ])('--plugin with --server %s says how to restart the plugin of that one', async (server, quoted) => {
+    const r = await run(['--yes', '--plugin', '--server', server, '--config', config]);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`(a reload does not): rex -S ${quoted} --autostart=false api call server.plugin_restart '{"name":"rex-wf"}'\n`);
   });
 
   it('--server and --state-dir reach the plugin, which may be started without either in its environment', async () => {

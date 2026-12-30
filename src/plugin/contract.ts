@@ -37,4 +37,3 @@ export const flavorName = (flavor: string): string => `${CREATOR}.${flavor}`;
 
 /** `rex config reload` keeps the old code of a `command` plugin running; this does not. The arguments of `rex`. */
 export const RESTART_ARGS = ['api', 'call', 'server.plugin_restart', JSON.stringify({ name: PLUGIN_NAME })];
-export const RESTART_COMMAND = `rex api call server.plugin_restart '{"name":"${PLUGIN_NAME}"}'`;

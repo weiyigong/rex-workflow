@@ -113,7 +113,7 @@ function luaChecks(checks: Check[], bin: string | null, env: NodeJS.ProcessEnv, 
     const [first, ...others] = config.pluginCommands.filter((p) => p.name === PLUGIN_NAME);
     // Of several, which one Rex takes may hang on what the Lua around them does.
     plugin = first && others.length ? { ...first, literal: false } : (first ?? null);
-    if (plugin) pluginCheck(checks, facts);
+    if (plugin) pluginCheck(checks, facts, env);
     const managed = findBlock(text);
     if (managed) {
       for (const { name, file } of luaBindings(managed.text).paths) {
