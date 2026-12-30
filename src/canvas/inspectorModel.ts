@@ -440,7 +440,7 @@ export class StepInspectorModel {
       if (name) say('→', name, why);
       else for (const to of this.after(e.to)) say(to.type === 'end' && to.outcome !== 'completed' && !!to.outcome ? '⊘' : '→', to.label, why);
       if (e.on_exhausted && e.on_exhausted !== 'blocked') say('→', kinds.get(e.on_exhausted)?.label ?? e.on_exhausted, `after ↺ ${e.max ?? 1}/${e.max ?? 1}`);
-      else if (e.loop) say('⊘', 'the run stops', `after ↺ ${e.max ?? 1}/${e.max ?? 1}`);
+      else if (e.loop) say('⊘', edges.some((x) => !x.loop && x.from === e.from && x.port === e.port) ? 'loop stops on a hold' : 'the run stops', `after ↺ ${e.max ?? 1}/${e.max ?? 1}`);
     }
     return rows.length ? [heading('Routes'), ...rows] : [];
   }

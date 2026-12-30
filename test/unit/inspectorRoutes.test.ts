@@ -147,6 +147,19 @@ describe('what started a step', () => {
     expect(said(run, 'coder_1').routes).not.toContain('started it');
   });
 
+  it('a loop that stops on a hold stops the run only where nothing else is taken with it', () => {
+    const run = (also: object[]) => valid({
+      nodes: [{ id: 'start', type: 'start' }, shell('a'), { id: 'g', type: 'gate', choices: [{ id: 'again', label: 'Again' }, { id: 'ok', label: 'Fine' }] }, shell('audit'), { id: 'end', type: 'end' }],
+      edges: [{ from: 'start.out', to: 'a' }, { from: 'a.ok', to: 'g' }, ...also, { from: 'g.again', to: 'a', loop: true, max_traversals: 2, on_exhausted: 'blocked' }, { from: 'g.ok', to: 'audit' }, { from: 'audit.ok', to: 'end' }],
+    });
+    const alone = said(run([]), 'g').routes; // the other choice goes on, but not this one
+    expect(alone).toMatch(/⊘ +the run stops +after ↺ 2\/2/);
+    const mixed = said(run([{ from: 'g.again', to: 'audit' }]), 'g').routes;
+    expect(mixed).toMatch(/⊘ +loop stops on a hold +after ↺ 2\/2/);
+    expect(mixed).toMatch(/→ +audit +if you choose Again/);
+    expect(mixed).not.toContain('the run stops');
+  });
+
   it('a loop that ran out did not lead back', () => {
     const run = gatedRun();
     const review = Object.assign(run.node('review_gate'), { arrivals: [sent(idOf(run, REVISE), 4, { kind: 'exhausted' })] });
