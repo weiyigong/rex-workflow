@@ -11,11 +11,11 @@ import { runFiles } from '../../src/canvas/homeData.ts';
 import { FactReader } from '../../src/canvas/inspectorFacts.ts';
 import { isWritten } from '../../src/canvas/inspectorModel.ts';
 import { palette } from '../../src/canvas/renderer.ts';
-import { CIRCLE, GONE, MAX_COPY, NOWHERE, NO_FILE, OUTSIDE, PAGER_COPY_SH, checkFile, copyForPager, readChecked, readText } from '../../src/engine/runFiles.ts';
+import { CIRCLE, GONE, MAX_COPY, NOWHERE, NO_FILE, OUTSIDE, PAGER_COPY_SH, checkFile, copyForPager, readChecked, readText, readTextChecked } from '../../src/engine/runFiles.ts';
 import { runPathsOf } from '../../src/engine/runsIndex.ts';
 import { Navigator } from '../../src/plugin/navigator.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
-import { FakePanes, agentRun } from './helpers/agents.ts';
+import { FakePanes, agentRun, finish } from './helpers/agents.ts';
 import { GATE, RUN, decision, node } from './helpers/decision.ts';
 import { events, newRun, pending, until } from './helpers/engine.ts';
 import { settle, setupBlocks } from './helpers/plugin.ts';
@@ -179,6 +179,7 @@ describe('what is there and cannot be looked at', () => {
     fs.writeFileSync(file, 'x'.repeat(11));
     expect(readText(file, root, 11)).toHaveLength(11);
     expect(() => readText(file, root, 10)).toThrow('larger than 10 bytes');
+    expect(readTextChecked(file, root, 10)).toEqual({ status: 'denied', why: 'larger than 10 bytes: not read' });
   });
 });
 
@@ -372,6 +373,51 @@ describe('a run', () => {
 });
 
 describe('what the engine reads back of what a step wrote', () => {
+  const real = fs.openSync;
+  /** Runs `then` in place of the next time that `file` is opened. */
+  const once = (file: string, then: (...a: Parameters<typeof fs.openSync>) => number) => {
+    const spy = vi.spyOn(fs, 'openSync').mockImplementation((...a) => {
+      if (a[0] !== file) return real(...a);
+      spy.mockRestore();
+      return then(...a);
+    });
+    return spy;
+  };
+
+  it.each<[string, (file: string) => void]>([
+    ['is not there yet, and is a moment later', (file) => void once(file, () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); })],
+    ['is replaced by another one', (file) => void once(file, (...a) => {
+      const fd = real(...a);
+      fs.copyFileSync(file, `${file}.new`);
+      fs.renameSync(`${file}.new`, file);
+      return fd;
+    })],
+  ])('a result that %s while it is read is read the next time, and holds nothing', async (_what, meanwhile) => {
+    const { host } = await agentRun(path.join(tmp, 'agents'), 'r-late', {
+      version: 1, name: 'late',
+      nodes: [{ id: 'start', type: 'start' }, { id: 'work', type: 'agent', agent: 'claude', pack: false, prompt: 'x' }, { id: 'done', type: 'end' }],
+      edges: [{ from: 'start.out', to: 'work' }, { from: 'work.done', to: 'done' }],
+    }, new FakePanes());
+    const engine = host as unknown as { consumeResult(def: unknown, iter: number): Promise<boolean>; kick(): Promise<void> };
+    try {
+      await until(host, 'the agent', () => host.core.node('work').spawn === 'done');
+      engine.kick = async () => {}; // only what is asked for here
+      expect(await engine.consumeResult(host.core.def('work'), 1)).toBe(false); // nothing there at all
+      finish(host, 'work', 1);
+      const file = path.join(host.paths.iterDir('work', 1), 'result.json');
+      meanwhile(file);
+      expect(await engine.consumeResult(host.core.def('work'), 1)).toBe(false);
+      expect(vi.isMockFunction(fs.openSync)).toBe(false); // it did come to that
+      expect(checkFile(file, fs.realpathSync(host.paths.runDir)).status).toBe('ok'); // and it is there now
+      expect([host.core.node('work').phase, host.core.state.holds.size, host.core.state.lifecycle]).toEqual(['active', 0, []]);
+      expect(await engine.consumeResult(host.core.def('work'), 1)).toBe(true);
+      expect([host.core.node('work').phase, host.core.state.holds.size, host.core.state.lifecycle]).toEqual(['done', 0, []]);
+    } finally {
+      vi.restoreAllMocks();
+      host.dispose();
+    }
+  });
+
   it('is never something outside the run, and nothing that it would wait for', async () => {
     const rex = new FakePanes();
     const { repo: at, host } = await agentRun(path.join(tmp, 'agents'), 'r-swapped', {

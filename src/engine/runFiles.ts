@@ -144,20 +144,28 @@ export const MAX_TEXT = 8 * 1024 * 1024;
 
 /**
  * The text of a file that rex-wf itself writes into the folder of a run, where a step can have put anything in its place.
- * It is read as `openChecked` does it: never through a link, never waiting, and not more than `max` bytes. Throws where
- * there is more, and why it is not to be read.
+ * It is read as `openChecked` does it: never through a link, never waiting, and not more than `max` bytes. `gone` is what
+ * this very read found, also where the file was being replaced: another look may find it there a moment later.
  */
-export function readText(file: string, root?: string | null, max = MAX_TEXT): string {
+export function readTextChecked(file: string, root?: string | null, max = MAX_TEXT): { status: 'ok'; text: string } | Exclude<FileCheck, { status: 'ok' }> {
   const open = openChecked(file, root);
-  if (open.status !== 'ok') throw new Error(refusalOf(open));
+  if (open.status !== 'ok') return open;
   try {
     const buf = Buffer.alloc(Math.min(fs.fstatSync(open.fd).size, max) + 1);
     const n = fill(open.fd, buf, 0);
-    if (n > max) throw new Error(`larger than ${max} bytes: not read`);
-    return buf.toString('utf8', 0, n);
+    return n > max ? { status: 'denied', why: `larger than ${max} bytes: not read` } : { status: 'ok', text: buf.toString('utf8', 0, n) };
+  } catch (e) {
+    return { status: 'denied', why: (e as Error).message };
   } finally {
     fs.closeSync(open.fd);
   }
+}
+
+/** The same text. Throws why it is not to be read. */
+export function readText(file: string, root?: string | null, max = MAX_TEXT): string {
+  const read = readTextChecked(file, root, max);
+  if (read.status !== 'ok') throw new Error(refusalOf(read));
+  return read.text;
 }
 
 /** Of a file that is copied for a pager. */

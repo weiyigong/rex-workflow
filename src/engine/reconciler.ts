@@ -38,7 +38,7 @@ import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
 import { approvedTestStatus, commitsOver, landingText, feedbackText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
-import { checkFile, placeInside, readText, realDir } from './runFiles.ts';
+import { checkFile, placeInside, readText, readTextChecked, realDir } from './runFiles.ts';
 import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
 import { type RunIndexEntry, entryPaths, readRunsIndex, reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { type HostCheck, checkHost } from './sameHost.ts';
@@ -1311,15 +1311,15 @@ export class RunHost {
     const iterDir = this.paths.iterDir(node.id, iter);
     const file = path.join(iterDir, ITER_FILES.result);
     // Parse the very text the amend check below compares against.
-    let raw: string;
-    let json: unknown;
-    try {
-      raw = readText(file, this.root());
-    } catch (e) {
-      if (checkFile(file, this.root()).status === 'gone') return false;
-      this.hold(node.id, iter, 'error', `invalid result.json: ${(e as Error).message}`);
+    const read = readTextChecked(file, this.root());
+    // Not written yet, or being replaced just now: the next pass looks again, whatever is there by then.
+    if (read.status === 'gone') return false;
+    if (read.status === 'denied') {
+      this.hold(node.id, iter, 'error', `invalid result.json: ${read.why}`);
       return true;
     }
+    const raw = read.text;
+    let json: unknown;
     try {
       json = JSON.parse(raw);
     } catch (e) {
