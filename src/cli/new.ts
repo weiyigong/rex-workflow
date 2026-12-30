@@ -8,7 +8,7 @@ import { repoRoot } from '../engine/git.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
 import { nativeAgentLookup } from '../engine/providers/native.ts';
 import { availableProviders, noProviderReason, providerOverride, providerOverrideWarning } from '../engine/providers/detect.ts';
-import { CliError, kv } from './workflowFiles.ts';
+import { CliError, kv, roleFlags } from './workflowFiles.ts';
 
 /**
  * `rex-wf new <template>`: builds the built-in topologies in code, so
@@ -1157,7 +1157,7 @@ export interface NewIO {
 
 /** `--model`, `--effort` and `--profile` as given, for generateWorkflow. */
 export const settingFlags = (v: { model?: string[]; effort?: string[]; profile?: string[] }): RoleSettings =>
-  roleSettingsOf(Object.fromEntries(ROLE_SETTINGS.map(([flag, of]) => [of, kv(v[flag], `--${flag}`, { once: true })])));
+  roleSettingsOf(Object.fromEntries(ROLE_SETTINGS.map(([flag, of]) => [of, roleFlags(v[flag], `--${flag}`, { once: true })])));
 
 const splitList = (s: string) => s.split(',').map((x) => x.trim());
 
@@ -1234,7 +1234,7 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
   let params: Record<string, string>;
   let settings: RoleSettings;
   try {
-    roles = kv(values.role, '--role');
+    roles = roleFlags(values.role, '--role');
     settings = settingFlags(values);
     params = kv(values.param, '--param');
   } catch (e) {

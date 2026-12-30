@@ -36,6 +36,17 @@ export function kv(list: string[] | undefined, what: string, { once = false } = 
   return out;
 }
 
+/** What every object has: no step of a template has such a name. */
+const RESERVED = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** `ROLE=VALUE` flags. */
+export function roleFlags(list: string[] | undefined, what: string, o: { once?: boolean } = {}): Record<string, string> {
+  const out = kv(list, what, o);
+  const bad = Object.keys(out).find((role) => RESERVED.has(role));
+  if (bad) throw new CliError(`${what} ${bad}: "${bad}" cannot be the name of a role`, 2);
+  return out;
+}
+
 export function loadRepoAgents(repo: string): Record<string, AgentDefinition> {
   const dir = path.join(repo, '.rex-wf', 'agents');
   const out: Record<string, AgentDefinition> = {};

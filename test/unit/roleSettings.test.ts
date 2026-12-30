@@ -150,7 +150,7 @@ describe('--model, --effort and --profile', () => {
   });
 
   it('know no role but those that were given, whatever its name', async () => {
-    for (const name of ['__proto__', 'constructor', 'toString']) {
+    for (const name of ['toString', 'valueOf']) {
       const { opts } = parseLaunchArgs(['solo', '--model', `${name}=x`]);
       expect(Object.keys(opts.models!)).toEqual([name]);
       expect(errors(await preview('solo', opts))).toEqual([['bad_options', undefined, expect.stringContaining(`solo has no role "${name}"`)]]);
@@ -158,6 +158,17 @@ describe('--model, --effort and --profile', () => {
       let err = '';
       expect(await runNew(['solo', '--model', `${name}=x`], { repo, cwd: repo, env: { REX_WF_PROVIDERS: 'claude' }, out: () => {}, err: (s) => void (err += s) })).toBe(2);
       expect(err).toContain(`solo has no role "${name}"`);
+    }
+  });
+
+  it('refuse a name that every object has as misuse, in every command and before anything else', async () => {
+    for (const name of ['__proto__', 'constructor', 'prototype']) for (const flag of ['model', 'effort', 'profile', 'role']) {
+      const args = ['solo', `--${flag}`, `${name}=x`];
+      const says = `--${flag} ${name}: "${name}" cannot be the name of a role`;
+      expect(() => parseLaunchArgs(args)).toThrow(expect.objectContaining({ code: 2, message: says }));
+      let err = '';
+      expect(await runNew(args, { repo, cwd: repo, env: { REX_WF_PROVIDERS: 'claude' }, out: () => {}, err: (s) => void (err += s) })).toBe(2);
+      expect(err).toContain(says);
     }
     expect(({} as Record<string, unknown>).x).toBeUndefined();
   });
@@ -346,6 +357,15 @@ describe('the command line', () => {
     for (const cmd of ['run', 'preview']) {
       const r = cli([cmd, 'solo', '--input', 'two', '--input-file', file], repo);
       expect([r.status, r.stderr.trim()]).toEqual([2, 'rex-wf: --input and --input-file both give the task: use one of them']);
+    }
+    expect(fs.existsSync(path.join(repo, '.rex-wf', 'runs'))).toBe(false);
+  });
+
+  it.each(['--model', '--effort', '--profile', '--role'])('%s for __proto__ exits 2 in new, preview and run', (flag) => {
+    for (const [cmd, source] of [['new', 'solo'], ['preview', 'template:solo'], ['run', 'template:solo']] as const) {
+      const r = cli([cmd, source, ...(cmd === 'new' ? [] : ['--input', 'x']), flag, '__proto__=x'], repo);
+      expect([r.status, r.stdout], cmd).toEqual([2, '']);
+      expect(r.stderr).toContain('"__proto__" cannot be the name of a role');
     }
     expect(fs.existsSync(path.join(repo, '.rex-wf', 'runs'))).toBe(false);
   });

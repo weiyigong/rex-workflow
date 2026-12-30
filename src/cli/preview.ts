@@ -33,7 +33,7 @@ import { RexClient } from '../engine/rexClient.ts';
 import { type RunInput, type RunInputInfo, inputInfos, inputLine, readIncludes, sourceRefusal } from '../engine/runInputs.ts';
 import { type ScriptDigest, hookOfKey, scriptDigests, scriptLine, uncommittedScripts } from '../engine/scriptFiles.ts';
 import { type LaunchTemplate, MAX_CODERS, NewError, type NewOptions, PANEL_SLOT, TEMPLATE_NAMES, generateWorkflow, isLaunchTemplate, isTemplateRole, parseMaxRounds, roleSettingProblems, ROLE_SETTINGS, setParamDefaults, settingFlags } from './new.ts';
-import { CliError, kv, loadRepoAgents, resolveWorkflowFile } from './workflowFiles.ts';
+import { CliError, kv, loadRepoAgents, resolveWorkflowFile, roleFlags } from './workflowFiles.ts';
 
 export type PreviewSource =
   | { kind: 'template'; name: LaunchTemplate; opts: NewOptions } // opts.providers is filled by buildPreview
@@ -263,7 +263,7 @@ export function parseLaunchArgs(args: readonly string[]): LaunchArgs {
   if (v.layout !== undefined && v.layout !== 'stage-splits' && v.layout !== 'tabs') throw new CliError('--layout must be stage-splits or tabs', 2);
   if (v.coders !== undefined && !splitList(v.coders).every(Boolean)) throw new CliError('--coders needs a comma-separated list of agents', 2);
   if (v.gates !== undefined && !splitList(v.gates).some(Boolean)) throw new CliError('--gates needs at least one of plan, escalate, land', 2);
-  const roles = kv(v.role, '--role');
+  const roles = roleFlags(v.role, '--role');
   let maxRounds: number | undefined;
   try {
     if (v['max-rounds'] !== undefined) maxRounds = parseMaxRounds(v['max-rounds']);
