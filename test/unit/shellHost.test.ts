@@ -344,12 +344,14 @@ describe('in the worktree of an agent', () => {
     const mine = ['b', 's', 't'];
     const wt = host.paths.checkoutDir('a');
     const seen = new Set<string>();
-    for (let i = 0; i < 400 && seen.size < 3; i++) {
+    const isOver = (id: string) => host.core.node(id).history.some((x) => !!x.completedAt);
+    for (let i = 0; i < 400 && !mine.every(isOver); i++) {
       await host.kick();
       const on = mine.filter((id) => host.core.node(id).phase === 'active');
       expect(on.length).toBeLessThanOrEqual(1);
       for (const id of mine) if (!on.includes(id) && host.core.node(id).iter === 0) expect(view(host, id).status).toBe('queued');
-      for (const id of on) seen.add(id);
+      // A command may start and end between two looks.
+      for (const id of mine) if (on.includes(id) || host.core.node(id).iter > 0) seen.add(id);
       if (on[0] === 'b' && host.core.node('b').send === 'done') finish(host, 'b');
       if (on[0] === 's' && fs.existsSync(path.join(wt, 's')) && !fs.existsSync(path.join(wt, 'go'))) {
         await passes(host, 3);
@@ -359,9 +361,14 @@ describe('in the worktree of an agent', () => {
       await sleep(20);
     }
     expect([...seen].sort()).toEqual(mine);
-    await over(host, 't');
-    await over(host, 's');
-    expect(readEvents(host.paths.eventsFile).find((x) => x.t === 'node_completed' && x.node === 't')).toMatchObject({ verdicts: ['ok'] });
+    expect(mine.filter(isOver)).toEqual(mine);
+    // What no look saw is in the log: each begins only after the one before it has ended.
+    const events = readEvents(host.paths.eventsFile);
+    const turns = events.flatMap((e) => ((e.t === 'node_activated' || e.t === 'node_completed') && mine.includes(e.node) ? [`${e.node} ${e.t}`] : []));
+    const order = turns.filter((_, i) => i % 2 === 0).map((turn) => turn.split(' ')[0]!);
+    expect([...order].sort()).toEqual(mine);
+    expect(turns).toEqual(order.flatMap((id) => [`${id} node_activated`, `${id} node_completed`]));
+    expect(events.find((x) => x.t === 'node_completed' && x.node === 't')).toMatchObject({ verdicts: ['ok'] });
   });
 
   it('without a worktree yet it is held, with the reason, and the agent can still start', async () => {
