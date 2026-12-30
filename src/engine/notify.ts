@@ -51,6 +51,30 @@ export const silentEvents = (p: NotifyPrefs, at: NotifyPlace): NotifyEvent[] => 
 /** Sets the notifications of macOS for these events, beside what Rex shows. */
 export const macosOptIn = (events: readonly NotifyEvent[] = NOTIFY_EVENTS): string => `rex-wf notify ${events.map((e) => `--${e} rex,macos`).join(' ')}`;
 
+/** For being told only where a run needs the user, not of each that ends. */
+export const ATTENTION_PRESETS: { args: string; does: string; mac: boolean }[] = [
+  { args: '--gate rex,macos --hold rex,macos --finish none', does: 'a macOS notification (it comes from Script Editor, which macOS must allow)', mac: true },
+  { args: '--gate rex,sound --hold rex,sound --finish none', does: 'a sound, without Script Editor', mac: true },
+  { args: '--gate rex --hold rex --finish none', does: 'nothing that interrupts: from a Canvas block, look at Needs You', mac: false },
+];
+
+const REACHES: Record<NotifyChannel, string> = { rex: "Rex's Activity", macos: 'a macOS notification', sound: 'a sound' };
+
+/** What of the settings reaches the user, by where a run is shown, and what else they could set (`rex-wf notify`). `api`: the version of Rex's API that this was found with. */
+export function deliveryLines(p: NotifyPrefs, needsYou: string, api: number, platform: string = process.platform): string[] {
+  const reach = (native: boolean) => NOTIFY_EVENTS.map((e) => `${e}: ${!p[e].length ? 'off' : effectiveChannels(p, e, { native, platform }).map((c) => REACHES[c]).join(', ') || 'nothing'}`).join(' · ');
+  const presets = ATTENTION_PRESETS.filter((x) => !x.mac || platform === 'darwin');
+  return [
+    'What reaches you',
+    `  native Canvas block  ${reach(true)}`,
+    `  terminal canvas      ${reach(false)}`,
+    ...(NOTIFY_EVENTS.some((e) => p[e].includes('rex')) ? [`rex does nothing for a native Canvas: with Rex API ${api}, a com.rexwf.canvas block cannot emit the OSC 7501 that Rex's Activity reads.`] : []),
+    `What waits is always in Needs You: ${needsYou}`,
+    'To be told only when a run needs you',
+    ...presets.flatMap((x) => [`  rex-wf notify ${x.args}`, `      ${x.does}`]),
+  ];
+}
+
 /** What `rex-wf run` says of a run that opened in a Canvas block: nothing if the user is told of everything that they want to be told of. */
 export function launchAlertLines(p: NotifyPrefs, needsYou: string, gates: boolean, platform: string = process.platform): string[] {
   const silent = silentEvents(p, { native: true, platform, gates });

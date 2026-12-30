@@ -52,15 +52,17 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf doctor [--json] [--config <path>]   Check the environment without making changes
   rex-wf preview <workflow|template> [template flags] [--param k=v]... [--bind slot=block]... [--json] | preview --last
                              (what a run would do: agents, worktrees, tests, landing; writes nothing)
-  rex-wf run <workflow|template> [--input "..." | --input-file f] [template flags] [--param k=v]... [--bind slot=block]... [--layout stage-splits|tabs] [--run-id id] [--expect-plan sha] | run --last ...
+  rex-wf run <workflow|template> [--input "..." | --input-file f] [template flags] [--param k=v]... [--bind slot=block]... [--layout stage-splits|tabs] [--run-id id] [--expect-plan=<plan_sha>] | run --last ...
                              (a bare name is a saved workflow first; template:<name> / workflow:<name> force it;
-                              template flags: --coders, --role, --gates, --plan, --attach, --synthesizer, --max-rounds, as for new;
+                              template flags: --coders, --role, --model, --effort, --profile, --gates, --plan, --attach, --synthesizer, --max-rounds, as for new;
+                              --model agent_a=opus (--effort, --profile too): one setting for one role; to keep settings, write
+                              .rex-wf/agents/<name>.json and pass --role agent_a=<name>;
                               --include file (repeatable): give the agents a frozen copy of a text file;
-                              --expect-plan: preview's plan_sha; exit 3 and start nothing if the plan changed;
+                              --expect-plan: preview's whole plan_sha; exit 3 and start nothing if the plan changed;
                               outside Git only report workflows between open agents run: discuss --attach, panel --attach, synthesize --attach)
   rex-wf replies --out <folder> <block>...   (copy what open agents already answered, sending them nothing; then
                              trim or delete the files and rex-wf run synthesize --replies <folder> [--attach --bind synthesize=block])
-  rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--attach [--synthesizer panel_n|new]] [--max-rounds n] [--plan] [--param k=v]... [--out file] [--force]
+  rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--model id=m]... [--effort id=e]... [--profile id=p]... [--gates plan,escalate,land] [--attach [--synthesizer panel_n|new]] [--max-rounds n] [--plan] [--param k=v]... [--out file] [--force]
   rex-wf validate <workflow.json>
   rex-wf panes [--json] [--session S] [--any-host]   (open agent panes an attach slot can bind to;
                              --any-host: also those on other hosts, which replies can only read)
@@ -87,6 +89,17 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
   rex-wf daemon
   rex-wf --version | -V      The version and build of this rex-wf (starts nothing)
 `;
+
+/** What a command's `--help` says: its own part of USAGE. Null: there is no such command. */
+function helpOf(cmd: string): string | null {
+  const parts = USAGE.split(/\n(?=  \S)/).slice(1);
+  const own = parts.filter((x) => {
+    const line = x.split('\n')[0]!;
+    return line.trimStart().split(/\s+/)[1]?.split('|').includes(cmd) || line.includes(` | ${cmd} <`);
+  });
+  if (!own.length) return null;
+  return `usage:\n${own.join('\n').trimEnd()}\n${cmd === 'run' ? 'The roles of each template, and an agent with settings of its own: rex-wf new --help\n' : ''}`;
+}
 
 function readStdin(): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -159,6 +172,7 @@ function printSnapshot(s: RunSnapshot): void {
   for (const n of s.nodes) {
     const tok = n.usage ? `  in ${n.usage.input} cr ${n.usage.cache_read} out ${n.usage.output}` : '';
     lines.push(`  ${n.id.padEnd(18)} ${n.type.padEnd(7)} ${String(n.status).padEnd(14)} ${n.iter ? `iter ${n.iter}` : ''}${n.provider ? `  ${n.provider}` : ''}${tok}${n.detail && !n.wait ? `  — ${detailText(n)}` : ''}`);
+    if (s.state !== 'ended' && n.type === 'gate' && n.status === 'waiting on you') lines.push(`      open it: rex-wf canvas --run ${s.run_id} --node ${n.id} --iter ${n.iter}`);
     for (const h of n.holds ?? []) lines.push(`      hold ${h.reason}: ${h.detail}`);
     if (n.wait) {
       const { command, fill } = signalHelp(n.wait);
@@ -185,6 +199,16 @@ const HOOK_STATES = ['delivered', 'attempting', 'pending', 'failed', 'unknown'] 
 async function main(argv: string[]): Promise<number> {
   const cmd = argv[0];
   const rest = argv.slice(1);
+  // Before anything else: help needs no repository, no daemon and no Rex. `new`, `preview` and `init-lua` have more to say.
+  const args = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest;
+  if (cmd !== undefined && (args.includes('--help') || args.includes('-h'))) {
+    if (cmd === 'preview') return runPreviewCli(['--help']);
+    const help = cmd === 'new' || cmd === 'init-lua' ? null : helpOf(cmd);
+    if (help !== null) {
+      process.stdout.write(help);
+      return 0;
+    }
+  }
   switch (cmd) {
     case undefined:
       if (decideNoArgs(isTty()) === 'home') return openHome();

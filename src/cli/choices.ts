@@ -4,17 +4,18 @@
  * one run). Lock-free: concurrent starts may drop one entry, which only costs a remembered default.
  *
  *   { "<repo abs>": { "source": "template:solo" | "workflow:<name>", "coders"?: [...], "roles"?: {...},
- *                     "gates"?: [...], "plan"?: true, "attach"?: true, "synthesizer"?: "panel_<n>" | "new", "max_rounds"?: 6, "params"?: {...}, "layout"?: "tabs",
+ *                     "gates"?: [...], "plan"?: true, "attach"?: true, "synthesizer"?: "panel_<n>" | "new", "max_rounds"?: 6,
+ *                     "models"?: {...}, "efforts"?: {...}, "profiles"?: {...}, "params"?: {...}, "layout"?: "tabs",
  *                     "at": "<iso>" } }
  */
 import path from 'node:path';
 import { nowIso, readJson, writeJsonAtomic } from '../engine/fsutil.ts';
 import { stateDir } from '../engine/paths.ts';
-import type { NewOptions } from './new.ts';
+import { type NewOptions, ROLE_SETTINGS, type RoleSettings, roleSettingsOf } from './new.ts';
 import { type Layout, type PreviewSource, parseLaunchArgs, previewArgs } from './preview.ts';
 import { CliError } from './workflowFiles.ts';
 
-export interface LastChoice {
+export interface LastChoice extends RoleSettings {
   source: string;
   coders?: string[];
   roles?: Record<string, string>;
@@ -65,6 +66,7 @@ export function choiceFor(repo: string, source: PreviewSource, params: Readonly<
     if (o.attach) c.attach = true;
     if (o.synthesizer !== undefined) c.synthesizer = o.synthesizer;
     if (o.maxRounds !== undefined) c.max_rounds = o.maxRounds;
+    Object.assign(c, roleSettingsOf(o));
   } else {
     const file = path.resolve(source.path);
     const saved = path.join(path.resolve(repo), '.rex-wf', 'workflows');
@@ -79,7 +81,7 @@ export function rememberChoice(repo: string, choice: Omit<LastChoice, 'at'>, at:
   const all = readChoices();
   // Rebuild from known fields only, so nothing else (e.g. a stray bindings key) is ever persisted.
   const { source, coders, roles, gates, plan, attach, synthesizer, max_rounds, params, layout } = choice;
-  all[path.resolve(repo)] = { source, ...(coders ? { coders } : {}), ...(roles ? { roles } : {}), ...(gates ? { gates } : {}), ...(plan ? { plan } : {}), ...(attach ? { attach } : {}), ...(synthesizer !== undefined ? { synthesizer } : {}), ...(max_rounds !== undefined ? { max_rounds } : {}), ...(params ? { params } : {}), ...(layout ? { layout } : {}), at };
+  all[path.resolve(repo)] = { source, ...(coders ? { coders } : {}), ...(roles ? { roles } : {}), ...(gates ? { gates } : {}), ...(plan ? { plan } : {}), ...(attach ? { attach } : {}), ...(synthesizer !== undefined ? { synthesizer } : {}), ...(max_rounds !== undefined ? { max_rounds } : {}), ...roleSettingsOf(choice), ...(params ? { params } : {}), ...(layout ? { layout } : {}), at };
   writeJsonAtomic(choicesFile(), all);
 }
 
@@ -93,13 +95,15 @@ export function choiceArgs(c: LastChoice): string[] {
     ...(c.attach ? { attach: true } : {}),
     ...(c.synthesizer !== undefined ? { synthesizer: c.synthesizer } : {}),
     ...(c.max_rounds !== undefined ? { maxRounds: c.max_rounds } : {}),
+    ...roleSettingsOf(c),
   };
   return previewArgs(c.source, opts, c.params ?? {}, {}, c.layout);
 }
 
 /**
  * Expand `--last` into the repo's remembered choice; flags given with it come after and win
- * (`preview --last --param test_cmd=…`). Arguments without `--last` are returned unchanged.
+ * (`preview --last --param test_cmd=…`). A model, effort or profile was
+ * for the agent of its role, so it is not kept for another one (`--last --role …`, `--coders`). Arguments without `--last` are returned unchanged.
  */
 export function expandLastArgs(repo: string, args: readonly string[]): string[] {
   const a = parseLaunchArgs(args);
@@ -107,5 +111,7 @@ export function expandLastArgs(repo: string, args: readonly string[]): string[] 
   if (a.spec) throw new CliError('--last takes no workflow or template', 2);
   const c = lastChoice(repo);
   if (!c) throw new CliError(`nothing launched from ${repo} yet (no remembered choice for --last)`);
-  return [...choiceArgs(c), ...args.filter((x) => x !== '--last')];
+  const others = a.opts.coders ? null : Object.keys(a.opts.roles ?? {});
+  const kept = Object.fromEntries(ROLE_SETTINGS.map(([, of]) => [of, Object.fromEntries(Object.entries(c[of] ?? {}).filter(([role]) => others && !others.includes(role)))]));
+  return [...choiceArgs({ ...c, ...kept }), ...args.filter((x) => x !== '--last')];
 }

@@ -82,10 +82,12 @@ describe.skipIf(!ok)('M1b acceptance (isolated Rex server)', () => {
     typeKeys(pager, 'q');
     await waitFor('pager closed', () => !blocks(session).some((b) => b.block_id === pager), 10_000);
 
-    // Decide the gate: `y` opens its card, `y` there asks to confirm, and only then `y` decides.
+    // status says how to get to the decision, and the same command opens it.
+    expect((await cli(e, ['status', '--run', runId])).stdout).toContain(`open it: rex-wf canvas --run ${runId} --node gate --iter 1\n`);
+    // Decide the gate: `y` opens its card with the choice selected, `y` there asks to confirm, and only then `y` decides.
     await select(canvas, 'gate');
     typeKeys(canvas, 'y');
-    await waitFor('card', () => capture(canvas).includes('Press y again to pick Approve'), 10_000);
+    await waitFor('card', () => capture(canvas).includes('Enter · Approve'), 10_000);
     await apart();
     typeKeys(canvas, 'y');
     await waitFor('confirm', () => capture(canvas).includes('Publish the report?') && capture(canvas).includes('[ Confirm: Approve ]'), 10_000);
@@ -185,7 +187,7 @@ describe.skipIf(!ok)('M1b acceptance (isolated Rex server)', () => {
 
     // The key of a choice opens the card, even after the refused recovery, and rejects nothing yet.
     typeKeys(canvas, 'n');
-    await waitFor('card', () => capture(canvas).includes('Press n again to pick'), 10_000);
+    await waitFor('card', () => capture(canvas).includes('Enter · Write feedback'), 10_000);
     await apart();
     expect(events(e, runId).some((x) => x.t === 'gate_decided')).toBe(false);
     // Reject (feedback optional, sent empty with Ctrl-S) → summary lists the override.

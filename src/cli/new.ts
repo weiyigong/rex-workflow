@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { type AgentDefinition, AgentDefinitionSchema, PROVIDERS, type Provider } from '../schema/agents.ts';
+import { type AgentDefinition, AgentDefinitionSchema, type AgentRef, PROVIDERS, type Provider, effortsOf, resolveAgent } from '../schema/agents.ts';
 import { formatDiagnostic, validateWorkflow } from '../schema/validate.ts';
 import { repoRoot } from '../engine/git.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
@@ -49,7 +49,20 @@ export interface NewOptions {
   providers?: readonly Provider[];
   /** Explicit agent per role (TEMPLATE_ROLES of the template): a provider or a `.rex-wf/agents/` name. */
   roles?: Record<string, string>;
+  /** Settings of single steps (`--model <role>=…` and so on), over those of the agent that does it. */
+  models?: Record<string, string>;
+  efforts?: Record<string, string>;
+  /** `--profile`: a native agent of Claude or Agy, or a profile of Codex. */
+  profiles?: Record<string, string>;
 }
+
+/** The flags that set something of one role, where NewOptions has them, and the field of an agent that they set. */
+export const ROLE_SETTINGS = [['model', 'models', 'model'], ['effort', 'efforts', 'effort'], ['profile', 'profiles', 'native']] as const;
+export type RoleSettings = Pick<NewOptions, 'models' | 'efforts' | 'profiles'>;
+
+/** Only the settings among these options, and of them only those that set something. */
+export const roleSettingsOf = (o: RoleSettings): RoleSettings =>
+  Object.fromEntries(ROLE_SETTINGS.flatMap(([, of]) => (o[of] && Object.keys(o[of]).length ? [[of, { ...o[of] }]] : [])));
 
 /** Roles `--role <id>=<agent>` can set, per template (team/gated: resolve_conflicts follows reviewer). */
 export const TEMPLATE_ROLES: Record<LaunchTemplate, readonly string[]> = {
@@ -979,8 +992,51 @@ function checkGates(gates: string[]): Set<GateName> {
   return out;
 }
 
+type AgentNode = Json & { id: string; agent: AgentRef };
+const agentNodes = (wf: Json): AgentNode[] => (wf.nodes as (Json & { type: string })[]).filter((n) => n.type === 'agent') as unknown as AgentNode[];
+
+/** The step whose agent does `n` too: the one whose session it goes on in, or that has the same role. Its own id if none. */
+function roleOf(wf: Json, n: AgentNode): string {
+  if (n.id === 'resolve_conflicts') return 'reviewer';
+  const of = typeof n.session === 'string' && n.session.startsWith('reuse:') ? agentNodes(wf).find((x) => x.id === (n.session as string).slice('reuse:'.length)) : undefined;
+  return of ? roleOf(wf, of) : n.id;
+}
+
+/** Puts the settings of single roles into the steps that they are for, and into those that go on in the same session. */
+function setRoleSettings(template: string, wf: Json, opts: NewOptions): Json {
+  const nodes = agentNodes(wf);
+  const free = nodes.filter((n) => n.target !== 'attach' && roleOf(wf, n) === n.id).map((n) => n.id);
+  for (const [flag, of, field] of ROLE_SETTINGS) {
+    for (const [role, value] of Object.entries(opts[of] ?? {})) {
+      const at = `--${flag} ${role}`;
+      const n = nodes.find((x) => x.id === role);
+      if (!n) throw new NewError(`${at}: ${template} has no role "${role}" (roles: ${free.join(', ') || 'none that rex-wf starts'})`);
+      if (n.target === 'attach') throw new NewError(`${at}: this agent runs already in an open pane, with the model, effort and profile that it was started with; change them there`);
+      const same = roleOf(wf, n);
+      if (same !== role) throw new NewError(`${at}: ${same} does this step too${typeof n.session === 'string' ? ', in the same session' : ''}; use --${flag} ${same}=${value || '…'}`);
+      if (!value.trim() || value.startsWith('-') || /[\x00-\x1f\x7f-\x9f]/.test(value)) throw new NewError(`${at}: ${JSON.stringify(value)} is no ${flag}`);
+      for (const x of nodes) if (roleOf(wf, x) === role) x.agent = { ...(typeof x.agent === 'string' ? { use: x.agent } : x.agent), [field]: value };
+    }
+  }
+  return wf;
+}
+
+/** The settings that the agent of a role cannot take. This needs the agents of the repository too, so it is not known before. */
+export function roleSettingProblems(wf: Json, opts: RoleSettings, agents: Readonly<Record<string, AgentDefinition>>): { at: string; message: string }[] {
+  return Object.entries(opts.efforts ?? {}).flatMap(([role, effort]) => {
+    const n = agentNodes(wf).find((x) => x.id === role);
+    const provider = n && resolveAgent(n.agent, agents)?.provider;
+    if (!provider || effortsOf(provider).length) return [];
+    return [{ at: role, message: `--effort ${role}=${effort}: ${provider} takes its effort from a profile only. Put model_reasoning_effort = "${effort}" into $CODEX_HOME/<name>.config.toml (~/.codex by default) and pass --profile ${role}=<name>` }];
+  });
+}
+
 /** Build the workflow JSON for a built-in template. Throws NewError on a bad template, flag or coder list. */
 export function generateWorkflow(template: string, opts: NewOptions = {}): Record<string, unknown> {
+  return setRoleSettings(template, builtWorkflow(template, opts), opts);
+}
+
+function builtWorkflow(template: string, opts: NewOptions): Json {
   if (!isLaunchTemplate(template)) throw new NewError(`unknown template "${template}" (choose from ${TEMPLATE_NAMES.join(', ')})`);
   if (opts.attach && template !== 'discuss' && template !== 'panel' && template !== 'synthesize') throw new NewError(`--attach only applies to discuss and panel (not ${template})`);
   if (opts.synthesizer !== undefined && !(template === 'panel' && opts.attach)) throw new NewError('--synthesizer only applies to panel --attach');
@@ -1035,7 +1091,7 @@ export function setParamDefaults(wf: Record<string, unknown>, params: Readonly<R
   return unknown;
 }
 
-export const NEW_USAGE = `usage: rex-wf new <${TEMPLATE_NAMES.join('|')}> [--coders claude,agy,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach [--synthesizer panel_1|...|new]] [--max-rounds n] [--param k=v]... [--out <file>] [--force]
+export const NEW_USAGE = `usage: rex-wf new <${TEMPLATE_NAMES.join('|')}> [--coders claude,agy,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach [--synthesizer panel_1|...|new]] [--max-rounds n] [--model role=m]... [--effort role=e]... [--profile role=p]... [--param k=v]... [--out <file>] [--force]
 
   --coders  agents for the coder roles, in order: claude, agy, codex, or the name of an
             agent defined in .rex-wf/agents/<name>.json (panel/team/race/lead: 1..${MAX_CODERS})
@@ -1043,6 +1099,10 @@ export const NEW_USAGE = `usage: rex-wf new <${TEMPLATE_NAMES.join('|')}> [--cod
   --role    the agent for one role (repeatable): solo worker; pair coder, reviewer;
             discuss agent_a, agent_b; panel synthesize (--attach: panel_1, ...); team/gated planner, reviewer;
             race judge; lead lead, researcher
+  --model, --effort, --profile  one setting for one role (repeatable), over that of its agent, e.g.
+            --model agent_a=opus --effort agent_a=xhigh --profile agent_b=deep. The role is a step that rex-wf
+            starts an agent for, also coder_1, panel_2, helper_1; a step that goes on in its session has the same.
+            --profile is a native agent of claude or agy, or a codex profile, which is what sets codex's effort
   --param   default for a workflow param, e.g. --param test_cmd="pnpm test"
   --gates   team only: human gates to add (gated = team --gates plan,escalate,land)
   --plan    race only: add a planner before the competing coders
@@ -1053,6 +1113,11 @@ export const NEW_USAGE = `usage: rex-wf new <${TEMPLATE_NAMES.join('|')}> [--cod
             panel_1; it judges its own answer), new starts a separate agent (needs a Git repository)
   --max-rounds  discuss only: rounds before the synthesis if the agents do not agree (${ROUNDS.min}..${ROUNDS.max}, default ${ROUNDS.dflt};
             a round is one message from each)
+
+  An agent with settings of its own: write .rex-wf/agents/deep.json, e.g. {"provider": "claude", "model": "opus",
+  "effort": "xhigh"}, and name it: --role agent_a=deep. Home and the editor have a form for it (the agent of a
+  role > new custom agent). new, preview and run take the same flags.
+
   --out     write to this file (parent folders are created) instead of stdout
   --force   overwrite an existing --out file
 `;
@@ -1066,6 +1131,10 @@ export interface NewIO {
   /** Environment for provider detection (default process.env; tests set REX_WF_PROVIDERS). */
   env?: NodeJS.ProcessEnv;
 }
+
+/** `--model`, `--effort` and `--profile` as given, for generateWorkflow. */
+export const settingFlags = (v: { model?: string[]; effort?: string[]; profile?: string[] }): RoleSettings =>
+  roleSettingsOf(Object.fromEntries(ROLE_SETTINGS.map(([flag, of]) => [of, kv(v[flag], `--${flag}`)])));
 
 const splitList = (s: string) => s.split(',').map((x) => x.trim());
 
@@ -1100,7 +1169,7 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
     return code;
   };
 
-  let values: { coders?: string; role?: string[]; gates?: string; plan?: boolean; attach?: boolean; synthesizer?: string; 'max-rounds'?: string; param?: string[]; out?: string; force?: boolean; help?: boolean };
+  let values: { coders?: string; role?: string[]; gates?: string; plan?: boolean; attach?: boolean; synthesizer?: string; 'max-rounds'?: string; model?: string[]; effort?: string[]; profile?: string[]; param?: string[]; out?: string; force?: boolean; help?: boolean };
   let positionals: string[];
   try {
     ({ values, positionals } = parseArgs({
@@ -1115,6 +1184,9 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
         attach: { type: 'boolean' },
         synthesizer: { type: 'string' },
         'max-rounds': { type: 'string' },
+        model: { type: 'string', multiple: true },
+        effort: { type: 'string', multiple: true },
+        profile: { type: 'string', multiple: true },
         param: { type: 'string', multiple: true },
         out: { type: 'string', short: 'o' },
         force: { type: 'boolean', short: 'f' },
@@ -1137,8 +1209,10 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
 
   let roles: Record<string, string>;
   let params: Record<string, string>;
+  let settings: RoleSettings;
   try {
     roles = kv(values.role, '--role');
+    settings = settingFlags(values);
     params = kv(values.param, '--param');
   } catch (e) {
     if (e instanceof CliError) return fail(e.message, 2);
@@ -1162,6 +1236,7 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
       ...(values['max-rounds'] !== undefined ? { maxRounds: parseMaxRounds(values['max-rounds']) } : {}),
       ...(providers.length ? { providers } : {}),
       ...(Object.keys(roles).length ? { roles } : {}),
+      ...settings,
     });
   } catch (e) {
     if (e instanceof NewError) return fail(e.message, 2);
@@ -1178,6 +1253,8 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
 
   const repo = io.repo ?? (await repoRoot(cwd).catch(() => cwd));
   const result = validateWorkflow(wf, { repoAgents: loadRepoAgents(repo, err), forkProviders: FORK_PROVIDERS });
+  const cannot = roleSettingProblems(wf, settings, result.agents);
+  if (cannot.length) return fail(cannot.map((x) => x.message).join('\n'), 2);
   for (const d of result.diagnostics) err(formatDiagnostic(d) + '\n');
   if (!result.ok) {
     const custom = (values.coders === undefined ? [] : splitList(values.coders)).filter((c) => !isProvider(c));

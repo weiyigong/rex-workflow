@@ -809,6 +809,14 @@ local function workflow_launch(name)
   return { kind = "file", name = name, spec = "workflow:" .. name, params = {}, bindings = {} }
 end
 
+-- What a single role can be given besides its agent: the flag, and where a launch (and choices.json) has it.
+local ROLE_SETTINGS = { { "model", "models" }, { "effort", "efforts" }, { "profile", "profiles" } }
+
+-- They were for the agents that the roles had, so other agents do not get them.
+local function drop_role_settings(L)
+  for _, f in ipairs(ROLE_SETTINGS) do L[f[2]] = nil end
+end
+
 -- Template flags, in previewArgs order (src/cli/preview.ts); maps sorted for a stable argv.
 local function template_flags(L)
   local out = {}
@@ -820,6 +828,9 @@ local function template_flags(L)
   if L.attach then out[#out + 1] = "--attach" end
   if L.synthesizer ~= nil then out[#out + 1] = "--synthesizer=" .. L.synthesizer end
   if L.max_rounds ~= nil then out[#out + 1] = string.format("--max-rounds=%d", L.max_rounds) end
+  for _, f in ipairs(ROLE_SETTINGS) do
+    for _, k in ipairs(sorted_keys(L[f[2]])) do out[#out + 1] = "--" .. f[1] .. "=" .. k .. "=" .. L[f[2]][k] end
+  end
   return out
 end
 
@@ -864,6 +875,7 @@ local function last_launch(repo)
     L.attach = c.attach == true
     L.synthesizer = str(c.synthesizer)
     if type(c.max_rounds) == "number" then L.max_rounds = c.max_rounds end
+    for _, f in ipairs(ROLE_SETTINGS) do L[f[2]] = string_map(c[f[2]]) end
   else
     local ref = c.source:match("^workflow:(.+)$")
     if ref == nil then return nil end
@@ -936,6 +948,7 @@ end
 -- Run every agent of template launch L on one provider (a pool keeps its current size), or go
 -- back to the template's own mix ("mix").
 local function apply_provider(L, provider, p)
+  drop_role_settings(L)
   if provider == "mix" then
     L.coders, L.roles = nil, nil
     return
@@ -1428,10 +1441,12 @@ end
 -- be asked.
 local function edit_settings(L, p)
   local saved = { coders = L.coders, roles = L.roles, params = {} }
+  for _, f in ipairs(ROLE_SETTINGS) do saved[f[2]] = L[f[2]] end
   for k, v in pairs(L.params) do saved.params[k] = v end
   local before = launch_key(L)
   local function back(reason)
     L.coders, L.roles, L.params = saved.coders, saved.roles, saved.params
+    for _, f in ipairs(ROLE_SETTINGS) do L[f[2]] = saved[f[2]] end
     local r = prompt_result(reason)
     if r.failed then return nil, r end
     return false
@@ -1651,6 +1666,7 @@ local function start_run(ctx, args)
   if str(args.coders) ~= nil then
     if L.kind ~= "template" then return refuse("rex-wf: coders applies to templates only; " .. L.name .. " is a saved workflow") end
     L.coders = split_list(args.coders)
+    drop_role_settings(L)
   end
   if str(args.synthesizer) ~= nil then L.synthesizer = args.synthesizer end
   if L.kind == "template" and L.name == "panel" and L.attach and not L.from_last and str(args.coders) == nil then

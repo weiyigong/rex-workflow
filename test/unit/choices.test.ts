@@ -71,6 +71,19 @@ describe('--last', () => {
     expect(() => expandLastArgs(repo, ['solo', '--last'])).toThrow(expect.objectContaining({ code: 2 }));
   });
 
+  it('keeps the model, effort and profile of each role, but not for another agent', () => {
+    const opts = { coders: ['agy', 'codex'], models: { agent_a: 'neon', agent_b: 'gpt-6' }, efforts: { agent_a: 'high' }, profiles: { agent_b: 'deep' } };
+    rememberChoice(repo, choiceFor(repo, { kind: 'template', name: 'discuss', opts }));
+    expect(lastChoice(repo)).toMatchObject({ source: 'template:discuss', ...opts });
+    const last = (...args: string[]) => parseLaunchArgs(expandLastArgs(repo, ['--last', ...args])).opts;
+    expect(last()).toEqual(opts);
+    expect(last('--model', 'agent_a=other').models).toEqual({ agent_a: 'other', agent_b: 'gpt-6' });
+    expect(last('--role', 'agent_b=claude')).toEqual({ coders: ['agy', 'codex'], roles: { agent_b: 'claude' }, models: { agent_a: 'neon' }, efforts: { agent_a: 'high' } });
+    expect(last('--coders', 'claude')).toEqual({ coders: ['claude'] });
+    // None set: nothing is written of them.
+    expect(choiceFor(repo, { kind: 'template', name: 'solo', opts: { models: {} } })).toEqual({ source: 'template:solo' });
+  });
+
   it('a remembered saved workflow resolves again', () => {
     const saved = path.join(repo, '.rex-wf', 'workflows', 'mine.json');
     fs.writeFileSync(saved, '{}');

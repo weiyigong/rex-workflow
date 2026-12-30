@@ -2,7 +2,8 @@
 import { parseArgs } from 'node:util';
 import { PROTOCOL_VERSION } from '../schema/ipc.ts';
 import { IpcClient } from '../engine/ipcClient.ts';
-import { NOTIFY_CHANNELS, NOTIFY_EVENTS, type NotifyChannel, readNotifyPrefs, writeNotifyPrefs } from '../engine/notify.ts';
+import { NEEDS_YOU, TESTED_API_REVISION, flavorName } from '../plugin/contract.ts';
+import { NOTIFY_CHANNELS, NOTIFY_EVENTS, type NotifyChannel, deliveryLines, readNotifyPrefs, writeNotifyPrefs } from '../engine/notify.ts';
 import { CliError } from './workflowFiles.ts';
 
 const USAGE = 'usage: rex-wf notify [--gate <channels>] [--hold <channels>] [--finish <channels>]   (channels: rex,macos,sound or none)';
@@ -28,6 +29,7 @@ export async function runNotify(args: readonly string[], io: { out?: (s: string)
   }
   if (Object.keys(values).length) writeNotifyPrefs(prefs);
   for (const e of NOTIFY_EVENTS) out(`${LABELS[e].padEnd(12)}  ${prefs[e].join(', ') || 'none'}\n`);
+  if (!Object.keys(values).length) out(`\n${deliveryLines(prefs, `rex block new ${flavorName(NEEDS_YOU)}`, TESTED_API_REVISION, io.platform).join('\n')}\n`);
   if (NOTIFY_EVENTS.some((e) => prefs[e].some((c) => c !== 'rex')) && (await daemonIsOlder())) {
     out('The running rex-wf daemon is older than this setting: macos and sound start working once it has restarted (it stops by itself when no run is active).\n');
   }

@@ -58,7 +58,7 @@ describe('preferences', () => {
     let text = '';
     const run = (args: string[], platform = 'darwin') => ((text = ''), runNotify(args, { platform, out: (s) => void (text += s) }));
     expect(await run([])).toBe(0);
-    expect(text).toBe('gate waiting  rex\nhold raised   rex\nrun finished  rex\n');
+    expect(text.startsWith('gate waiting  rex\nhold raised   rex\nrun finished  rex\n\n')).toBe(true);
     expect(fs.existsSync(notifyFile())).toBe(false);
     await run(['--gate', 'sound,macos', '--finish', 'none']);
     expect(text).toBe('gate waiting  macos, sound\nhold raised   rex\nrun finished  none\n');
@@ -68,6 +68,30 @@ describe('preferences', () => {
     await expect(run(['--gate', 'macos'], 'linux')).rejects.toThrow(/need macOS/);
     await expect(run(['gate'])).rejects.toThrow(/usage: rex-wf notify/);
     expect(readNotifyPrefs().gate).toEqual(['macos', 'sound']);
+  });
+
+  it('with no flags it says what reaches the user, by where a run is shown, and how to be told only when it needs them', async () => {
+    let text = '';
+    const run = async (platform: string) => ((text = ''), await runNotify([], { platform, out: (s) => void (text += s) }), text);
+    const line = (where: string) => text.split('\n').find((l) => l.trimStart().startsWith(where))!.trim().slice(where.length).trim();
+    await run('darwin');
+    expect(line('native Canvas block')).toBe('gate: nothing · hold: nothing · finish: nothing');
+    expect(line('terminal canvas')).toBe("gate: Rex's Activity · hold: Rex's Activity · finish: Rex's Activity");
+    expect(text).toContain('with Rex API 69, a com.rexwf.canvas block cannot emit the OSC 7501');
+    expect(text).toContain('rex block new com.rexwf.needs_you');
+    for (const preset of ['--gate rex,macos --hold rex,macos --finish none', '--gate rex,sound --hold rex,sound --finish none', '--gate rex --hold rex --finish none']) {
+      expect(text).toContain(`  rex-wf notify ${preset}\n`);
+      expect(await runNotify(preset.split(' '), { platform: 'darwin', out: () => {} })).toBe(0); // each is one that it takes
+    }
+    expect(fs.existsSync(notifyFile())).toBe(true);
+    writeNotifyPrefs({ gate: ['rex', 'macos'], hold: ['sound'], finish: [] });
+    await run('darwin');
+    expect(line('native Canvas block')).toBe('gate: a macOS notification · hold: a sound · finish: off');
+    expect(line('terminal canvas')).toBe("gate: Rex's Activity, a macOS notification · hold: a sound · finish: off");
+    await run('linux');
+    expect(line('native Canvas block')).toBe('gate: nothing · hold: nothing · finish: off');
+    expect(text).not.toContain('--gate rex,macos');
+    expect(text).toContain('--gate rex --hold rex --finish none');
   });
 
   it('the canvas writes no Rex record for an event that has rex turned off', () => {

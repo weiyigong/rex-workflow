@@ -3,7 +3,7 @@
  * plus the small rules both share: which errors stop a launch before any pane is picked and which
  * attach slots still need a pane. The run flags come from previewArgs (src/cli/preview.ts).
  */
-import { type LaunchPreview, PLAN_NOTE, effectLines, hookPreviewLines, scriptLines, testCmdParam } from '../cli/preview.ts';
+import { type LaunchPreview, PLAN_NOTE, effectLines, discussionLines, hookPreviewLines, roleSettings, scriptLines, testCmdParam } from '../cli/preview.ts';
 import { inputLine } from '../engine/runInputs.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 
@@ -90,8 +90,11 @@ export function previewLines(p: LaunchPreview, labels: Readonly<Record<string, s
           : `${who}${missing} · ${r.placement === 'worktree' ? 'new worktree' : r.placement}${r.session !== 'new' ? ` · session ${r.session}` : ''}`;
       }
       lines.push(`  ${r.node.padEnd(w)}  ${where}`);
+      const settings = roleSettings(p, r);
+      if (settings) lines.push(`  ${''.padEnd(w)}  ${settings}`);
     }
   }
+  for (const x of discussionLines(p)) lines.push(`Discussion: ${x}`);
   for (const s of effectLines(p)) lines.push(`${s.title}:`, ...s.lines.map((x) => `  ${x}`));
   const scripts = scriptLines(p);
   if (scripts.length) lines.push('Scripts:', ...scripts.map((x) => `  ${x}`));

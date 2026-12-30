@@ -38,6 +38,11 @@ describe('run List view', () => {
     };
     expect(draw(8)).toMatch(/› ◆ 8s Review your decision\s+⚠ 8s codex Scan Approve write/);
     expect(draw(9)).toMatch(/› ◆ 9s Review your decision\s+⚠ 9s codex Scan Approve write/);
+    // Of a decision: what it is about, and then the choices, which may be cut.
+    const gate = { ...node, status: 'waiting on you', detail: 'discussion: unresolved after 4 exchanges\nmore', choices: [{ id: 'a', label: 'Accept' }, { id: 'b', label: 'Stop' }] } as never as typeof node;
+    expect(attentionReason(gate)).toBe('discussion: unresolved after 4 exchanges · Accept / Stop');
+    expect(attentionReason({ ...gate, detail: null } as never)).toBe('Accept / Stop');
+    expect(attentionReason({ ...gate, detail: '', choices: undefined } as never)).toBe('your decision');
     expect(attentionReason({ ...node, holds: [{ id: '1', reason: 'dead_agent', detail: 'pane closed' }] })).toBe('dead agent: pane closed · Approve write');
   });
 });

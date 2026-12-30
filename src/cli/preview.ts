@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { type AgentDefinition, type Provider, agentRefName, resolveAgent } from '../schema/agents.ts';
+import { type AgentDefinition, type Provider, agentRefName, effortsOf, resolveAgent } from '../schema/agents.ts';
 import type { WorkspaceKind } from '../schema/events.ts';
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { Graph } from '../schema/graph.ts';
@@ -30,7 +30,7 @@ import { isShellName } from '../engine/procs.ts';
 import { RexClient } from '../engine/rexClient.ts';
 import { type RunInput, type RunInputInfo, inputInfos, inputLine, readIncludes, sourceRefusal } from '../engine/runInputs.ts';
 import { type ScriptDigest, hookOfKey, scriptDigests, scriptLine, uncommittedScripts } from '../engine/scriptFiles.ts';
-import { type LaunchTemplate, MAX_CODERS, NewError, type NewOptions, PANEL_SLOT, TEMPLATE_NAMES, generateWorkflow, isLaunchTemplate, isTemplateRole, parseMaxRounds, setParamDefaults } from './new.ts';
+import { type LaunchTemplate, MAX_CODERS, NewError, type NewOptions, PANEL_SLOT, TEMPLATE_NAMES, generateWorkflow, isLaunchTemplate, isTemplateRole, parseMaxRounds, roleSettingProblems, ROLE_SETTINGS, setParamDefaults, settingFlags } from './new.ts';
 import { CliError, kv, loadRepoAgents, resolveWorkflowFile } from './workflowFiles.ts';
 
 export type PreviewSource =
@@ -168,6 +168,8 @@ export interface LaunchPreview {
   attach: PreviewAttach[];
   tests: PreviewTests;
   landing: { gate: string; target_branch: string } | null;
+  /** How long its agents may talk (absent without a discussion, and from older previews). `reopens`: the choices of a gate that let them talk again. */
+  discussion?: { max_rounds: number; is_default: boolean; conclusion: string; reopens: { gate: string; label: string; max: number }[] };
   params: { declared: Record<string, string>; effective: Record<string, string> };
   /** The resolved agent definition of every agent node, by node id. */
   agents: Record<string, AgentDefinition>;
@@ -210,6 +212,9 @@ const LAUNCH_OPTIONS = {
   attach: { type: 'boolean' },
   synthesizer: { type: 'string' },
   'max-rounds': { type: 'string' },
+  model: { type: 'string', multiple: true },
+  effort: { type: 'string', multiple: true },
+  profile: { type: 'string', multiple: true },
   param: { type: 'string', multiple: true },
   bind: { type: 'string', multiple: true },
   replies: { type: 'string' },
@@ -271,7 +276,9 @@ export function parseLaunchArgs(args: readonly string[]): LaunchArgs {
     ...(v.attach ? { attach: true } : {}),
     ...(v.synthesizer !== undefined ? { synthesizer: v.synthesizer } : {}),
     ...(maxRounds !== undefined ? { maxRounds } : {}),
+    ...settingFlags(v),
   };
+  if (v.input !== undefined && v['input-file'] !== undefined) throw new CliError('--input and --input-file both give the task: use one of them', 2);
   return {
     spec: positionals[0] ?? null,
     opts,
@@ -288,7 +295,7 @@ export function parseLaunchArgs(args: readonly string[]): LaunchArgs {
   };
 }
 
-const hasTemplateFlags = (o: NewOptions) => o.coders !== undefined || !!o.roles || o.gates !== undefined || !!o.plan || !!o.attach || o.synthesizer !== undefined || o.maxRounds !== undefined;
+const hasTemplateFlags = (o: NewOptions) => o.coders !== undefined || !!o.roles || o.gates !== undefined || !!o.plan || !!o.attach || o.synthesizer !== undefined || o.maxRounds !== undefined || ROLE_SETTINGS.some(([, of]) => o[of]);
 
 /**
  * What a spec names: `template:<t>` / `workflow:<name>` force one kind; a bare name is a saved
@@ -300,7 +307,7 @@ export function resolveSource(repo: string, spec: string, opts: NewOptions = {})
     return { kind: 'template', name, opts };
   };
   const file = (p: string): PreviewSource => {
-    if (hasTemplateFlags(opts)) throw new CliError(`--coders, --role, --gates, --plan, --attach, --synthesizer and --max-rounds apply to templates only; ${spec} is a saved workflow${isLaunchTemplate(spec) ? ` (use template:${spec} for the template)` : ''}`, 2);
+    if (hasTemplateFlags(opts)) throw new CliError(`--coders, --role, --gates, --plan, --attach, --synthesizer, --max-rounds, --model, --effort and --profile apply to templates only; ${spec} is a saved workflow${isLaunchTemplate(spec) ? ` (use template:${spec} for the template)` : ''}`, 2);
     return { kind: 'file', path: p };
   };
   // A plain name means .rex-wf/workflows/<name>(.json) only: a stray file called `race` in the
@@ -357,6 +364,7 @@ export function previewArgs(
   if (opts.attach) out.push('--attach');
   if (opts.synthesizer !== undefined) out.push(`--synthesizer=${opts.synthesizer}`);
   if (opts.maxRounds !== undefined) out.push(`--max-rounds=${opts.maxRounds}`);
+  for (const [flag, of] of ROLE_SETTINGS) for (const [k, v] of Object.entries(opts[of] ?? {})) out.push(`--${flag}=${k}=${v}`);
   for (const [k, v] of Object.entries(params)) out.push(`--param=${k}=${v}`);
   for (const [k, v] of Object.entries(bindings)) out.push(`--bind=${k}=${v}`);
   if (layout) out.push(`--layout=${layout}`);
@@ -615,7 +623,9 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
         return list == null ? true : list.includes(name);
       },
     });
-    diagnostics.push(...v.diagnostics);
+    const cannot = i.source.kind === 'template' ? roleSettingProblems(raw, i.source.opts, v.agents) : [];
+    diagnostics.push(...v.diagnostics.filter((d) => d.code !== 'effort_ignored' || !cannot.some((x) => x.at === d.at)));
+    for (const x of cannot) err('bad_options', x.message, x.at);
     workflow = v.ok ? v.workflow : undefined;
     agents = v.agents;
   }
@@ -717,8 +727,10 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
   const target = branch ?? 'HEAD';
   let landing: LaunchPreview['landing'] = null;
   let landsCode = false;
+  let discussion: LaunchPreview['discussion'];
   if (workflow) {
     const g = new Graph(workflow);
+    discussion = discussionPlan(workflow, g, i.source.kind === 'template' && i.source.opts.maxRounds === undefined);
     const gate = workflow.nodes.find((n) => n.type === 'gate' && g.landingChoices(n).length);
     if (gate) landing = { gate: gate.id, target_branch: target };
     landsCode = !!gate || workflow.nodes.some((n) => n.type === 'shell' && n.role === 'land');
@@ -745,6 +757,7 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     attach,
     tests,
     landing,
+    ...(discussion ? { discussion } : {}),
     params: { declared, effective },
     agents: nodeAgents,
     instructions_digests: instructionsDigests,
@@ -805,9 +818,13 @@ export function planSha(p: Pick<LaunchPreview, 'repo' | 'workspace_kind' | 'work
   return crypto.createHash('sha256').update(canonicalJson(plan)).digest('hex');
 }
 
-/** `run --expect-plan`: refuse (exit 3, showing the plan as it is now) when the plan changed. */
+/** `run --expect-plan`: refuse (exit 3, showing the plan as it is now) when the plan changed. What is no whole plan_sha says nothing about that. */
 export function checkExpectedPlan(p: LaunchPreview, expected: string | undefined): void {
   if (expected === undefined || expected === p.plan_sha) return;
+  if (!/^[0-9a-f]{64}$/.test(expected)) {
+    const what = /^[0-9a-f]+$/i.test(expected) ? `${expected.length} hex digits` : 'no plan_sha';
+    throw new CliError(`--expect-plan needs the full 64-character plan_sha that rex-wf preview prints (lowercase hex); this is ${what}, so the plan was not compared and nothing was started`, 2);
+  }
   throw new CliError(`the launch plan changed since it was confirmed; nothing was started. It is now:\n${formatPreview(p).trimEnd()}`, 3);
 }
 
@@ -1033,6 +1050,45 @@ export function effectLines(p: Pick<LaunchPreview, 'effects'>): { title: string;
 /** What a confirmation is good for, and what it is not. */
 export const PLAN_NOTE = 'This confirms the workflow plan (steps, params, panes, agents, base commit, named scripts), not the text of the task or the files it names: those are read later, as they are then.';
 
+/** How long the agents of a discussion may talk, and how often a gate can have them talk again. */
+function discussionPlan(wf: Workflow, g: Graph, isDefault: boolean): LaunchPreview['discussion'] {
+  const d = g.discussion();
+  if (!d) return undefined;
+  const loops = g.edges.filter((e) => e.loop && e.to === d.opener);
+  const back = loops.find((e) => e.from === d.replier);
+  if (!back) return undefined;
+  const reopens = loops.flatMap((e) => {
+    const n = wf.nodes.find((x) => x.id === e.from);
+    if (n?.type !== 'gate') return [];
+    return [{ gate: n.id, label: n.choices?.find((c) => c.id === e.port)?.label ?? e.port, max: e.maxTraversals ?? 1 }];
+  });
+  return { max_rounds: (back.maxTraversals ?? 1) + 1, is_default: isDefault, conclusion: d.conclusion, reopens }; // the first round comes before the loop
+}
+
+/** The same in words; none for a run without a discussion. */
+export function discussionLines(p: Pick<LaunchPreview, 'discussion'>): string[] {
+  const { discussion: d } = p;
+  if (!d) return [];
+  const again = d.reopens.map((r) => `"${r.label}" at ${r.gate} can reopen it ${r.max === 1 ? 'once' : `${r.max} times`}, for up to ${d.max_rounds} rounds each`);
+  return [[`at most ${d.max_rounds} rounds${d.is_default ? ' (the default; --max-rounds sets it)' : ''} before ${d.conclusion}`, ...again].join('; ')].map(shownLine);
+}
+
+/** What an agent CLI is given by its own arguments, whatever its definition says of it. */
+const SETS = /^(--model|-m|--effort|--profile|-p|--agent|--config|-c)(=|$)/;
+
+/**
+ * Which model, effort and profile a role gets, in words, for every list of roles. `(default)`: rex-wf passes nothing, so the
+ * agent's own settings decide. It is said of the resolved definition, which the plan covers; the words are no part of it.
+ */
+export function roleSettings(p: Pick<LaunchPreview, 'agents'>, r: PreviewRole): string | null {
+  if (r.placement === 'attach') return 'model, effort and profile as its pane was started, not set by rex-wf';
+  if (r.session.startsWith('reuse:')) return `reuses ${r.session.slice('reuse:'.length)}, with its model, effort and profile`;
+  const a = (p.agents as LaunchPreview['agents'] | undefined)?.[r.node];
+  if (!a) return null;
+  const effort = effortsOf(a.provider).length ? (a.effort ?? '(default)') : '(from its profile)';
+  return shownLine([`model ${a.model ?? '(default)'}`, `effort ${effort}`, `profile ${a.native ?? '(default)'}`, ...(a.extra_args.some((x) => SETS.test(x)) ? ['its extra_args may say otherwise'] : [])].join(' · '));
+}
+
 /** The script files the run executes, one line each (a preview of an older rex-wf has none). */
 export function scriptLines(p: Pick<LaunchPreview, 'workflow_json'> & Partial<Pick<LaunchPreview, 'script_digests'>>): string[] {
   return Object.entries(p.script_digests ?? {}).flatMap(([node, ds]) => ds.map((d) => scriptLine(node, d)));
@@ -1049,8 +1105,11 @@ export function formatPreview(p: LaunchPreview): string {
       // A reusing node runs in the target's checkout and branch (SPEC §2.5), not a new worktree.
       const where = r.placement === 'attach' ? `attach ${r.slot}` : reuse ? (r.placement === 'worktree' ? `shares ${reuse}'s worktree` : `${r.placement}, shares ${reuse}'s checkout`) : r.placement;
       lines.push(`  ${r.node.padEnd(w)}  ${(r.provider ?? r.agent).padEnd(6)}  ${where}${r.session !== 'new' ? `  session ${r.session}` : ''}${r.provider && p.providers.missing.includes(r.provider) && r.placement !== 'attach' ? '  (not installed)' : ''}`);
+      const settings = roleSettings(p, r);
+      if (settings) lines.push(`  ${''.padEnd(w)}  ${settings}`);
     }
   }
+  for (const x of discussionLines(p)) lines.push(`discussion: ${x}`);
   for (const a of p.attach) lines.push(`attach ${a.slot} (${a.nodes.join(', ')}): ${a.status}${a.block_id ? ` ${a.block_id}` : ''}${a.foreground ? ` (${a.foreground})` : ''}`);
   for (const s of effectLines(p)) lines.push(`${s.title.toLowerCase()}:`, ...s.lines.map((x) => `  ${x}`));
   const scripts = scriptLines(p);
@@ -1065,7 +1124,8 @@ export function formatPreview(p: LaunchPreview): string {
   if (p.tests.nodes.length > 1) for (const t of p.tests.nodes) lines.push(`  ${t.node}: ${t.status === 'planned' ? t.cmd : `skipped (no-op ${JSON.stringify(t.cmd)})`}`);
   for (const [k, v] of Object.entries(p.params.effective)) if (p.params.declared[k] !== v) lines.push(`param ${shownParam(k, v)}`);
   for (const d of p.diagnostics) lines.push(formatDiagnostic(d));
-  if (p.ok) lines.push(`plan ${p.plan_sha.slice(0, 12)}: ${PLAN_NOTE}`);
+  // The whole of it, on a line of its own: that is what --expect-plan takes.
+  if (p.ok) lines.push(`plan ${p.plan_sha.slice(0, 12)}: ${PLAN_NOTE}`, 'To start this plan and no other, give rex-wf run the same arguments, the task and:', `--expect-plan=${p.plan_sha}`);
   lines.push(p.ok ? 'ready' : 'not ready');
   return lines.join('\n') + '\n';
 }
@@ -1082,12 +1142,15 @@ export interface PreviewIO {
  * `rex-wf preview <workflow|template> [flags] [--json]`: exit 0 when ready, 1 when not (the JSON is
  * printed either way). `args` must already have `--last` expanded (expandLastArgs).
  */
-const PREVIEW_USAGE = 'usage: rex-wf preview <workflow|template> [--coders a,b] [--role k=p]... [--param k=v]... [--bind slot=block]... [--json] | preview --last';
+const PREVIEW_USAGE = 'usage: rex-wf preview <workflow|template> [--coders a,b] [--role k=p]... [--model k=m]... [--effort k=e]... [--profile k=p]... [--param k=v]... [--bind slot=block]... [--json] | preview --last';
 const PREVIEW_HELP = `
 Shows what a run would do; writes and starts nothing. "no managed merge" says that rex-wf itself merges nothing at the
 end. It does not say that nothing changes: see the commands, the setup and what each agent may do.
 
-plan_sha (--expect-plan) covers the workflow, its params, panes, base commit, agents and the scripts that it names. It
+--model, --effort and --profile set one thing for one role of a template (--model agent_a=opus). For settings to use
+again, write .rex-wf/agents/<name>.json and pass --role agent_a=<name>. rex-wf new --help lists the roles.
+
+plan_sha (--expect-plan, all 64 digits) covers the workflow, its params, panes, base commit, agents and the scripts that it names. It
 does not cover the text of the task, nor files that the task or an agent names: those are read later, as they are then.
 
 Secrets that can be told by their name or form are masked in the text, and so is a param whose name says that it is one

@@ -342,11 +342,13 @@ the task, nor files that the task or an agent names: those are read later, as th
 `run` and `preview` take the same flags. A bare name is a saved workflow first
 (`.rex-wf/workflows/<name>.json` or a path), else a template; `template:<name>` and
 `workflow:<name>` force one. Templates take the `new` flags (`--coders`, `--role id=agent`,
-`--gates`, `--plan`, `--attach`, `--synthesizer`, `--max-rounds`), and `--param` sets their defaults. `run` goes through the preview
+`--model`, `--effort`, `--profile`, `--gates`, `--plan`, `--attach`, `--synthesizer`, `--max-rounds`), and `--param` sets their defaults. `run` goes through the preview
 and refuses to start when it reports an error. `run --expect-plan=<plan_sha>` (what Home, the editor
 and the palette pass after you confirm) also refuses, with exit code 3 and the plan as it is now, if
 anything in the plan changed since that preview, e.g. the saved workflow, a `.rex-wf/agents/` file or
-the base commit. After a run starts, the choice (never pane ids) is remembered per repo in
+the base commit. A preview that is ready ends with this flag on a line of its own, ready to copy. It takes all 64
+characters: a shorter one is refused with exit code 2, without comparing anything. The plan does not cover the text of
+the task. `--input` and `--input-file` together are refused. After a run starts, the choice (never pane ids) is remembered per repo in
 `~/.local/state/rex-wf/choices.json` for `--last`.
 
 Templates pick agent CLIs that are installed. rex-wf looks for `claude`, `agy` and `codex` on
@@ -439,15 +441,19 @@ In an older Rex, or with `--no-fs`, the files open in a floating pager, and outs
 ### Decide a gate
 
 In a pane of 100 × 30 or more with the Inspector on, you decide in the Inspector. Otherwise, or when the facts of
-a landing do not fit there, a card opens over the graph. Both take the same steps and keys. In the Inspector `❯` is
-on the first choice from the start. In both, `Esc` goes from the note back to the choices, and from those back to the
+a landing do not fit there, a card opens over the graph. Both take the same steps and keys. Nothing is selected at
+first, and `Enter` then decides nothing. In both, `Esc` goes from the note back to the choices, and from those back to the
 graph; if the pane changes its size meanwhile, you go on in the other one, and choose with a key press of its own.
 
 A pending gate opens a card with a summary of the review, buttons for the files behind it, and the
 choices with where each one leads.
 
-- Pick a choice with `1`–`9`, with its letter, with the arrow keys and `Enter`, or with the mouse. A letter that
-  the canvas uses itself (`a`, `d`, `i`, `p`, `r`, `v`) is never the key of a choice: use its number.
+- Select a choice with `1`–`9`, with its letter, with the arrow keys or with a click. This sends nothing: the choice is
+  filled and marked with `❯`, and a button names what `Enter` does with it, for example `Enter · Accept`. Then press
+  `Enter` or `Space`, press the key of the choice again, or click the choice or the button. A letter that the
+  canvas uses itself (`a`, `d`, `i`, `p`, `r`, `v`) is never the key of a choice: use its number.
+- A choice that goes back says how often it still can. One with no reopens or retries left warns before you write a note:
+  it stops the run on a hold, and the note starts nothing.
 - Some choices take feedback. Write it on the card, on as many lines as you need, and press `Ctrl-S`
   to send it. On the card, `Tab` goes to its buttons and files. Closing the card keeps your text until the gate is
   decided or moves on.
@@ -465,12 +471,14 @@ pane smaller than 24 × 8 the card does not decide either.
 
 ### Notifications
 
-`rex-wf notify` shows how you are told that a gate waits, a hold was raised or a run finished, and sets it
-for this machine:
+`rex-wf notify` shows how you are told that a gate waits, a hold was raised or a run finished, and what of that reaches
+you from a Canvas block and from a terminal canvas. With flags it sets it for this machine:
 
 ```sh
 rex-wf notify --gate rex,macos,sound --finish macos   # --hold as before
-rex-wf notify --gate rex --finish rex                 # back to the default: Rex only
+rex-wf notify --gate rex,macos --hold rex,macos --finish none   # only when a run needs you
+rex-wf notify --gate rex,sound --hold rex,sound --finish none   # the same with a sound, without Script Editor
+rex-wf notify --gate rex --hold rex --finish rex      # back to the default: Rex only
 ```
 
 `rex` is the Activity sidebar and needs an open canvas in a terminal: Rex takes no status from a Canvas block. Where runs
@@ -778,7 +786,7 @@ you drag. Set `REX_WF_DOUBLE_CLICK_MS` (100–3000, default 400) if double-click
 
 ## Templates
 
-`rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--gates plan,escalate,land] [--plan] [--attach] [--synthesizer panel_<n>|new] [--max-rounds n] [--param k=v]... [--out file] [--force]`
+`rex-wf new <template> [--coders a,b,...] [--role id=agent]... [--model id=m]... [--effort id=e]... [--profile id=p]... [--gates plan,escalate,land] [--plan] [--attach] [--synthesizer panel_<n>|new] [--max-rounds n] [--param k=v]... [--out file] [--force]`
 generates and validates a ready-to-run workflow. Without `--out` it prints to stdout.
 
 | Template | Kind | What it does |
@@ -798,6 +806,23 @@ reuses open tabs (replayed with scripted agents by `sh test/e2e/run-project-case
 `pair` reviews with another model only when it has one: by default `claude` codes and `agy` reviews, and an agent CLI that is
 not installed is replaced by one that is. With one CLI both roles use it. Choose them yourself with
 `--role coder=… --role reviewer=…`; the preview names the agent of each role.
+
+`--model`, `--effort` and `--profile` set one thing for one role, over its agent, in `new`, `preview` and `run` (repeat
+them for more; `--last` remembers them until you give the role another agent):
+
+```sh
+rex-wf run discuss --coders claude,codex --model agent_a=opus --effort agent_a=xhigh --profile agent_b=deep
+```
+
+- The role is a step that rex-wf starts an agent for, also `coder_1` or `panel_2`. A step that goes on in its session, such
+  as `synthesize` of `discuss`, gets the same. An open pane keeps the settings that it was started with.
+- `--profile` is a native agent of Claude or Agy, or a profile of Codex (`$CODEX_HOME/<name>.config.toml`). Codex takes its
+  effort from there only (`model_reasoning_effort`), so `--effort` is refused for it.
+- For settings to use again, write `.rex-wf/agents/deep.json`, e.g. `{"provider": "claude", "model": "opus", "effort": "xhigh"}`,
+  and pass `--role agent_a=deep`. They are for templates only: a saved workflow has its settings in its file.
+
+The preview and the box that Home shows before a run name the model, effort and profile of every role. `(default)` means that
+rex-wf passes nothing and the settings of the agent CLI decide.
 
 `--coders` takes `claude`, `agy` or `codex`, or the name of an agent defined in
 `.rex-wf/agents/<name>.json`. It accepts 1–N coders for panel, team, race and lead. To see a

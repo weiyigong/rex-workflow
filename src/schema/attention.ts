@@ -29,6 +29,7 @@ export function attentionReason(n: NodeView): string {
     return info ? `${reason}: ${info}` : reason;
   }).join(' · ');
   if (holds) return [holds, detail].filter(Boolean).join(' · ');
-  if (n.status === 'waiting on you') return n.choices?.map((c) => c.label).join(' / ') || 'your decision';
+  // What the decision is about comes first: a row is cut at its end, and the choices are on the card anyway.
+  if (n.status === 'waiting on you') return [detail, n.choices?.map((c) => c.label).join(' / ')].filter(Boolean).join(' · ') || 'your decision';
   return detail || (needsAttention(n) ? n.status : '');
 }
