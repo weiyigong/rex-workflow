@@ -172,7 +172,7 @@ function printSnapshot(s: RunSnapshot): void {
   for (const n of s.nodes) {
     const tok = n.usage ? `  in ${n.usage.input} cr ${n.usage.cache_read} out ${n.usage.output}` : '';
     lines.push(`  ${n.id.padEnd(18)} ${n.type.padEnd(7)} ${String(n.status).padEnd(14)} ${n.iter ? `iter ${n.iter}` : ''}${n.provider ? `  ${n.provider}` : ''}${tok}${n.detail && !n.wait ? `  — ${detailText(n)}` : ''}`);
-    if (s.state !== 'ended' && n.type === 'gate' && n.status === 'waiting on you') lines.push(`      open it: rex-wf canvas --run ${s.run_id} --node ${n.id} --iter ${n.iter}`);
+    if (s.state !== 'ended' && n.type === 'gate' && n.status === 'waiting on you') lines.push(`      open it: rex-wf canvas --run ${s.run_id} --node ${n.id} --iter ${n.iter} --pending-gate`);
     for (const h of n.holds ?? []) lines.push(`      hold ${h.reason}: ${h.detail}`);
     if (n.wait) {
       const { command, fill } = signalHelp(n.wait);
@@ -184,11 +184,11 @@ function printSnapshot(s: RunSnapshot): void {
   process.stdout.write(lines.join('\n') + '\n');
 }
 
-/** What a run's notifications came to, when it has any: they never change its state, so this is where one that failed shows. */
+/** What the notification hooks of the workflow came to (`rex-wf notify` is something else: alerts on this machine), when it has any: they never change its state, so this is where one that failed shows. */
 function hookLines({ hooks: h, run_id }: RunSnapshot): string[] {
   if (!h) return [];
   const n = HOOK_STATES.filter((k) => h.counts[k]).map((k) => `${h.counts[k]} ${k}`);
-  const lines = [`notifications: ${n.join(', ') || 'none yet'}`];
+  const lines = [`workflow hooks: ${n.join(', ') || 'none yet'}`];
   for (const d of h.problems) lines.push(`    ${d.state} ${d.hook_id} ${d.transition_id}: ${d.error ?? ''}${d.next_retry_at ? ` (sent again at ${d.next_retry_at})` : ''}`);
   if (h.blocked) lines.push(`    ${h.blocked}`);
   if (h.problems.some((d) => !d.next_retry_at)) lines.push(`    send again: rex-wf hooks retry --run ${run_id} --all`);

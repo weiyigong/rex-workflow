@@ -293,7 +293,7 @@ Day-to-day commands:
 rex-wf                                   # Home: needs you, running, workflows, create, recent (in a terminal)
 rex-wf status [--run <id> | --all] [--json]  # runs, node states, holds, token usage (--all: every active run, also where REX_WF_RUN is set)
 rex-wf canvas [--run <id>]               # open the canvas (text mode with --once / --text); Home unless exactly one run is active
-rex-wf canvas --run <id> --node <id> --iter <n>  # select an exact pending item
+rex-wf canvas --run <id> --node <id> --iter <n>  # select an exact pending item (status prints it for a gate, with --pending-gate)
 rex-wf canvas --edit <workflow>          # author a workflow on the canvas (created if missing)
 rex-wf signal --run <id> [--started-at <iso>] --node <id> --iter <n> --signal-id <unique> [--data k=v]...   # tell a Wait step to go on
 rex-wf pause|resume|stop [--run <id>] [--started-at <iso>]    # stop never kills running agents
@@ -471,8 +471,8 @@ pane smaller than 24 × 8 the card does not decide either.
 
 ### Notifications
 
-`rex-wf notify` shows how you are told that a gate waits, a hold was raised or a run finished, and what of that reaches
-you from a Canvas block and from a terminal canvas. With flags it sets it for this machine:
+`rex-wf notify` shows how you are told that a gate waits, a hold was raised or a run finished, and by which ways that can
+reach you from a Canvas block and from a terminal canvas. It says what is set up, not what was delivered. With flags it sets it for this machine:
 
 ```sh
 rex-wf notify --gate rex,macos,sound --finish macos   # --hold as before

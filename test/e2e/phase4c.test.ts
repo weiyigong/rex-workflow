@@ -140,7 +140,7 @@ describe.skipIf(!ok)('Phase 4c acceptance (isolated Rex)', () => {
     expect([s.state, s.detail]).toEqual(['ended', 'completed']);
     expect(s.hooks).toMatchObject({ counts: { failed: 1, attempting: 1 }, problems: [{ hook_id: 'bad', state: 'failed', error: expect.stringContaining('no route to pager') }] });
     const plain = await act(e, 'status', '--run', 'slow');
-    expect(plain).toContain('notifications: 1 attempting, 1 failed');
+    expect(plain).toContain('workflow hooks: 1 attempting, 1 failed');
     expect(plain).toContain('rex-wf hooks retry --run slow --all');
     const block = (events(e, 'slow').find((x) => x.t === 'rex_session') as { canvas_block: string }).canvas_block;
     await waitFor('the canvas says so', () => rex(['capture', '-s', block, '-b', block]).includes('notifications: 1 failed'), 15_000);
@@ -152,7 +152,7 @@ describe.skipIf(!ok)('Phase 4c acceptance (isolated Rex)', () => {
     fs.writeFileSync(path.join(e.repo, 'bad.sh'), '#!/bin/sh\nexit 0\n');
     expect(await act(e, 'hooks', 'retry', '--run', 'slow', '--all')).toMatch(/delivered +bad .* 3x/);
     expect((await hooksJson(e, 'slow')).map((d) => [d.hook_id, d.state, d.attempts]).sort()).toEqual([['bad', 'delivered', 3], ['slow', 'delivered', 1]]);
-    expect(await act(e, 'status', '--run', 'slow')).toContain('notifications: 2 delivered');
+    expect(await act(e, 'status', '--run', 'slow')).toContain('workflow hooks: 2 delivered');
   }, 120_000);
 
   it('4c.3 · a daemon that dies while it sends: unknown and not sent again until asked, unless the receiver knows a second one', async () => {

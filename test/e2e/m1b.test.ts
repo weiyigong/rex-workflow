@@ -83,13 +83,15 @@ describe.skipIf(!ok)('M1b acceptance (isolated Rex server)', () => {
     await waitFor('pager closed', () => !blocks(session).some((b) => b.block_id === pager), 10_000);
 
     // status says how to get to the decision, and the same command opens it.
-    expect((await cli(e, ['status', '--run', runId])).stdout).toContain(`open it: rex-wf canvas --run ${runId} --node gate --iter 1\n`);
-    // Decide the gate: `y` opens its card with the choice selected, `y` there asks to confirm, and only then `y` decides.
+    expect((await cli(e, ['status', '--run', runId])).stdout).toContain(`open it: rex-wf canvas --run ${runId} --node gate --iter 1 --pending-gate\n`);
+    // Decide the gate: `y` opens its card with the choice selected, Space there asks to confirm, and only then `y` decides.
     await select(canvas, 'gate');
     typeKeys(canvas, 'y');
     await waitFor('card', () => capture(canvas).includes('Enter · Approve'), 10_000);
+    typeKeys(canvas, 'y'); // selected it is already, and it stays at that
     await apart();
-    typeKeys(canvas, 'y');
+    expect(capture(canvas)).toContain('Enter · Approve');
+    typeKeys(canvas, ' ');
     await waitFor('confirm', () => capture(canvas).includes('Publish the report?') && capture(canvas).includes('[ Confirm: Approve ]'), 10_000);
     await apart();
     expect(events(e, runId).some((x) => x.t === 'gate_decided')).toBe(false);
@@ -191,7 +193,7 @@ describe.skipIf(!ok)('M1b acceptance (isolated Rex server)', () => {
     await apart();
     expect(events(e, runId).some((x) => x.t === 'gate_decided')).toBe(false);
     // Reject (feedback optional, sent empty with Ctrl-S) → summary lists the override.
-    typeKeys(canvas, 'n');
+    typeKeys(canvas, ' ');
     await waitFor('feedback', () => /Feedback for \w+ \(optional\)/.test(capture(canvas)), 15_000);
     typeKeys(canvas, '\x13');
     await waitFor('run ended', () => events(e, runId).some((x) => x.t === 'run_ended'), 15_000);

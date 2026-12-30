@@ -60,12 +60,12 @@ export const ATTENTION_PRESETS: { args: string; does: string; mac: boolean }[] =
 
 const REACHES: Record<NotifyChannel, string> = { rex: "Rex's Activity", macos: 'a macOS notification', sound: 'a sound' };
 
-/** What of the settings reaches the user, by where a run is shown, and what else they could set (`rex-wf notify`). `api`: the version of Rex's API that this was found with. */
+/** The ways that the settings open to the user, by where a run is shown, and what else they could set (`rex-wf notify`). `api`: the version of Rex's API that this was found with. */
 export function deliveryLines(p: NotifyPrefs, needsYou: string, api: number, platform: string = process.platform): string[] {
   const reach = (native: boolean) => NOTIFY_EVENTS.map((e) => `${e}: ${!p[e].length ? 'off' : effectiveChannels(p, e, { native, platform }).map((c) => REACHES[c]).join(', ') || 'nothing'}`).join(' · ');
   const presets = ATTENTION_PRESETS.filter((x) => !x.mac || platform === 'darwin');
   return [
-    'What reaches you',
+    'Where these settings can reach you (configured paths, not what was delivered)',
     `  native Canvas block  ${reach(true)}`,
     `  terminal canvas      ${reach(false)}`,
     ...(NOTIFY_EVENTS.some((e) => p[e].includes('rex')) ? [`rex does nothing for a native Canvas: with Rex API ${api}, a com.rexwf.canvas block cannot emit the OSC 7501 that Rex's Activity reads.`] : []),
