@@ -1263,7 +1263,13 @@ do -- Ask open agents: any number of panes, no agent names or block ids typed, t
   local set = run_with({ picks = { "last", "start" }, inputs = { "t" }, panes = PANES }, { state_dir = state })
   check("last: the settings of single roles are kept", argv_str(set.args or {}) == "template:discuss --model=agent_a=opus --model=agent_b=gpt-6 --effort=agent_a=xhigh --profile=agent_b=deep", argv_str(set.args or {}))
   local other = run_with({ picks = { "last", "edit", "claude", "start" }, inputs = { "t" }, panes = PANES }, { state_dir = state })
-  check("last: other agents do not get them", not argv_str(other.args or {}):find("--model", 1, true) and argv_str(other.args or {}) ~= "", argv_str(other.args or {}))
+  -- agy is not installed here, so claude does both roles already: with it on every role, nothing changes.
+  check("last: the same agents keep them", argv_str(other.args or {}) == "template:discuss --coders=claude --model=agent_a=opus --model=agent_b=gpt-6 --effort=agent_a=xhigh --profile=agent_b=deep", argv_str(other.args or {}))
+  other = run_with({ picks = { "last", "edit", "codex", "start" }, inputs = { "t" }, panes = PANES }, { state_dir = state })
+  check("last: other agents do not get them", argv_str(other.args or {}) == "template:discuss --coders=codex", argv_str(other.args or {}))
+  write_file(state .. "/choices.json", real_json.encode({ [REPO] = { source = "template:discuss", coders = { "claude", "codex" }, models = { agent_a = "opus", agent_b = "gpt-6" }, efforts = { agent_b = "high" } } }))
+  other = run_with({ picks = { "last", "edit", "claude", "start" }, inputs = { "t" }, panes = PANES }, { state_dir = state })
+  check("last: only the roles that change lose them", argv_str(other.args or {}) == "template:discuss --coders=claude --model=agent_a=opus", argv_str(other.args or {}))
   check("ask last: one pick per slot", argv_str(res.args or {}) == "template:panel --coders=claude,codex --attach --synthesizer=panel_2 --bind=panel_1=block:p2 --bind=panel_2=block:p1", argv_str(res.args or {}))
 end
 
@@ -1594,6 +1600,21 @@ do -- pure helpers
   local I = m._internal
   check("launch_args order", argv_str(I.launch_args({ kind = "template", name = "team", spec = "template:team", coders = { "a", "b" }, roles = { reviewer = "x", planner = "y" }, gates = { "plan" }, plan = true, attach = true, params = { z = "1", a = "2" }, bindings = { s2 = "b2", s1 = "b1" }, layout = "tabs" }))
     == "template:team --coders=a,b --role=planner=y --role=reviewer=x --gates=plan --plan --attach --param=a=2 --param=z=1 --bind=s1=b1 --bind=s2=b2 --layout=tabs")
+  local function set(name, was, now, installed)
+    local before = { name = name, coders = was.coders, roles = was.roles, models = was.models }
+    local L = { kind = "template", name = name, spec = "template:" .. name, coders = now.coders, roles = now.roles, params = {}, bindings = {} }
+    I.keep_role_settings(L, before, installed)
+    return argv_str(I.launch_args(L))
+  end
+  local all = { "claude", "codex", "agy" }
+  check("settings: a pool keeps those whose member stays",
+    set("team", { coders = { "claude", "codex" }, models = { coder_1 = "a", coder_2 = "b", reviewer = "c" } }, { coders = { "claude", "agy" } }, all) == "template:team --coders=claude,agy --model=coder_1=a --model=reviewer=c")
+  check("settings: a member that is gone loses them",
+    set("team", { coders = { "claude", "codex" }, models = { coder_2 = "b" } }, { coders = { "claude" } }, all) == "template:team --coders=claude")
+  check("settings: a role of its own is told from the pool",
+    set("team", { coders = { "claude" }, roles = { reviewer = "codex" }, models = { coder_1 = "a", reviewer = "c" } }, { coders = { "claude" }, roles = { reviewer = "claude" } }, all) == "template:team --coders=claude --role=reviewer=claude --model=coder_1=a")
+  check("settings: against the agent that a template has by itself",
+    set("pair", { models = { coder = "a", reviewer = "b" } }, { coders = { "claude" } }, all) == "template:pair --coders=claude --model=coder=a")
   check("launch_args: files take no template flags", argv_str(I.launch_args({ kind = "file", name = "w", spec = "workflow:w", coders = { "a" }, params = {}, bindings = {} })) == "workflow:w")
   check("launcher_argv", argv_str(I.launcher_argv("/b", { "run", "x" })) == "/bin/sh -c " .. LAUNCHER .. " /b run x")
   check("launch_label discuss", I.launch_label({ kind = "template", name = "discuss", attach = true }) == "Discuss (open agents)")

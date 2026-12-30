@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { type AgentDefinition, AgentDefinitionSchema, type AgentRef, PROVIDERS, type Provider, effortsOf, resolveAgent } from '../schema/agents.ts';
+import { shownValue } from '../schema/redact.ts';
 import { formatDiagnostic, validateWorkflow } from '../schema/validate.ts';
 import { repoRoot } from '../engine/git.ts';
 import { FORK_PROVIDERS } from '../engine/providers/index.ts';
+import { nativeAgentLookup } from '../engine/providers/native.ts';
 import { availableProviders, noProviderReason, providerOverride, providerOverrideWarning } from '../engine/providers/detect.ts';
 import { CliError, kv } from './workflowFiles.ts';
 
@@ -1002,19 +1004,40 @@ function roleOf(wf: Json, n: AgentNode): string {
   return of ? roleOf(wf, of) : n.id;
 }
 
+/** `v` in a command to copy, or a gap to fill in where it is no plain word. */
+const inHint = (v: string) => (/^[\w.:@+/-]+$/.test(v) && shownValue(v) === v ? v : '…');
+
+/**
+ * Which agent rex-wf starts for each role of a launch: the name of one of the user's own, or what rex-wf defines for a provider. For
+ * comparing two launches, so the model, effort and profile of single roles are left out. Null: there is no such launch.
+ */
+export function roleAgents(template: string, { models: _m, efforts: _e, profiles: _p, ...opts }: NewOptions): Map<string, string> | null {
+  try {
+    const wf = builtWorkflow(template, opts);
+    const defs = (wf.agents ?? {}) as Json;
+    return new Map(agentNodes(wf).filter((n) => n.target !== 'attach').map((n) => {
+      const name = n.agent as string;
+      return [n.id, Object.hasOwn(defs, name) ? JSON.stringify(defs[name]) : name];
+    }));
+  } catch (e) {
+    if (e instanceof NewError) return null;
+    throw e;
+  }
+}
+
 /** Puts the settings of single roles into the steps that they are for, and into those that go on in the same session. */
 function setRoleSettings(template: string, wf: Json, opts: NewOptions): Json {
   const nodes = agentNodes(wf);
   const free = nodes.filter((n) => n.target !== 'attach' && roleOf(wf, n) === n.id).map((n) => n.id);
   for (const [flag, of, field] of ROLE_SETTINGS) {
     for (const [role, value] of Object.entries(opts[of] ?? {})) {
-      const at = `--${flag} ${role}`;
+      const at = `--${flag} ${shownValue(role)}`;
       const n = nodes.find((x) => x.id === role);
-      if (!n) throw new NewError(`${at}: ${template} has no role "${role}" (roles: ${free.join(', ') || 'none that rex-wf starts'})`);
+      if (!n) throw new NewError(`${at}: ${template} has no role "${shownValue(role)}" (roles: ${free.join(', ') || 'none that rex-wf starts'})`);
       if (n.target === 'attach') throw new NewError(`${at}: this agent runs already in an open pane, with the model, effort and profile that it was started with; change them there`);
       const same = roleOf(wf, n);
-      if (same !== role) throw new NewError(`${at}: ${same} does this step too${typeof n.session === 'string' ? ', in the same session' : ''}; use --${flag} ${same}=${value || '…'}`);
-      if (!value.trim() || value.startsWith('-') || /[\x00-\x1f\x7f-\x9f]/.test(value)) throw new NewError(`${at}: ${JSON.stringify(value)} is no ${flag}`);
+      if (same !== role) throw new NewError(`${at}: ${same} does this step too${typeof n.session === 'string' ? ', in the same session' : ''}; use --${flag} ${same}=${inHint(value)}`);
+      if (!value.trim() || value.startsWith('-') || /[\x00-\x1f\x7f-\x9f]/.test(value)) throw new NewError(`${at}: "${shownValue(value)}" is no ${flag}`);
       for (const x of nodes) if (roleOf(wf, x) === role) x.agent = { ...(typeof x.agent === 'string' ? { use: x.agent } : x.agent), [field]: value };
     }
   }
@@ -1027,7 +1050,7 @@ export function roleSettingProblems(wf: Json, opts: RoleSettings, agents: Readon
     const n = agentNodes(wf).find((x) => x.id === role);
     const provider = n && resolveAgent(n.agent, agents)?.provider;
     if (!provider || effortsOf(provider).length) return [];
-    return [{ at: role, message: `--effort ${role}=${effort}: ${provider} takes its effort from a profile only. Put model_reasoning_effort = "${effort}" into $CODEX_HOME/<name>.config.toml (~/.codex by default) and pass --profile ${role}=<name>` }];
+    return [{ at: role, message: `--effort ${role}=${shownValue(effort)}: ${provider} takes its effort from a profile only. Put model_reasoning_effort = "${inHint(effort)}" into $CODEX_HOME/<name>.config.toml (~/.codex by default) and pass --profile ${role}=<name>` }];
   });
 }
 
@@ -1134,7 +1157,7 @@ export interface NewIO {
 
 /** `--model`, `--effort` and `--profile` as given, for generateWorkflow. */
 export const settingFlags = (v: { model?: string[]; effort?: string[]; profile?: string[] }): RoleSettings =>
-  roleSettingsOf(Object.fromEntries(ROLE_SETTINGS.map(([flag, of]) => [of, kv(v[flag], `--${flag}`)])));
+  roleSettingsOf(Object.fromEntries(ROLE_SETTINGS.map(([flag, of]) => [of, kv(v[flag], `--${flag}`, { once: true })])));
 
 const splitList = (s: string) => s.split(',').map((x) => x.trim());
 
@@ -1252,7 +1275,10 @@ export async function runNew(args: string[], io: NewIO = {}): Promise<number> {
   if (target && fs.existsSync(target) && !values.force) return fail(`${values.out} already exists (pass --force to overwrite)`, 1);
 
   const repo = io.repo ?? (await repoRoot(cwd).catch(() => cwd));
-  const result = validateWorkflow(wf, { repoAgents: loadRepoAgents(repo, err), forkProviders: FORK_PROVIDERS });
+  // A profile that was named here has to be here, as for a preview. One in an agent of the user's own may be for another machine.
+  const named = new Set(Object.values(settings.profiles ?? {}));
+  const isThere = nativeAgentLookup(repo);
+  const result = validateWorkflow(wf, { repoAgents: loadRepoAgents(repo, err), forkProviders: FORK_PROVIDERS, nativeAgentExists: (p, name) => !named.has(name) || isThere(p, name) });
   const cannot = roleSettingProblems(wf, settings, result.agents);
   if (cannot.length) return fail(cannot.map((x) => x.message).join('\n'), 2);
   for (const d of result.diagnostics) err(formatDiagnostic(d) + '\n');

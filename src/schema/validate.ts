@@ -11,6 +11,7 @@ import {
   resolveAgent,
 } from './agents.ts';
 import { Graph } from './graph.ts';
+import { shownValue } from './redact.ts';
 import { argvOf, nodeArg, shellTexts, testCmdParam } from './shell.ts';
 import { type NodeField, SHELL_RESULT_VAR, type TemplateRef, parseTemplate } from './template.ts';
 import { checkoutPathProblem,
@@ -494,7 +495,7 @@ function validateAgentNode(
   if (def.effort !== undefined) {
     const allowed = PROVIDER_EFFORTS[def.provider];
     if (!allowed.length) warn('effort_ignored', `provider "${def.provider}" takes effort via its profile; "effort" is ignored`, n.id);
-    else if (!allowed.includes(def.effort)) err('bad_effort', `effort "${def.effort}" is not valid for ${def.provider} (${allowed.join(', ')})`, n.id);
+    else if (!allowed.includes(def.effort)) err('bad_effort', `effort "${shownValue(def.effort)}" is not valid for ${def.provider} (${allowed.join(', ')})`, n.id);
   }
   const restricts = (def.tools?.length ?? 0) > 0 || (def.disallowed_tools?.length ?? 0) > 0;
   if (restricts && !TOOL_ENFORCING_PROVIDERS.includes(def.provider)) {
@@ -503,7 +504,7 @@ function validateAgentNode(
     err('done_unreachable', `agent "${name}" restricts its tools so it cannot run \`rex-wf done\` (keep "Bash" in tools and do not disallow all of Bash)`, n.id);
   }
   if (def.native && opts.nativeAgentExists && !opts.nativeAgentExists(def.provider, def.native)) {
-    err('native_not_found', `native agent '${def.native}' not found on this machine`, n.id);
+    err('native_not_found', `native agent '${shownValue(def.native)}' not found on this machine`, n.id);
   }
 
   const session = parseSession(n.session);

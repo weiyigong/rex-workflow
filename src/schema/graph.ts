@@ -255,11 +255,16 @@ export class Graph {
    * exchange, `replier` completes it, `conclusion` runs when the discussion ends either way.
    */
   discussion(): { opener: string; replier: string; conclusion: string } | null {
-    for (const e of this.edges) {
-      if (!e.loop || !e.onExhausted || this.nodes.get(e.from)?.type !== 'agent') continue;
-      if (this.outEdges(e.from, 'agree').some((x) => !x.loop && x.to === e.onExhausted)) return { opener: e.to, replier: e.from, conclusion: e.onExhausted };
-    }
-    return null;
+    return this.discussions()[0] ?? null;
+  }
+
+  /** All of them, where a graph of somebody's own has several. */
+  discussions(): { opener: string; replier: string; conclusion: string }[] {
+    return this.edges.flatMap((e) => {
+      if (!e.loop || !e.onExhausted || this.nodes.get(e.from)?.type !== 'agent') return [];
+      if (!this.outEdges(e.from, 'agree').some((x) => !x.loop && x.to === e.onExhausted)) return [];
+      return [{ opener: e.to, replier: e.from, conclusion: e.onExhausted }];
+    });
   }
 
   /**

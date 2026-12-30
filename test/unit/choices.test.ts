@@ -84,6 +84,30 @@ describe('--last', () => {
     expect(choiceFor(repo, { kind: 'template', name: 'solo', opts: { models: {} } })).toEqual({ source: 'template:solo' });
   });
 
+  it('keeps them for each role whose agent stays the same, however that is said', () => {
+    const last = (...args: string[]) => parseLaunchArgs(expandLastArgs(repo, ['--last', ...args])).opts;
+    const saved = process.env.REX_WF_PROVIDERS;
+    process.env.REX_WF_PROVIDERS = 'claude,agy,codex';
+    try {
+      const opts = { coders: ['claude', 'codex'], models: { coder_1: 'opus', coder_2: 'gpt-6', reviewer: 'sonnet' }, efforts: { coder_1: 'max' }, profiles: { coder_2: 'deep' } };
+      rememberChoice(repo, choiceFor(repo, { kind: 'template', name: 'team', opts }));
+      expect(last('--coders', 'claude,codex')).toEqual(opts);
+      expect(last('--role', 'reviewer=claude')).toEqual({ ...opts, roles: { reviewer: 'claude' } }); // it was that already
+      expect(last('--coders', 'claude,agy')).toEqual({ coders: ['claude', 'agy'], models: { coder_1: 'opus', reviewer: 'sonnet' }, efforts: { coder_1: 'max' } });
+      expect(last('--coders', 'claude,agy', '--role', 'reviewer=codex')).toEqual({ coders: ['claude', 'agy'], roles: { reviewer: 'codex' }, models: { coder_1: 'opus' }, efforts: { coder_1: 'max' } });
+      expect(last('--coders', 'claude').models).toEqual({ coder_1: 'opus', reviewer: 'sonnet' }); // there is no coder_2
+      rememberChoice(repo, choiceFor(repo, { kind: 'template', name: 'discuss', opts: { roles: { agent_b: 'mine' }, models: { agent_a: 'opus', agent_b: 'x' } } }));
+      expect(last('--role', 'agent_b=mine').models).toEqual({ agent_a: 'opus', agent_b: 'x' });
+      expect(last('--role', 'agent_b=other').models).toEqual({ agent_a: 'opus' });
+      // A new value takes the place of the remembered one; two new ones do not go together.
+      expect(last('--model', 'agent_b=y').models).toEqual({ agent_a: 'opus', agent_b: 'y' });
+      expect(() => last('--model', 'agent_b=y', '--model', 'agent_b=z')).toThrow('--model agent_b is given twice');
+    } finally {
+      if (saved === undefined) delete process.env.REX_WF_PROVIDERS;
+      else process.env.REX_WF_PROVIDERS = saved;
+    }
+  });
+
   it('a remembered saved workflow resolves again', () => {
     const saved = path.join(repo, '.rex-wf', 'workflows', 'mine.json');
     fs.writeFileSync(saved, '{}');

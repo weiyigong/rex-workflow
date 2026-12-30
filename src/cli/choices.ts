@@ -11,7 +11,8 @@
 import path from 'node:path';
 import { nowIso, readJson, writeJsonAtomic } from '../engine/fsutil.ts';
 import { stateDir } from '../engine/paths.ts';
-import { type NewOptions, ROLE_SETTINGS, type RoleSettings, roleSettingsOf } from './new.ts';
+import { availableProviders } from '../engine/providers/detect.ts';
+import { type NewOptions, ROLE_SETTINGS, type RoleSettings, roleAgents, roleSettingsOf } from './new.ts';
 import { type Layout, type PreviewSource, parseLaunchArgs, previewArgs } from './preview.ts';
 import { CliError } from './workflowFiles.ts';
 
@@ -102,8 +103,8 @@ export function choiceArgs(c: LastChoice): string[] {
 
 /**
  * Expand `--last` into the repo's remembered choice; flags given with it come after and win
- * (`preview --last --param test_cmd=…`). A model, effort or profile was
- * for the agent of its role, so it is not kept for another one (`--last --role …`, `--coders`). Arguments without `--last` are returned unchanged.
+ * (`preview --last --param test_cmd=…`). A model, effort or profile was for the agent of its role: it is kept
+ * where that agent stays, and not for another one. Arguments without `--last` are returned unchanged.
  */
 export function expandLastArgs(repo: string, args: readonly string[]): string[] {
   const a = parseLaunchArgs(args);
@@ -111,7 +112,16 @@ export function expandLastArgs(repo: string, args: readonly string[]): string[] 
   if (a.spec) throw new CliError('--last takes no workflow or template', 2);
   const c = lastChoice(repo);
   if (!c) throw new CliError(`nothing launched from ${repo} yet (no remembered choice for --last)`);
-  const others = a.opts.coders ? null : Object.keys(a.opts.roles ?? {});
-  const kept = Object.fromEntries(ROLE_SETTINGS.map(([, of]) => [of, Object.fromEntries(Object.entries(c[of] ?? {}).filter(([role]) => others && !others.includes(role)))]));
-  return [...choiceArgs({ ...c, ...kept }), ...args.filter((x) => x !== '--last')];
+  const rest = args.filter((x) => x !== '--last');
+  const agentsOf = (more: readonly string[]) => {
+    const { spec, opts } = parseLaunchArgs([...choiceArgs({ ...c, models: undefined, efforts: undefined, profiles: undefined }), ...more]);
+    const providers = availableProviders();
+    return roleAgents(spec!.replace(/^template:/, ''), { ...opts, ...(providers.length ? { providers } : {}) });
+  };
+  const settings = roleSettingsOf(c);
+  const [was, is] = Object.keys(settings).length ? [agentsOf([]), agentsOf(rest)] : [null, null];
+  const stays = (role: string) => !was || !is || was.get(role) === is.get(role);
+  // One that is given now takes the place of the remembered one, which would else be a second value for it.
+  const kept = Object.fromEntries(ROLE_SETTINGS.map(([, of]) => [of, Object.fromEntries(Object.entries(c[of] ?? {}).filter(([role]) => stays(role) && !Object.hasOwn(a.opts[of] ?? {}, role)))]));
+  return [...choiceArgs({ ...c, ...kept }), ...rest];
 }

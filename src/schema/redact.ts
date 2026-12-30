@@ -146,6 +146,12 @@ function shownWords(words: readonly Word[]): (string | null)[] {
 export const redactArgs = (argv: readonly string[]): string[] =>
   shownWords(argv.map((a, i) => ({ raw: '', plain: anywhere(a), gap: i ? ' ' : '' }))).map((w) => w ?? MASK);
 
+/** One line for a terminal: a line break shows, and nothing else that a terminal would obey is left. */
+export const shownLine = (s: string): string => s.replace(/\r?\n/g, ' ⏎ ').replace(/[\x00-\x1f\x7f-\x9f]|\p{Bidi_Control}/gu, '�');
+
+/** One value that somebody gave, such as the name of a model, as it may be shown. */
+export const shownValue = (v: string): string => shownLine(redactArgs([v])[0]!);
+
 /** `text` without the values of tokens, passwords and headers in it. A help, no proof: a secret without any such sign stays. */
 export function redactSecrets(text: string): string {
   const { words, end } = wordsIn(anywhere(text));

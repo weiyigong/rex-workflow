@@ -8,6 +8,7 @@ import { previewLines } from '../../src/canvas/launchBox.ts';
 import { type NewOptions, generateWorkflow, runNew } from '../../src/cli/new.ts';
 import { type LaunchPreview, buildPreview, checkExpectedPlan, discussionLines, formatPreview, parseLaunchArgs, planSha, previewArgs, resolveSource, roleSettings } from '../../src/cli/preview.ts';
 import type { ProviderProbe } from '../../src/engine/providers/detect.ts';
+import { roundLimit } from '../../src/schema/rounds.ts';
 
 const BIN = path.resolve(import.meta.dirname, '../../bin/rex-wf');
 let tmp = '';
@@ -137,6 +138,30 @@ describe('--model, --effort and --profile', () => {
     expect(errors(p)).toEqual([['bad_options', undefined, expect.stringMatching(says)]]);
   });
 
+  it('take one value for each role: another one for the same is refused, the same again is not', async () => {
+    for (const flag of ['model', 'effort', 'profile']) {
+      const twice = (a: string, b: string) => parseLaunchArgs(['solo', `--${flag}`, `worker=${a}`, `--${flag}`, `worker=${b}`]);
+      expect(() => twice('a', 'b')).toThrow(expect.objectContaining({ code: 2, message: `--${flag} worker is given twice, with different values: use one of them` }));
+      expect(Object.values(twice('a', 'a').opts)).toEqual([{ worker: 'a' }]);
+      let err = '';
+      const code = await runNew(['solo', `--${flag}`, 'worker=a', `--${flag}`, 'worker=b'], { repo, cwd: repo, env: { REX_WF_PROVIDERS: 'claude' }, out: () => {}, err: (s) => void (err += s) });
+      expect([code, err]).toEqual([2, expect.stringContaining('is given twice')]);
+    }
+  });
+
+  it('know no role but those that were given, whatever its name', async () => {
+    for (const name of ['__proto__', 'constructor', 'toString']) {
+      const { opts } = parseLaunchArgs(['solo', '--model', `${name}=x`]);
+      expect(Object.keys(opts.models!)).toEqual([name]);
+      expect(errors(await preview('solo', opts))).toEqual([['bad_options', undefined, expect.stringContaining(`solo has no role "${name}"`)]]);
+      expect(() => parseLaunchArgs(['solo', '--model', `${name}=x`, '--model', `${name}=y`])).toThrow('given twice');
+      let err = '';
+      expect(await runNew(['solo', '--model', `${name}=x`], { repo, cwd: repo, env: { REX_WF_PROVIDERS: 'claude' }, out: () => {}, err: (s) => void (err += s) })).toBe(2);
+      expect(err).toContain(`solo has no role "${name}"`);
+    }
+    expect(({} as Record<string, unknown>).x).toBeUndefined();
+  });
+
   it('leave what a new synthesizer of open agents gets to them', () => {
     const wf = generateWorkflow('panel', { attach: true, synthesizer: 'new', models: { synthesize: 'opus' } });
     expect(node(wf, 'synthesize').agent).toEqual({ use: 'claude', model: 'opus' });
@@ -151,6 +176,26 @@ describe('--model, --effort and --profile', () => {
     const file = path.join(tmp, 'saved.json');
     fs.writeFileSync(file, '{}');
     expect(() => resolveSource(repo, file, opts)).toThrow(/--model, --effort and --profile apply to templates only/);
+  });
+
+  it('name a profile that is there, for `new` as for a preview, where it can be told', async () => {
+    const make = async (args: string[], provider: string) => {
+      let [out, err] = ['', ''];
+      const code = await runNew(args, { repo, cwd: repo, env: { REX_WF_PROVIDERS: provider }, out: (s) => void (out += s), err: (s) => void (err += s) });
+      return { code, out, err };
+    };
+    const no = await make(['solo', '--coders', 'codex', '--profile', 'worker=nope'], 'codex');
+    expect([no.code, no.out]).toEqual([1, '']);
+    expect(no.err).toContain("native agent 'nope' not found");
+    expect(await make(['solo', '--coders', 'codex', '--profile', 'worker=deep'], 'codex')).toMatchObject({ code: 0, err: '' });
+    // agy lists its own only where it can be run.
+    const saved = process.env.PATH;
+    process.env.PATH = '/nonexistent';
+    try {
+      expect(await make(['solo', '--coders', 'agy', '--profile', 'worker=nope'], 'agy')).toMatchObject({ code: 0 });
+    } finally {
+      process.env.PATH = saved;
+    }
   });
 
   it('are written by `new`, which other templates and workflows without them do not notice', async () => {
@@ -169,6 +214,81 @@ describe('how long a discussion may go on', () => {
     expect(discussionLines(solo)).toEqual([]);
     expect(formatPreview(plain)).toContain('\ndiscussion: at most 4 rounds');
     expect(previewLines(plain).join('\n')).toContain('\nDiscussion: at most 4 rounds');
+  });
+});
+
+describe('a discussion that more than one loop goes on with', () => {
+  const plan = async (more: object[], nodes: object[] = []) => {
+    const wf = generateWorkflow('discuss') as { nodes: object[]; edges: object[] };
+    const file = path.join(repo, '.rex-wf', 'workflows', 'loops.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const lines: string[][] = [];
+    for (const edges of [[...wf.edges, ...more], [...more, ...wf.edges], [...wf.edges, ...more].reverse()]) {
+      fs.writeFileSync(file, JSON.stringify({ ...wf, name: 'loops', nodes: [...wf.nodes, ...nodes], edges }));
+      const p = await buildPreview({ repo, source: { kind: 'file', path: file }, detect, rex });
+      lines.push(discussionLines(p));
+    }
+    return lines;
+  };
+  const says = ['more than one loop goes on with it, so no single number limits its rounds; "Run another round" at gate can reopen it 2 times'];
+
+  it('has no number of rounds, whichever of them is written first', async () => {
+    expect(await plan([{ from: 'synthesize.done', to: 'agent_a', loop: true, max_traversals: 7, on_exhausted: 'blocked' }])).toEqual([says, says, says]);
+    const [one] = await plan([]);
+    expect(await plan([])).toEqual([one, one, one]);
+    expect(one![0]).toContain('at most 4 rounds before synthesize');
+  });
+
+  it('is told by the same rule from a plan and at a gate', () => {
+    const talk = { from: 'b', to: 'a', loop: true, max: 3 };
+    const gate = (id: string) => id === 'gate';
+    expect(roundLimit([talk, { from: 'gate', to: 'a', loop: true, max: 2 }], 'a', gate)).toBe(4);
+    for (const more of [{ from: 'c', to: 'a', loop: true, max: 9 }, { from: 'c', to: 'b', loop: true, max: 1 }]) {
+      expect([roundLimit([talk, more], 'a', gate), roundLimit([more, talk], 'a', gate)]).toEqual([null, null]);
+    }
+  });
+});
+
+describe('a secret that somebody gave as the model or the profile of a role', () => {
+  const secret = 'api_token=example_value';
+
+  it('is masked wherever a person reads it, and used as it is', async () => {
+    const plain = await preview('solo', { models: { worker: 'api_token=other_value' } });
+    const p = await preview('solo', { models: { worker: secret } });
+    expect(p.ok).toBe(true);
+    expect(said(p)).toEqual({ worker: 'model api_token=*** · effort high · profile (default)' });
+    expect(p.agents.worker!.model).toBe(secret);
+    expect(node(p.workflow_json!, 'worker').agent).toEqual({ use: 'worker', model: secret });
+    expect(p.plan_sha).not.toBe(plain.plan_sha);
+    let drift = '';
+    try { checkExpectedPlan(p, plain.plan_sha); } catch (e) { drift = (e as Error).message; }
+    expect(drift).toContain('the launch plan changed');
+    for (const text of [formatPreview(p), previewLines(p).join('\n'), drift]) {
+      expect(text).toContain('model api_token=***');
+      expect(text).not.toContain('example_value');
+    }
+  });
+
+  it('is masked in what is wrong with it too, and in what to type instead', async () => {
+    const cases: [string, NewOptions][] = [
+      ['solo', { coders: ['codex'], profiles: { worker: secret } }],
+      ['solo', { efforts: { worker: secret } }],
+      ['solo', { coders: ['codex'], efforts: { worker: secret } }],
+      ['discuss', { models: { synthesize: secret } }],
+      ['solo', { models: { [secret]: 'x' } }],
+    ];
+    for (const [name, opts] of cases) {
+      const p = await preview(name, opts);
+      expect(p.ok, name).toBe(false);
+      expect(formatPreview(p)).not.toContain('example_value');
+    }
+  });
+
+  it('and a value that is no plain word is left out of the command to type', async () => {
+    for (const bad of ['x; rm -rf ~', '$(id)', "a'b", 'two words', secret]) {
+      const [[, , says]] = errors(await preview('discuss', { models: { synthesize: bad } })) as [[string, string, string]];
+      expect(says).toMatch(/use --model agent_a=…$/);
+    }
   });
 });
 

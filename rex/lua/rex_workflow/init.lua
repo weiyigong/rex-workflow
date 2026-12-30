@@ -812,9 +812,65 @@ end
 -- What a single role can be given besides its agent: the flag, and where a launch (and choices.json) has it.
 local ROLE_SETTINGS = { { "model", "models" }, { "effort", "efforts" }, { "profile", "profiles" } }
 
--- They were for the agents that the roles had, so other agents do not get them.
-local function drop_role_settings(L)
-  for _, f in ipairs(ROLE_SETTINGS) do L[f[2]] = nil end
+-- The roles of the other templates, which --coders fills in this order, and the agents that a
+-- template has without --coders and --role (src/cli/new.ts).
+local FILLED = { solo = { "worker" }, pair = { "coder", "reviewer" }, discuss = { "agent_a", "agent_b" } }
+local DEFAULT_CODERS = {
+  solo = { "claude" }, pair = { "claude", "agy" }, discuss = { "claude", "agy" }, panel = { "claude", "agy", "codex" },
+  team = { "claude", "agy" }, gated = { "claude", "agy" }, race = { "claude", "agy", "codex" }, lead = { "claude", "agy" },
+}
+local DEFAULT_ROLES = { planner = "claude", reviewer = "claude", synthesize = "claude", judge = "claude", lead = "claude", researcher = "agy" }
+
+-- The agent that does `role` in launch L; nil when it has no such role. `installed`: the agent
+-- CLIs of this machine, which stand in for a default that is missing (nil: not known yet).
+local function role_agent(L, role, installed)
+  if L.roles ~= nil and L.roles[role] ~= nil then return L.roles[role] end
+  local has = {}
+  for _, p in ipairs(installed or {}) do has[p] = true end
+  local function default(p)
+    if p == nil or next(has) == nil or has[p] then return p end
+    for _, c in ipairs(L.coders or {}) do
+      if has[c] then return c end
+    end
+    return installed[1]
+  end
+  local given = L.coders ~= nil and #L.coders > 0
+  local list = given and L.coders or DEFAULT_CODERS[L.name] or {}
+  local pool, i = POOLS[L.name], nil
+  if pool ~= nil then
+    if not role:match(pool.pattern) then
+      for _, r in ipairs(pool.roles) do
+        if r == role then return default(DEFAULT_ROLES[role]) end
+      end
+      return nil
+    end
+    i = tonumber(role:match("%d+$"))
+  else
+    for n, r in ipairs(FILLED[L.name] or {}) do
+      if r == role and #list > 0 then i = (n - 1) % #list + 1 end
+    end
+  end
+  if i == nil or list[i] == nil then return nil end
+  return given and list[i] or default(list[i])
+end
+
+-- What decides the agents of L, and the settings that single roles have, to compare or to go back to.
+local function agents_of(L)
+  local out = { name = L.name, coders = L.coders, roles = L.roles }
+  for _, f in ipairs(ROLE_SETTINGS) do out[f[2]] = L[f[2]] end
+  return out
+end
+
+-- The settings of `was` were for the agents that the roles had: L keeps those of the roles whose agent is the same.
+local function keep_role_settings(L, was, installed)
+  for _, f in ipairs(ROLE_SETTINGS) do
+    local kept = {}
+    for role, v in pairs(was[f[2]] or {}) do
+      local agent = role_agent(L, role, installed)
+      if agent ~= nil and agent == role_agent(was, role, installed) then kept[role] = v end
+    end
+    L[f[2]] = next(kept) ~= nil and kept or nil
+  end
 end
 
 -- Template flags, in previewArgs order (src/cli/preview.ts); maps sorted for a stable argv.
@@ -947,8 +1003,7 @@ end
 
 -- Run every agent of template launch L on one provider (a pool keeps its current size), or go
 -- back to the template's own mix ("mix").
-local function apply_provider(L, provider, p)
-  drop_role_settings(L)
+local function set_provider(L, provider, p)
   if provider == "mix" then
     L.coders, L.roles = nil, nil
     return
@@ -966,6 +1021,12 @@ local function apply_provider(L, provider, p)
   L.coders, L.roles = {}, {}
   for i = 1, n do L.coders[i] = provider end
   for _, role in ipairs(pool.roles) do L.roles[role] = provider end
+end
+
+local function apply_provider(L, provider, p)
+  local was = agents_of(L)
+  set_provider(L, provider, p)
+  keep_role_settings(L, was, installed_providers(p))
 end
 
 -- Which agent runs a template: one row per installed provider (the first detected is the
@@ -1440,8 +1501,8 @@ end
 -- when the launch changed, false when the user backed out, or nil and a result when no one could
 -- be asked.
 local function edit_settings(L, p)
-  local saved = { coders = L.coders, roles = L.roles, params = {} }
-  for _, f in ipairs(ROLE_SETTINGS) do saved[f[2]] = L[f[2]] end
+  local saved = agents_of(L)
+  saved.params = {}
   for k, v in pairs(L.params) do saved.params[k] = v end
   local before = launch_key(L)
   local function back(reason)
@@ -1663,10 +1724,12 @@ local function start_run(ctx, args)
     if mode ~= "open" and mode ~= "new" then return refuse("rex-wf: attach must be open or new, not " .. tostring(mode)) end
     L.attach = mode == "open"
   end
+  local was
   if str(args.coders) ~= nil then
     if L.kind ~= "template" then return refuse("rex-wf: coders applies to templates only; " .. L.name .. " is a saved workflow") end
+    was = agents_of(L)
     L.coders = split_list(args.coders)
-    drop_role_settings(L)
+    keep_role_settings(L, was)
   end
   if str(args.synthesizer) ~= nil then L.synthesizer = args.synthesizer end
   if L.kind == "template" and L.name == "panel" and L.attach and not L.from_last and str(args.coders) == nil then
@@ -1683,6 +1746,15 @@ local function start_run(ctx, args)
 
   local p, perr = run_preview(repo, L)
   if p == nil then return inform(perr) end
+  if was ~= nil then
+    -- Now it is known what is installed, and with that who does the roles that have no agent of their own.
+    local before = launch_key(L)
+    keep_role_settings(L, was, installed_providers(p))
+    if launch_key(L) ~= before then
+      p, perr = run_preview(repo, L)
+      if p == nil then return inform(perr) end
+    end
+  end
   if L.kind == "template" and L.coders == nil and L.roles == nil then L.default_mix = provider_mix(p) end
   local previewed = launch_key(L)
 
@@ -1871,6 +1943,7 @@ M._internal = {
   launch_label = launch_label,
   last_launch = last_launch,
   apply_provider = apply_provider,
+  keep_role_settings = keep_role_settings,
   save_flags = save_flags,
   noop_test_cmd = noop_test_cmd,
   LAUNCH_SCRIPT = LAUNCH_SCRIPT,

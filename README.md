@@ -809,7 +809,8 @@ not installed is replaced by one that is. With one CLI both roles use it. Choose
 `--role coder=… --role reviewer=…`; the preview names the agent of each role.
 
 `--model`, `--effort` and `--profile` set one thing for one role, over its agent, in `new`, `preview` and `run` (repeat
-them for more; `--last` remembers them until you give the role another agent):
+them for more, with one value of each for a role). `--last` keeps them for every role whose agent stays the same, also when
+you change the others with `--coders` or `--role`:
 
 ```sh
 rex-wf run discuss --coders claude,codex --model agent_a=opus --effort agent_a=xhigh --profile agent_b=deep

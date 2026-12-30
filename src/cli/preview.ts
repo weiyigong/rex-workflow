@@ -13,13 +13,15 @@ import { type AgentDefinition, type Provider, agentRefName, effortsOf, resolveAg
 import type { WorkspaceKind } from '../schema/events.ts';
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { Graph } from '../schema/graph.ts';
-import { redactSecrets, redactUrl, shownParam } from '../schema/redact.ts';
+import { roundLimit } from '../schema/rounds.ts';
+import { redactSecrets, redactUrl, shownLine, shownParam, shownValue } from '../schema/redact.ts';
 import { displayCommand, shownArgs, testCmdParam, testCommand } from '../schema/shell.ts';
 import { parseTemplate } from '../schema/template.ts';
 import { type Diagnostic, formatDiagnostic, validateWorkflow } from '../schema/validate.ts';
 import { type NotificationHook, type Workflow, agentWorkspace } from '../schema/workflow.ts';
 import { currentBranch, revParse, workspaceAt } from '../engine/git.ts';
 import { type ProviderProbe, detectProviders, noProviderReason, providerOverride, providerOverrideWarning } from '../engine/providers/detect.ts';
+import { nativeAgentLookup } from '../engine/providers/native.ts';
 import { FORK_PROVIDERS, adapterFor } from '../engine/providers/index.ts';
 import { AUTO, type Grant } from '../engine/providers/types.ts';
 import { providerOfProcess } from '../engine/panes.ts';
@@ -168,8 +170,8 @@ export interface LaunchPreview {
   attach: PreviewAttach[];
   tests: PreviewTests;
   landing: { gate: string; target_branch: string } | null;
-  /** How long its agents may talk (absent without a discussion, and from older previews). `reopens`: the choices of a gate that let them talk again. */
-  discussion?: { max_rounds: number; is_default: boolean; conclusion: string; reopens: { gate: string; label: string; max: number }[] };
+  /** How long its agents may talk (absent without a discussion, and from older previews). `max_rounds`: null where no single number says it. `reopens`: the choices of a gate that let them talk again. */
+  discussion?: { max_rounds: number | null; is_default: boolean; conclusion: string; reopens: { gate: string; label: string; max: number }[] };
   params: { declared: Record<string, string>; effective: Record<string, string> };
   /** The resolved agent definition of every agent node, by node id. */
   agents: Record<string, AgentDefinition>;
@@ -608,20 +610,10 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
     } catch (e) {
       err('repo_agents', (e as Error).message);
     }
-    const cache = new Map<Provider, string[] | null>();
     const v = validateWorkflow(raw, {
       repoAgents,
       forkProviders: FORK_PROVIDERS,
-      // Only workflows that name a native agent get here; true = cannot tell. Claude and Codex read
-      // their config files, so they are checked whatever REX_WF_PROVIDERS says. Agy lists its agents
-      // by running `agy agents`, which needs agy really on PATH; the e2e fake agent has none to list.
-      nativeAgentExists: (provider, name) => {
-        if (process.env.REX_WF_FAKE_AGENT) return true;
-        if (provider === 'agy' && !onRealPath('agy')) return true;
-        if (!cache.has(provider)) cache.set(provider, adapterFor(provider).nativeAgents(repo));
-        const list = cache.get(provider);
-        return list == null ? true : list.includes(name);
-      },
+      nativeAgentExists: nativeAgentLookup(repo),
     });
     const cannot = i.source.kind === 'template' ? roleSettingProblems(raw, i.source.opts, v.agents) : [];
     diagnostics.push(...v.diagnostics.filter((d) => d.code !== 'effort_ignored' || !cannot.some((x) => x.at === d.at)));
@@ -778,11 +770,6 @@ export async function previewWithWorkflow(i: PreviewInput): Promise<PreviewResul
 function ownSynthesis(roles: readonly PreviewRole[]): string | null {
   const s = roles.find((r) => r.node === 'synthesize' && r.placement === 'attach');
   return roles.find((r) => r !== s && r.slot !== null && r.slot === s?.slot && PANEL_SLOT.test(r.node))?.node ?? null;
-}
-
-/** Whether the provider's CLI is on the real PATH (REX_WF_PROVIDERS and the fake agent aside). */
-function onRealPath(provider: Provider): boolean {
-  return !!detectProviders({ PATH: process.env.PATH }).find((d) => d.provider === provider)?.path;
 }
 
 /** JSON with every object's keys sorted, so equal plans hash equally whatever the key order. */
@@ -1008,7 +995,7 @@ function effectsOf(wf: Workflow, agents: Readonly<Record<string, AgentDefinition
       if (n.target === 'attach') return [{ node: n.id, mode: 'attached' as const, ...none }];
       return [{
         node: n.id, mode: a.mode, flags: [...(a.mode === 'auto' ? adapterFor(a.provider).autoArgs : []), ...(a.extra_args.length ? [shownArgs(a.extra_args)] : [])],
-        grants: adapterFor(a.provider).grants({ bin: 'rex-wf', nodesDir: '<run>/nodes', cwd: '<checkout>', agent: a }),
+        grants: adapterFor(a.provider).grants({ bin: 'rex-wf', nodesDir: '<run>/nodes', cwd: '<checkout>', agent: a }).map((g) => (a.native ? { ...g, says: g.says.replaceAll(a.native, () => shownValue(a.native!)) } : g)),
         tools: a.tools?.length ? a.tools : null, denied: a.disallowed_tools ?? [], mcp: a.mcp_config.map((m) => (m.trimStart().startsWith('{') ? '(inline)' : m)), env: a.env,
         shares: n.session?.startsWith('reuse:') ? n.session.slice('reuse:'.length) : null,
       }];
@@ -1025,9 +1012,6 @@ function cwdWords(cwd: string): string {
   if (root === 'run' || root === 'iteration') return `in the folder of the ${root === 'run' ? 'run' : 'step'}${at && ` (.${at})`}`;
   return `in the checkout of ${root!.replace(/^worktree:/, '')}${at && ` (.${at})`}`;
 }
-
-/** One line for a terminal: a line break shows, and nothing else that a terminal would obey is left. */
-const shownLine = (s: string) => s.replace(/\r?\n/g, ' ⏎ ').replace(/[\x00-\x1f\x7f-\x9f]|\p{Bidi_Control}/gu, '�');
 
 /** What the run executes and may change, in sections (none for the preview of an older rex-wf). */
 export function effectLines(p: Pick<LaunchPreview, 'effects'>): { title: string; lines: string[] }[] {
@@ -1052,25 +1036,27 @@ export const PLAN_NOTE = 'This confirms the workflow plan (steps, params, panes,
 
 /** How long the agents of a discussion may talk, and how often a gate can have them talk again. */
 function discussionPlan(wf: Workflow, g: Graph, isDefault: boolean): LaunchPreview['discussion'] {
-  const d = g.discussion();
+  const all = g.discussions();
+  const [d] = all;
   if (!d) return undefined;
-  const loops = g.edges.filter((e) => e.loop && e.to === d.opener);
-  const back = loops.find((e) => e.from === d.replier);
-  if (!back) return undefined;
-  const reopens = loops.flatMap((e) => {
+  const openers = new Set(all.map((x) => x.opener));
+  const isGate = (id: string) => g.nodes.get(id)?.type === 'gate';
+  const reopens = g.edges.flatMap((e) => {
+    if (!e.loop || !openers.has(e.to)) return [];
     const n = wf.nodes.find((x) => x.id === e.from);
     if (n?.type !== 'gate') return [];
     return [{ gate: n.id, label: n.choices?.find((c) => c.id === e.port)?.label ?? e.port, max: e.maxTraversals ?? 1 }];
   });
-  return { max_rounds: (back.maxTraversals ?? 1) + 1, is_default: isDefault, conclusion: d.conclusion, reopens }; // the first round comes before the loop
+  return { max_rounds: openers.size > 1 ? null : roundLimit(g.edges.map((e) => ({ ...e, max: e.maxTraversals })), d.opener, isGate), is_default: isDefault, conclusion: d.conclusion, reopens };
 }
 
 /** The same in words; none for a run without a discussion. */
 export function discussionLines(p: Pick<LaunchPreview, 'discussion'>): string[] {
   const { discussion: d } = p;
   if (!d) return [];
-  const again = d.reopens.map((r) => `"${r.label}" at ${r.gate} can reopen it ${r.max === 1 ? 'once' : `${r.max} times`}, for up to ${d.max_rounds} rounds each`);
-  return [[`at most ${d.max_rounds} rounds${d.is_default ? ' (the default; --max-rounds sets it)' : ''} before ${d.conclusion}`, ...again].join('; ')].map(shownLine);
+  const again = d.reopens.map((r) => `"${r.label}" at ${r.gate} can reopen it ${r.max === 1 ? 'once' : `${r.max} times`}${d.max_rounds === null ? '' : `, for up to ${d.max_rounds} rounds each`}`);
+  const most = d.max_rounds === null ? 'more than one loop goes on with it, so no single number limits its rounds' : `at most ${d.max_rounds} rounds${d.is_default ? ' (the default; --max-rounds sets it)' : ''} before ${d.conclusion}`;
+  return [[most, ...again].join('; ')].map(shownLine);
 }
 
 /** What an agent CLI is given by its own arguments, whatever its definition says of it. */
@@ -1078,15 +1064,16 @@ const SETS = /^(--model|-m|--effort|--profile|-p|--agent|--config|-c)(=|$)/;
 
 /**
  * Which model, effort and profile a role gets, in words, for every list of roles. `(default)`: rex-wf passes nothing, so the
- * agent's own settings decide. It is said of the resolved definition, which the plan covers; the words are no part of it.
+ * agent's own settings decide. It is said of the resolved definition, which the plan covers; the words are no part of it,
+ * and a secret in a value is masked in them.
  */
 export function roleSettings(p: Pick<LaunchPreview, 'agents'>, r: PreviewRole): string | null {
   if (r.placement === 'attach') return 'model, effort and profile as its pane was started, not set by rex-wf';
   if (r.session.startsWith('reuse:')) return `reuses ${r.session.slice('reuse:'.length)}, with its model, effort and profile`;
   const a = (p.agents as LaunchPreview['agents'] | undefined)?.[r.node];
   if (!a) return null;
-  const effort = effortsOf(a.provider).length ? (a.effort ?? '(default)') : '(from its profile)';
-  return shownLine([`model ${a.model ?? '(default)'}`, `effort ${effort}`, `profile ${a.native ?? '(default)'}`, ...(a.extra_args.some((x) => SETS.test(x)) ? ['its extra_args may say otherwise'] : [])].join(' · '));
+  const effort = effortsOf(a.provider).length ? (a.effort === undefined ? '(default)' : shownValue(a.effort)) : '(from its profile)';
+  return shownLine([`model ${a.model === undefined ? '(default)' : shownValue(a.model)}`, `effort ${effort}`, `profile ${a.native === undefined ? '(default)' : shownValue(a.native)}`, ...(a.extra_args.some((x) => SETS.test(x)) ? ['its extra_args may say otherwise'] : [])].join(' · '));
 }
 
 /** The script files the run executes, one line each (a preview of an older rex-wf has none). */

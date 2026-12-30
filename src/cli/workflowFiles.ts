@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { type AgentDefinition, AgentDefinitionSchema } from '../schema/agents.ts';
 import { RUN_ID_RE } from '../schema/io.ts';
+import { shownValue } from '../schema/redact.ts';
 import { validateWorkflow } from '../schema/validate.ts';
 import { readJson } from '../engine/fsutil.ts';
 import { FORK_PROVIDERS, adapterFor } from '../engine/providers/index.ts';
@@ -22,12 +23,15 @@ export class CliError extends Error {
 /** A workflow name that maps to `.rex-wf/workflows/<name>.json` (what `canvas --edit` creates). */
 export const WORKFLOW_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
-export function kv(list: string[] | undefined, what: string): Record<string, string> {
-  const out: Record<string, string> = {};
+/** `KEY=VALUE` flags; the last one of a key counts, unless it is said `once`. Without a prototype: every key is only what was given. */
+export function kv(list: string[] | undefined, what: string, { once = false } = {}): Record<string, string> {
+  const out: Record<string, string> = Object.create(null);
   for (const item of list ?? []) {
     const i = item.indexOf('=');
     if (i <= 0) throw new CliError(`${what} must be KEY=VALUE (got "${item}")`, 2);
-    out[item.slice(0, i)] = item.slice(i + 1);
+    const [k, v] = [item.slice(0, i), item.slice(i + 1)];
+    if (once && k in out && out[k] !== v) throw new CliError(`${what} ${shownValue(k)} is given twice, with different values: use one of them`, 2);
+    out[k] = v;
   }
   return out;
 }
