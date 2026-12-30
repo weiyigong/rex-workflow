@@ -947,6 +947,8 @@ export class RunCore {
     if (needsYou) return { state: 'paused', reason: 'needs you' };
     // Between one step and the next, what is ready starts by itself: that waits for nobody.
     if (this.readyNodes().length && !s.endReached) return this.schedule().activate.length ? { state: 'running', waitingOnYou: 0 } : { state: 'paused', reason: 'needs you' };
+    // Its end was reached, and only has to be written down.
+    if (this.readyToEnd()) return { state: 'running', waitingOnYou: 0 };
     return { state: 'paused', reason: 'stalled' };
   }
 

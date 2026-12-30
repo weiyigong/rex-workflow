@@ -455,10 +455,12 @@ describe('RunCore — what a run says between its steps', () => {
     const all = told('discuss', happy({ agent_a: () => ({ verdicts: ['agree'] }) }));
     const from = all.findIndex((x) => x.t === 'node_completed' && x.node === 'gate');
     expect(from).toBeGreaterThan(0);
-    const last = all.findIndex((x) => x.t === 'node_activated' && x.node === 'report');
+    const last = all.findIndex((x) => x.t === 'node_completed' && x.node === 'report');
     expect(last).toBeGreaterThan(from);
-    expect(all.slice(from, last + 1).map((x) => x.says)).toEqual(Array(last + 1 - from).fill('running'));
-    expect(all.at(-1)!.says).toBe('ended');
+    // Nothing is at work once the report is done, but it is no stall: what is left is to write down the end.
+    expect(all[last]).toMatchObject({ quiet: true, next: [] });
+    expect(all.slice(last + 1).map((x) => x.t)).toEqual(['run_ended']);
+    expect(all.slice(from).map((x) => x.says)).toEqual([...Array(last + 1 - from).fill('running'), 'ended']);
   });
 
   const at = '2026-01-01T00:00:00.000Z';
@@ -481,6 +483,36 @@ describe('RunCore — what a run says between its steps', () => {
     expect(core.derived()).toEqual({ state: 'paused', reason: 'you paused' });
     apply(core, { t: 'run_resumed' });
     expect(core.derived()).toEqual({ state: 'running', waitingOnYou: 0 });
+  });
+
+  it('at its end is running until that is written down, unless something needs the user', () => {
+    const core = begun();
+    end(core, 'agent_a', 'agree');
+    end(core, 'synthesize', 'done');
+    apply(core, core.activationEvent('gate'));
+    apply(core, { t: 'gate_decided', node: 'gate', iter: 1, choice: 'approve', note: null, approved_sha: null, confirmed: false });
+    apply(core, { t: 'node_completed', node: 'gate', iter: 1, generation: core.node('gate').activeGen, status: 'ok', verdicts: ['approve'], data: {} });
+    end(core, 'report', 'out');
+    expect([core.readyToEnd(), core.derived()]).toEqual([true, { state: 'running', waitingOnYou: 0 }]);
+    const hold = { id: 'report:1:error', node: 'report', iter: 1, reason: 'error', detail: '' };
+    apply(core, { t: 'hold', ...hold });
+    expect(core.derived()).toEqual({ state: 'paused', reason: 'needs you' });
+    apply(core, { t: 'hold_cleared', id: hold.id, action: 'clear' });
+    apply(core, { t: 'run_paused' });
+    expect(core.derived()).toEqual({ state: 'paused', reason: 'you paused' });
+    apply(core, { t: 'run_resumed' });
+    apply(core, { t: 'run_ended', outcome: 'completed', end_node: 'done' });
+    expect(core.derived()).toEqual({ state: 'ended', outcome: 'completed' });
+  });
+
+  it('that has not reached its end, and has nothing left to start, is stalled', () => {
+    const core = new RunCore(parseWorkflowOrThrow({
+      version: 1, name: 'open', nodes: [{ id: 'start', type: 'start' }, { id: 'a', type: 'shell', cmd: 'x' }, { id: 'done', type: 'end' }], edges: [{ from: 'start.out', to: 'a' }, { from: 'a.ok', to: 'done' }],
+    }).workflow);
+    apply(core, { t: 'run_started', run_id: 'r1', workflow_name: 'x', repo: '/r', base_branch: 'main', base_sha: 'b', input: '', params: {}, bindings: {}, rex_session: null, worktrees_root: '/wt', workflow_sha256: 'x', bin: '/b' });
+    end(core, 'a', 'fail');
+    apply(core, { t: 'hold_cleared', id: 'a:1:unconnected:fail', action: 'clear' });
+    expect([core.readyToEnd(), core.derived()]).toEqual([false, { state: 'paused', reason: 'stalled' }]);
   });
 
   it('with a hold needs the user, whatever is ready', () => {
