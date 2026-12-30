@@ -182,6 +182,13 @@ export class DecisionModel {
     });
   }
 
+  /** If the discussion that this gate is about begins at step `id`: how many rounds it has each time. The first one comes before its loop. */
+  roundsFrom(id: string): number | null {
+    if (!/(^|; )discussion: /.test(this.gate?.detail ?? '')) return null;
+    const back = this.lastWaiting.edges.find((e) => e.loop && e.to === id && e.from !== this.node && !!e.on_exhausted && e.on_exhausted !== 'blocked');
+    return back ? (back.max ?? 1) + 1 : null;
+  }
+
   /**
    * Where the daemon says that the choice leads, in words. It answers for itself: what the graph shows may be older than
    * the page to confirm, and a loop may have been used up since.

@@ -75,25 +75,25 @@ describe('a decision that opened by itself', () => {
     expect(t.sent).toEqual([]);
   });
 
-  it.each(SIZES)('where the Inspector had put the keyboard is nobody\'s choice on the card, from %s to %s', async (a, b) => {
+  it.each(SIZES)('nothing is selected at first, nor after it went over from %s to %s; what the user selects stays, there and back', async (a, b) => {
     const t = open(...a);
     await t.press('d'); // by the user, so no guard
-    expect(t.a.mode.card.using).toBe('pick:stop');
+    expect(t.a.mode.card.using).toBeNull();
     resize(t, b);
     expect([t.a.inline, t.a.mode.card.using]).toEqual([false, null]);
     later();
     await t.press(key('enter'));
     expect(t.sent).toEqual([]);
-    // Where the user goes themselves counts, there and back.
     await t.press(key('down'), key('down'));
-    const { using } = t.a.mode.card;
-    resize(t, a);
-    expect([t.a.inline, t.a.mode.card.using]).toEqual([true, using]);
+    for (const [size, inline] of [[a, true], [b, false], [a, true]] as const) {
+      resize(t, size);
+      expect([t.a.inline, t.a.mode.card.using]).toEqual([inline, 'pick:retry']);
+    }
   });
 
   it('what has only just come up in the other presentation takes no Enter yet', async () => {
     const t = open(99, 30);
-    await t.press('d');
+    await t.press('d', key('down'));
     later();
     resize(t, [100, 30]);
     await t.press(key('enter'));
@@ -107,7 +107,7 @@ describe('a decision that opened by itself', () => {
 describe('clicks', () => {
   it.each([[100, 30], [140, 40]] as const)('two on `A accept untested` in %i × %i accept, and do not land', async (cols, rows) => {
     const t = open(cols, rows, { answer: UNTESTED });
-    await t.press('d', '3');
+    await t.press('d', '3', key('enter'));
     await settle();
     wait(1000);
     const spot: [number, number] = [at(t, 'A accept untested', rows - 1)[0], rows - 1];
@@ -124,7 +124,7 @@ describe('clicks', () => {
 
   it.each([[100, 30], [140, 40]] as const)('two on `Ctrl-S send` in %i × %i send the note, and do not land', async (cols, rows) => {
     const t = open(cols, rows, { answer: needs({ choice: 'noted' }) });
-    await t.press('d', '4', ...'ok');
+    await t.press('d', '4', key('enter'), ...'ok');
     wait(1000);
     const spot: [number, number] = [at(t, 'ctrl-s send', rows - 1)[0], rows - 1];
     await click(t, spot);
@@ -139,7 +139,7 @@ describe('clicks', () => {
 
   it('a press on the last row ends only on the same key, for the same commit', async () => {
     const t = open(100, 30, { answer: needs({ choice: 'accept' }) });
-    await t.press('d', '3');
+    await t.press('d', '3', key('enter'));
     wait(1000);
     const [x] = at(t, 'y land', 29);
     pointer(t, x, 29);
@@ -171,7 +171,11 @@ describe('clicks', () => {
       await settle();
       expect(t.sent).toEqual([]);
     }
+    expect(t.a.mode.card.using).toBeNull();
     await click(t, [x, y]);
+    expect([t.sent, t.a.mode.card.using]).toEqual([[], 'pick:stop']);
+    wait(1000);
+    await click(t, at(t, 'Stop here'));
     expect(t.sent.map((s) => s.params.choice)).toEqual(['stop']);
   });
 
@@ -246,7 +250,9 @@ describe.each([[140, 40], [90, 40]] as const)('clicks on the files of a decision
     // A file does not start the time again ...
     await click(t, spot('output.md'));
     wait(70);
-    await click(t, at(t, 'Accept & land'));
+    await click(t, at(t, 'Accept & land')); // only selects it, so it needs no more time than that
+    expect([phase(t), t.a.mode.card.using]).toEqual(['choosing', 'pick:accept']);
+    await t.press(key('enter'));
     expect(phase(t)).toBe('confirming');
     // ... nor is one opened by the second click of what brought it up, nor does trying end that time.
     wait(70);
@@ -282,7 +288,7 @@ describe('the graph beside an open decision', () => {
   };
   const writing = async () => {
     const t = open(140, 40);
-    await t.press('d', '2', ...'my note');
+    await t.press('d', '2', key('enter'), ...'my note');
     wait(1000);
     return t;
   };
@@ -321,7 +327,7 @@ describe('the graph beside an open decision', () => {
     expect(t.screen().join('\n')).not.toContain('my note');
     expect(t.screen().at(-1)).toContain('d decide review_gate');
     later();
-    await t.press('d', '2');
+    await t.press('d', '2', key('enter'));
     expect(t.screen().join('\n')).toContain('my note');
     expect(t.sent).toEqual([]);
   });
@@ -330,7 +336,7 @@ describe('the graph beside an open decision', () => {
 describe('while a note is written', () => {
   it('Tab and Shift-Tab stay in it in the Inspector, and Enter is a new line', async () => {
     const t = open(100, 30);
-    await t.press('d', '2', ...'one');
+    await t.press('d', '2', key('enter'), ...'one');
     for (const k of [named('tab'), named('backtab'), named('tab'), named('tab')]) {
       await t.press(k);
       expect([t.a.mode.card.using, phase(t)]).toEqual(['text', 'writing']);
@@ -351,7 +357,7 @@ describe('while a note is written', () => {
     Object.assign(run.node('review_gate'), { artifact: '/r/.rex-wf/runs/r1/nodes/review_gate/iter-1/gate.md' });
     t.update(run);
     t.a.facts.of = () => ({ step: () => undefined, params: {}, file: () => ({ size: 1, lines: null }), summary: null });
-    await t.press('d', '2', 'x');
+    await t.press('d', '2', key('enter'), 'x');
     wait(1000);
     const seen = vi.spyOn(t.a, 'pickFile').mockResolvedValue(undefined);
     await click(t, at(t, 'gate.md'));
@@ -366,7 +372,7 @@ describe('while a note is written', () => {
       const run = waiting();
       Object.assign(run.node('review_gate'), { artifact: snap.nodes.at(-1)!.artifact });
       t.update(run);
-      await t.press('d', '2', 'x');
+      await t.press('d', '2', key('enter'), 'x');
       const seen: string[] = [];
       for (let i = 0; i < 5; i++) {
         await t.press(named(back ? 'backtab' : 'tab'));
@@ -380,7 +386,7 @@ describe('while a note is written', () => {
 
   it('on the card Enter does what the button under it says, and nothing before Tab', async () => {
     const t = open(90, 40);
-    await t.press('d', '2', ...'why');
+    await t.press('d', '2', key('enter'), ...'why');
     later();
     await t.press(named('tab'));
     expect(t.a.mode.card.using).toBe('send');
@@ -390,19 +396,19 @@ describe('while a note is written', () => {
 
   it.each([[100, 30], [90, 30]] as const)('Esc in %i × %i goes to the choices and then out, with the note kept', async (cols, rows) => {
     const t = open(cols, rows);
-    await t.press('d', '2', ...'kept', key('esc'));
+    await t.press('d', '2', key('enter'), ...'kept', key('esc'));
     expect([phase(t), t.a.mode.card.model.draft]).toEqual(['choosing', 'kept']);
     await t.press(key('esc'));
     expect(phase(t)).toBe('normal');
     if (cols === 90) return;
     later();
-    await t.press('d', '2', CTRL_S);
+    await t.press('d', '2', key('enter'), CTRL_S);
     expect(t.sent.at(-1)!.params.note).toBe('kept');
   });
 
   it('the cursor stays in sight when the pane changes its size, unless the wheel had left it', async () => {
     const t = open(100, 30);
-    await t.press('d', '2', ...'word '.repeat(56), 'Z');
+    await t.press('d', '2', key('enter'), ...'word '.repeat(56), 'Z');
     const more = 'word '.repeat(200);
     const cursor = () => t.screen().join('\n').includes('Z');
     expect(cursor()).toBe(true);
@@ -487,7 +493,7 @@ describe('what a confirm is about', () => {
   it('is said on the page in both presentations, and `y` lands nothing', async () => {
     for (const [cols, rows] of [[100, 30], [90, 40]] as const) {
       const t = open(cols, rows, { answer: needs({ choice: 'accept' }) });
-      await t.press('d', '3');
+      await t.press('d', '3', key('enter'));
       expect(phase(t)).toBe('confirming');
       const run = waiting();
       Object.assign(run.node('review_gate'), { detail: 'Another review came in.' });

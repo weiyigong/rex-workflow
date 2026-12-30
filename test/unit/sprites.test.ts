@@ -483,7 +483,7 @@ describe('scene integration helpers', () => {
     expect(f.nodes.map((n) => n.id)).toEqual(['impl', 'review']); // start is a glyph
     const [impl, review] = f.nodes;
     expect(impl).toMatchObject({ stroke: rgb(p.working), fill: null, bold: false }); // at work: the one colour there is
-    expect(review).toMatchObject({ stroke: rgb(p.muted), fill: rgb(p.selBg), bold: true });
+    expect(review).toMatchObject({ stroke: rgb(p.muted), fill: rgb(p.raisedBg), bold: true });
     const edge = (id: string) => f.edges.find((e) => e.id === id)!;
     expect(edge('e1')).toMatchObject({ arrow: false, style: 'solid' }); // the way has no arrow heads
     expect(edge('e3')).toMatchObject({ arrow: true, style: 'solid', bold: true, color: rgb(p.line) }); // travelled, and of the selected step

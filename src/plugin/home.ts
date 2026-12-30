@@ -219,7 +219,8 @@ export class HomeBlock extends StepListBlock {
       selectable: true,
       entry: place,
       draw: (r, y, { selected }) => {
-        const { scr, p } = this;
+        const { scr } = this;
+        const p = selected ? this.p.sel : this.p;
         const { mark, tone, name, more } = look();
         const on: Style = { bg: selected ? p.selBg : null };
         scr.text(r.x, y, selected ? '› ' : '  ', { ...on, fg: p.accent });

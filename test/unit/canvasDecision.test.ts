@@ -91,8 +91,11 @@ describe('what an agent wrote into the review file', () => {
 
 describe('files read from the card', () => {
   it('show inside the canvas outside Rex, and closing them brings the card back as it was', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const c = app({ artifact: put('gate.md', 'x'), artifacts: [put('notes.txt', 'one\x1b[2J\x07\n\ttwo\u{202e}\n')] });
-    await c.press('enter', 'n', 'o', 'k', 'backtab');
+    await c.press('n');
+    vi.advanceTimersByTime(3000);
+    await c.press('n', 'o', 'k', 'backtab');
     const { mode } = c.a;
     await c.press('backtab', 'enter'); // from the note up to the last file but one: no other choice is between them
     expect(c.a.mode.kind).toBe('file');
@@ -206,7 +209,8 @@ it('a key held down since the canvas used it itself takes no step on the card th
   const c = app();
   let answer!: (r: unknown) => void;
   c.a.ipc.call = (_: string, params: Record<string, unknown>) => (c.calls.push(params), new Promise((r) => { answer = r; }));
-  await c.press('enter');
+  await c.press('y');
+  vi.advanceTimersByTime(3000);
   const sent = c.press('y');
   await settle();
   vi.advanceTimersByTime(3000);
@@ -253,6 +257,7 @@ describe.each<['the card' | 'the Inspector', boolean]>([['the card', false], ['t
       await settle();
     };
     await key('y');
+    await key('enter');
     const said = () => c.text().replace(/[│┃]/g, ' ').replace(/\s+/g, ' ');
     expect(c.a.inline).toBe(inspector);
     return { c, key, said };
@@ -323,6 +328,9 @@ describe('the canvas under the card', () => {
     await c.press('enter');
     vi.advanceTimersByTime(1000);
     await c.click(...c.at('[ 1 Approve (y) ]'));
+    expect(c.calls).toEqual([]);
+    vi.advanceTimersByTime(1000);
+    await c.click(...c.at('[ Enter · Approve ]'));
     expect(c.calls).toMatchObject([{ choice: 'approved', confirm_sha: null }]);
     expect(c.a.mode.kind).toBe('normal');
   });

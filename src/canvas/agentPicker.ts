@@ -140,7 +140,7 @@ export class AgentPicker {
         if (row.kind === 'create') return void scr.text(r.x, ry, fit(` ${this.create}`, r.w - 1), { ...st, fg: p.accent });
         const e = row.entry;
         scr.text(r.x + 1, ry, fit(shownName(e), nameW), st);
-        if (nameW + 3 < r.w - 1) scr.text(r.x + nameW + 3, ry, fit(e.detail, r.w - nameW - 4), { ...st, fg: p.dim, bold: false });
+        if (nameW + 3 < r.w - 1) scr.text(r.x + nameW + 3, ry, fit(e.detail, r.w - nameW - 4), { ...st, fg: (sel ? p.sel : p).dim, bold: false });
       },
       { bg: p.barBg },
     );

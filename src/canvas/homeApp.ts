@@ -32,7 +32,7 @@ import { type AgentEntry, agentEntries, installedAgents, projectAgents, saveProj
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
 import { AgentPicker, type AgentPick } from './agentPicker.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
-import { type Palette, palette, statusStyle } from './renderer.ts';
+import { type Palette, inkOnSelected, palette, statusStyle } from './renderer.ts';
 import { ReplyReview } from './replyReview.ts';
 import { type Key, type Mouse, Term, cleanPaste } from './term.ts';
 import { type Theme, ThemeProbe } from './theme.ts';
@@ -1128,7 +1128,8 @@ export class HomeApp {
 
   private drawRow(row: Row, y: number, sel: boolean, r: Rect): void {
     const scr = this.scr;
-    const p = this.p;
+    const p = sel ? this.p.sel : this.p;
+    const ink = (c: string) => (sel ? inkOnSelected(this.p, c) : c);
     const bg = sel ? { bg: p.selBg } : {};
     const end = r.x + r.w - 1; // the last column holds the scroll marks
     if (row.kind === 'header') {
@@ -1143,7 +1144,7 @@ export class HomeApp {
     if (row.kind !== 'item') return;
     let x = r.x + 3;
     if (row.badge) {
-      scr.text(x, y, fit(row.badge.text, 15), { ...bg, fg: row.badge.color, bold: sel });
+      scr.text(x, y, fit(row.badge.text, 15), { ...bg, fg: ink(row.badge.color), bold: sel });
       x += row.section === 'workflows' ? 2 : 16;
     }
     x = scr.text(x, y, fit(row.text, Math.max(1, end - x)), { ...bg, fg: p.fg, bold: true });
@@ -1152,7 +1153,7 @@ export class HomeApp {
       const sub = row.section === 'needs' ? fitDestination(row.sub, subWidth) : fit(row.sub, subWidth);
       x = scr.text(x + 2, y, sub, { ...bg, fg: p.dim });
     }
-    if (row.note && x + 2 < end) scr.text(x + 2, y, fit(row.note, end - x - 2), { ...bg, fg: row.noteColor ?? p.dim });
+    if (row.note && x + 2 < end) scr.text(x + 2, y, fit(row.note, end - x - 2), { ...bg, fg: row.noteColor ? ink(row.noteColor) : p.dim });
   }
 
   private drawBar(): void {

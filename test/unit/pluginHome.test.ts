@@ -226,6 +226,7 @@ describe('files that are not as they should be', () => {
     const n = await t.open('n', 'needs_you', undefined, 100, 30);
     await n.press('d', [{ method: 'decide_selected' }]);
     await n.press('n');
+    await n.press('\r');
     await n.type('\x1b[200~half a thought\x1b[201~');
     expect(n.screen()).toContain('half a thought');
     broken = true;

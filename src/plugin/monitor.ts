@@ -83,7 +83,7 @@ export class MonitorBlock extends StepListBlock {
         const how = help ? [...commandLines(help.command, this.scr.cols - 6), ...(help.fill ? wrap(help.fill, this.scr.cols - 6) : [])] : [];
         return [
           { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, this.p, r, { ...step.node, state: states.get(step.node.id) }, y, selected, this.now(), { signalFirst: true }) },
-          ...how.map((text, i): Line => ({ selectable: false, entry, draw: (r, y, { selected }) => void this.scr.text(/[^ ]\\$/.test(how[i - 1] ?? '') ? r.x : r.x + 4, y, text, selected ? { fg: this.p.pillFg, bg: this.p.selBg } : { fg: this.p.dim }) })), // a word that goes on starts at the edge: a space before it would break the command
+          ...how.map((text, i): Line => ({ selectable: false, entry, draw: (r, y, { selected }) => void this.scr.text(/[^ ]\\$/.test(how[i - 1] ?? '') ? r.x : r.x + 4, y, text, selected ? { fg: this.p.sel.pillFg, bg: this.p.selBg } : { fg: this.p.dim }) })), // a word that goes on starts at the edge: a space before it would break the command
         ];
       });
       if (this.runId) return steps;

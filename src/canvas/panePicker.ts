@@ -197,7 +197,7 @@ export class PanePicker {
         const st = { bg: sel ? p.selBg : p.barBg, fg: p.fg, bold: sel };
         const pre = rowText(row.pane, cols, false);
         const x = scr.text(r.x, y, fit(pre, r.w - 1), st);
-        if (x < r.x + r.w - 1) scr.text(x, y, fit(row.pane.state, r.x + r.w - 1 - x), { ...st, fg: stateColor(row.pane.state, p) });
+        if (x < r.x + r.w - 1) scr.text(x, y, fit(row.pane.state, r.x + r.w - 1 - x), { ...st, fg: stateColor(row.pane.state, sel ? p.sel : p) });
       },
       { bg: p.barBg },
     );

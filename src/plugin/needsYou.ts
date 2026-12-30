@@ -35,7 +35,7 @@ export interface Place {
 }
 
 /** What waits, where, and on the line below why. */
-export function needLines({ run, node }: Waiting, { scr, p, toRun }: Place, repo?: string): Line[] {
+export function needLines({ run, node }: Waiting, { scr, p: plain, toRun }: Place, repo?: string): Line[] {
   // Another iteration of a gate is another decision, so it is another entry.
   const entry: Entry = node ? stepEntry({ key: `${run.run_id}/${node.id}@${node.iter}`, run, node }) : {
     key: `stalled:${run.run_id}`, name: runName(run), button: ' go to canvas ', ways: { open: toRun(run), canvas: toRun(run) },
@@ -51,6 +51,7 @@ export function needLines({ run, node }: Waiting, { scr, p, toRun }: Place, repo
       selectable: true,
       entry,
       draw: (r, y, { selected }) => {
+        const p = selected ? plain.sel : plain;
         const bg = selected ? p.selBg : null;
         scr.text(r.x, y, selected ? '› ' : '  ', { fg: p.accent, bg });
         let x = scr.text(r.x + 2, y, TAG[need], { fg: p[TONE[need]], bold: true, bg }) + 1;
@@ -62,6 +63,7 @@ export function needLines({ run, node }: Waiting, { scr, p, toRun }: Place, repo
       selectable: false,
       entry,
       draw: (r, y, { selected }) => {
+        const p = selected ? plain.sel : plain;
         scr.text(r.x + 4, y, fit(why, r.w - 5), { fg: p.dim, bg: selected ? p.selBg : null });
       },
     },

@@ -833,7 +833,7 @@ describe('in the canvas', () => {
       };
       await pickOutput();
       expect(t.r.calls.at(-1)).toContain('open block:v1 gate.md,output.md');
-      if (phase === 'confirming') await t.press('y');
+      if (phase === 'confirming') await t.press('y', key('enter'));
       expect(t.a.mode.card.model.phase.kind).toBe(phase);
       const before = [...t.r.calls];
       t.a.flash('something from before', true);
@@ -882,7 +882,7 @@ describe('in the canvas', () => {
       const { t, md, told, refused, opened } = await setup();
       await t.press('d');
       await opened();
-      if (phase === 'confirming') await t.press('y');
+      if (phase === 'confirming') await t.press('y', key('enter'));
       fs.rmSync(md);
       await t.press('v'); // before the snapshot
       await flush();

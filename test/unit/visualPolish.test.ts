@@ -459,7 +459,7 @@ describe('a selected wait in cells', () => {
       expect(outline.map((o) => scr.get(b.x + o.x, b.y + o.y))).toEqual(outline.map((o) => o.ch));
       for (let y = 0; y < b.h; y++) for (let x = 0; x < b.w; x++) {
         const inside = y > 0 && y < b.h - 1 && x > 0 && x < b.w - 1;
-        expect(bgAt(scr, b.x + x, b.y + y), `${x},${y}`).toBe(inside ? p.selBg : null);
+        expect(bgAt(scr, b.x + x, b.y + y), `${x},${y}`).toBe(inside ? p.raisedBg : null);
       }
     }
   });
@@ -470,7 +470,7 @@ describe('a selected wait in cells', () => {
     const b = scene.boxes.get('ci')!;
     const scr = new Screen(60, 10);
     drawGraph(scr, g, scene, { ox: 0, oy: 0 }, P, 10);
-    for (let y = 0; y < b.h; y++) for (let x = 0; x < b.w; x++) expect(bgAt(scr, b.x + x, b.y + y), `${x},${y}`).toBe(y > 0 && y < b.h - 1 && x > 0 && x < b.w - 1 ? P.selBg : null);
+    for (let y = 0; y < b.h; y++) for (let x = 0; x < b.w; x++) expect(bgAt(scr, b.x + x, b.y + y), `${x},${y}`).toBe(y > 0 && y < b.h - 1 && x > 0 && x < b.w - 1 ? P.raisedBg : null);
   });
 });
 

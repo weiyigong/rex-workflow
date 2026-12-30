@@ -14,6 +14,7 @@ export type RunRow = NodeView & { state?: CardState | null };
 /** Where a row of `r` says how its node is doing, its icon first. Of a step that went well, only the `✓` (`mark`) is green. */
 export function rowBadge(n: RunRow, r: Rect, p: Palette, selected: boolean, soft = false): { x: number; text: string; style: Style; mark: Style } {
   const b = runBadge(n, n.state);
+  if (selected) p = p.sel;
   const mark = badgeStyle(b, p, selected ? p.selBg : null, soft);
   return { x: r.x + 2, text: r.w < 72 ? b.icon : fit(`${b.icon} ${b.text}`, 18), style: b.tone === 'ok' ? { ...mark, fg: p.muted } : mark, mark };
 }
@@ -30,6 +31,7 @@ export interface RunRowOptions {
 export function drawRunRow(scr: Screen, p: Palette, r: Rect, n: RunRow, y: number, selected: boolean, now: number, o: RunRowOptions = {}): void {
   const badge = runBadge(n, n.state);
   const bg = selected && !o.aside ? p.selBg : undefined;
+  if (bg) p = p.sel;
   const label = n.label || n.id;
   const waits = needsAttention(n) ? null : waitText(n, now);
   let text = (waits ?? attentionReason(n)) || (r.w < 72 ? badge.text : '');

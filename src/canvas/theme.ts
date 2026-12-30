@@ -7,15 +7,17 @@ import { type Rgb, type Term, isDark } from './term.ts';
 /**
  * Canvas colour tokens. Greys say almost everything. `working`, `attention` and `failed` are
  * for a step that is in that state, and `ok` for its ✓ alone. Rex can be set to draw text in the nearest colour of
- * its theme, so each of these is readable both as sent and as the colour it then becomes.
+ * its theme, so each of these is readable both as sent and as the colour it then becomes. `raised` fills a card or a
+ * field, which has a border or a place of its own; `selected` is all that marks a row, so it is much stronger, and only
+ * `inksOnSelected` can be read on it.
  */
 export const TOKENS = {
   dark: {
-    canvas: '#252626', card: '#2A2B2C', raised: '#353739', hairline: '#484A4D', rail: '#777A7E', line: '#96999D',
+    canvas: '#252626', card: '#2A2B2C', raised: '#353739', selected: '#46494D', hairline: '#484A4D', rail: '#777A7E', line: '#96999D',
     faint: '#9FA0A4', muted: '#B0B2B5', text: '#E8E8E5', working: '#83BDF1', attention: '#EDA35F', failed: '#F09A94', ok: '#86AE90',
   },
   light: {
-    canvas: '#FAF9F5', card: '#F5F3ED', raised: '#EDEAE2', hairline: '#C8C9CE', rail: '#86888F', line: '#6F7178',
+    canvas: '#FAF9F5', card: '#F5F3ED', raised: '#EDEAE2', selected: '#CFCCC2', hairline: '#C8C9CE', rail: '#86888F', line: '#6F7178',
     faint: '#63656B', muted: '#4C4E54', text: '#262522', working: '#1C6CB0', attention: '#935A08', failed: '#B93630', ok: '#446F50',
   },
 } as const;
@@ -64,7 +66,29 @@ export function coloursFor(dark: boolean, t: { fg: Rgb | null; bg: Rgb | null } 
   for (const k of ON_BG) out[k] = reach(bg, text, contrast(own[k], own.canvas), [bg]);
   for (const k of ON_ALL) out[k] = reach(out[k], k === 'text' ? pole : text, 4.5, [bg, out.card, out.raised]);
   for (const k of LINES) out[k] = reach(out[k], text, 3, [bg]);
+  // As strong as Rex's own, or as the text can still be read on.
+  const want = contrast(own.selected, own.canvas);
+  out.selected = bg;
+  for (let i = 1; i <= 50 && contrast(out.selected, bg) < want; i++) {
+    const c = mix(bg, out.text, i / 50);
+    if (contrast(out.text, c) < 4.5) break;
+    out.selected = c;
+  }
   return out;
+}
+
+/** With this much against `selected`, a hue can also be read as the colour of Rex's theme that it may become. */
+const ON_SELECTED = 5.1;
+/** The colours of text on a `selected` row: the greys are plain text there, and the hues move towards it as far as they have to. */
+export function inksOnSelected(c: Colours): Colours {
+  const hue = (from: Rgb): Rgb => {
+    for (let i = 0; i <= 20; i++) {
+      const m = mix(from, c.text, i / 20);
+      if (contrast(m, c.selected) >= ON_SELECTED) return m;
+    }
+    return c.text;
+  };
+  return { ...c, faint: c.text, muted: c.text, working: hue(c.working), attention: hue(c.attention), failed: hue(c.failed), ok: hue(c.ok) };
 }
 
 export interface Theme {

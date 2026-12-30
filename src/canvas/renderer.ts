@@ -11,7 +11,7 @@ import { type BadgeTone, type CardState, type GraphNode, type GraphViewModel, ty
 import { type Box, type LEdge, LineGrid, type Placement, type Route, extent, placeNodes, routeEdges } from './layout.ts';
 import { CARD_H, ICON, STOPPED, TITLE_ROW, faceOf, fillSpan, hits, outlineGlyphs, shapeOf, textSpots } from './shapes.ts';
 import { type Rgb } from './term.ts';
-import { type Colours, coloursFor } from './theme.ts';
+import { type Colours, coloursFor, inksOnSelected } from './theme.ts';
 
 export { ICON } from './shapes.ts';
 
@@ -41,20 +41,39 @@ export interface Palette {
   /** Text on a plate of one of the tones above. */
   onTone: string;
   barBg: string;
+  /** The fill of the card in use, and of a field to write in. */
+  raisedBg: string;
+  /** The fill of the row in use. */
   selBg: string;
+  /** What to draw with on `selBg`: the others may be too weak there. */
+  sel: Palette;
 }
 
 const sgr = (c: Rgb, layer: 38 | 48 = 38) => `${layer};2;${c.r};${c.g};${c.b}`;
 
 /** `term`: the terminal's own colours, when it told them. */
 export function palette(dark: boolean, term?: { fg: Rgb | null; bg: Rgb | null }): Palette {
-  const c: Colours = coloursFor(dark, term);
+  const c = coloursFor(dark, term);
+  const p = inksOf(c);
+  p.sel = inksOf(inksOnSelected(c));
+  // Of itself, but not to whoever walks through its colours.
+  Object.defineProperty(p.sel, 'sel', { value: p.sel, enumerable: false });
+  return p;
+}
+
+/** `ink`, one of the colours of `p`, as it is on the row in use. */
+export function inkOnSelected(p: Palette, ink: string): string {
+  const k = (['fg', 'dim', 'muted', 'working', 'needs', 'ok', 'error'] as const).find((x) => p[x] === ink);
+  return k ? p.sel[k] : ink;
+}
+
+function inksOf(c: Colours): Palette {
   return {
     fg: sgr(c.text), dim: sgr(c.faint), muted: sgr(c.muted), hairline: sgr(c.hairline), rail: sgr(c.rail), line: sgr(c.line),
     pillFg: sgr(c.text), pillBg: sgr(c.card, 48), accent: sgr(c.text),
     working: sgr(c.working), needs: sgr(c.attention), quiet: sgr(c.attention), gate: sgr(c.attention), ok: sgr(c.ok), error: sgr(c.failed), queued: sgr(c.muted),
-    onTone: sgr(c.canvas), barBg: sgr(c.card, 48), selBg: sgr(c.raised, 48),
-  };
+    onTone: sgr(c.canvas), barBg: sgr(c.card, 48), raisedBg: sgr(c.raised, 48), selBg: sgr(c.selected, 48),
+  } as Palette;
 }
 
 /** A graph in the calm layout: its plan, and where the plan's row and column 0 are in the scene. */
@@ -267,7 +286,7 @@ export function stateBadge(g: Pick<GraphViewModel, 'selection' | 'aside'>, n: Gr
   const state = stateOf(n);
   const { state: at } = textSpots(b);
   if (!state || !at) return null;
-  return { x: b.x + at.x, y: b.y + at.y, text: stateText(state, at.w), style: { fg: soft ? p.muted : stateInk(state, p), bg: isRaised(g, n.id) && !pixels ? p.selBg : null, bold: state.alert === 'needs' || state.alert === 'error' } };
+  return { x: b.x + at.x, y: b.y + at.y, text: stateText(state, at.w), style: { fg: soft ? p.muted : stateInk(state, p), bg: isRaised(g, n.id) && !pixels ? p.raisedBg : null, bold: state.alert === 'needs' || state.alert === 'error' } };
 }
 
 /**
@@ -388,10 +407,10 @@ function drawNode(pen: Pen, g: GraphViewModel, n: GraphNode, b: Box, p: Palette,
   const spots = textSpots(b);
   if (!spots.state) {
     const failed = !!g.run && state?.alert === 'error';
-    pen.put(b.x, b.y, failed && n.kind === 'end' ? '✗' : n.outcome && n.outcome !== 'completed' ? STOPPED : (ICON[n.kind] ?? '·'), { fg: failed ? p.error : sel ? p.fg : reached || n.kind === 'start' ? p.muted : p.dim, bold: failed || sel, bg: isRaised(g, n.id) && !px ? p.selBg : null });
+    pen.put(b.x, b.y, failed && n.kind === 'end' ? '✗' : n.outcome && n.outcome !== 'completed' ? STOPPED : (ICON[n.kind] ?? '·'), { fg: failed ? p.error : sel ? p.fg : reached || n.kind === 'start' ? p.muted : p.dim, bold: failed || sel, bg: isRaised(g, n.id) && !px ? p.raisedBg : null });
     return;
   }
-  const bg = isRaised(g, n.id) && !px ? p.selBg : null;
+  const bg = isRaised(g, n.id) && !px ? p.raisedBg : null;
   if (!px) {
     // The fill stays inside the border.
     for (let y = 0; y < b.h; y++) {
@@ -552,7 +571,7 @@ function drawSummary(pen: Pen, g: GraphViewModel, { dx, dy }: Calm, f: Frame, c:
   const [x, y, room] = [c.x + dx, c.y + dy, c.w - 4];
   const accent = by[0] && by[0].fg !== p.muted ? by[0].fg : null;
   const sel = g.selection === f.summary;
-  const bg = sel && !g.aside ? p.selBg : null;
+  const bg = sel && !g.aside ? p.raisedBg : null;
   // Its lines are always glyphs, so its fill is too.
   if (sel) for (let row = 1; row < CARD_H - 1; row++) for (let i = 1; i < c.w - 1; i++) pen.put(x + i, y + row, ' ', { bg });
   for (const o of outlineGlyphs({ w: c.w, h: CARD_H })) pen.put(x + o.x, y + o.y, o.ch, { fg: accent ?? (sel ? p.muted : p.hairline) });

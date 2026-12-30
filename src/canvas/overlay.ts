@@ -130,12 +130,12 @@ export function drawHandles(scr: Screen, p: Palette, hs: readonly Handle[], sv: 
       // Against the last letter of a title it reads as part of it: shown there only while the node is selected.
       if (!sel && inRect(g, sx - 1, sy) && scr.get(sx - 1, sy) !== ' ') continue;
       const cur = inRect(g, sx, sy) ? scr.get(sx, sy) : '';
-      if (inRect(g, sx, sy) && (o.pixels || /[│> ]/.test(cur))) scr.put(sx, sy, '●', { ...st, bg: sel ? p.selBg : null });
+      if (inRect(g, sx, sy) && (o.pixels || /[│> ]/.test(cur))) scr.put(sx, sy, '●', { ...st, bg: sel ? p.raisedBg : null });
       continue;
     }
     if (!o.pixels && inRect(g, sx, sy)) {
       const cur = scr.get(sx, sy);
-      if (cur === '│') scr.put(sx, sy, '├', { ...st, bg: sel ? p.selBg : null });
+      if (cur === '│') scr.put(sx, sy, '├', { ...st, bg: sel ? p.raisedBg : null });
     }
     if (h.connected) continue;
     if ((!lone && !free(sx + 1)) || !free(dot)) continue; // clipped

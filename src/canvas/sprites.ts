@@ -179,7 +179,7 @@ export function sceneToSprites(g: GraphViewModel, scene: Scene, view: Pan, p: Pa
     const b = scene.boxes.get(n.id);
     if (!b || shapeOf(n.kind) === 'marker') continue;
     const sel = g.selection === n.id;
-    nodes.push({ id: n.id, type: n.kind, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(sgrToRgb(strokeOf(g, n, p), fg), 1), fill: isRaised(g, n.id) ? rgba(sgrToRgb(p.selBg, fg), 1) : null, bold: sel });
+    nodes.push({ id: n.id, type: n.kind, x: b.x, y: b.y, w: b.w, h: b.h, stroke: rgba(sgrToRgb(strokeOf(g, n, p), fg), 1), fill: isRaised(g, n.id) ? rgba(sgrToRgb(p.raisedBg, fg), 1) : null, bold: sel });
   }
   // A line is cut wherever any label sits on it (lines that share a lane run under their sibling's label too).
   const labels = scene.routes.flatMap((r) => labelParts(r).map((l) => ({ x: l.x, y: l.y, w: textWidth(l.text) })));

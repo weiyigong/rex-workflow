@@ -469,8 +469,8 @@ export class FormView {
     if (isText(item)) {
       const e = this.edit(item);
       const empty = !item.value && !!item.placeholder;
-      drawEdit(scr, p, { x, y, w: c.w, h: c.h }, e, { multiline: item.kind === 'area', focused: on, bg: p.selBg, fg: p.fg, clip });
-      if (empty && y >= clip.y && y < clip.y + clip.h) scr.text(x + (on ? 1 : 0), y, fit(item.placeholder!, c.w - 1), { bg: p.selBg, fg: p.dim });
+      drawEdit(scr, p, { x, y, w: c.w, h: c.h }, e, { multiline: item.kind === 'area', focused: on, bg: p.raisedBg, fg: p.fg, clip });
+      if (empty && y >= clip.y && y < clip.y + clip.h) scr.text(x + (on ? 1 : 0), y, fit(item.placeholder!, c.w - 1), { bg: p.raisedBg, fg: p.dim });
       return;
     }
     if (y < clip.y || y >= clip.y + clip.h) return;
@@ -482,10 +482,10 @@ export class FormView {
     if (item.kind === 'pills') {
       const mine = c.option === item.value;
       const label = item.options.find((o) => o.value === c.option)!.label;
-      scr.text(x, y, ` ${fit(`${mine ? '●' : '○'} ${label}`, c.w - 2)} `, { bg: p.selBg, fg: mine ? p.accent : p.fg, bold: mine, inverse: mine && on });
+      scr.text(x, y, ` ${fit(`${mine ? '●' : '○'} ${label}`, c.w - 2)} `, { bg: p.raisedBg, fg: mine ? p.accent : p.fg, bold: mine, inverse: mine && on });
       return;
     }
-    const st: Style = { bg: on ? p.selBg : p.barBg, fg: item.kind === 'pick' && !item.value && item.placeholder ? p.dim : item.kind === 'option' && !item.value ? p.fg : p.accent, bold: on };
+    const st: Style = { bg: on ? p.selBg : p.barBg, fg: item.kind === 'pick' && !item.value && item.placeholder ? (on ? p.sel : p).dim : item.kind === 'option' && !item.value ? p.fg : p.accent, bold: on };
     scr.text(x, y, fit(face(item), c.w), { ...st, inverse: on && item.kind === 'button' });
   }
 }

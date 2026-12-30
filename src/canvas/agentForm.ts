@@ -203,7 +203,7 @@ export class AgentForm {
       const st = { bg: sel ? p.selBg : p.barBg, fg: p.fg, bold: sel };
       const ry = y + 2 + i;
       scr.fill(x, ry, w, 1, ' ', st);
-      scr.text(x, ry, fit(this.label(k), LABEL_W - 2), { ...st, fg: p.dim, bold: false });
+      scr.text(x, ry, fit(this.label(k), LABEL_W - 2), { ...st, fg: (sel ? p.sel : p).dim, bold: false });
       const v = this.shown(k);
       const tail = sel && this.typed(k) ? '█' : '';
       const text = sel && !this.typed(k) && k !== 'save' ? `‹ ${v || 'default'} ›` : v;

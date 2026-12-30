@@ -26,6 +26,7 @@ import { openFloatingPane } from './filePane.ts';
 import { FileView } from './fileView.ts';
 import { FileViewerCoordinator, refusalLine, refusalText } from './fileViewer.ts';
 import { FactReader } from './inspectorFacts.ts';
+import { actionOf } from './inspectorDecision.ts';
 import { type ItemId, StepInspectorModel, isWritten, stageRows } from './inspectorModel.ts';
 import { type StepFile, prose } from './inspectorRows.ts';
 import { INLINE_MIN, INSPECTOR_MIN_COLS, StepInspectorView, drawDock, inspectorRect, inspectorWidth } from './inspectorView.ts';
@@ -1067,7 +1068,15 @@ export class CanvasApp {
     return new StepInspectorModel({
       snap, node: n, state: statesOf(snap, now).get(n.id), now, decision: open, facts: this.facts.of(snap, this.simulated),
       viewer: v && { refused, file: v.file, behind: v.behind },
+      keys: this.chooseKeys(),
     });
+  }
+
+  /** The keys that open the decision of the step in use, as they are bound now. */
+  private chooseKeys(): string[] {
+    const { host } = this;
+    const of = (own: string, action: string) => (host ? (host.keysOf(action) ?? [own]).slice(0, 1) : [own]);
+    return [...new Set([...of('Enter', 'open'), ...of('d', 'decide')])].map((k) => (k === 'enter' ? 'Enter' : k));
   }
 
   /** The step in use, or the decision that is open: made in here where there is room for all of it. */
@@ -1311,12 +1320,19 @@ export class CanvasApp {
   }
 
   /** What the keys do in a decision that is made in the Inspector. */
-  private decisionKeys({ model: { phase, choices }, using }: DecisionCard): KeyHint[] {
+  private decisionKeys({ model, using }: DecisionCard): KeyHint[] {
+    const { phase, choices } = model;
     const esc = (words: string) => hint('esc', words, 'back');
     const out = esc(this.listView ? 'back to the list' : 'back to the graph');
     switch (phase.kind) {
       case 'choosing':
-        return [note(choices.length > 1 ? `1-${Math.min(9, choices.length)}` : '1', 'choose'), hint('enter', using?.startsWith('see:') ? 'open the file' : 'choose', 'use', { node: using ?? '' }), note('↑↓', 'pick'), hint('v', 'read', 'read'), out];
+      {
+        const act = actionOf(model, using);
+        return [
+          ...(act ? [hint('enter', fit(act, 40), 'use', { node: using! }), note('↑↓', 'other choices')] : [note('↑↓', 'select a choice')]),
+          note(choices.length > 1 ? `1-${Math.min(9, choices.length)}` : '1', 'select'), hint('v', 'read', 'read'), out,
+        ];
+      }
       case 'writing':
         return [hint(ctrlKey('s'), 'send', 'send'), note('enter', 'new line'), esc('back to the choices')];
       case 'confirming': {
@@ -1365,7 +1381,8 @@ export class CanvasApp {
       '                     wait: the command that sends its signal',
       '                     the counts of a stage: its members, in a list',
       '                     any other step: a click selects it, Enter opens what it left',
-      'on the card          1-9 or a letter picks a choice; landing asks to confirm the commit',
+      'on the card          ↑↓, 1-9, a letter or a click selects a choice; Enter goes on with it',
+      '                     landing asks to confirm the commit',
       '                     y confirms · n / Esc go back a step · Ctrl-S sends feedback · v reads',
       'A                    on the card: accept untested code (tests SKIPPED at that commit)',
       row('v', 'view', 'read the files of the step in use (beside the canvas in Rex)'),

@@ -348,7 +348,7 @@ describe('V5 and V6: the same truth on card, list, footer and header', () => {
     const t = openRun(run);
     const p = t.a.p;
     const cells = (y: number) => [...t.screen()[y]!].map((c, x) => ({ c, sgr: t.a.scr.back[y * t.a.scr.cols + x].sgr as string }));
-    const says = (y: number) => {
+    const says = (y: number, p: { ok: string; muted: string; error: string } = t.a.p) => {
       const row = cells(y);
       expect(row.filter((x) => x.c !== ' ' && x.sgr.includes(p.ok))).toEqual([]);
       const at = t.screen()[y]!.indexOf(`${icon} ${outcome}`);
@@ -365,7 +365,7 @@ describe('V5 and V6: the same truth on card, list, footer and header', () => {
     for (const selected of ['planner', 'aborted']) { // its row on its own, and selected
       t.a.select(selected);
       t.a.render();
-      says(t.screen().findIndex((r, i) => i > 1 && i < t.screen().length - 2 && / aborted\b/.test(r)));
+      says(t.screen().findIndex((r, i) => i > 1 && i < t.screen().length - 2 && / aborted\b/.test(r)), selected === 'aborted' ? t.a.p.sel : t.a.p);
     }
     says(t.screen().length - 2);
     expect(t.screen().at(-2)).toMatch(new RegExp(`^ aborted ${icon} ${outcome}`));

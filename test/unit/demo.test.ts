@@ -161,6 +161,9 @@ describe('demo', () => {
     expect(app.scr.dump()).toContain('Test title: ok');
     expect(call).not.toHaveBeenCalled();
     await key({ kind: 'char', ch: 'y' });
+    expect(call).not.toHaveBeenCalled();
+    later();
+    await key({ kind: 'key', name: 'enter' });
     expect(app.scr.dump()).toContain(`Confirm deca7ed123 · tests ${tests}`);
     expect(app.scr.dump()).toContain('2 commits over main');
     expect(app.scr.dump().includes('manual_complete test @ deca7ed123')).toBe(tests === 'FAILED');

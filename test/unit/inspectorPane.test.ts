@@ -64,7 +64,7 @@ const noted = (run: Run, hooks = true) => Object.assign(run.snap, hooks ? { hook
 /** Is anything left of the Inspector painted as the thing in use? */
 function raisedOutside(t: OpenRun): boolean {
   const { cols, rows } = t.a.scr;
-  const bg = `4${t.a.p.selBg.slice(1)}`;
+  const bg = `4${(t.a.listView ? t.a.p.selBg : t.a.p.raisedBg).slice(1)}`;
   const w = t.a.dock() ? inspectorWidth(cols) : 0;
   return Array.from({ length: rows - 4 }, (_, y) => cells(t).slice((y + 2) * cols, (y + 2) * cols + cols - w)).flat().some((c) => c.sgr.includes(bg));
 }
@@ -403,7 +403,7 @@ describe('beside a file viewer', () => {
 
   it.each([[140, 40], [140, 30]] as const)('it is said on the page that confirms too, in %i × %i', async (cols, rows) => {
     const t = open(waiting(), cols, rows, needs({ choice: 'accept' }));
-    await t.press('d', '2');
+    await t.press('d', '2', key('enter'));
     expect(t.a.mode.card.model.phase.kind).toBe('confirming');
     t.a.viewer = viewer({ refused: { asked: { step: 'g', file: 'a.md' }, why: 'no', stays: null } });
     t.a.render();
@@ -544,6 +544,8 @@ describe('where Esc leads from a decision', () => {
     expect(t.a.inline).toBe(true);
     expect(footer()).toContain(`esc back to the ${view}`);
     await t.press('2');
+    expect(footer()).toContain('enter Accept & land');
+    await t.press(key('enter'));
     expect(footer()).toContain('back to the choices');
     await t.press(key('esc'));
     expect(footer()).toContain(`esc back to the ${view}`);
@@ -566,7 +568,7 @@ describe('where Esc leads from a decision', () => {
 describe('the card over the graph', () => {
   it.each([40, 48, 52, 60, 90])('in %i columns it has every digit of the commit to confirm', async (cols) => {
     const t = open(waiting(), cols, 30, needs({ choice: 'accept' }));
-    await t.press('d', '2');
+    await t.press('d', '2', key('enter'));
     expect(t.a.inline).toBe(false);
     const said = t.screen().join('\n');
     expect(said).toContain(`Confirm ${SHA.slice(0, 10)}`);
@@ -592,7 +594,7 @@ describe('colours', () => {
     const tokens = TOKENS[theme];
     const t = open(waiting(), cols, 40, needs({ choice: 'accept', test_status: tests, ack_required: tests === 'skipped' }));
     t.a.setTheme({ dark: theme === 'dark', fg: hexRgb(tokens.text), bg: hexRgb(tokens.canvas) });
-    await t.press('d', '2');
+    await t.press('d', '2', key('enter'));
     expect(t.a.inline).toBe(cols === 140);
     const word = tests === 'passed' ? 'passed' : tests.toUpperCase();
     const label = cols === 140 ? 'Tests     ' : 'Tests     ';
@@ -650,7 +652,7 @@ describe('`i` in the editor', () => {
     h.select('work');
     const raised = () => {
       h.a.render();
-      const [g, scr, bg] = [h.a.layout().graph, h.a.scr, `4${h.a.p.selBg.slice(1)}`];
+      const [g, scr, bg] = [h.a.layout().graph, h.a.scr, `4${h.a.p.raisedBg.slice(1)}`];
       return scr.back.filter((c: any, i: number) => {
         const [x, y] = [i % scr.cols, Math.floor(i / scr.cols)];
         return x >= g.x && x < g.x + g.w && y >= g.y && y < g.y + g.h && c.sgr.includes(bg);

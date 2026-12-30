@@ -89,6 +89,8 @@ export interface InspectorInput {
   /** The decision of this step, while it waits for one: with its review file read. */
   decision?: DecisionModel | null;
   viewer?: ViewerNote | null;
+  /** The keys that open the decision, as they are bound now. */
+  keys?: readonly string[];
 }
 
 export class StepInspectorModel {
@@ -127,9 +129,9 @@ export class StepInspectorModel {
     return whose.map((f) => (alone(whose, f) ? f : { ...f, name: `${f.path!.split('/').slice(-3, -1).join('/')} · ${f.name}` }));
   }
 
-  rows(w: number, o: { textRows?: number; active?: boolean } = {}): Row<ItemId>[] {
+  rows(w: number, o: { textRows?: number; active?: boolean; using?: ControlId | null } = {}): Row<ItemId>[] {
     const { decision } = this.o;
-    if (decision) return decisionPage(decision, w, { active: !!o.active, textRows: o.textRows ?? 0, files: this.files, notice: this.viewerRows(w), routes: this.routes(w), meta: this.meta(w), reason: this.gateReason(decision, w) });
+    if (decision) return decisionPage(decision, w, { active: !!o.active, using: o.using, keys: this.o.keys ?? ['Enter', 'd'], textRows: o.textRows ?? 0, files: this.files, notice: this.viewerRows(w), routes: this.routes(w), meta: this.meta(w), reason: this.gateReason(decision, w) });
     const n = this.node;
     return [
       ...title(n.label, stateWords(n, this.o.state), w),

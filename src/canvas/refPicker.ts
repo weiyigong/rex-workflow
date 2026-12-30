@@ -113,7 +113,7 @@ export class RefPicker<T extends Reference = Reference> {
         if (row.kind === 'group') return void scr.text(r.x, ry, fit(row.title, r.w - 1), { ...bg, fg: p.dim, bold: true });
         const st = { bg: sel ? p.selBg : p.barBg, fg: p.fg, bold: sel };
         scr.text(r.x + 1, ry, fit(row.ref.text, Math.min(nameW, r.w - 2)), st);
-        if (nameW + 3 < r.w - 1) scr.text(r.x + nameW + 3, ry, fit(row.ref.detail, r.w - nameW - 4), { ...st, fg: p.dim, bold: false });
+        if (nameW + 3 < r.w - 1) scr.text(r.x + nameW + 3, ry, fit(row.ref.detail, r.w - nameW - 4), { ...st, fg: (sel ? p.sel : p).dim, bold: false });
       },
       { bg: p.barBg },
     );

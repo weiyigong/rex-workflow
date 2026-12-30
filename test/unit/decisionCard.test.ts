@@ -36,6 +36,8 @@ function show(o: { size?: [number, number]; snap?: RunSnapshot; guarded?: boolea
   const press = (...keys: (string | Key)[]) => {
     for (const k of keys) took(card.key(typeof k !== 'string' ? k : k.length === 1 ? char(k) : named(k as KeyName)));
   };
+  /** Select the choice with this key, and go on with it. */
+  const pick = (key: string) => press(key, 'enter');
   const mouse = (x: number, y: number, m: Partial<Mouse> = {}) => took(card.mouse({ x, y, button: 0, release: false, drag: false, wheel: 0, ...m }));
   /** Where `text` is on the screen. */
   const at = (text: string): [number, number] => {
@@ -55,7 +57,7 @@ function show(o: { size?: [number, number]; snap?: RunSnapshot; guarded?: boolea
     draw();
   };
   draw();
-  return { model, card, scr, sent, viewed, press, mouse, click, at, wait, answer, draw, closed: () => closed, text: () => scr.dump(), last: () => sent.at(-1) };
+  return { model, card, scr, sent, viewed, press, pick, mouse, click, at, wait, answer, draw, closed: () => closed, text: () => scr.dump(), last: () => sent.at(-1) };
 }
 const approved = { run_id: 'r1', node: 'land_gate', iter: 1, choice: 'approved', note: null, confirm_sha: null, expected_repo: '/repo', expected_started_at: '' };
 
@@ -83,9 +85,11 @@ describe('choosing', () => {
     expect(c.sent).toEqual([]);
   });
 
-  it.each(['y', '1'])('picks with %s, and sends only once', (key) => {
+  it.each(['y', '1'])('selects with %s, which sends nothing; Enter goes on with it, and only once', (key) => {
     const c = show();
-    c.press(key, key, 'enter');
+    c.press(key, key);
+    expect([c.sent, c.card.using]).toEqual([[], 'pick:approved']);
+    c.press('enter', 'enter');
     expect(c.sent).toEqual([approved]);
     expect(c.text()).toContain('Sending your decision');
   });
@@ -94,19 +98,20 @@ describe('choosing', () => {
     const c = show();
     c.press('enter', 'enter', ' ', 'enter');
     expect(c.sent).toEqual([]);
-    expect(c.text()).toContain('Pick a choice with its key');
+    expect(c.text()).toContain('Nothing is selected yet');
     c.wait();
     c.press('down', 'enter');
     expect(c.sent).toEqual([approved]);
   });
 
-  it('goes first to the choice whose key opened the card, which picked nothing', () => {
+  it('has the choice selected whose key opened the card, which picked nothing', () => {
     const c = show({ key: 't' });
-    expect(c.text()).toContain('Press t again to pick Run the tests again');
+    expect(c.card.using).toBe('pick:retry');
+    expect(c.text()).toContain('[ Enter · Write feedback ]');
     c.press('enter');
-    expect(c.model.phase.kind).toBe('choosing');
+    expect(c.model.phase.kind).toBe('choosing'); // it has only just come up
     c.wait();
-    c.press('down', 'enter');
+    c.press('enter');
     expect(c.model.phase).toMatchObject({ kind: 'writing', choice: { id: 'retry' } });
   });
 
@@ -121,6 +126,7 @@ describe('choosing', () => {
     expect(c.text()).toContain('press one at a time');
     c.wait();
     term.feed('y');
+    term.feed('\r');
     expect(c.sent).toEqual([approved]);
   });
 
@@ -129,12 +135,12 @@ describe('choosing', () => {
     c.press('v');
     c.wait();
     c.click('[ Test log ]');
-    c.press('up', 'enter');
+    c.press('backtab', 'enter');
     expect(c.viewed).toEqual(['Review file', 'Test log', 'Coder output · iter 2']);
     const v = show({ snap: decision({ gate: { choices: [{ id: 'view', label: 'Very good', key: 'v', note: 'none', landing: false }] } }) });
     v.press('v');
     expect([v.viewed, v.last()]).toEqual([['Review file'], undefined]);
-    v.press('1');
+    v.pick('1');
     expect(v.last()).toMatchObject({ choice: 'view' });
     const none = show({ snap: decision({ gate: { artifact: null, artifacts: [] }, edges: [] }) });
     none.press('v');
@@ -164,6 +170,9 @@ describe('a card that opened by itself', () => {
     const c = show({ guarded: true });
     c.press('x', '9', 'v', 'enter', 'y');
     expect(c.sent).toEqual([]);
+    c.wait();
+    c.press('y');
+    expect(c.sent).toEqual([]);
     expect(c.text()).toContain('This card opened by itself; press y again');
     c.wait();
     c.press('y');
@@ -179,8 +188,10 @@ describe('a card that opened by itself', () => {
     expect([c.sent, c.model.phase.kind]).toEqual([[], 'choosing']);
     c.wait();
     c.press('1');
-    c.wait();
-    c.press('1');
+    for (let i = 0; i < 2; i++) {
+      c.wait();
+      c.press('enter');
+    }
     expect(c.sent).toEqual([approved]);
   });
 
@@ -191,7 +202,7 @@ describe('a card that opened by itself', () => {
     const clicked = show({ guarded: true });
     clicked.wait();
     clicked.click('Your decision');
-    clicked.press('y');
+    clicked.pick('y');
     expect(clicked.sent).toHaveLength(1);
   });
 });
@@ -199,7 +210,7 @@ describe('a card that opened by itself', () => {
 describe('feedback', () => {
   it('is written in the card, on several lines, where every key is text', () => {
     const c = show();
-    c.press('n');
+    c.pick('n');
     expect(c.text()).toContain('Feedback for Reject (optional)');
     c.press(...'1. yA', 'enter', ...'2');
     c.card.paste('\r\nand\x1b more');
@@ -212,10 +223,13 @@ describe('feedback', () => {
 
   it('is sent with the button too, and may be left out only where it is optional', () => {
     const c = show();
-    c.press('n', 'tab', 'enter');
+    c.pick('n');
+    c.wait();
+    c.press('tab', 'enter');
     expect(c.last()).toMatchObject({ choice: 'rejected', note: null });
     const must = show();
-    must.press('t', SAVE);
+    must.pick('t');
+    must.press(SAVE);
     expect(must.sent).toEqual([]);
     expect(must.text()).toContain('"Run the tests again" needs feedback: write it first');
     must.press(...'flaky');
@@ -226,7 +240,8 @@ describe('feedback', () => {
 
   it('typing outside of the text goes on in it and picks nothing', () => {
     const c = show();
-    c.press(...'n12', 'backtab', ...'y3');
+    c.pick('n');
+    c.press(...'12', 'backtab', ...'y3');
     expect(c.sent).toEqual([]);
     expect(c.model.draft).toBe('12y3');
     c.press('up', 'up', 'enter'); // out of the text only by Tab: Enter is a new line
@@ -235,13 +250,14 @@ describe('feedback', () => {
 
   it('takes a space after Tab as text, never as a press of the button', () => {
     const c = show();
-    c.press(...'nfix', 'tab', ' ', ...'it');
+    c.pick('n');
+    c.press(...'fix', 'tab', ' ', ...'it');
     expect([c.sent, c.closed(), c.model.draft]).toEqual([[], 0, 'fix it']);
   });
 
   it('stays where the wheel scrolled it until a key moves the cursor', () => {
     const c = show({ draft: Array.from({ length: 30 }, (_, i) => `row ${i};`).join('\n') });
-    c.press('n');
+    c.pick('n');
     expect(c.text()).toContain('row 29;');
     const [x, y] = c.at('row 29;');
     for (let i = 0; i < 12; i++) c.mouse(x, y, { wheel: -1 });
@@ -255,7 +271,8 @@ describe('feedback', () => {
   it('tells where the rest of a long review is, while v is text', () => {
     const c = show({ review: Array.from({ length: 40 }, (_, i) => `line ${i}`).join('\n') });
     expect(c.text()).toContain('… v opens all of it');
-    c.press('n', 'v');
+    c.pick('n');
+    c.press('v');
     expect(c.text()).not.toContain('v opens');
     expect(c.text()).toContain('… all of it is in [ Review file ]');
     expect([c.viewed, c.model.draft]).toEqual([[], 'v']);
@@ -263,11 +280,14 @@ describe('feedback', () => {
 
   it('is kept when another choice is picked, and by the model when the card closes', () => {
     const c = show({ draft: 'from before' });
-    c.press('n');
+    c.pick('n');
     expect(c.text()).toContain('from before');
     c.press(...'!');
     c.wait();
     c.click('[ 3 Run the tests again (t) ]');
+    expect([c.model.phase.kind, c.card.using]).toEqual(['choosing', 'pick:retry']); // selected, as with any other click on one
+    c.wait();
+    c.press('enter');
     expect(c.text()).toContain('Feedback for Run the tests again (required)');
     expect(c.text()).toContain('from before!');
     c.press('esc');
@@ -282,7 +302,8 @@ describe('feedback', () => {
     c.card.paste('y');
     c.draw();
     expect(c.text()).toContain('Paste ignored');
-    c.press(...'nab');
+    c.pick('n');
+    c.press(...'ab');
     c.wait();
     const [x, y] = c.at('ab');
     c.mouse(x, y);
@@ -295,7 +316,7 @@ describe('feedback', () => {
 describe('the confirm', () => {
   it('shows the whole commit, its tests and the overrides, and sends that commit', () => {
     const c = show();
-    c.press('y');
+    c.pick('y');
     c.answer({ test_status: 'failed', overrides: ['test_override test @ 1a2b3c4d5e: flaky CI', 'manual_complete lint'] });
     for (const s of ['Confirm 1a2b3c4d5e · tests FAILED', 'Land changes onto main?', SHA, '3 commits over main', 'Tests     FAILED', 'Override  test_override test @ 1a2b3c4d5e: flaky CI', 'Override  manual_complete lint', '[ Confirm: Approve ]', '[ Back ]']) expect(c.text()).toContain(s);
     c.press('enter', ' ', 'A', 'x', '1');
@@ -307,7 +328,7 @@ describe('the confirm', () => {
 
   it.each<[number, number]>([[30, 9], [40, 12], [100, 30]])('%ix%i: tells how many overrides there are next to the key that confirms', (cols, rows) => {
     const c = show({ size: [cols, rows] });
-    c.press('y');
+    c.pick('y');
     c.answer({ overrides: ['test_override test', 'manual_complete lint'] });
     expect(c.text()).toContain('2 overrides · y confirms');
     c.press('end');
@@ -316,7 +337,8 @@ describe('the confirm', () => {
 
   it('shows the feedback that goes with it', () => {
     const c = show({ snap: decision({ gate: { choices: GATE.choices!.map((x) => ({ ...x, landing: true })) } }) });
-    c.press(...'nfix it', SAVE);
+    c.pick('n');
+    c.press(...'fix it', SAVE);
     c.answer({ choice: 'rejected' });
     expect(c.text()).toContain('Feedback  fix it');
     c.press('y');
@@ -325,7 +347,7 @@ describe('the confirm', () => {
 
   it('lands untested code only after A and then y', () => {
     const c = show();
-    c.press('y');
+    c.pick('y');
     c.answer({ test_status: 'skipped', ack_required: true });
     c.wait();
     expect(c.text()).toContain('SKIPPED · no test command ran at this commit');
@@ -346,6 +368,9 @@ describe('the confirm', () => {
     const c = show();
     c.wait();
     c.click('[ 1 Approve (y) ]');
+    expect(c.sent).toEqual([]);
+    c.wait();
+    c.click('[ Enter · Approve ]');
     c.answer({ test_status: 'skipped', ack_required: true });
     c.wait();
     c.click('[ Confirm: Approve ]');
@@ -361,7 +386,7 @@ describe('the confirm', () => {
     const c = show();
     for (const back of [() => c.press('n'), () => c.press('esc'), () => (c.wait(), c.click('[ Back ]'))]) {
       c.wait();
-      c.press('y');
+      c.pick('y');
       c.answer();
       back();
       expect(c.model.phase.kind).toBe('choosing');
@@ -374,7 +399,7 @@ describe('the confirm', () => {
 
   it('asks again when the commit has changed', () => {
     const c = show();
-    c.press('y');
+    c.pick('y');
     c.answer({ test_status: 'skipped', ack_required: true });
     c.wait();
     c.press('A', 'y');
@@ -399,17 +424,29 @@ describe('a key held down', () => {
     }
   };
 
-  it.each([0, 200, 700, 2000])('picks once and never confirms, when the answer comes after %i ms', (after) => {
+  it.each(['y', '1'])('%s selects its choice and goes no further', (key) => {
     const c = show();
+    hold(c, key);
+    expect([c.sent, c.card.using, c.model.phase.kind]).toEqual([[], 'pick:approved', 'choosing']);
+    expect(c.text()).toContain(`Let go of ${key}, wait 2 s, then press it again`);
+    c.wait();
+    c.press(key);
+    expect(c.sent).toEqual([approved]);
+  });
+
+  it.each([0, 200, 700, 2000])('Enter goes on once and never confirms, when the answer comes after %i ms', (after) => {
+    const c = show();
+    c.press('y');
     let asked = false;
-    hold(c, 'y', (ms) => {
+    hold(c, 'enter', (ms) => {
       if (asked || ms < after) return;
       asked = true;
       c.answer();
+      c.press('down');
     });
     expect(c.sent).toEqual([approved]);
     expect(c.model.phase.kind).toBe('confirming');
-    expect(c.text()).toContain('Let go of y, wait 2 s, then press it again');
+    expect(c.text()).toContain('Let go of Enter, wait 2 s, then press it again');
     c.wait();
     c.press('y');
     expect(c.sent).toEqual([approved, { ...approved, audit_version: AUDIT, confirm_sha: SHA }]);
@@ -417,13 +454,15 @@ describe('a key held down', () => {
 
   it('is told from a second press even with the longest delay before keys repeat', () => {
     const c = show();
-    hold(c, 'y', (ms) => { if (ms === 1800) c.answer(); }, 1800);
+    c.press('y');
+    hold(c, 'enter', (ms) => { if (ms === 1800) { c.answer(); c.press('down'); } }, 1800);
     expect(c.sent).toEqual([approved]);
     expect(c.model.phase.kind).toBe('confirming');
   });
 
   it('that picked a choice does not accept untested code too', () => {
     const c = show({ snap: decision({ gate: { choices: [{ id: 'approved', label: 'Approve', key: 'A', note: 'none', landing: true }] } }) });
+    c.press('A', 'enter');
     hold(c, 'A', (ms) => { if (ms === 500) c.answer({ test_status: 'skipped', ack_required: true }); });
     expect(c.model.phase).toMatchObject({ kind: 'confirming', acked: false });
     c.press(char('A', { fresh: true }));
@@ -434,8 +473,9 @@ describe('a key held down', () => {
 
   it.each([' ', 'enter'])('that accepts untested code does not take it back: %j', (key) => {
     const c = show();
-    c.press('y');
+    c.pick('y');
     c.answer({ test_status: 'skipped', ack_required: true });
+    c.wait();
     c.press('down');
     hold(c, key);
     expect(c.model.phase).toMatchObject({ kind: 'confirming', acked: true });
@@ -444,7 +484,8 @@ describe('a key held down', () => {
 
   it('sends feedback once, also when that fails, and keeps the reason in sight', () => {
     const c = show();
-    c.press(...'nx', SAVE);
+    c.pick('n');
+    c.press('x', SAVE);
     c.model.failed('daemon went away');
     for (let i = 0; i < 20; i++) {
       c.wait(100);
@@ -456,7 +497,7 @@ describe('a key held down', () => {
 
   it('takes no step where the terminal reports the repeat, however late it comes', () => {
     const c = show();
-    c.press('y');
+    c.pick('y');
     c.answer({ test_status: 'skipped', ack_required: true });
     c.wait(60_000);
     c.press(char('A', { repeat: true }), 'x');
@@ -489,8 +530,9 @@ describe('a key held down', () => {
     const c = show();
     const term = new Term({} as NodeJS.ReadStream, { write() {} } as unknown as NodeJS.WriteStream);
     term.on('key', (k) => c.press(k));
-    c.press('y');
+    c.pick('y');
     c.answer({ test_status: 'skipped', ack_required: true });
+    c.wait();
     term.feed('A\x1b[97;2:3uy\x1b[121;1:3u');
     expect(c.sent).toEqual([approved]);
     expect(c.model.phase).toMatchObject({ kind: 'confirming', acked: false });
@@ -502,7 +544,7 @@ describe('a key held down', () => {
 
   it('stays held through a click', () => {
     const c = show();
-    c.press('y');
+    c.press('y', 'enter');
     c.answer();
     c.wait(500);
     c.press('y');
@@ -514,6 +556,7 @@ describe('a key held down', () => {
 
   it('is no matter where the terminal reports that it was let go', () => {
     const c = show({ key: 'y' });
+    c.wait(500);
     c.press(char('y', { fresh: true }));
     c.answer();
     c.press(char('y', { fresh: true }));
@@ -523,7 +566,7 @@ describe('a key held down', () => {
   // It counted as let go before UX.4b: only the last key was remembered.
   it('is still held down after another key came between', () => {
     const c = show({ key: 'y' });
-    c.press('1');
+    c.press('1', '2', '1', 'enter');
     c.answer({ test_status: 'skipped', ack_required: true });
     c.press('A', 'y');
     expect(c.sent).toEqual([approved]);
@@ -546,16 +589,17 @@ describe('a key held down', () => {
 
   it('goes back one step with n, and rejects nothing', () => {
     const c = show();
-    c.press('y');
+    c.pick('y');
     c.answer();
     hold(c, 'n');
-    expect(c.model.phase.kind).toBe('choosing');
+    expect([c.model.phase.kind, c.card.using]).toEqual(['choosing', 'pick:rejected']); // the first one goes back, the next selects
     expect(c.sent).toEqual([approved]);
   });
 
   it('still writes in the feedback', () => {
     const c = show();
-    c.press(...'nyyy');
+    c.pick('n');
+    c.press(...'yyy');
     expect(c.model.draft).toBe('yyy');
   });
 });
@@ -565,6 +609,12 @@ describe('the mouse', () => {
     const c = show();
     c.click('[ 1 Approve (y) ]');
     expect(c.sent).toEqual([]);
+    expect(c.card.using).toBeNull();
+    c.wait();
+    c.click('[ 1 Approve (y) ]');
+    c.wait(300);
+    c.click('[ 1 Approve (y) ]');
+    expect([c.sent, c.card.using]).toEqual([[], 'pick:approved']);
     c.wait();
     c.click('[ 1 Approve (y) ]');
     c.answer();
@@ -598,13 +648,14 @@ describe('the mouse', () => {
 
   it('presses nothing across a change of step', () => {
     const c = show();
-    c.press('y');
+    c.pick('y');
     c.answer();
     c.wait();
     const spot = c.at('[ Confirm: Approve ]');
     c.mouse(...spot);
     c.press('n');
-    c.press('y');
+    c.wait();
+    c.press('enter');
     c.answer();
     c.mouse(...spot, { release: true });
     expect(c.sent).toHaveLength(2);
@@ -615,9 +666,12 @@ describe('the mouse', () => {
 describe('a stale card', () => {
   it.each(['choosing', 'writing', 'confirming'])('says so and decides nothing more: %s', (step) => {
     const c = show();
-    if (step === 'writing') c.press(...'nmy words');
+    if (step === 'writing') {
+      c.pick('n');
+      c.press(...'my words');
+    }
     if (step === 'confirming') {
-      c.press('y');
+      c.pick('y');
       c.answer();
     }
     const before = c.sent.length;
@@ -640,14 +694,15 @@ describe('a stale card', () => {
 
   it('shows why a decision failed, in the step to decide it again', () => {
     const c = show();
-    c.press('y');
+    c.pick('y');
     c.model.failed('the integration branch moved');
     c.draw();
     expect(c.text()).toContain('the integration branch moved');
     c.press('x');
     expect(c.text()).toContain('the integration branch moved');
+    expect(c.card.using).toBe('pick:approved'); // still
     c.wait();
-    c.press('y');
+    c.press('enter');
     expect(c.sent).toHaveLength(2);
   });
 });
@@ -668,7 +723,8 @@ describe('small panes', () => {
       expect([...left]).toEqual([]);
     };
     reach(['[ Review file ]', '[ Integration diff ]', '[ Test log ]', '[ 1 Approve (y) ]', '[ 2 Reject (n) ]', '[ 3 Run the']);
-    c.press('n', ...'words of mine');
+    c.pick('n');
+    c.press(...'words of mine');
     expect(c.text()).toContain('mine');
     expect(c.text()).toContain('[ Send: Rej');
     c.press('esc');
@@ -686,7 +742,7 @@ describe('small panes', () => {
 
   it.each(sizes)('%ix%i: all of a long error can be read', (cols, rows) => {
     const c = show({ size: [cols, rows] });
-    c.press('y');
+    c.pick('y');
     c.model.failed(longError);
     c.draw();
     let seen = '';
@@ -699,11 +755,13 @@ describe('small panes', () => {
 
   it('after a long error, the arrows bring each choice into view, and Enter uses only what is in view', () => {
     const c = show({ size: [40, 12] });
-    c.press('y');
+    c.pick('y');
     c.model.failed(longError);
     c.draw();
     expect(c.text()).not.toContain('[ 1 Approve (y) ]');
     c.press('down');
+    expect(c.text()).toContain('[ 2 Reject (n) ]');
+    c.press('up');
     expect(c.text()).toContain('[ 1 Approve (y) ]');
     c.press('down', 'down');
     expect(c.text()).toContain('[ 3 Run the');
@@ -747,7 +805,7 @@ describe('small panes', () => {
     c.scr.resize(80, 24);
     c.draw();
     c.wait();
-    c.press('y');
+    c.pick('y');
     expect(c.sent).toHaveLength(1);
   });
 });

@@ -49,8 +49,8 @@ const cells = (t: OpenRun) => t.a.scr.back as { ch: string; sgr: string }[];
 /** Rows of the Inspector with the background of what is in use, and the same of everything left of it. */
 function raised(t: OpenRun): { inside: number; outside: number } {
   const { cols, rows } = t.a.scr;
-  const [from, bg] = [cols - inspectorWidth(cols), `4${t.a.p.selBg.slice(1)}`];
-  const on = (y: number, a: number, b: number) => cells(t).slice(y * cols + a, y * cols + b).some((c) => c.sgr.includes(bg));
+  const from = cols - inspectorWidth(cols);
+  const on = (y: number, a: number, b: number, bg = `4${(a ? t.a.p.selBg : t.a.p.raisedBg).slice(1)}`) => cells(t).slice(y * cols + a, y * cols + b).some((c) => c.sgr.includes(bg));
   const count = (a: number, b: number) => Array.from({ length: rows - 4 }, (_, y) => on(y + 2, a, b)).filter(Boolean).length;
   return { inside: count(from, cols), outside: count(0, from) };
 }
@@ -127,9 +127,12 @@ describe('one place has the keyboard', () => {
     expect(raised(t).outside).toBeGreaterThan(0);
     await t.press(k);
     expect(marks(t)).toBe(1);
-    expect(side(t).find((l) => l.includes('❯'))).toContain('Send back');
+    expect(side(t).find((l) => l.includes('❯'))).toContain('Choose an option · nothing');
+    expect(words(t)).toContain('Choose an option · nothing selected');
     expect(raised(t).outside).toBe(0);
     expect(raised(t).inside).toBeGreaterThan(0);
+    await t.press(key('down'));
+    expect(side(t).find((l) => l.includes('❯'))).toContain('Send back');
     await t.press(key('down'));
     expect(marks(t)).toBe(1);
     expect(side(t).find((l) => l.includes('❯'))).toContain('Accept & land');
@@ -153,7 +156,7 @@ describe('one place has the keyboard', () => {
     t.a.select('review_gate');
     await t.press('d');
     later();
-    await t.press('1', ...'why');
+    await t.press('1', key('enter'), ...'why');
     const phase = () => (t.a.mode.kind === 'card' ? t.a.mode.card.model.phase.kind : t.a.mode.kind);
     expect(phase()).toBe('writing');
     await t.press(key('esc'));
@@ -202,8 +205,9 @@ describe('a decision in a pane of 100 × 30', () => {
 
   it('wants the note that a choice needs, and sends it with Ctrl-S', async () => {
     const t = await start();
-    await t.press('1');
+    await t.press('1', key('enter'));
     expect(t.a.inline).toBe(true);
+    later();
     await t.press(CTRL_S);
     expect(t.calls).toEqual([]);
     expect(t.a.mode.card.model.phase.kind).toBe('writing');
@@ -218,7 +222,7 @@ describe('a decision in a pane of 100 × 30', () => {
 
   it('confirms a landing in a second step, for exactly the commit that it shows', async () => {
     const t = await start(ask({ overrides: ['complete reviewer: reviewed by hand'] }));
-    await t.press('2');
+    await t.press('2', key('enter'));
     expect(t.a.inline).toBe(true);
     const all = words(t);
     for (const s of ['step 2 of 2', 'Branch main', 'Commit 1a2b3c4d5e', '3 commits over main', 'Tests ✓ passed', 'complete reviewer:', 'reviewed by hand']) expect(all).toContain(s);
@@ -232,14 +236,14 @@ describe('a decision in a pane of 100 × 30', () => {
 
   it('says one commit as one, and failed tests as FAILED', async () => {
     const t = await start(ask({ commit_count: 1, test_status: 'failed' }));
-    await t.press('2');
+    await t.press('2', key('enter'));
     expect(words(t)).toContain('1 commit over main');
     expect(words(t)).toContain('Tests FAILED');
   });
 
   it('lands untested code only after `A`', async () => {
     const t = await start(ask({ ack_required: true, test_status: 'skipped' }));
-    await t.press('2');
+    await t.press('2', key('enter'));
     expect(words(t)).toContain('Tests SKIPPED');
     expect(words(t)).toContain('[ ] Land untested code at');
     later();
@@ -259,10 +263,11 @@ describe('a decision in a pane of 100 × 30', () => {
 
   it('a key that is held down goes one step and lands nothing', async () => {
     const t = await start();
-    for (let i = 0; i < 30; i++) {
-      vi.setSystemTime(Date.now() + 40);
-      await t.press('y');
-    }
+    const hold = async (n = 30) => { for (let i = 0; i < n; i++) (vi.setSystemTime(Date.now() + 40), await t.press('y')); };
+    await hold();
+    expect([t.a.mode.card.model.phase.kind, t.a.mode.card.using, t.sent]).toEqual(['choosing', 'pick:accept', []]);
+    later();
+    await hold();
     expect(t.a.mode.card.model.phase.kind).toBe('confirming');
     expect(t.sent.filter((s) => s.params.confirm_sha)).toEqual([]);
     later();
@@ -273,7 +278,7 @@ describe('a decision in a pane of 100 × 30', () => {
   it('Esc and `n` go from the landing page to the choices', async () => {
     for (const k of [key('esc'), 'n'] as const) {
       const t = await start();
-      await t.press('2');
+      await t.press('2', key('enter'));
       expect(t.a.mode.card.model.phase.kind).toBe('confirming');
       await t.press(k);
       expect(t.a.mode.card.model.phase.kind).toBe('choosing');
@@ -284,7 +289,7 @@ describe('a decision in a pane of 100 × 30', () => {
   it('another commit, or another result of its tests, has to be confirmed anew', async () => {
     for (const next of [ask({ integration_sha: 'f'.repeat(40) }), ask({ test_status: 'failed' })]) {
       const t = await start();
-      await t.press('2');
+      await t.press('2', key('enter'));
       // The daemon refuses what was confirmed, and says what holds now.
       t.a.ipc.call = async (method: string, params: any) => (t.sent.push({ method, params }), next);
       later();
@@ -302,7 +307,7 @@ describe('a decision in a pane of 100 × 30', () => {
 
   it('a gate that moved on says STALE, keeps the note in sight, and decides nothing', async () => {
     const t = await start();
-    await t.press('1', ...'my words');
+    await t.press('1', key('enter'), ...'my words');
     const run = waiting();
     run.node('review_gate').iter = 2;
     t.update(run);
@@ -327,7 +332,7 @@ describe('a decision in a pane of 100 × 30', () => {
 
     const long = await start(ask({ overrides: Array.from({ length: 12 }, (_, i) => `complete step_${i}: for a reason that takes a second line`) }));
     expect(long.a.inline).toBe(true);
-    await long.press('2');
+    await long.press('2', key('enter'));
     expect(long.a.inline).toBe(false);
     expect(long.screen().join('\n')).toContain('Confirm 1a2b3c4d5e');
     await long.press(key('esc'));
@@ -336,7 +341,7 @@ describe('a decision in a pane of 100 × 30', () => {
 
   it('goes over to the card and back when the pane changes, with the note', async () => {
     const t = await start();
-    await t.press('1', ...'kept');
+    await t.press('1', key('enter'), ...'kept');
     for (const [cols, inline] of [[90, false], [140, true]] as const) {
       t.a.scr.resize(cols, 40);
       t.a.render();
@@ -507,9 +512,12 @@ describe('it can be read', () => {
     o.a.ipc.call = async () => needs({ choice: 'accept', ack_required: true, test_status: 'skipped' });
     await o.press('d');
     later();
-    await o.press('1', ...'words');
+    await o.press('1', key('enter'), ...'words');
     look(o);
     await o.press(key('esc'), '2');
+    look(o);
+    later();
+    await o.press(key('enter'));
     expect(o.a.mode.card.model.phase.kind).toBe('confirming');
     look(o);
     expect([...low]).toEqual([]);

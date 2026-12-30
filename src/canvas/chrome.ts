@@ -57,7 +57,7 @@ export function drawToolbox(scr: Screen, p: Palette, L: EditorLayout, active: Pr
     const on = active === r.preset.id;
     const bg = on ? p.selBg : p.barBg;
     if (on) scr.fill(tb.x, y, inner, 1, ' ', { bg });
-    scr.text(tb.x + 1, y, r.preset.icon, { bg, fg: p.muted, bold: true }, inner - 1);
+    scr.text(tb.x + 1, y, r.preset.icon, { bg, fg: (on ? p.sel : p).muted, bold: true }, inner - 1);
     scr.text(tb.x + 4, y, r.preset.label, { bg, fg: p.fg, bold: on }, Math.max(0, inner - 4));
   });
 }
@@ -114,8 +114,9 @@ export function drawAddList(scr: Screen, p: Palette, a: AddList, place: number, 
     if (r.kind !== 'item') return void scr.text(x + 2, ry, r.kind === 'group' ? r.name : r.text, { ...bg, fg: p.dim, bold: r.kind === 'group' }, w - 4);
     const st: Style = { bg: r.preset.id === active ? p.selBg : p.barBg, fg: p.fg };
     scr.fill(x + 1, ry, w - 2, 1, ' ', st);
-    scr.text(x + 2, ry, `[${r.preset.key}]`, { ...st, fg: p.dim }, w - 3);
-    scr.text(x + 6, ry, r.preset.icon, { ...st, fg: p.muted, bold: true }, w - 7);
+    const q = r.preset.id === active ? p.sel : p;
+    scr.text(x + 2, ry, `[${r.preset.key}]`, { ...st, fg: q.dim }, w - 3);
+    scr.text(x + 6, ry, r.preset.icon, { ...st, fg: q.muted, bold: true }, w - 7);
     scr.text(x + 9, ry, r.preset.label, st, w - 10);
   });
 }

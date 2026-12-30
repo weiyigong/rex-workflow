@@ -106,7 +106,7 @@ export class ReplyReview {
       const bg = this.top + i === this.at ? { bg: p.selBg } : {};
       if (this.top + i === this.at) scr.fill(0, y, w, 1, ' ', bg);
       if (keep) scr.put(0, y, '▌', { ...bg, fg: p.accent });
-      scr.text(2, y, r.text, { ...bg, fg: keep ? p.fg : p.dim });
+      scr.text(2, y, r.text, { ...bg, fg: keep ? p.fg : this.top + i === this.at ? p.sel.dim : p.dim });
     }
     const foot = scr.rows - 1;
     scr.fill(0, foot, w, 1, ' ', bar);

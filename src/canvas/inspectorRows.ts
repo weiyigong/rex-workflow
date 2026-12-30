@@ -4,7 +4,8 @@ import type { Palette } from './renderer.ts';
 import type { Rect } from './widgets.ts';
 
 export type Ink = 'fg' | 'muted' | 'dim' | 'working' | 'needs' | 'quiet' | 'error' | 'ok';
-export interface Piece { text: string; ink: Ink; bold?: boolean }
+/** `mark`: how it stands out while its item has the keyboard: in bold, or as a plate in reverse. */
+export interface Piece { text: string; ink: Ink; bold?: boolean; mark?: 'bold' | 'plate' }
 /** `id`: the item it is part of, which the keyboard can be on. Its first row starts with two free columns, for the `❯`. */
 export interface Row<Id extends string = string> { l: Piece[]; r?: Piece[]; id?: Id }
 
@@ -63,8 +64,7 @@ export function drawRows(scr: Screen, p: Palette, r: Rect, rows: readonly Row[],
     const on = isOn(row);
     const bg = on ? p.selBg : undefined;
     if (on) scr.fill(r.x - 1, y, r.w + 2, 1, ' ', { bg });
-    // Quiet words on the raised rows step up, or they would sink into them.
-    const style = ({ ink, bold }: Piece): Style => ({ fg: p[on && ink === 'dim' ? 'muted' : ink], bg, bold });
+    const style = ({ ink, bold, mark }: Piece): Style => (on ? { fg: p.sel[ink], bg, bold: bold || !!mark, inverse: mark === 'plate' } : { fg: p[ink], bg, bold });
     const right = row.r ?? [];
     const rw = widthOf(right);
     const end = r.x + r.w - (rw ? rw + 1 : 0);
@@ -72,6 +72,6 @@ export function drawRows(scr: Screen, p: Palette, r: Rect, rows: readonly Row[],
     for (const s of row.l) if (x < end) x = scr.text(x, y, s.text, style(s), end - x);
     x = r.x + Math.max(0, r.w - rw);
     for (const s of right) if (x < r.x + r.w) x = scr.text(x, y, s.text, style(s), r.x + r.w - x);
-    if (on && !isOn(rows[scroll + i - 1])) scr.put(r.x, y, '❯', { fg: p.fg, bg, bold: true });
+    if (on && !isOn(rows[scroll + i - 1])) scr.put(r.x, y, '❯', { fg: p.sel.fg, bg, bold: true });
   }
 }

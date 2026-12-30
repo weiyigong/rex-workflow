@@ -399,8 +399,8 @@ describe('what is state, not motion', () => {
 
   it('a call stands out from the start and stays so', () => {
     // Bold and in the colour for it, in the list with its icon.
-    const ink = palette(true, LOOKS.dark).needs;
-    for (const [list, words] of [[false, 'needs'], [true, '⚠']] as const) expect(monitor(snap({ code: { status: 'needs you' } }), { list }).written()).toMatch(new RegExp(`\\x1b\\[0;1;${ink}(;48;[\\d;]+)?m${words}`));
+    const p = palette(true, LOOKS.dark);
+    for (const [list, words, ink] of [[false, 'needs', p.needs], [true, '⚠', p.sel.needs]] as const) expect(monitor(snap({ code: { status: 'needs you' } }), { list }).written()).toMatch(new RegExp(`\\x1b\\[0;1;${ink}(;48;[\\d;]+)?m${words}`));
   });
 });
 
@@ -462,6 +462,7 @@ describe('badges in the colours of the terminal', () => {
       ['code', 'needs you', '⚠ needs you', WF], ['ask', 'waiting on you', '◆ your call', WF], ['plan_gate', 'waiting on you', '◆ your call', GATED], ['coder_1', 'needs you', '⚠ needs you', GATED],
     ] as const) for (const selected of [id, 'start']) {
       const words = list ? icon : 'needs you';
+      const q = list && selected === id ? p.sel : p;
       const m = monitor(snap({ start: { status: 'done' } }, { wf }), { light: theme === 'light', pixels: tier === 'pixels', list, ...(wf === GATED ? { cols: 213, rows: 45 } : {}) });
       m.a.update(snap({ start: { status: 'done' }, [id]: { status } }, { wf }));
       m.a.view.selected = selected;
@@ -471,18 +472,19 @@ describe('badges in the colours of the terminal', () => {
         for (const c of cells) expect(c.contrast, `${words} ${c.fg} on ${c.bg}`).toBeGreaterThanOrEqual(4.5);
         for (const c of cells) expect(c.bold).toBe(true);
         // Color says a state only: the words have no plate of their own, just the fill of what is selected.
-        for (const c of cells) expect(c.bg).toBe(selected === id && tier !== 'pixels' ? p.selBg : null);
+        for (const c of cells) expect(c.bg).toBe(selected === id && tier !== 'pixels' ? (list ? p.selBg : p.raisedBg) : null);
         expect(new Set(cells.map((c) => c.fg)).size).toBe(1);
         inks.add(cells[0]!.fg);
       }
-      expect([...inks].sort()).toEqual([p.muted, p.needs].sort()); // it does pulse
-      expect(badge(m, id, words, look)[0]!.fg).toBe(p.needs); // and rests lit
+      expect([...inks].sort()).toEqual([q.muted, q.needs].sort()); // it does pulse
+      expect(badge(m, id, words, look)[0]!.fg).toBe(q.needs); // and rests lit
     }
   });
 
   it.each(cases)('what just finished well can be read while it says so (%s, %s)', (theme, tier) => {
     const look = LOOKS[theme];
-    const p = palette(look.dark, look);
+    const all = palette(look.dark, look);
+    const p = tier === 'list' ? all.sel : all; // its row is the one in use
     const words = tier === 'list' ? '✓ done' : '✓ 0s';
     const m = monitor(snap({ code: { status: 'working' } }), { light: theme === 'light', pixels: tier === 'pixels', list: tier === 'list' });
     m.a.update(snap({ code: { status: 'done' } }));

@@ -41,7 +41,11 @@ describe.each(FLAVORS)('a landing decided in %s', (flavor) => {
     await b.press('d', D);
     expect(b.screen()).toContain('Your decision · Land gate · iter 1');
     expect((await b.list()).deciding).toBe(KEY);
-    await b.press('y');
+    expect(b.screen()).toContain('Choose an option · nothing selected');
+    await b.press('y'); // selects it
+    expect(sent).toEqual([]);
+    expect(b.screen()).toContain('[ Enter · Approve ]');
+    await b.press('\r', [{ method: 'open_selected' }]);
     expect(sent).toEqual([asks()]);
     expect(b.screen()).toContain(SHA);
     await b.press('\r', [{ method: 'open_selected' }]); // consents to nothing while no button is in use
@@ -59,8 +63,7 @@ describe('the card', () => {
   it('wants untested code accepted for exactly that commit', async () => {
     const { b, sent } = await desk([needs({ ack_required: true, test_status: 'skipped' })]);
     await b.press('d', D);
-    await b.press('y');
-    await b.press('y');
+    for (let i = 0; i < 3; i++) await b.press('y');
     expect(sent).toHaveLength(1);
     expect(b.screen()).toContain('No tests ran at this commit');
     await b.press('A', [], 97);
@@ -73,13 +76,14 @@ describe('the card', () => {
     const other = 'f'.repeat(40);
     const { b, sent } = await desk([needs(), needs({ integration_sha: other })]);
     await b.press('d', D);
-    for (let i = 0; i < 3; i++) await b.press('y');
+    for (let i = 0; i < 4; i++) await b.press('y');
     expect(sent.map((s: any) => s.confirm_sha)).toEqual([null, SHA, other]);
   });
 
   it('is only for its own iteration', async () => {
     const { t, b, sent } = await desk([needs()]);
     await b.press('d', D);
+    await b.press('y');
     await b.press('y');
     t.daemon.push(waiting({ iter: 2 }));
     await settle();
@@ -114,6 +118,7 @@ describe('the card', () => {
     expect((await b.list()).deciding).toBeNull();
     await b.press('d', D);
     await b.press('y');
+    await b.press('y');
     await b.press('\x1b[27u'); // back from the confirm
     expect(b.screen()).toContain('Your decision');
     await b.press('\x1b[27u');
@@ -122,11 +127,15 @@ describe('the card', () => {
   });
 
   it('shows why a decision did not get through, and decides again only when asked', async () => {
-    const { b, sent } = await desk([new Error('The rex-wf daemon is not running, so nothing was decided')]);
+    let now = 1_000_000;
+    const { b, sent } = await desk([new Error('The rex-wf daemon is not running, so nothing was decided')], { now: () => now });
     await b.press('d', D);
     await b.press('y');
+    await b.press('y');
     expect(b.screen()).toContain('nothing was decided');
+    await b.press('y'); // too soon: nobody can have read that yet
     expect(sent).toHaveLength(1);
+    now += 500;
     await b.press('y');
     expect(sent).toHaveLength(2);
   });
@@ -137,6 +146,7 @@ describe('keys', () => {
     const { t, b, sent } = await desk();
     await b.press('d', D);
     await b.press('n');
+    await b.press('\r');
     for (const [k, method] of [['c', 'focus_selected'], ['j', 'select_next'], ['?', 'toggle_help'], ['\r', 'open_selected'], ['d', 'decide_selected']] as const) await b.press(k, [{ method }]);
     await b.type('\x1b[200~pasted\nlines\x1b[201~');
     await b.press('\x13', [], 115); // Ctrl-S
@@ -223,12 +233,11 @@ describe('keys', () => {
       b.stream.frame(5, JSON.stringify({ actions: D }));
       await b.type('d');
     }
-    expect(sent).toEqual([]);
-    await hold('y', 40);
-    expect(sent).toHaveLength(1);
-    await b.type('\x1b[121;1:3u'); // let go
-    await b.type('y');
-    expect(sent).toHaveLength(2);
+    for (const steps of [0, 1, 2]) { // it is selected, then sent, then confirmed
+      await hold('y', 40);
+      expect(sent).toHaveLength(steps);
+      await b.type('\x1b[121;1:3u'); // let go
+    }
   });
 
   it('that opened the card take no choice on it while they are still held', async () => {
@@ -294,6 +303,7 @@ describe('keys', () => {
     it('confirm nothing after A', async () => {
       const { b, sent } = await desk([needs({ ack_required: true, test_status: 'skipped' })]);
       await b.press('d', D);
+      await b.press('y');
       await b.type('y');
       expect(sent).toHaveLength(1);
       await b.press('A', [], 97);
@@ -310,6 +320,7 @@ describe('keys', () => {
     let now = 1_000_000;
     const { b, sent } = await desk([needs()], { now: () => now });
     await b.press('d', D);
+    await b.press('y');
     await b.type('\x1b[121;1u');
     expect(sent).toHaveLength(1);
     now += 60_000;
@@ -330,14 +341,16 @@ describe('keys', () => {
     expect((await b.list()).deciding).toBe(KEY);
   });
 
-  it('written without a word from Rex open a card that takes the first choice key twice', async () => {
+  it('written without a word from Rex open a card that selects by a choice key, and takes the next one twice', async () => {
     const { b, sent } = await desk();
     await b.type('d'); // as `rex block call write` and `rex send-key` do
     expect((await b.list()).deciding).toBe(KEY);
-    await b.type('y');
-    expect(sent).toEqual([]);
+    for (let i = 0; i < 2; i++) {
+      await b.type('y');
+      expect(sent).toEqual([]);
+      await b.type('\x1b[121;1:3u');
+    }
     expect(b.screen()).toContain('This card opened by itself; press y again');
-    await b.type('\x1b[121;1:3u');
     await b.type('y');
     expect(sent).toEqual([asks()]);
   });
@@ -354,7 +367,8 @@ describe('keys', () => {
     await b.press('\x1b[B', [], 9999);
     await b.press('\x1b[A', [], 9999);
     await b.press('\x1b[A', [], 9999);
-    await b.type('\r'); // Approve
+    expect(b.screen()).toContain('[ Enter · Approve ]');
+    await b.type('\r');
     expect(sent).toHaveLength(1);
     expect((await b.list()).deciding).toBeNull();
     for (let i = 0; i < 10; i++, now += 100) await b.type('\r');
@@ -390,6 +404,11 @@ describe('the mouse', () => {
     await b.clickOn(' decide ');
     now += 500;
     await b.clickOn('1 Approve');
+    expect(sent).toEqual([]);
+    await b.clickOn('1 Approve'); // the second click of a double click
+    expect(sent).toEqual([]);
+    now += 500;
+    await b.clickOn('Enter · Approve');
     expect(sent).toEqual([asks()]);
     expect(t.went).toEqual([]);
   });
@@ -441,9 +460,11 @@ describe('a decision under way whose card was closed', () => {
   const reopened = async (answer: (r: { resolve(v: unknown): void; reject(e: Error): void }) => void) => {
     let settled!: { resolve(v: unknown): void; reject(e: Error): void };
     const submit = vi.fn(() => new Promise((resolve, reject) => (settled = { resolve, reject })));
-    const t = await setupBlocks([waiting()], { submit: submit as never });
+    let now = 1_000_000;
+    const t = await setupBlocks([waiting()], { submit: submit as never, now: () => now });
     const b = await t.open('b', 'needs_you', undefined, 100, 30);
     await b.press('d', D);
+    await b.press('1');
     await b.press('1');
     expect(submit).toHaveBeenCalledTimes(1);
     await b.press('\x1b[27u');
@@ -452,6 +473,7 @@ describe('a decision under way whose card was closed', () => {
     await b.press('y'); // while it is under way, this counts for nothing
     answer(settled);
     await settle();
+    now += 500;
     return { b, submit };
   };
 
@@ -479,6 +501,7 @@ describe('without a connection', () => {
     const { t, b, sent } = await desk();
     await b.press('d', D);
     await b.press('n');
+    await b.press('n');
     await b.type('\x1b[200~keep this\x1b[201~');
     await drop(t);
     await b.press('\x13', [], 115);
@@ -497,6 +520,7 @@ describe('without a connection', () => {
     const { t, b, sent } = await desk();
     await b.press('d', D);
     await b.press('n');
+    await b.press('n');
     await b.type('\x1b[200~for the old one\x1b[201~');
     await drop(t);
     t.daemon.runs = [{ ...waiting(), started_at: '2026-06-01T00:00:00.000Z' }];
@@ -508,6 +532,7 @@ describe('without a connection', () => {
     expect(sent).toEqual([]);
     await b.press('\x1b[27u');
     await b.press('d', D);
+    await b.press('n');
     await b.press('n');
     expect(b.screen()).toContain('Feedback for Reject');
     expect(b.screen()).not.toContain('for the old one');
@@ -523,6 +548,7 @@ describe('without a connection', () => {
       const submit = cardDecider({ live: () => live, connect: () => new Promise((r) => (connected = () => r(d as never))) });
       const { t, b } = await desk([], { submit });
       await b.press('d', D);
+      await b.press('y');
       await b.press('y');
       if (what === 'moved') t.daemon.push(waiting({ iter: 2 }));
       else live = false;
@@ -558,8 +584,10 @@ describe('a caller of the methods', () => {
     expect(await b.call('refresh')).toMatchObject({ link: 'live' });
     expect((await b.list()).deciding).toBe(KEY);
     // Nobody at the block asked for this card: one key of someone who is typing does not decide.
-    await b.press('y');
-    expect(sent).toEqual([]);
+    for (let i = 0; i < 2; i++) {
+      await b.press('y');
+      expect(sent).toEqual([]);
+    }
     expect(b.screen()).toContain('opened by itself');
     expect(t.went).toEqual([]);
   });
@@ -621,6 +649,7 @@ describe('what is written on a card', () => {
   const SECRET = 'not-on-disk';
   const write = async (b: { press(k: string): Promise<void>; type(d: string): Promise<void> }) => {
     await b.press('n');
+    await b.press('\r');
     await b.type(`\x1b[200~${SECRET}\x1b[201~`);
   };
 
@@ -642,6 +671,7 @@ describe('what is written on a card', () => {
     await b.press('\x1b[27u');
     await b.press('d', D);
     await b.press('y');
+    await b.press('y');
     expect(b.screen()).toContain(SHA);
     expect(await saved()).toEqual({ selected: KEY, filter: false });
     expect(sent).toHaveLength(1);
@@ -650,6 +680,7 @@ describe('what is written on a card', () => {
     const again = await t.attach('again', 100, 30);
     expect(await again.list()).toMatchObject({ selected: KEY, deciding: null });
     await again.press('d', D);
+    await again.press('n');
     await again.press('n');
     expect(again.screen()).toContain('Feedback for Reject');
     expect(again.screen()).not.toContain(SECRET);
@@ -680,6 +711,7 @@ describe('what is written on a card', () => {
     await b.press('\x1b[27u');
     await b.press('d', D);
     await b.press('n');
+    await b.press('n');
     expect(b.screen()).toContain(SECRET);
     await b.press('\x1b[27u');
     await b.press('\x1b[27u');
@@ -689,6 +721,8 @@ describe('what is written on a card', () => {
     await settle();
     await b.press('d', D);
     await b.press('n');
+    await b.press('n');
+    expect(b.screen()).toContain('Feedback for Reject');
     expect(b.screen()).not.toContain(SECRET);
   });
 });

@@ -140,7 +140,7 @@ export function drawList<T extends ListRow>(scr: Screen, p: Palette, r: Rect, st
   }
   const mark = (i: number): Style => {
     const bg = typeof o.bg === 'function' ? o.bg(rows[st.scroll + i]!) : o.bg;
-    return { fg: p.dim, ...(bg ? { bg } : {}) };
+    return { fg: (bg === p.selBg ? p.sel : p).dim, ...(bg ? { bg } : {}) };
   };
   if (st.scroll > 0 && rows[st.scroll]) scr.put(r.x + r.w - 1, r.y, '↑', mark(0));
   if (st.scroll + r.h < rows.length) scr.put(r.x + r.w - 1, r.y + r.h - 1, '↓', mark(r.h - 1));

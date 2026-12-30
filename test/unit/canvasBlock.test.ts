@@ -341,8 +341,10 @@ describe('canvas_focus', () => {
     const t = await canvas([plan(2)], { submit });
     expect(await t.link.focus(plan(2), { node_id: 'plan', iter: 2, pending_gate: true })).toBe(true);
     expect((await t.b.list())).toMatchObject({ selected: 'r1/plan@2', deciding: 'r1/plan@2' });
-    await t.b.press('1');
-    expect(submit).not.toHaveBeenCalled();
+    for (let i = 0; i < 2; i++) {
+      await t.key('1');
+      expect(submit).not.toHaveBeenCalled();
+    }
     expect(t.b.screen()).toContain('This card opened by itself');
   });
 
@@ -451,7 +453,7 @@ describe('what is saved', () => {
 
   it('never has a draft, a decision, what a run does or where an agent is', async () => {
     const t = await canvas([working([{ ...CODER, status: 'needs you', session_id: 'agent-session-1' }, { ...landing().nodes.at(-1)!, status: 'waiting on you' }])]);
-    await t.keys('d', '3');
+    await t.keys('d', '3', '\r');
     for (const c of 'my secret words') await t.b.press(c);
     expect(t.b.screen()).toContain('my secret words');
     const all = JSON.stringify(t.saved());
@@ -611,6 +613,9 @@ describe('decisions', () => {
     expect(t.sent).toEqual([]);
     expect(t.app().inline).toBe(true);
     await t.key('y');
+    expect(t.sent).toEqual([]);
+    expect(t.b.screen()).toContain('Enter · Approve');
+    await t.key('\r');
     expect(t.sent.map((x) => x.method ?? x)).toEqual(['gate_decide', 'close']);
     expect(t.sent[0].params.confirm_sha ?? null).toBeNull();
     expect(t.b.screen()).toContain(SHA.slice(0, 8));
@@ -622,7 +627,7 @@ describe('decisions', () => {
 
   it('are made on the card in a pane that is too small for that', async () => {
     const t = await atGate({ size: [90, 28] });
-    await t.keys('d', 'y');
+    await t.keys('d', 'y', '\r');
     expect(t.app().inline).toBe(false);
     expect(t.b.screen()).toContain('Confirm: Approve');
     expect(t.sent).toHaveLength(2);
@@ -630,7 +635,7 @@ describe('decisions', () => {
 
   it('take a key of their own: one that is held down goes no further', async () => {
     const t = await atGate();
-    await t.keys('d');
+    await t.keys('d', 'y');
     later();
     t.b.stream.frame(5, '{}');
     t.b.stream.frame(1, 'y');
@@ -662,14 +667,18 @@ describe('decisions', () => {
     later();
     const y = t.b.lines().findIndex((l) => /\[?1\]? *Approve|Approve/.test(l.slice(100))) + 1;
     expect(y).toBeGreaterThan(0);
-    await t.b.click(112, y);
-    await t.b.click(112, y);
-    expect(t.sent.filter((x) => x.method)).toHaveLength(1);
+    for (const sent of [0, 1]) { // the first one selects, and the next one goes on
+      await t.b.click(112, y);
+      await t.b.click(112, y);
+      expect(t.sent.filter((x) => x.method)).toHaveLength(sent);
+      later();
+    }
   });
 
   it('end when the gate moves on, also in the same iteration', async () => {
     const t = await atGate();
-    await t.keys('d', 'y');
+    await t.keys('d', 'y', '\r');
+    expect(t.app().card().model.phase.kind).toBe('confirming');
     t.daemon.push(landing({ status: 'approved', finished_at: started_at }));
     await settle();
     await t.keys('y');
@@ -681,7 +690,7 @@ describe('decisions', () => {
     const t = await atGate();
     await t.keys('d');
     t.offline();
-    await t.key('y');
+    await t.keys('y', '\r');
     expect(t.sent).toEqual([]);
     expect(t.b.screen().replace(/\s+/g, ' ')).toMatch(/No connection to the/);
   });
@@ -724,7 +733,7 @@ describe('decisions', () => {
     expect((await t.b.list()).deciding).toBe('r1/land_gate@1');
     await t.b.press('y');
     expect(submit).not.toHaveBeenCalled();
-    await t.keys('t', 't');
+    await t.keys('t', 't', 't');
     for (const c of 'note') await t.b.press(c);
     for (const m of ['toggle_view', 'toggle_help', 'open_selected', 'select_next', 'toggle_inspector']) expect((await t.b.error(m)).code, m).toBe('conflict');
     expect(t.b.screen()).toContain('note');
@@ -905,13 +914,13 @@ describe('keys', () => {
 
   it('are text where text is written, whatever they are bound to', async () => {
     const t = await canvas([landing()]);
-    await t.keys('d', 't');
+    await t.keys('d', 't', '\r');
     const text = 'oLaivdr?jkcefx1y';
     for (const c of text) await t.b.press(c, [{ method: (BOUND as Record<string, string>)[c] ?? 'toggle_view' }]);
     expect(t.b.screen()).toContain(text);
     expect((await t.b.list())).toMatchObject({ view: 'graph', all_routes: false, deciding: 'r1/land_gate@1', inspector: { on: true } });
     const small = await canvas([landing()], { size: [80, 24] });
-    await small.keys('d', 't');
+    await small.keys('d', 't', '\r');
     for (const c of text) await small.b.press(c, [{ method: 'toggle_help' }]);
     expect(small.b.screen()).toContain(text);
   });
@@ -1225,7 +1234,7 @@ describe('canvas_focus and what is known already', () => {
   it.each([['in the Inspector', [140, 40]], ['on the card', [90, 28]]] as [string, [number, number]][])('to the decision that is open %s guards it again, and keeps all that is in it', async (_n, size) => {
     const submit = vi.fn(async () => needs() as never);
     const t = await canvas([landing()], { submit, size });
-    await t.keys('d', 'y');
+    await t.keys('d', 'y', '\r');
     expect(submit).toHaveBeenCalledTimes(1);
     const { model } = t.app().card();
     expect(model.phase.kind).toBe('confirming');

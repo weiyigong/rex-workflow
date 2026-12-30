@@ -5,14 +5,22 @@
  */
 import { stageName } from './calm.ts';
 import { type ChoiceRow, type DecisionModel, type LandingAudit, diffWord, shortSha } from './decisionModel.ts';
+import { plainText } from './buffer.ts';
 import { GAP, type Ink, type Piece, type Row, type StepFile, clip, fileRow, heading, linesOf, pair, piece, prose, title } from './inspectorRows.ts';
 
-/** What can be used in a decision, on the card as in the Inspector. A file goes by its path: another one that comes meanwhile moves none of them. */
-export type ControlId = `see:${string}` | `pick:${string}` | 'text' | 'ack' | 'send' | 'cancel' | 'confirm' | 'back' | 'close';
+/**
+ * What can be used in a decision, on the card as in the Inspector. A file goes by its path: another one that comes meanwhile
+ * moves none of them. `act`: does what Enter does now. `none`: the words that nothing is selected, which are no control.
+ */
+export type ControlId = `see:${string}` | `pick:${string}` | 'text' | 'ack' | 'send' | 'cancel' | 'confirm' | 'back' | 'close' | 'act' | 'none';
 
 export interface DecisionPageOptions {
   /** The keyboard is in it. */
   active: boolean;
+  /** What the keyboard is on, while it is in it. */
+  using?: ControlId | null;
+  /** The keys that open it, while the keyboard is not in it. */
+  keys: readonly string[];
   /** Rows to leave for the note, while one is written. */
   textRows: number;
   /** The evidence in the model's order, then what is not there yet. */
@@ -45,6 +53,32 @@ export function commonName(ids: string[]): string | null {
   return name && !name.endsWith(' steps') ? name : null;
 }
 
+export const NOTHING_SELECTED = 'Choose an option · nothing selected';
+
+/** What Enter does with the control `using`, in words. Null: nothing. */
+export function actionOf(m: DecisionModel, using: ControlId | null): string | null {
+  if (using?.startsWith('see:')) return 'Open the file';
+  if (using === 'cancel' || using === 'close') return 'Close';
+  const c = using?.startsWith('pick:') ? m.choices.find((x) => x.id === using.slice(5)) : undefined;
+  return c ? (c.feedback === 'none' ? plainText(c.label).replace(/\s+/g, ' ') : 'Write feedback') : null;
+}
+
+/** How often the discussion that this choice opens again can still be, and how many rounds it then has. Null: it opens none. */
+export function reopens(m: DecisionModel, c: ChoiceRow): string | null {
+  const [way] = m.waysOf(c.id).filter((w) => w.loop);
+  const rounds = way && m.roundsFrom(way.id);
+  if (!way?.loop || !rounds) return null;
+  const left = Math.max(0, way.loop.max - way.loop.count);
+  return `${left || 'no'} ${left === 1 ? 'reopen' : 'reopens'} left${left ? `, up to ${rounds} rounds each` : ''}`;
+}
+
+/** Why a note for this choice would start nothing: its way back is used up, and the run stops on a hold. Null: it is not. */
+export function deadEnd(m: DecisionModel, c: ChoiceRow): string | null {
+  const over = m.waysOf(c.id).find((w) => w.stops);
+  if (!over?.loop) return null;
+  return `${reopens(m, c) ? 'No reopens' : 'No retries'} left (${over.loop.count}/${over.loop.max} used): "${plainText(c.label)}" stops the run on a hold${c.feedback === 'none' ? '' : ', and a note starts nothing'}.`;
+}
+
 /** `both coders ↺ 1/3 · note`: where a choice leads, and what else it asks for. */
 export function leadsTo(m: DecisionModel, c: ChoiceRow): string {
   const ways = m.waysOf(c.id);
@@ -52,8 +86,8 @@ export function leadsTo(m: DecisionModel, c: ChoiceRow): string {
   const names = commonName(ids) ?? [...new Set(ways.map((x) => x.to?.label ?? x.id))].join(', ');
   const ends = ways.length > 0 && ways.every((x) => x.to?.type === 'end');
   const loops = ways.flatMap((x) => (x.loop && !x.over ? [`↺ ${x.loop.count}/${x.loop.max}`] : []));
-  const where = !ways.length ? '' : ends ? 'ends the run' : ways.some((x) => x.stops) ? 'no retries left: the run stops here' : [names, ...new Set(loops)].join(' ');
-  return [where, c.feedback === 'required' ? 'note' : c.feedback === 'optional' ? 'optional note' : '', c.landing ? 'confirm' : ''].filter(Boolean).join(' · ');
+  const where = !ways.length ? '' : ends ? 'ends the run' : ways.some((x) => x.stops) ? `${reopens(m, c) ?? 'no retries left'}: the run stops here, on a hold` : [names, ...new Set(loops)].join(' ');
+  return [where, ways.some((x) => x.over) ? '' : (reopens(m, c) ?? ''), c.feedback === 'required' ? 'note' : c.feedback === 'optional' ? 'optional note' : '', c.landing ? 'confirm' : ''].filter(Boolean).join(' · ');
 }
 
 function choiceRows(m: DecisionModel, c: ChoiceRow, i: number, w: number, on: boolean): Row<ControlId>[] {
@@ -62,10 +96,20 @@ function choiceRows(m: DecisionModel, c: ChoiceRow, i: number, w: number, on: bo
   const digit = c.keys.find((k) => /^[1-9]$/.test(k)) ?? ' ';
   const face = linesOf(c.label, w - NOTE_X - (own ? 2 : 0));
   const leads = leadsTo(m, c);
+  const ink: Ink = deadEnd(m, c) ? 'needs' : 'dim';
   return [
-    ...face.map((t, j): Row<ControlId> => ({ l: [piece(j ? '     ' : `  ${digit}  `, on ? 'fg' : 'muted', on), piece(t, 'fg', on)], ...(own && !j ? { r: [piece(own, 'muted')] } : {}), id })),
-    ...(leads ? linesOf(leads, w - 7).map((t, j): Row<ControlId> => ({ l: [piece(j ? '       ' : '     → ', 'dim'), piece(t, 'dim')], id })) : []),
+    ...face.map((t, j): Row<ControlId> => ({ l: [...(j ? [piece('     ')] : [piece(' '), { ...piece(` ${digit} `, on ? 'fg' : 'muted', on), mark: 'plate' as const }, piece(' ')]), { ...piece(t, 'fg', on), mark: 'bold' as const }], ...(own && !j ? { r: [piece(own, 'muted')] } : {}), id })),
+    ...(leads ? linesOf(leads, w - 7).map((t, j): Row<ControlId> => ({ l: [piece(j ? '       ' : '     → ', ink), piece(t, ink)], id })) : []),
   ];
+}
+
+/** What Enter does now, or that nothing is selected: as many rows for either, so that the choices under it stay where they are. */
+function actionRows(m: DecisionModel, using: ControlId | null, w: number): Row<ControlId>[] {
+  const act = actionOf(m, using);
+  const none = linesOf(NOTHING_SELECTED, w - 2);
+  const says = act ? linesOf(`Enter · ${act}`, w - 2) : none;
+  const id: ControlId | null = !act ? 'none' : using!.startsWith('pick:') ? 'act' : null;
+  return Array.from({ length: Math.max(none.length, says.length) }, (_, i): Row<ControlId> => ({ l: [piece('  '), piece(says[i] ?? ' ', 'fg', true)], ...(id ? { id } : {}) }));
 }
 
 /** `unit SKIPPED`: how each test step went, where there are several. */
@@ -117,8 +161,9 @@ export function decisionPage(m: DecisionModel, w: number, o: DecisionPageOptions
     const on = writing?.id === c.id;
     const rows = choiceRows(m, c, i, w, on);
     if (!on) return rows;
+    const warns = deadEnd(m, c);
     const note: Row<ControlId> = { l: [piece('     Note', 'dim')], r: [piece(c.feedback, 'dim')], id: `pick:${c.id}` };
-    return [...rows, note, ...Array.from({ length: o.textRows }, (): Row<ControlId> => ({ l: [], id: 'text' }))];
+    return [...rows, ...(warns ? linesOf(warns, w - NOTE_X).map((t): Row<ControlId> => ({ l: [piece('     '), piece(t, 'needs', true)], id: `pick:${c.id}` })) : []), note, ...Array.from({ length: o.textRows }, (): Row<ControlId> => ({ l: [], id: 'text' }))];
   });
   const evidence = o.files.flatMap((f) => fileRow<ControlId>(f, w, `see:${f.path}`));
   return [
@@ -128,7 +173,8 @@ export function decisionPage(m: DecisionModel, w: number, o: DecisionPageOptions
     ...says,
     ...(o.reason.length ? [GAP, ...o.reason] : []),
     GAP,
-    heading('Choices', o.active ? undefined : [piece('d', 'fg', true), piece(' decides', 'dim')]),
+    ...(o.active ? [heading('Choices')] : pair([piece('Choices · preview', 'dim')], o.keys.length ? [...o.keys.flatMap((k, i) => [...(i ? [piece(' or ', 'dim')] : []), piece(k, 'fg', true)]), piece(' to choose', 'dim')] : [], w)),
+    ...(o.active && m.phase.kind === 'choosing' ? actionRows(m, o.using ?? null, w) : []),
     ...choices,
     ...(evidence.length ? [GAP, heading('Evidence'), ...evidence] : []),
     ...(writing || !o.routes.length ? [] : [GAP, ...o.routes]),

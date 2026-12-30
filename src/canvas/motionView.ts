@@ -4,7 +4,7 @@ import { type GraphViewModel, drawnEdgeId } from './graphModel.ts';
 import { routeCells } from './layout.ts';
 import { type RunRow, rowBadge } from './listView.ts';
 import type { MotionFrame, Moving } from './motion.ts';
-import { type Area, type Palette, type Pan, type Scene, edgesOf, labelParts, stateBadge } from './renderer.ts';
+import { type Area, type Palette, type Pan, type Scene, edgesOf, inkOnSelected, labelParts, stateBadge } from './renderer.ts';
 import type { NodeView } from '../schema/ipc.ts';
 import type { ListState, Rect } from './widgets.ts';
 
@@ -43,7 +43,8 @@ function paintBadge(f: MotionFrame, id: string, at: (soft: boolean) => { x: numb
   if (!as) return;
   // Just finished: it is bold for a moment. Its words keep their colour, as only the `✓` is ever green.
   const cells = motionCells(as, b.text);
-  for (let i = 0; i < cells; i++) paint(b.x + i, b.y, null, as === 'soft' ? b.style : { ...b.style, bold: true, ...(i ? {} : { fg: p.ok }) });
+  const check = b.style.bg === p.selBg ? inkOnSelected(p, p.ok) : p.ok;
+  for (let i = 0; i < cells; i++) paint(b.x + i, b.y, null, as === 'soft' ? b.style : { ...b.style, bold: true, ...(i ? {} : { fg: check }) });
 }
 
 const inArea = (a: Area, x: number, y: number) => x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h;
