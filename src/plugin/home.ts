@@ -15,7 +15,7 @@ import { Discovery, type DiscoveryOptions } from './discovery.ts';
 import type { ActionName } from './keymap.ts';
 import { runSummary } from './monitor.ts';
 import type { Program } from './navigator.ts';
-import { needLines, waiting } from './needsYou.ts';
+import { needLines, repoLabels, waiting } from './needsYou.ts';
 import type { BlockContext } from './rexProtocol.ts';
 import { type BlockDeps, type Entry, type Go, type Line, StepListBlock } from './stepList.ts';
 
@@ -103,7 +103,8 @@ export class HomeBlock extends StepListBlock {
   }
 
   protected ticking(): boolean {
-    return this.feed.link === 'live' && this.active().length > 0;
+    // What needs you is of all repositories, and the active runs may be of one.
+    return this.feed.link === 'live' && (this.active().length > 0 || waiting(this.feed.runs.values()).length > 0);
   }
 
   private start(label: string, args: string[], cwd: string): Go {
@@ -128,11 +129,12 @@ export class HomeBlock extends StepListBlock {
 
   private needs(): Line[] {
     const all = waiting(this.feed.runs.values());
+    const labels = repoLabels(all.map((w) => w.run.repo));
     const { link, seenAt } = this.feed;
     const none = link === 'live' ? 'Nothing needs you.'
       : link === 'connecting' ? 'Connecting to the rex-wf daemon…'
       : seenAt === null ? 'The rex-wf daemon is not running. It starts with the next run.' : 'Nothing needed you when the rex-wf daemon was last there.';
-    return this.section('Needs You', all.length, all.flatMap((w) => needLines(w, { scr: this.scr, p: this.p, toRun: (run) => this.toRun(run) }, path.basename(w.run.repo))), none);
+    return this.section('Needs You', all.length, all.flatMap((w) => needLines(w, { scr: this.scr, p: this.p, toRun: (run) => this.toRun(run), now: this.now }, labels.get(w.run.repo))), none);
   }
 
   private running(): Line[] {

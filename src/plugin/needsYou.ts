@@ -1,5 +1,6 @@
 /** The Needs You block: what waits for the user in all runs. */
 import { type Screen, fit } from '../canvas/buffer.ts';
+import { waitAge } from '../canvas/graphModel.ts';
 import type { Palette } from '../canvas/renderer.ts';
 import { attentionReason, isStalled, needsAttention, runName } from '../schema/attention.ts';
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
@@ -25,6 +26,17 @@ export function waiting(runs: Iterable<RunSnapshot>, decisionsOnly = false): Wai
   ]);
 }
 
+/** What to call each of these repositories: its folder, with as many of those above it as tell it from the others. */
+export function repoLabels(repos: Iterable<string>): Map<string, string> {
+  const all = [...new Set(repos)];
+  const end = (repo: string, n: number) => repo.split('/').filter(Boolean).slice(-n).join('/');
+  return new Map(all.map((repo) => {
+    let n = 1;
+    while (end(repo, n) !== end(repo, Infinity) && all.some((o) => o !== repo && end(o, n) === end(repo, n))) n++;
+    return [repo, end(repo, n)];
+  }));
+}
+
 const TAG: Record<Need, string> = { decision: 'DECISION', agent: 'AGENT', hold: 'HOLD', stalled: 'STALLED' };
 const TONE = { decision: 'gate', agent: 'quiet', hold: 'needs', stalled: 'needs' } as const satisfies Record<Need, keyof Palette>;
 
@@ -32,10 +44,11 @@ export interface Place {
   scr: Screen;
   p: Palette;
   toRun(run: RunSnapshot): Go | string;
+  now(): number;
 }
 
-/** What waits, where, and on the line below why. */
-export function needLines({ run, node }: Waiting, { scr, p: plain, toRun }: Place, repo?: string): Line[] {
+/** What waits, where and for how long, and on the line below why. */
+export function needLines({ run, node }: Waiting, { scr, p: plain, toRun, now }: Place, repo?: string): Line[] {
   // Another iteration of a gate is another decision, so it is another entry.
   const entry: Entry = node ? stepEntry({ key: `${run.run_id}/${node.id}@${node.iter}`, run, node }) : {
     key: `stalled:${run.run_id}`, name: runName(run), button: ' go to canvas ', ways: { open: toRun(run), canvas: toRun(run) },
@@ -44,7 +57,7 @@ export function needLines({ run, node }: Waiting, { scr, p: plain, toRun }: Plac
   const need = node ? needOf(node) : 'stalled';
   const where = [
     ...(repo ? [repo] : []), ...(node ? [runName(run)] : []), ...(node && node.iter > 1 ? [`iter ${node.iter}`] : []), ...(node?.provider ? [node.provider] : []),
-  ].join(' · ');
+  ];
   const why = node ? attentionReason(node) : 'Nothing in the run can go on. Open its canvas to recover it';
   return [
     {
@@ -56,7 +69,8 @@ export function needLines({ run, node }: Waiting, { scr, p: plain, toRun }: Plac
         scr.text(r.x, y, selected ? '› ' : '  ', { fg: p.accent, bg });
         let x = scr.text(r.x + 2, y, TAG[need], { fg: p[TONE[need]], bold: true, bg }) + 1;
         x = scr.text(x, y, fit(entry.name, r.w - x), { bold: true, bg }) + 1;
-        scr.text(x, y, fit(where, r.x + r.w - x), { fg: p.dim, bg });
+        const age = node ? waitAge(node, now()) : '';
+        scr.text(x, y, fit([...where, ...(age ? [age] : [])].join(' · '), r.x + r.w - x), { fg: p.dim, bg });
       },
     },
     {
@@ -73,8 +87,12 @@ export function needLines({ run, node }: Waiting, { scr, p: plain, toRun }: Plac
 export class NeedsYouBlock extends StepListBlock {
   protected readonly name = 'Needs You';
 
+  private active(): RunSnapshot[] {
+    return [...this.feed.runs.values()].filter((r) => r.state !== 'ended');
+  }
+
   protected summary(): string {
-    const runs = [...this.feed.runs.values()].filter((r) => r.state !== 'ended');
+    const runs = this.active();
     const n = waiting(runs, this.filter).length;
     return `${n} ${this.filter ? 'to decide' : 'waiting'} · ${runs.length} ${runs.length === 1 ? 'run' : 'runs'}`;
   }
@@ -88,10 +106,12 @@ export class NeedsYouBlock extends StepListBlock {
   }
 
   protected ticking(): boolean {
-    return false;
+    return waiting(this.active(), this.filter).some(({ node }) => !!node && waitAge(node, this.now()) !== '');
   }
 
   protected build(): Line[] {
-    return waiting(this.feed.runs.values(), this.filter).flatMap((w) => needLines(w, { scr: this.scr, p: this.p, toRun: (run) => this.toRun(run) }));
+    const runs = this.active();
+    const labels = repoLabels(runs.map((r) => r.repo));
+    return waiting(runs, this.filter).flatMap((w) => needLines(w, { scr: this.scr, p: this.p, toRun: (run) => this.toRun(run), now: this.now }, labels.size > 1 ? labels.get(w.run.repo) : undefined));
   }
 }

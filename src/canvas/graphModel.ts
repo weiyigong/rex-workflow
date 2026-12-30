@@ -317,6 +317,13 @@ export function duration(n: Pick<NodeView, 'started_at' | 'finished_at'>, now: n
   return `${Math.floor(seconds / 3600)}h${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}m`;
 }
 
+/** For how long a step has waited for the user, to the minute: "<1m", "4m", "1h 2m". '' when that is not known. One that is held waits since it finished. */
+export function waitAge(n: Pick<NodeView, 'started_at' | 'finished_at'>, now: number): string {
+  const time = duration({ started_at: n.started_at && (n.finished_at ?? n.started_at) }, now);
+  if (time === '–') return '';
+  return /^\d+s$/.test(time) ? '<1m' : time.replace(/m\d+s$/, 'm').replace(/([dh])0?(?=\d)/, '$1 ');
+}
+
 type RunShape = Pick<RunSnapshot, 'nodes' | 'edges'> & Partial<Pick<RunSnapshot, 'transitions' | 'state'>>;
 
 /** Every delivery that a snapshot tells of: the latest ones, and those that activated a node. */

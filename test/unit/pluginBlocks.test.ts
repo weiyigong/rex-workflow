@@ -4,6 +4,7 @@ import { DaemonFeed } from '../../src/plugin/daemonFeed.ts';
 import { pluginDef } from '../../src/plugin/index.ts';
 import { runSummary } from '../../src/plugin/monitor.ts';
 import { Navigator, type Outcome, type Step, focusTargetOf } from '../../src/plugin/navigator.ts';
+import { repoLabels } from '../../src/plugin/needsYou.ts';
 import { readPreferences } from '../../src/plugin/stepList.ts';
 import type { PluginDef } from '../../src/plugin/rexProtocol.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
@@ -38,6 +39,96 @@ describe('Needs You', () => {
     expect(b.screen()).toMatch(/AGENT Coder wf · r1 · codex/);
     expect(b.screen()).toContain('HOLD Tests');
     expect(b.stream.text()).toContain('\x1b[?1003h');
+  });
+
+  it('says the repository once the active runs are of several, and tells those of one name apart', async () => {
+    const at = (id: string, repo: string, nodes: Partial<NodeView>[] = [GATE]) => run(id, nodes, { repo });
+    const t = await setup([at('r1', '/a/app'), at('r2', '/a/app')]);
+    const b = await t.open('b', 'needs_you');
+    expect(b.screen()).toMatch(/DECISION Plan gate wf · r1 · iter 2/);
+    expect(b.screen()).not.toContain('app');
+    // Also where nothing waits in the other one.
+    t.daemon.push(at('r3', '/a/web', [WORKING]));
+    await settle();
+    expect(b.screen()).toMatch(/DECISION Plan gate app · wf · r1 · iter 2/);
+    t.daemon.push(run('r4', [{ id: 'x', status: 'fail' }], { repo: '/b/app', state: 'paused', detail: 'stalled' }));
+    t.daemon.push(at('r5', '/a/web', [BLOCKED]));
+    await settle();
+    expect(b.screen()).toMatch(/DECISION Plan gate a\/app · wf · r1/);
+    expect(b.screen()).toMatch(/STALLED wf · r4 b\/app/);
+    expect(b.screen()).toMatch(/AGENT Coder web · wf · r5 · codex/);
+    const h = await t.open('h', 'home', undefined, 100, 40);
+    expect(h.screen()).toMatch(/DECISION Plan gate a\/app · wf · r1/);
+    // A run that ended counts for nothing.
+    for (const [id, repo] of [['r3', '/a/web'], ['r4', '/b/app'], ['r5', '/a/web']] as const) t.daemon.push(run(id, [], { repo, state: 'ended' }));
+    await settle();
+    expect(b.screen()).toMatch(/DECISION Plan gate wf · r1 · iter 2/);
+  });
+
+  it('takes as many folders for a name as it needs, and no more', () => {
+    expect(Object.fromEntries(repoLabels(['/x/a/app', '/y/a/app', '/y/b/app', '/y/b/app', '/y/web', '/app']))).toEqual({ '/x/a/app': 'x/a/app', '/y/a/app': 'y/a/app', '/y/b/app': 'b/app', '/y/web': 'web', '/app': 'app' });
+    expect(repoLabels([]).size).toBe(0);
+  });
+
+  describe('for how long it has waited', () => {
+    const T0 = Date.parse('2026-01-01T00:00:00.000Z');
+    const ago = (seconds: number) => new Date(T0 - seconds * 1000).toISOString();
+
+    it('is said to the minute, of each step that has a time', async () => {
+      const nodes = [{ ...GATE, started_at: ago(59) }, { ...BLOCKED, started_at: ago(299) }, { ...HELD, started_at: ago(9000), finished_at: ago(3720) }, { ...GATE, id: 'old', label: 'Old gate', started_at: ago(2 * 86_400 + 3 * 3600) }, { ...GATE, id: 'bare', label: 'Bare gate' }];
+      const t = await setup([run('r1', nodes)], { now: () => T0 });
+      for (const flavor of ['needs_you', 'home']) {
+        const b = await t.open(flavor, flavor, undefined, 100, 40);
+        const line = (what: string) => b.lines()[b.line(what) - 1];
+        expect(line('Plan gate')).toMatch(/r1 · iter 2 · <1m( |$)/);
+        expect(line('AGENT Coder')).toMatch(/r1 · codex · 4m( |$)/);
+        expect(line('HOLD Tests')).toMatch(/r1 · 1h 2m( |$)/); // since it finished, not since it began
+        expect(line('Old gate')).toMatch(/iter 2 · 2d 3h( |$)/);
+        expect(line('Bare gate')).toMatch(/iter 2 *$/);
+      }
+    });
+
+    it('goes on by itself, and a timer runs only while such a time is shown', async () => {
+      let now = T0;
+      const t = await setup([run('r1', [WORKING])], { now: () => now });
+      const b = await t.open('b', 'needs_you');
+      const ticks = () => [b.block.ticking(), b.block.timer !== null];
+      expect(ticks()).toEqual([false, false]);
+      t.daemon.push(run('r1', [{ ...BLOCKED, started_at: ago(0) }]));
+      await settle();
+      expect(ticks()).toEqual([true, true]);
+      expect(b.screen()).toContain('codex · <1m');
+      const written = b.stream.out.length;
+      now += 59_000;
+      b.block.draw();
+      expect(b.stream.out.length - written).toBeLessThanOrEqual(1);
+      expect(b.screen()).toContain('codex · <1m');
+      now += 1000;
+      await vi.waitFor(() => expect(b.screen()).toContain('codex · 1m'), 3000); // nothing was pushed
+      // Decisions only: the agent is not shown.
+      await b.call('toggle_filter');
+      expect(ticks()).toEqual([false, false]);
+      await b.call('toggle_filter');
+      expect(ticks()).toEqual([true, true]);
+      // One without a time has nothing that moves, and neither has one that is stalled as a whole.
+      t.daemon.push(run('r1', [{ id: 'x', status: 'fail' }], { state: 'paused', detail: 'stalled' }));
+      await settle();
+      expect(b.screen()).toContain('STALLED');
+      expect(ticks()).toEqual([false, false]);
+      t.daemon.push(run('r1', [], { state: 'ended' }));
+      await settle();
+      expect(ticks()).toEqual([false, false]);
+    });
+
+    it('goes on in Home, too, where only another repository has a run', async () => {
+      const t = await setup([run('r1', [{ ...GATE, started_at: ago(0) }], { repo: '/other' })], { now: () => T0 });
+      const b = await t.open('h', 'home', { repo: '/repo' });
+      expect(b.screen()).toContain('No run is active.');
+      expect(b.block.ticking()).toBe(true);
+      t.daemon.push(run('r1', [], { repo: '/other', state: 'ended' }));
+      await settle();
+      expect(b.block.ticking()).toBe(false);
+    });
   });
 
   it('drops the decision of a run whose folder was deleted', async () => {
