@@ -423,3 +423,80 @@ describe('RunCore — review fixes (holds, sessions, reactivation)', () => {
     expect(core.node('worker')).toMatchObject({ sessionId: 'S', sessionIter: 1, intentSessionId: 'S' });
   });
 });
+
+describe('RunCore — what a run says between its steps', () => {
+  /** What the run says after each event of the log, and whether something could start by itself then. */
+  const told = (name: string, respond: Parameters<typeof simulate>[1]) => {
+    const wf = loadTemplate(name);
+    const { log } = simulate(wf, respond);
+    const core = new RunCore(wf);
+    return log.map((e) => {
+      core.apply(e);
+      const d = core.derived();
+      const quiet = !core.activeNodes().length;
+      return { t: e.t, node: (e as { node?: string }).node, iter: (e as { iter?: number }).iter, quiet, next: core.state.ended || core.state.endReached ? [] : core.schedule().activate, says: d.state === 'paused' ? `paused (${d.reason})` : d.state };
+    });
+  };
+
+  it('is running from its start to its gate, also where one step has ended and the next has not begun', () => {
+    const all = told('discuss', happy({ agent_a: () => ({ verdicts: ['reply'] }), agent_b: (i) => ({ verdicts: [i < 2 ? 'reply' : 'agree'] }), gate: () => 'hang' }));
+    const upTo = all.findIndex((x) => x.t === 'node_activated' && x.node === 'gate');
+    expect(all.slice(0, upTo).map((x) => x.says)).toEqual(Array(upTo).fill('running'));
+    // At its start, and from A to B and back to A for the second round: nothing is at work there, and the next step is ready.
+    const between = all.slice(0, upTo).filter((x) => x.quiet).map((x) => [x.t, x.node, x.next]);
+    expect(between).toEqual(expect.arrayContaining([
+      ['node_completed', 'agent_a', ['agent_b']], ['node_completed', 'agent_b', ['agent_a']], ['node_completed', 'agent_b', ['synthesize']], ['node_completed', 'synthesize', ['gate']],
+    ]));
+    expect(between[0]![0]).toBe('run_started');
+    expect(all.at(-1)!.says).toBe('paused (gate)');
+  });
+
+  it('is running from the decision to its end, and not stalled just before that', () => {
+    const all = told('discuss', happy({ agent_a: () => ({ verdicts: ['agree'] }) }));
+    const from = all.findIndex((x) => x.t === 'node_completed' && x.node === 'gate');
+    expect(from).toBeGreaterThan(0);
+    expect(all.slice(from).map((x) => x.says)).toEqual([...Array(all.length - from - 1).fill('running'), 'ended']);
+  });
+
+  const at = '2026-01-01T00:00:00.000Z';
+  const apply = (core: RunCore, e: object) => core.apply({ ...e, at } as never);
+  const begun = (over: object = {}) => {
+    const core = new RunCore({ ...loadTemplate('discuss'), ...over });
+    apply(core, { t: 'run_started', run_id: 'r1', workflow_name: 'x', repo: '/r', base_branch: 'main', base_sha: 'b', input: '', params: {}, bindings: {}, rex_session: null, worktrees_root: '/wt', workflow_sha256: 'x', bin: '/b' });
+    return core;
+  };
+  const end = (core: RunCore, node: string, verdict: string) => {
+    apply(core, core.activationEvent(node));
+    apply(core, { t: 'node_completed', node, iter: core.node(node).iter, generation: core.node(node).activeGen, status: 'ok', verdicts: [verdict], data: {} });
+  };
+
+  it('that the user paused says so, whatever is ready', () => {
+    const core = begun();
+    end(core, 'agent_a', 'reply');
+    expect(core.derived()).toEqual({ state: 'running', waitingOnYou: 0 });
+    apply(core, { t: 'run_paused' });
+    expect(core.derived()).toEqual({ state: 'paused', reason: 'you paused' });
+    apply(core, { t: 'run_resumed' });
+    expect(core.derived()).toEqual({ state: 'running', waitingOnYou: 0 });
+  });
+
+  it('with a hold needs the user, whatever is ready', () => {
+    const core = begun();
+    end(core, 'agent_a', 'reply');
+    apply(core, { t: 'hold', id: 'agent_b:1:base_moved', node: 'agent_b', iter: 1, reason: 'base_moved', detail: '' });
+    expect(core.readyNodes()).toEqual(['agent_b']);
+    expect(core.schedule().activate).toEqual([]);
+    expect(core.derived()).toEqual({ state: 'paused', reason: 'needs you' });
+  });
+
+  it('whose only place is taken by an agent that waits for the user needs them, while others queue', () => {
+    const wf = parseWorkflowOrThrow({ ...JSON.parse(JSON.stringify(loadTemplate('panel'))), max_parallel: 1 }, { forkProviders: ['claude'] }).workflow;
+    const core = new RunCore(wf);
+    apply(core, { t: 'run_started', run_id: 'r1', workflow_name: 'x', repo: '/r', base_branch: 'main', base_sha: 'b', input: '', params: {}, bindings: {}, rex_session: null, worktrees_root: '/wt', workflow_sha256: 'x', bin: '/b' });
+    const [first] = core.schedule().activate;
+    apply(core, core.activationEvent(first!));
+    expect(core.schedule()).toMatchObject({ activate: [], queued: [expect.any(String), expect.any(String)] });
+    expect(core.derived()).toEqual({ state: 'running', waitingOnYou: 0 });
+    expect(core.derived(new Set([first!]))).toEqual({ state: 'paused', reason: 'needs you' });
+  });
+});
