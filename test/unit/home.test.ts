@@ -1709,6 +1709,29 @@ describe('Home navigation and actions', () => {
     expect(a.result).toEqual({ kind: 'pager', files: [path.join(run, 'engine', 'summary.md'), path.join(run, 'nodes', 'report', 'iter-2', 'report.md')], root: fs.realpathSync(run) });
   });
 
+  it('drawing again reads nothing from the disk to say what a recent run has to read, and the next look at the runs does', async () => {
+    const e = entry('pair-1219-0900-cd34', repo, { status: 'ended' });
+    const run = path.join(repo, '.rex-wf', 'runs', e.run_id);
+    for (let i = 0; i < 10; i++) fs.mkdirSync(path.join(run, 'nodes', `n${i}`, 'iter-1'), { recursive: true });
+    const { a } = home({ index: [e] });
+    await select(a, e.run_id);
+    expect(dump(a).at(-1)).toBe(' q quit · ? help');
+    const reads = (['readdirSync', 'statSync', 'lstatSync', 'realpathSync', 'openSync', 'existsSync'] as const).map((f) => vi.spyOn(fs, f));
+    try {
+      for (let i = 0; i < 3; i++) dump(a);
+      expect(reads.map((f) => f.mock.calls.length)).toEqual([0, 0, 0, 0, 0, 0]);
+    } finally {
+      for (const f of reads) f.mockRestore();
+    }
+    // Written since: Enter looks for itself, and the footer with the next poll.
+    fs.writeFileSync(path.join(run, 'nodes', 'n3', 'iter-1', 'report.md'), 'r');
+    await a.tick();
+    expect(dump(a).at(-1)).toBe(' enter summary · q quit · ? help');
+    fs.rmSync(path.join(run, 'nodes', 'n3'), { recursive: true });
+    await a.onKey(named('enter'));
+    expect([a.closed, a.message.text]).toEqual([false, expect.stringContaining('no summary yet')]);
+  });
+
   it('mouse: a click selects, a click on the selected row activates, headers do nothing, the wheel scrolls', async () => {
     const { a } = home();
     const lines = dump(a);

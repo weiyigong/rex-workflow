@@ -26,7 +26,7 @@ import { type LaunchTemplate, MAX_CODERS, TEMPLATE_NAMES, TEMPLATE_ROLES, type T
 import { type LaunchFiles, type LaunchPreview, type PreviewSource, buildPreview, previewArgs } from '../cli/preview.ts';
 import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId } from '../cli/workflowFiles.ts';
 import { Screen, fit, fitApart, fitFields, fitTail, textWidth, wrap } from './buffer.ts';
-import { MORE_TEMPLATES, START_TEMPLATES, TEMPLATE_HINTS, type WorkflowCheck, type WorkflowEntry, WorkflowScan, age, firstLine, progress, recentRuns, repairHint, runFiles } from './homeData.ts';
+import { MORE_TEMPLATES, Readable, START_TEMPLATES, TEMPLATE_HINTS, type WorkflowCheck, type WorkflowEntry, WorkflowScan, age, firstLine, progress, recentRuns, repairHint, runFiles } from './homeData.ts';
 import { ConfirmBox, NO_ROOM, blockingErrors, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
 import { type AgentEntry, agentEntries, installedAgents, projectAgents, saveProjectAgent } from './agentLibrary.ts';
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
@@ -193,6 +193,7 @@ export class HomeApp {
   /** What was pushed during each `status` call under way. */
   private readonly inFlight = new Set<Map<string, RunSnapshot | null>>();
   private workflows: WorkflowEntry[] = [];
+  private readonly readable = new Readable();
   private ipc: HomeIpc | null = null;
   private connecting = false;
   /** Why there is no connection. Null as well before the first attempt has ended. */
@@ -376,6 +377,7 @@ export class HomeApp {
     const live = new Set(this.active(null).filter((e) => !before[e.run_id] || sameRun(before[e.run_id]!, e)).map((e) => e.run_id));
     for (const id of [...this.snaps.keys()]) if (!live.has(id)) this.snaps.delete(id);
     this.workflows = this.scan?.read() ?? [];
+    this.readable.forget(); // a report may have been written since
   }
 
   /** Connect to the daemon in the background, only while an active run exists. */
@@ -589,7 +591,7 @@ export class HomeApp {
     section('recent', 'Recent', recent.map((e) => ({
       key: `recent:${e.run_id}`, of: [e], text: runName(e), mark: { glyph: '■', word: 'ended', color: p.dim },
       sub: [...(repo ? [] : [labelOf(e.repo)]), age(this.now() - Date.parse(e.started_at))].filter(Boolean).join(' · '),
-      does: () => (runFiles(e).files.length ? 'summary' : null), enter: () => this.viewRecent(e),
+      does: () => (this.readable.has(e) ? 'summary' : null), enter: () => this.viewRecent(e),
     })));
     return rows;
   }
