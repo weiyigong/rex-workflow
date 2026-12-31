@@ -74,7 +74,7 @@ describe.skipIf(!ok)('UX.4a: the blocks in Rex 1.1', { timeout: 90_000 }, () => 
     expect(l.items.map((i) => [i.run_id, i.node_id, i.pending_gate])).toEqual([['plan', 'plan_gate', true], ['setup', 'installer', false]]);
     const screen = await text(needs);
     expect(screen).toContain('● live');
-    expect(screen).toContain('DECISION');
+    expect(screen).toContain('◇ decision');
     expect(screen).toContain('Run npm install?');
     expect((await cli(e, ['run', 'migrator', '--input', 'sample', '--run-id', 'migrate'])).code).toBe(0);
     await waitFor('the pushed update on the screen', async () => (await text(needs)).includes('Drop the old table?'), 30_000, 100);
@@ -122,7 +122,11 @@ rex.sleep(tonumber(a.t) * 1000)
     const owned = spawn('rex', ['-S', address, '--autostart=false', 'do', owner, `s=${session}`, `b=${needs}`, 't=40'], { env, cwd: base, stdio: 'ignore' });
     try {
       const footer = async () => (await text(needs)).split('\n').at(-1)!;
-      expect(await footer()).toMatch(/enter open.*c canvas.*f filter.*r refresh.*\? help/);
+      const l = await live(needs, 3);
+      await call(needs, 'select', { key: keyOf(l, 'plan') });
+      expect(await footer()).toMatch(/enter canvas · d review · f decisions · r refresh · \? help/);
+      await call(needs, 'select', { key: keyOf(l, 'setup') }); // an agent has a pane as well as a canvas
+      expect(await footer()).toMatch(/enter pane · c canvas · f decisions · r refresh · \? help/);
       await sleep(800);
       await configure('rex.bind("x", "com.rexwf.focus_selected")\nrex.unbind("c", "com.rexwf.focus_selected")\nrex.unbind("r", "com.rexwf.refresh")\n');
       await waitFor('the new keys', async () => /x canvas/.test(await footer()));
@@ -163,8 +167,8 @@ rex.sleep(tonumber(a.t) * 1000)
     const { canvas_block } = await status(e, 'plan');
     // UX.4b: the button of a decision now opens its card here (ux4b.test.ts). A second click on the row, like
     // open_selected, still goes to the canvas.
-    await click(inPlan, 6, await lineOf(inPlan, 'DECISION'));
-    await click(inPlan, 6, await lineOf(inPlan, 'DECISION'));
+    await click(inPlan, 6, await lineOf(inPlan, '◇ decision'));
+    await click(inPlan, 6, await lineOf(inPlan, '◇ decision'));
     await waitFor('the canvas in focus', async () => (await focusedBlock(plan)) === canvas_block);
     expect(await go(inPlan, 'focus_selected')).toMatchObject({ status: 'focused', block_id: canvas_block });
     expect(ipc(e, 'canvas_focus', { canvas_id: canvas_block, run_id: 'plan', node_id: 'plan_gate', iter: 1, pending_gate: true })).toMatchObject({ status: 'current', handled: [canvas_block] });
@@ -243,7 +247,7 @@ rex.sleep(tonumber(a.t) * 1000)
         if (b.label === 'rex-wf canvas') await api('block.close', { session_id, block_id: b.block_id });
     process.kill(pid, 'SIGKILL');
     await waitFor('the offline list', async () => (await list(needs)).link === 'offline');
-    expect(await text(needs)).toMatch(/○ .*as of/);
+    expect(await text(needs)).toMatch(/3 last known +○ offline · \d\d:\d\d/);
     await call(needs, 'refresh');
     await sleep(3000);
     expect(daemonPid(e)).toBeNull();

@@ -177,7 +177,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await shows(b, `Your decision · sign · iter ${n}`);
     await press(b, s, ESC);
     await listed(b, 'no card', (l) => l.deciding === null);
-    await clickOn(b, ' decide ');
+    await clickOn(b, ' review');
     await shows(b, '[ Cancel ]');
     await clickOn(b, '[ Cancel ]');
     await listed(b, 'no card again', (l) => l.deciding === null);
@@ -222,7 +222,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await press(b, s, up('y'), ESC, ESC);
     await listed(b, 'no card', (l) => l.deciding === null);
     await press(b, s, down('y'));
-    await clickOn(b, ' decide ');
+    await clickOn(b, ' review');
     await listed(b, 'the card', (l) => l.deciding);
     await press(b, s, ...repeats('y'), letter('u'), ENTER, { wait: 500 }, ...repeats('y'));
     await shows(b, 'Publish it?');
@@ -370,7 +370,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     const { b, s } = await blockOn('signing', 'home', 'run:signing', { repo: e.repo });
     const keys = (await list(b)).items.map((i) => i.key);
     expect(keys).toEqual(expect.arrayContaining([`signing/sign@${n}`, 'run:signing', wf('review'), wf('wf'), `create:new:${repo}`, `create:template:${repo}`, 'create:demo', 'recent:earlier']));
-    for (const t of ['Needs You (1)', 'Active Runs (1)', 'Saved Workflows (2)', /Recent Runs \(\d+\)/]) await shows(b, t);
+    for (const t of ['Needs you', 'Active runs', 'Workflows', 'Start', 'Recent']) await shows(b, new RegExp(`^  ${t}$`, 'm'));
     const quick = async (key: string, method: 'open_selected' | 'edit_selected') => {
       await call(b, 'select', { key });
       const from = Date.now();
@@ -445,7 +445,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     process.kill(pid, 'SIGKILL');
     await waitFor('the offline list', async () => (await list(b)).link === 'offline');
     const second = await newBlock(session, 'home', { repo: e.repo });
-    await shows(second, /○ daemon not running/);
+    await shows(second, /Home · .*○ offline/);
     expect((await list(second)).items.map((i) => i.key)).toEqual(expect.arrayContaining(['create:demo', 'recent:earlier']));
     await call(second, 'refresh');
     await sleep(4000);
