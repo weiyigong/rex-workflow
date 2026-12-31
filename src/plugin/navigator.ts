@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import { openFloatingPane } from '../canvas/filePane.ts';
 import { needsAttention } from '../schema/attention.ts';
+import type { HoldReason } from '../schema/events.ts';
 import type { FocusTarget, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type PresentationHost, paneEnv } from '../engine/presentationHost.ts';
 import { PAGER_COPY_SH, type PagerCopy, copyForPager } from '../engine/runFiles.ts';
@@ -42,6 +43,11 @@ export const stepName = (s: Step): string => `${s.node.label || s.node.id} · it
 
 /** The agent pane that `open` goes to, if the step has one. */
 export const paneOf = (n: NodeView): string | null => (n.type === 'agent' ? (n.block_id ?? null) : null);
+
+/** Holds that say that this pane is gone, or that the agent in it is. The step keeps the id of the pane. */
+const PANE_GONE: ReadonlySet<string> = new Set<HoldReason>(['dead_agent', 'missing_attach']);
+/** That pane as long as nothing says that it is gone. `open` tries the other ones, too: a pane may be back. */
+export const openPaneOf = (n: NodeView): string | null => (n.holds?.some((h) => PANE_GONE.has(h.reason)) ? null : paneOf(n));
 
 export function focusTargetOf(n: NodeView): FocusTarget {
   const at = { node_id: n.id, iter: n.iter };

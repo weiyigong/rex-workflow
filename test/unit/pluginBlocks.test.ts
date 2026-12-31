@@ -532,6 +532,36 @@ describe('the Monitor', () => {
     expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/plan', 'r1/gate@2', 'r1/work']);
   });
 
+  it.each(['dead_agent', 'missing_attach'])('says of no pane that it is open, and offers none, where the daemon found it gone (%s)', async (reason) => {
+    const held: Partial<NodeView> = { ...WORKING, id: 'held', label: 'Held', block_id: 'block:b', holds: [{ id: 'h', reason, detail: 'pane block:b is gone' }] };
+    const other: Partial<NodeView> = { ...WORKING, holds: [{ id: 'q', reason: 'pane_not_ready', detail: 'a dialog is open' }] };
+    const t = await setup([r1([held, other])]);
+    for (const flavor of ['monitor', 'needs_you']) {
+      const b = await t.open(flavor, flavor, undefined, 132);
+      const row = () => b.lines()[b.line('Held') - 1]!;
+      const [gone, there] = (await b.list()).items.map((i: any) => i.key);
+      await b.call('select', { key: gone });
+      expect(row()).toContain('claude');
+      expect(row()).not.toMatch(/↗|pane *$/);
+      expect(row()).toMatch(/ canvas$/);
+      expect(b.screen()).toContain('pane block:b is gone');
+      expect(b.lines().at(-1)).toMatch(/^ enter canvas · f /);
+      // Asked to open it, it tries the pane all the same: it may be back.
+      await b.go('open_selected');
+      expect(t.went.at(-1)).toEqual(['open', flavor, gone]);
+      await b.call('select', { key: there });
+      expect(b.lines()[b.line('Worker') - 1]).toMatch(flavor === 'monitor' ? /claude ↗.* pane$/ : / pane$/);
+      expect(b.lines().at(-1)).toMatch(/^ enter pane · c canvas/);
+    }
+    // Without the daemon there is no canvas to go to either.
+    t.daemon.up = false;
+    t.daemon.conns[0]!.drop();
+    await vi.waitFor(() => expect(t.feed.link).toBe('offline'));
+    const b = await t.open('late', 'monitor', undefined, 132);
+    await b.call('select', { key: 'r1/held' });
+    expect(b.lines().at(-1)).not.toContain('enter');
+  });
+
   it('without a run, shows all active ones under their names, and headers cannot be selected', async () => {
     const t = await setup([r1(), r2()]);
     const b = await t.open('m', 'monitor');

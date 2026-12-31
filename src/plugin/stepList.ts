@@ -15,7 +15,7 @@ import { BoundInput, blockTerm, boundedSize } from './blockTerm.ts';
 import { CardPanel } from './cardPanel.ts';
 import type { DaemonFeed } from './daemonFeed.ts';
 import { ACTIONS, type ActionName, Keymap, MAX_PATH, MAX_TEXT, isAction, listCan } from './keymap.ts';
-import { type Navigator, type Outcome, type Step, isPendingGate, paneOf, stepToShow } from './navigator.ts';
+import { type Navigator, type Outcome, type Step, isPendingGate, openPaneOf, stepToShow } from './navigator.ts';
 import { type BlockContext, type BoundAction, type KeyBinding, MethodError, type PluginBlock, type Size } from './rexProtocol.ts';
 
 /** Goes somewhere. */
@@ -60,7 +60,7 @@ export const stepEntry = (step: Step): Entry => {
   const name = n.label || n.id;
   return {
     key, run, name, step,
-    verb: paneOf(n) ? 'pane' : 'canvas',
+    verb: openPaneOf(n) ? 'pane' : 'canvas',
     data: {
       kind: 'step', run_id: run.run_id, workflow: run.workflow, node_id: n.id, iter: n.iter, label: name, type: n.type, status: n.status,
       provider: n.provider ?? null, reason: attentionReason(n), pending_gate: isPendingGate(n), block_id: n.block_id ?? null, started_at: n.started_at ?? null,
@@ -240,7 +240,7 @@ export abstract class StepListBlock implements PluginBlock {
   private reaches(e: Entry, where: Where): boolean {
     if (typeof this.way(e, where) === 'string') return false;
     const { step } = e;
-    if (!step || e.ways?.[where] || (where === 'open' && paneOf(step.node))) return true;
+    if (!step || e.ways?.[where] || (where === 'open' && openPaneOf(step.node))) return true;
     return this.feed.link === 'live' && step.run.state !== 'ended' && step.node.iter > 0; // the daemon finds the canvas
   }
 

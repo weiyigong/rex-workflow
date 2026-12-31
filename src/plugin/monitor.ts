@@ -5,7 +5,7 @@ import { drawRunRow, runColumns } from '../canvas/listView.ts';
 import { needsAttention, repoLabels, runName, stepNames } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { signalHelp } from '../schema/signal.ts';
-import { type Step, isLive, isPendingGate, paneOf } from './navigator.ts';
+import { type Step, isLive, isPendingGate, openPaneOf } from './navigator.ts';
 import { byStart } from './needsYou.ts';
 import type { BlockContext } from './rexProtocol.ts';
 import { type BlockDeps, type Identity, type Line, StepListBlock, stepEntry } from './stepList.ts';
@@ -102,14 +102,14 @@ export class MonitorBlock extends StepListBlock {
     const names = runs.map(nameOf);
     return runs.flatMap((run, nth): Line[] => {
       const states = statesOf(run);
-      const openPanes = new Set(run.nodes.flatMap((n) => (isLive(n) && paneOf(n)) || []));
+      const openPanes = new Set(run.nodes.flatMap((n) => (isLive(n) && openPaneOf(n)) || []));
       const steps = monitorSteps(run, this.filter).flatMap((step): Line[] => {
         const entry = stepEntry(step);
         // Under a step that waits for a signal, the command that sends it: nothing else tells what to do there.
         const help = step.node.wait && signalHelp(step.node.wait);
         const how = help ? [...commandLines(help.command, this.scr.cols - 6), ...(help.fill ? wrap(help.fill, this.scr.cols - 6) : [])] : [];
         return [
-          { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, p, r, cols, { ...step.node, state: states.get(step.node.id) }, y, selected, this.clock(), { names: called.get(run), openPanes }) },
+          { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, p, r, cols, { ...step.node, state: states.get(step.node.id) }, y, selected, this.clock(), { names: called.get(run), ...(openPaneOf(step.node) ? { openPanes } : {}) }) },
           ...how.map((text, i): Line => ({ selectable: false, entry, draw: (r, y, { selected }) => void this.scr.text(/[^ ]\\$/.test(how[i - 1] ?? '') ? r.x : r.x + 4, y, text, selected ? { fg: p.sel.pillFg, bg: p.selBg } : { fg: p.dim }) })), // a word that goes on starts at the edge: a space before it would break the command
         ];
       });
