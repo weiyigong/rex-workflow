@@ -199,6 +199,8 @@ export class HomeApp {
    * then on the daemon has to go on telling the same one: another start is another run, however close.
    */
   private readonly paired = new Map<string, { entry: RunStart; run: RunStart }>();
+  /** Runs that ended, as the registry has them, whose id another run was seen to have. That holds until the registry has another one. */
+  private readonly outdated = new Map<string, RunStart>();
   /** What was pushed during each `status` call under way. */
   private readonly inFlight = new Set<Map<string, RunSnapshot | null>>();
   private workflows: WorkflowEntry[] = [];
@@ -388,6 +390,7 @@ export class HomeApp {
         if (!e || (s ? !this.ipc && !isRegistered(e, s) : before[id] && !sameRun(before[id], e))) this.snaps.delete(id);
       }
       for (const id of [...this.paired.keys()]) if (!live.has(id)) this.paired.delete(id);
+      for (const [id, e] of [...this.outdated]) if (!this.index[id] || !sameRun(e, this.index[id])) this.outdated.delete(id);
     } catch (e) {
       this.registryError = firstLine((e as Error).message);
     }
@@ -518,10 +521,12 @@ export class HomeApp {
     return s;
   }
 
-  /** The daemon has another run now with the id of `e`, which ended: what there is to read under that id is of the other one. */
+  /** The daemon told of another run with the id of `e`, which ended: what there is to read under that id is of the other one. */
   private reused(e: RunIndexEntry): boolean {
     const s = this.snaps.get(e.run_id);
-    return !!this.ipc && !!s && s.state !== 'ended' && !sameRun(e, s);
+    if (s && !sameRun(e, s)) this.outdated.set(e.run_id, e);
+    const old = this.outdated.get(e.run_id);
+    return !!old && sameRun(old, e);
   }
 
   private buildRows(): Row[] {
@@ -1263,6 +1268,10 @@ export class HomeApp {
   }
 
   private viewRecent(e: RunIndexEntry): HomeExit | void {
+    if (this.reused(e)) {
+      this.lose();
+      return this.render();
+    }
     const paths = entryPaths(e);
     const { files, root } = runFiles(e);
     if (!files.length) return this.flash(`${e.run_id}: no summary yet (${e.artifacts_dir ? paths.summaryFile : path.relative(e.repo, paths.summaryFile)})`, true);

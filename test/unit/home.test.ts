@@ -2196,6 +2196,72 @@ describe('a selected row that goes away', () => {
     expect(dump(a).join('\n')).toContain(`● running   ${A}`);
   });
 
+  describe('a run that ended, once the daemon told of another one with its id', () => {
+    const later = (state: string) => snap(A, repo, [], { started_at: '2026-12-20T11:01:30Z', state });
+    /** Two runs are listed, and there is something to read under the id of the one that ended. */
+    const setup = (o: object = {}) => {
+      const c = home({ index: [entry(A, repo, { status: 'ended', started_at: '2026-12-20T11:00:00Z' }), entry(B, repo)], ...o });
+      const { summaryFile } = new RunPaths(repo, A);
+      fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
+      fs.writeFileSync(summaryFile, 'Of the other one.\n');
+      return c;
+    };
+    const hidden = async (a: any) => {
+      expect(dump(a).join('\n')).not.toContain('■');
+      a.message = null;
+      await lost(a, A);
+    };
+
+    it.each(['running', 'ended'])('is not to be read, also before the first answer about all runs is there (%s)', async (state) => {
+      let answer!: (r: { runs: RunSnapshot[] }) => void;
+      let tell!: (e: unknown) => void;
+      const ipc = { call: async (m: string) => (m === 'status' ? new Promise((r) => (answer = r)) : { ok: true }), onEvent: (fn: typeof tell) => (tell = fn), close() {} };
+      const { a } = setup({ opts: { connect: async () => ipc as unknown as HomeIpc } });
+      a.closedP = new Promise(() => {}); // as while it runs
+      await select(a, A);
+      a.maybeConnect();
+      await vi.waitFor(() => expect(answer).toBeDefined());
+      tell({ event: 'run_update', run_id: A, snapshot: later(state) });
+      expect(a.ipc).toBeNull();
+      await hidden(a);
+      answer({ runs: [snap(B, repo, [])] });
+      await vi.waitFor(() => expect(a.ipc).toBe(ipc));
+      await hidden(a);
+    });
+
+    it('is not to be read when that one has ended, too, whatever is or is not told of it after that', async () => {
+      const { a, index } = setup({ live: true });
+      await select(a, A);
+      a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: later('ended') });
+      await hidden(a);
+      a.refresh();
+      await hidden(a);
+      a.setSnaps(new Map([[B, snap(B, repo, [])]]));
+      await hidden(a);
+      a.onIpcEvent({ event: 'run_removed', run_id: A });
+      await hidden(a);
+      a.lost(a.ipc, 'daemon connection closed');
+      a.refresh();
+      await hidden(a);
+      // The registry has the other one now: that is to be read.
+      index[A] = entry(A, repo, { status: 'ended', started_at: '2026-12-20T11:01:30Z' });
+      a.refresh();
+      await select(a, A);
+      await a.onKey(named('enter'));
+      expect(a.result).toMatchObject({ kind: 'pager' });
+    });
+
+    it('is looked at once more before its files are', async () => {
+      const { a } = setup({ live: true });
+      await select(a, A);
+      const { enter } = a.selected();
+      a.snaps.set(A, later('ended'));
+      expect(enter()).toBeUndefined();
+      await hidden(a);
+      expect(a.closed).toBe(false);
+    });
+  });
+
   it('a run without a start in the registry is the one that the daemon has, until that one has another start', async () => {
     const { a } = home({ index: [entry(A, repo, { started_at: '' })], live: true });
     await a.onKey(named('home'));
