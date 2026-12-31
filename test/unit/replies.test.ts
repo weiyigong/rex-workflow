@@ -246,6 +246,33 @@ describe('the latest answer', () => {
     expect(await save('codex', [...PROMPTED.codex, '• Done.', '• Worked for 5s', '', '  Worked for 5s • 6:46 PM', ...BOX.codex])).toBe('• Done.\n• Worked for 5s');
   });
 
+  // Seen live: Codex 0.180.0 puts it above the final answer of a longer turn.
+  describe.each(['▸ Worked for 32s • 7:44 PM', '  Worked for 32s • 7:44 PM'])('codex: "%s" above the answer', (timer) => {
+    const answer = ['• Two findings:', '', '  · one', '  • two'];
+    const under = '  Worked for 1m 2s • 7:45 PM';
+
+    it.each([['', [timer, '']], ['without a gap', [timer]], ['twice', [timer, '', timer, '', '']]])('is not part of it %s', (_n, above) => {
+      for (const below of [[], ['', under]]) for (const box of [BOX.codex, []]) {
+        const screen = [...above, ...answer, ...below];
+        const [n, first] = [PROMPTED.codex.length, above.length];
+        expect(lastAnswer([...PROMPTED.codex, ...screen, ...box], 'codex')).toEqual({ from: n + first, to: n + first + 3, found: true });
+        expect(lastAnswer([...screen, ...box], 'codex')).toEqual({ from: first, to: first + 3, found: false }); // the prompt was not copied
+      }
+    });
+
+    it('nor of what is kept when nothing follows the last prompt', () => {
+      expect(kept('codex', [timer, '', ...answer, '', '› Say it', ...BOX.codex])).toEqual([...answer, '', '› Say it']);
+    });
+
+    it('stays where it is not the first line', () => {
+      expect(kept('codex', [...PROMPTED.codex, '• Ran ls', '', timer, '', ...answer, ...BOX.codex])).toEqual(['• Ran ls', '', timer, '', ...answer]);
+    });
+  });
+
+  it.each(['▸ Worked for 5 years at Acme', '▸ Worked for 32s', '▸ Worked for 32s • failed twice', '▸ A point', 'Worked for 32s', 'Worked for 32s • 7:44 PM', '• Worked for 32s • 7:44 PM', '· Worked for 32s • 7:44 PM'])('codex: "%s" as the first line of an answer stays', (line) => {
+    for (const before of [PROMPTED.codex, []]) expect(kept('codex', [...before, line, '', '• More.', ...BOX.codex])).toEqual([line, '', '• More.']);
+  });
+
   it('a line like that in the middle of an answer stays', () => {
     const answer = ['⏺ It said:', '✻ Worked for 12s', '  and stopped.'];
     expect(kept('claude', [...PROMPTED.claude, ...answer, '', '✻ Worked for 3s', ...BOX.claude])).toEqual(answer);

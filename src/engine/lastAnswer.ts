@@ -10,7 +10,7 @@ export interface Excerpt {
   /** The lines proposed, both included; none (`to` before `from`) when all there is, is the input box. */
   from: number;
   to: number;
-  /** `from` is where the latest answer starts; false: that was not recognised, and `from` is 0. */
+  /** `from` is where the latest answer starts; false: that was not recognised, and all of the text is proposed. */
   found: boolean;
 }
 
@@ -19,8 +19,9 @@ const PROMPT: Record<Provider, RegExp> = { claude: /^[❯>](\s|$)/, codex: /^›
 const TOOK = String.raw`\d+[dhms](?:\s+\d+[dhms])*`;
 const CLOCK = String.raw`(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?`;
 /**
- * The line under a finished turn: `✻ Baked for 13m 54s · done 11:46 AM`, `  Worked for 1s • 6:46 PM`. Only what no
- * answer is likely to end with: not a bullet (`·`, `•`), nor a time without the clock where the CLI always has it.
+ * The line under a finished turn: `✻ Baked for 13m 54s · done 11:46 AM`, `  Worked for 1s • 6:46 PM`; Codex also puts
+ * it above a final answer. Only what no answer is likely to start or end with: not a bullet (`·`, `•`), nor a time
+ * without the clock where the CLI always has it.
  */
 const TIMER: Partial<Record<Provider, RegExp>> = {
   claude: new RegExp(String.raw`^[✻✽✶✳✢]\s+\p{Lu}[\p{L}'-]+\s+for\s+${TOOK}(?:\s*·\s*done\s+${CLOCK})?\s*$`, 'u'),
@@ -44,14 +45,15 @@ export function lastAnswer(lines: readonly string[], provider: Provider | null):
   for (let i = to; i >= 0 && sent < 0; i--) if (typed(lines[i]!, prompt)) sent = i;
   // Agy's mark is also a Markdown quote's: a prompt next to a divider is one for certain, so it wins.
   if (provider === 'agy') for (let i = to; i > 0; i--) if (typed(lines[i]!, prompt) && RULE.test(lines[i - 1]!)) { sent = i; break; }
-  if (sent < 0) return { from: 0, to: aboveTimers(lines, 0, to, provider), found: false };
+  if (sent < 0) return { from: belowTimers(lines, 0, to, provider), to: aboveTimers(lines, 0, to, provider), found: false };
   // The prompt's further lines are indented under it; the answer starts at the margin (agy: after a gap).
   let from = sent + 1;
   if (provider === 'agy') {
     while (from <= to && !blank(lines[from]!) && !RULE.test(lines[from]!)) from++;
     while (from <= to && (blank(lines[from]!) || RULE.test(lines[from]!))) from++;
   } else while (from <= to && /^(\s|$)/.test(lines[from]!)) from++;
-  return from <= to ? { from, to: aboveTimers(lines, from, to, provider), found: true } : { from: 0, to, found: false };
+  if (from > to) return { from: belowTimers(lines, 0, to, provider), to, found: false };
+  return { from: belowTimers(lines, from, to, provider), to: aboveTimers(lines, from, to, provider), found: true };
 }
 
 /** `to` without the timer lines there and the gaps around them; as it is when that would leave nothing. */
@@ -59,6 +61,13 @@ function aboveTimers(lines: readonly string[], from: number, to: number, provide
   let end = to;
   while (end >= from && (blank(lines[end]!) || TIMER[provider]?.test(lines[end]!))) end--;
   return end >= from ? end : to;
+}
+
+/** `from` without the timer lines there and the gaps under them; as it is when that would leave nothing. */
+function belowTimers(lines: readonly string[], from: number, to: number, provider: Provider): number {
+  let start = from;
+  while (start <= to && (TIMER[provider]?.test(lines[start]!) || (start > from && blank(lines[start]!)))) start++;
+  return start <= to ? start : from;
 }
 
 const blank = (l: string) => !l.trim();
