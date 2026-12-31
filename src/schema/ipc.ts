@@ -41,8 +41,8 @@ export interface RunRef {
 
 /**
  * The one run that a control is meant for, as the snapshot it was chosen on told it: another run may have got the id
- * since. `expected_started_at` is `RunSnapshot.started_at`, when the run began by its own log. (What runs.json says is
- * when the id was reserved, a little earlier.) The daemon refuses a control without them.
+ * since. `expected_started_at` is `RunSnapshot.started_at`, when the run began by its own log. (runs.json says the same,
+ * but for a run made by an older version: there it is a little earlier.) The daemon refuses a control without them.
  */
 export interface RunTarget extends RunRef {
   expected_repo: string;

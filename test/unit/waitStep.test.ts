@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseSignalArgs } from '../../src/cli/signal.ts';
 import { RunCore } from '../../src/engine/core.ts';
 import { Daemon, type DaemonOptions } from '../../src/engine/daemon.ts';
 import { readEvents } from '../../src/engine/eventLog.ts';
@@ -593,6 +594,12 @@ describe('what the daemon is asked', () => {
     expect(await ask({ expected_started_at: began })).toMatchObject({ status: 'delivered' });
     expect(await ask()).toMatchObject({ status: 'duplicate' });
     expect(await ask({ expected_started_at: null })).toMatchObject({ status: 'duplicate' });
+  });
+
+  it('a signal with the start that runs.json gives is taken', async () => {
+    const { d } = await waiting({ data_schema: undefined });
+    const { json: _, ...req } = parseSignalArgs(['--run', 'asked', '--started-at', readRunsIndex().asked!.started_at, '--node', 'w', '--iter', '1', '--signal-id', 's']);
+    expect(await d.handle('signal', req, null)).toMatchObject({ status: 'delivered' });
   });
 
   it('data that is no object is refused, and the id is still free; none at all is no data', async () => {

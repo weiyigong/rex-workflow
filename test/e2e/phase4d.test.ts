@@ -111,7 +111,9 @@ describe.skipIf(!ok)('Phase 4d acceptance (isolated Rex)', () => {
     await refused(signal(e, 'tell', 1, 'sig-1', '--data', 'more=1'), 'more');
     expect(completed(e, 'tell')).toEqual([]);
     await refused(signal(e, 'tell', 1, 'sig-1', ...GOOD, '--started-at', '2020-01-01T00:00:00.000Z'), 'a different run now has the id tell');
-    const first = await signal(e, 'tell', 1, 'sig-1', '--started-at', snap.started_at!, ...GOOD, '--summary', 'all green');
+    const { started_at } = JSON.parse(fs.readFileSync(path.join(e.env.REX_WF_STATE_DIR!, 'runs.json'), 'utf8')).runs.tell as { started_at: string };
+    expect(started_at).toBe(snap.started_at);
+    const first = await signal(e, 'tell', 1, 'sig-1', '--started-at', started_at, ...GOOD, '--summary', 'all green');
     expect(first, first.stderr).toMatchObject({ code: 0, stdout: 'delivered: ci.finished to ci iteration 1 of tell\n' });
     const again = await signal(e, 'tell', 1, 'sig-1', ...GOOD, '--json');
     expect([again.code, JSON.parse(again.stdout)]).toMatchObject([0, { status: 'duplicate', node: 'ci', iter: 1, signal: 'ci.finished', signal_id: 'sig-1' }]);

@@ -3479,7 +3479,7 @@ export interface ExpectedPlan {
   scripts?: Record<string, ScriptDigest[]>;
 }
 
-/** `started_at`: by its own log. With the id and the repository it tells the run from any other one, also from a later one with the same id. */
+/** `started_at`: by its own log, and the same in runs.json. With the id and the repository it tells the run from any other one, also from a later one with the same id. */
 export interface CreatedRun {
   paths: RunPaths;
   started_at: string;
@@ -3517,7 +3517,8 @@ export async function createRun(o: {
   const paths = new RunPaths(o.repo, o.runId, o.worktreesRoot, place.artifacts_dir);
   // Claims the id atomically across repos and creates paths.runDir, which is private; throws if the id is taken.
   // (Synchronous, first: nothing else may write into a just-deleted folder of the same id before it is claimed.)
-  reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: nowIso(), rex_session: null, worktrees_root: o.worktreesRoot, ...place });
+  const startedAt = nowIso(); // one time for runs.json and the log: either may be used to say which run is meant
+  reserveRunId({ run_id: o.runId, repo: o.repo, workflow: o.workflow.name, status: 'active', started_at: startedAt, rex_session: null, worktrees_root: o.worktreesRoot, ...place });
   try {
     // Read (and check) everything the run is pinned to before anything is written; drift throws,
     // and the catch below unregisters the id and removes the folder: nothing is left behind.
@@ -3563,7 +3564,7 @@ export async function createRun(o: {
     if (o.workflow.notifications.length) createDeliveryFile(paths.hookDeliveriesFile, o.runId);
     const log = EventLog.open(paths.eventsFile);
     try {
-      const { at } = log.append({
+      log.append({
         t: 'run_started',
         run_id: o.runId,
         workflow_name: o.workflow.name,
@@ -3580,8 +3581,8 @@ export async function createRun(o: {
         workflow_sha256: sha256(JSON.stringify(o.workflow)),
         bin: binPath(),
         path: o.path !== undefined ? o.path : (process.env.PATH ?? null),
-      });
-      return { paths, started_at: at };
+      }, startedAt);
+      return { paths, started_at: startedAt };
     } finally {
       log.close();
     }

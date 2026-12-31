@@ -17,6 +17,7 @@ import { WorkflowDoc } from '../../src/canvas/editor.ts';
 import { palette, statusStyle } from '../../src/canvas/renderer.ts';
 import { Term } from '../../src/canvas/term.ts';
 import { RunCore } from '../../src/engine/core.ts';
+import { startedAtOf } from '../../src/engine/eventLog.ts';
 import { RunHost, createRun } from '../../src/engine/reconciler.ts';
 import type { RexClient } from '../../src/engine/rexClient.ts';
 import { findRunRepo, readRunsIndex } from '../../src/engine/runsIndex.ts';
@@ -105,6 +106,23 @@ describe('createRun reserves the run id atomically (reserveRunId)', () => {
     const repo = makeRepo();
     await createRun({ ...base, workflow: loadTemplate('solo'), repo, runId: 'half', worktreesRoot: tmp() });
     expect(readRunsIndex().half!.repo).toBe(repo);
+  }, 20_000);
+
+  it('runs.json, the log, the snapshot and the caller are told one and the same start, however long the creation takes', async () => {
+    const repo = makeRepo();
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-01-01T00:00:00.000Z') });
+    try {
+      // Read once the id is reserved, before run_started is logged.
+      const slow = { get base() { return void vi.setSystemTime(Date.now() + 54); } };
+      const made = await createRun({ ...base, workflow: loadTemplate('solo'), repo, runId: 'demo', worktreesRoot: tmp(), expect: slow });
+      expect(Date.now()).toBeGreaterThan(Date.parse(made.started_at));
+      const host = RunHost.open(repo, 'demo', { rex: sessionRex(() => Promise.reject(new Error('unused'))).rex });
+      const seen = host.snapshot().started_at;
+      host.dispose();
+      expect([readRunsIndex().demo!.started_at, startedAtOf(made.paths.eventsFile), seen]).toEqual([made.started_at, made.started_at, made.started_at]);
+    } finally {
+      vi.useRealTimers();
+    }
   }, 20_000);
 });
 
