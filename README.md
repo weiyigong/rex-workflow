@@ -1121,7 +1121,7 @@ After `rex config reload` Rex has four more block types:
 | Block | What it shows |
 |---|---|
 | **Workflow: Home** (`com.rexwf.home`) | What needs you, active runs, saved workflows, ways to create one, and recent runs. `{"repo":"<folder>"}` limits all but what needs you to one repository. Without it, you see the active and recent runs of all, and the workflows of those used last. |
-| **Workflow: Needs You** (`com.rexwf.needs_you`) | Decisions, blocked or quiet agents, holds and stalled runs, in all repositories, and for how long each step has waited. With active runs in several repositories, it says which one each is in. |
+| **Workflow: Needs You** (`com.rexwf.needs_you`) | Decisions, blocked or quiet agents, holds and stalled runs, in all repositories, and for how long a decision or a hold has waited. With active runs in several repositories, it says which one each is in. |
 | **Workflow: Monitor** (`com.rexwf.monitor`) | The live steps of one run (`{"run":"<id>"}`), or of all active runs: state, time, provider and what each waits for. |
 | **Workflow: Canvas** (`com.rexwf.canvas`) | The canvas of one run (`{"run":"<id>"}`), or of the active run when you name none. |
 

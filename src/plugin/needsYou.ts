@@ -1,6 +1,6 @@
 /** The Needs You block: what waits for the user in all runs. */
-import { type Screen, fit } from '../canvas/buffer.ts';
-import { waitAge } from '../canvas/graphModel.ts';
+import { type Screen, fit, textWidth } from '../canvas/buffer.ts';
+import { elapsedMs, waitAge, waitAgeHolds } from '../canvas/graphModel.ts';
 import type { Palette } from '../canvas/renderer.ts';
 import { attentionReason, isStalled, needsAttention, runName } from '../schema/attention.ts';
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
@@ -26,16 +26,33 @@ export function waiting(runs: Iterable<RunSnapshot>, decisionsOnly = false): Wai
   ]);
 }
 
-/** What to call each of these repositories: its folder, with as many of those above it as tell it from the others. */
-export function repoLabels(repos: Iterable<string>): Map<string, string> {
-  const all = [...new Set(repos)];
-  const end = (repo: string, n: number) => repo.split('/').filter(Boolean).slice(-n).join('/');
-  return new Map(all.map((repo) => {
-    let n = 1;
-    while (end(repo, n) !== end(repo, Infinity) && all.some((o) => o !== repo && end(o, n) === end(repo, n))) n++;
-    return [repo, end(repo, n)];
-  }));
+/**
+ * Since when a step has waited for the user. Null when nothing says so: an agent that asks or has gone quiet worked
+ * before that, and its step has only the time it began. Older daemons do not say when a hold was raised.
+ */
+export function waitsSince(n: NodeView): string | null {
+  if (n.holds?.length) return n.holds.flatMap((h) => h.at ?? []).sort()[0] ?? null;
+  return isPendingGate(n) ? (n.started_at ?? null) : null;
 }
+
+/**
+ * What to call each of these repositories: its folder, with as many of those above it as tell it from the others. Two
+ * spellings of a path have one name. By the paths alone, as it is asked with every change.
+ */
+export function repoLabels(repos: Iterable<string>): Map<string, string> {
+  const paths = new Map([...repos].map((repo) => [repo, repo.split('/').filter(Boolean)]));
+  const end = (folders: string[], n: number) => folders.slice(-n).join('/');
+  const name = (repo: string, folders: string[]): string => {
+    if (!folders.length) return repo ? '/' : 'unknown repository';
+    let n = 1;
+    while (n < folders.length && [...paths.values()].some((o) => end(o, n) === end(folders, n) && end(o, Infinity) !== end(folders, Infinity))) n++;
+    return end(folders, n);
+  };
+  return new Map([...paths].map(([repo, folders]) => [repo, name(repo, folders)]));
+}
+
+/** The repositories that a list of what waits is about: of all the runs, also of those where nothing does. */
+export const activeRepos = (runs: Iterable<RunSnapshot>): string[] => [...runs].filter((r) => r.state !== 'ended').map((r) => r.repo);
 
 const TAG: Record<Need, string> = { decision: 'DECISION', agent: 'AGENT', hold: 'HOLD', stalled: 'STALLED' };
 const TONE = { decision: 'gate', agent: 'quiet', hold: 'needs', stalled: 'needs' } as const satisfies Record<Need, keyof Palette>;
@@ -55,22 +72,33 @@ export function needLines({ run, node }: Waiting, { scr, p: plain, toRun, now }:
     data: { kind: 'stalled', run_id: run.run_id, workflow: run.workflow, repo: run.repo },
   };
   const need = node ? needOf(node) : 'stalled';
+  const since = node && waitsSince(node);
+  const waited = () => elapsedMs(since, now());
   const where = [
     ...(repo ? [repo] : []), ...(node ? [runName(run)] : []), ...(node && node.iter > 1 ? [`iter ${node.iter}`] : []), ...(node?.provider ? [node.provider] : []),
-  ];
+  ].join(' · ');
   const why = node ? attentionReason(node) : 'Nothing in the run can go on. Open its canvas to recover it';
   return [
     {
       selectable: true,
       entry,
+      refreshIn: () => {
+        const ms = waited();
+        return ms === null ? null : waitAgeHolds(ms);
+      },
       draw: (r, y, { selected }) => {
         const p = selected ? plain.sel : plain;
         const bg = selected ? p.selBg : null;
         scr.text(r.x, y, selected ? '› ' : '  ', { fg: p.accent, bg });
+        const ms = waited();
+        const age = ms === null ? '' : ` · ${waitAge(ms)}`;
+        // The names give way, not the time.
+        const end = r.x + r.w - textWidth(age);
         let x = scr.text(r.x + 2, y, TAG[need], { fg: p[TONE[need]], bold: true, bg }) + 1;
-        x = scr.text(x, y, fit(entry.name, r.w - x), { bold: true, bg }) + 1;
-        const age = node ? waitAge(node, now()) : '';
-        scr.text(x, y, fit([...where, ...(age ? [age] : [])].join(' · '), r.x + r.w - x), { fg: p.dim, bg });
+        x = scr.text(x, y, fit(entry.name, end - x), { bold: true, bg });
+        const place = fit(where, end - x - 1);
+        if (place) x = scr.text(x + 1, y, place, { fg: p.dim, bg });
+        scr.text(x, y, fit(age, r.x + r.w - x), { fg: p.dim, bg });
       },
     },
     {
@@ -105,13 +133,9 @@ export class NeedsYouBlock extends StepListBlock {
     return this.filter ? 'No decision waits for you.' : 'Nothing needs you.';
   }
 
-  protected ticking(): boolean {
-    return waiting(this.active(), this.filter).some(({ node }) => !!node && waitAge(node, this.now()) !== '');
-  }
-
   protected build(): Line[] {
-    const runs = this.active();
-    const labels = repoLabels(runs.map((r) => r.repo));
-    return waiting(runs, this.filter).flatMap((w) => needLines(w, { scr: this.scr, p: this.p, toRun: (run) => this.toRun(run), now: this.now }, labels.size > 1 ? labels.get(w.run.repo) : undefined));
+    const labels = repoLabels(activeRepos(this.feed.runs.values()));
+    const several = new Set(labels.values()).size > 1;
+    return waiting(this.feed.runs.values(), this.filter).flatMap((w) => needLines(w, { scr: this.scr, p: this.p, toRun: (run) => this.toRun(run), now: this.now }, several ? labels.get(w.run.repo) : undefined));
   }
 }

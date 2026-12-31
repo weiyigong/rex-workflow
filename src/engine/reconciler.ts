@@ -3228,7 +3228,7 @@ export class RunHost {
       const l = this.live.get(def.id);
       // An ended run waits on nobody: its open gates and holds are no longer actionable (or notified),
       // and what was still running is no longer tracked (agents are never killed: SPEC §3).
-      const holds = s.ended ? [] : [...s.holds.values()].filter((h) => h.node === def.id).map((h) => ({ id: h.id, seq: h.seq, reason: h.reason, detail: h.detail }));
+      const holds = s.ended ? [] : [...s.holds.values()].filter((h) => h.node === def.id).map((h) => ({ id: h.id, seq: h.seq, reason: h.reason, detail: h.detail, at: h.at }));
       let status: string = n.phase;
       let detail: string | null = null;
       if (n.phase === 'active' && s.ended) status = 'cancelled';
@@ -3309,7 +3309,7 @@ export class RunHost {
         priority: portPriority(this.core.graph.nodes.get(e.from), e.port),
         ...(e.raw.label ? { label: e.raw.label } : {}),
       })),
-      holds: [...s.holds.values()].map((h) => ({ id: h.id, seq: h.seq, node: h.node, reason: h.reason, detail: h.detail })),
+      holds: [...s.holds.values()].map((h) => ({ id: h.id, seq: h.seq, node: h.node, reason: h.reason, detail: h.detail, at: h.at })),
       transitions: [...s.transitions],
       warnings: [...this.warnings],
       paused: s.paused,

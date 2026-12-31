@@ -59,6 +59,8 @@ export interface Line {
   selectable: boolean;
   entry: Entry | null;
   draw(r: Rect, y: number, look: { selected: boolean; hover: boolean }): void;
+  /** Milliseconds until a time on this line says something else. Null, as without it: there is none. */
+  refreshIn?: (() => number | null) | undefined;
 }
 
 /** All that is saved: how the block looks, nothing about what the runs do. */
@@ -155,8 +157,10 @@ export abstract class StepListBlock implements PluginBlock {
   protected abstract build(): Line[];
   /** Shown instead of an empty list. */
   protected abstract empty(): string;
-  /** Whether a time on the screen is running. */
-  protected abstract ticking(): boolean;
+  /** Milliseconds until a time on the screen says something else, wherever the list is scrolled to. A single line has its own. */
+  protected refreshIn(): number | null {
+    return null;
+  }
   protected abstract filterName(): string;
   /** After each change of the runs, before the list is built. */
   protected observe(): void {}
@@ -696,11 +700,22 @@ export abstract class StepListBlock implements PluginBlock {
     ];
   }
 
-  /** Draw again when a time on the screen, or the message, runs out. No timer while nothing does. */
+  /** Milliseconds until something on the screen changes by itself: a time that shows, or the end of the message. */
+  private changesIn(): number | null {
+    const { scroll } = this.list;
+    const shown = this.lines.slice(scroll, scroll + this.listRect().h);
+    const waits = [
+      ...(this.feed.link === 'live' ? [this.refreshIn(), ...shown.map((l) => l.refreshIn?.() ?? null)] : []),
+      this.message && Math.max(1, this.message.until - this.now()),
+    ].filter((ms) => ms !== null);
+    return waits.length ? Math.min(...waits) : null;
+  }
+
+  /** Draw again when that is. No timer while nothing does. */
   private schedule(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    const waits = [...(this.ticking() && this.feed.link === 'live' ? [1000] : []), ...(this.message ? [Math.max(1, this.message.until - this.now())] : [])];
-    if (waits.length) this.timer = setTimeout(() => this.draw(), Math.min(...waits));
+    const ms = this.changesIn();
+    if (ms !== null) this.timer = setTimeout(() => this.draw(), ms);
   }
 }

@@ -65,69 +65,180 @@ describe('Needs You', () => {
     expect(b.screen()).toMatch(/DECISION Plan gate wf · r1 · iter 2/);
   });
 
+  it('in Home, too, where the other one of that name is what Home is for', async () => {
+    const other = run('r2', [GATE], { repo: '/b/app' });
+    const t = await setup([run('r1', [WORKING], { repo: '/a/app' }), other]);
+    const h = await t.open('h', 'home', { repo: '/a/app' });
+    expect(h.screen()).toMatch(/DECISION Plan gate b\/app · wf · r2/);
+    // Also with no run of its own.
+    t.daemon.push(run('r1', [], { repo: '/a/app', state: 'ended' }));
+    await settle();
+    expect(h.screen()).toContain('No run is active.');
+    expect(h.screen()).toMatch(/DECISION Plan gate b\/app · wf · r2/);
+    const alone = await t.open('x', 'home', { repo: '/a/web' });
+    expect(alone.screen()).toMatch(/DECISION Plan gate app · wf · r2/);
+  });
+
   it('takes as many folders for a name as it needs, and no more', () => {
-    expect(Object.fromEntries(repoLabels(['/x/a/app', '/y/a/app', '/y/b/app', '/y/b/app', '/y/web', '/app']))).toEqual({ '/x/a/app': 'x/a/app', '/y/a/app': 'y/a/app', '/y/b/app': 'b/app', '/y/web': 'web', '/app': 'app' });
-    expect(repoLabels([]).size).toBe(0);
+    const of = (...repos: string[]) => Object.fromEntries(repoLabels(repos));
+    expect(of('/x/a/app', '/y/a/app', '/y/b/app', '/y/b/app', '/y/web', '/app')).toEqual({ '/x/a/app': 'x/a/app', '/y/a/app': 'y/a/app', '/y/b/app': 'b/app', '/y/web': 'web', '/app': 'app' });
+    expect(of('/a/app', '/a/app/', '/a//app')).toEqual({ '/a/app': 'app', '/a/app/': 'app', '/a//app': 'app' });
+    expect(of('/', '//', '', '/a')).toEqual({ '/': '/', '//': '/', '': 'unknown repository', '/a': 'a' });
+    expect(of()).toEqual({});
+  });
+
+  it('takes two spellings of one path for one repository', async () => {
+    const t = await setup([run('r1', [GATE], { repo: '/a/app' }), run('r2', [GATE], { repo: '/a//app/' })]);
+    const b = await t.open('b', 'needs_you');
+    expect(b.screen()).not.toContain('app');
   });
 
   describe('for how long it has waited', () => {
     const T0 = Date.parse('2026-01-01T00:00:00.000Z');
     const ago = (seconds: number) => new Date(T0 - seconds * 1000).toISOString();
+    const hold = (at?: string, id = 'h') => ({ id, reason: 'loop_exhausted', detail: '3 of 3', ...(at ? { at } : {}) });
+    const gate = (seconds: number, over: Partial<NodeView> = {}): Partial<NodeView> => ({ ...GATE, started_at: ago(seconds), ...over });
 
-    it('is said to the minute, of each step that has a time', async () => {
-      const nodes = [{ ...GATE, started_at: ago(59) }, { ...BLOCKED, started_at: ago(299) }, { ...HELD, started_at: ago(9000), finished_at: ago(3720) }, { ...GATE, id: 'old', label: 'Old gate', started_at: ago(2 * 86_400 + 3 * 3600) }, { ...GATE, id: 'bare', label: 'Bare gate' }];
+    it('is said to the minute, of a decision since it is asked for and of a hold since it was raised', async () => {
+      const nodes: Partial<NodeView>[] = [
+        gate(59),
+        { ...HELD, started_at: ago(90_000), finished_at: ago(80_000), holds: [hold(ago(60)), hold(ago(3720), 'first')] },
+        gate(9000, { id: 'held', label: 'Held gate', holds: [hold(ago(299))] }),
+        gate(2 * 86_400 + 3 * 3600, { id: 'old', label: 'Old gate' }),
+        gate(-5, { id: 'ahead', label: 'Ahead gate' }),
+      ];
       const t = await setup([run('r1', nodes)], { now: () => T0 });
       for (const flavor of ['needs_you', 'home']) {
         const b = await t.open(flavor, flavor, undefined, 100, 40);
         const line = (what: string) => b.lines()[b.line(what) - 1];
         expect(line('Plan gate')).toMatch(/r1 · iter 2 · <1m( |$)/);
-        expect(line('AGENT Coder')).toMatch(/r1 · codex · 4m( |$)/);
-        expect(line('HOLD Tests')).toMatch(/r1 · 1h 2m( |$)/); // since it finished, not since it began
+        expect(line('HOLD Tests')).toMatch(/r1 · 1h 2m( |$)/);
+        expect(line('HOLD Held gate')).toMatch(/r1 · iter 2 · 4m( |$)/);
         expect(line('Old gate')).toMatch(/iter 2 · 2d 3h( |$)/);
-        expect(line('Bare gate')).toMatch(/iter 2 *$/);
+        expect(line('Ahead gate')).toMatch(/iter 2 · <1m( |$)/);
       }
     });
 
-    it('goes on by itself, and a timer runs only while such a time is shown', async () => {
-      let now = T0;
-      const t = await setup([run('r1', [WORKING])], { now: () => now });
-      const b = await t.open('b', 'needs_you');
-      const ticks = () => [b.block.ticking(), b.block.timer !== null];
-      expect(ticks()).toEqual([false, false]);
-      t.daemon.push(run('r1', [{ ...BLOCKED, started_at: ago(0) }]));
-      await settle();
-      expect(ticks()).toEqual([true, true]);
-      expect(b.screen()).toContain('codex · <1m');
-      const written = b.stream.out.length;
-      now += 59_000;
-      b.block.draw();
-      expect(b.stream.out.length - written).toBeLessThanOrEqual(1);
-      expect(b.screen()).toContain('codex · <1m');
-      now += 1000;
-      await vi.waitFor(() => expect(b.screen()).toContain('codex · 1m'), 3000); // nothing was pushed
-      // Decisions only: the agent is not shown.
-      await b.call('toggle_filter');
-      expect(ticks()).toEqual([false, false]);
-      await b.call('toggle_filter');
-      expect(ticks()).toEqual([true, true]);
-      // One without a time has nothing that moves, and neither has one that is stalled as a whole.
-      t.daemon.push(run('r1', [{ id: 'x', status: 'fail' }], { state: 'paused', detail: 'stalled' }));
-      await settle();
-      expect(b.screen()).toContain('STALLED');
-      expect(ticks()).toEqual([false, false]);
-      t.daemon.push(run('r1', [], { state: 'ended' }));
-      await settle();
-      expect(ticks()).toEqual([false, false]);
+    it('is not said where nobody knows it: the time that an agent worked is none', async () => {
+      const nodes: Partial<NodeView>[] = [
+        { ...BLOCKED, started_at: ago(3600) },
+        { ...BLOCKED, id: 'q', label: 'Silent', status: 'quiet', detail: 'no activity for 10 min', started_at: ago(5400) },
+        { ...HELD, started_at: ago(3600), finished_at: ago(1800) }, // of an older daemon
+        { ...GATE, label: 'Bare gate' },
+        { ...GATE, id: 'odd', label: 'Odd gate', started_at: 'soon' },
+      ];
+      const t = await setup([run('r1', nodes)], { now: () => T0 });
+      const b = await t.open('b', 'needs_you', undefined, 100, 40);
+      const line = (what: string) => b.lines()[b.line(what) - 1];
+      for (const what of ['AGENT Coder', 'AGENT Silent']) expect(line(what)).toMatch(/r1 · codex *(go to pane)? *$/);
+      expect(line('HOLD Tests')).toMatch(/r1 *$/);
+      for (const what of ['Bare gate', 'Odd gate']) expect(line(what)).toMatch(/iter 2 *$/);
+      expect(b.screen()).not.toMatch(/ · (<?\d+m|\d+h)/);
+      expect(b.block.changesIn()).toBeNull();
     });
 
-    it('goes on in Home, too, where only another repository has a run', async () => {
-      const t = await setup([run('r1', [{ ...GATE, started_at: ago(0) }], { repo: '/other' })], { now: () => T0 });
-      const b = await t.open('h', 'home', { repo: '/repo' });
+    it.each([60, 80])('stays in a row of %i columns, selected or not: the names give way', async (cols) => {
+      const long = (id: string, label: string) => run(id, [gate(299, { iter: 1, label })], { workflow: 'zero-token-smoke', repo: `/x/${id.slice(-4)}` });
+      const t = await setup([long('zero-token-smoke-1230-1125-abcd', 'Look at the result'), long('zero-token-smoke-1230-1126-bcde', 'A label that alone is as long as all of the row, and then goes on for a while')], { now: () => T0 });
+      for (const flavor of ['needs_you', 'home']) {
+        const b = await t.open(flavor, flavor, undefined, cols, 30);
+        for (const { key } of (await b.list()).items.slice(0, 2)) {
+          await b.call('select', { key });
+          const rows = b.lines().filter((l) => l.includes('DECISION'));
+          expect(rows).toHaveLength(2);
+          for (const l of rows) expect(l, `${flavor} ${key}`).toMatch(/ · 4m( |$)/);
+          expect(rows.filter((l) => /… · 4m +decide *$/.test(l)), rows.join('\n')).toHaveLength(1);
+        }
+      }
+    });
+
+    /** For how long the block sleeps, and whether a timer runs for that. */
+    const sleeps = (b: { block: any }) => (expect(b.block.timer !== null).toBe(b.block.changesIn() !== null), b.block.changesIn() as number | null);
+
+    it('goes on by itself: the block sleeps until the minute, or the hour, is over', async () => {
+      let now = T0;
+      const t = await setup([run('r1', [gate(0)])], { now: () => now });
+      const b = await t.open('b', 'needs_you');
+      expect(sleeps(b)).toBe(60_000);
+      for (const [seconds, left] of [[59.9, 100], [60, 60_000], [3725, 55_000], [2 * 86_400 - 1, 1000], [2 * 86_400 + 60, 3_540_000]] as const) {
+        now = T0 + seconds * 1000;
+        expect(b.block.changesIn(), String(seconds)).toBe(left);
+      }
+      now = T0 + 59_900;
+      b.block.draw();
+      expect(b.screen()).toContain('iter 2 · <1m');
+      now = T0 + 60_000;
+      await vi.waitFor(() => expect(b.screen()).toContain('iter 2 · 1m'), 2000); // nothing was pushed
+      expect(sleeps(b)).toBe(60_000);
+    });
+
+    it('a message goes when its own time is over', async () => {
+      let now = T0;
+      const t = await setup([run('r1', [gate(0)])], { now: () => now });
+      const b = await t.open('b', 'needs_you');
+      await b.go('open_selected');
+      expect(sleeps(b)).toBe(8000);
+      now += 8000;
+      b.block.draw();
+      expect(sleeps(b)).toBe(52_000);
+    });
+
+    it.each(['needs_you', 'home'])('nothing is drawn again where no time shows (%s)', async (flavor) => {
+      const elsewhere = { repo: '/other' };
+      const stalled = run('r1', [{ id: 'x', status: 'fail' }], { ...elsewhere, state: 'paused', detail: 'stalled' });
+      const t = await setup([stalled], { now: () => T0 });
+      const b = await t.open('b', flavor, { repo: '/repo' }, 100, 8);
+      const draw = vi.spyOn(b.block, 'draw');
+      const quiet = async (runs: RunSnapshot[], shows: string) => {
+        for (const r of runs) t.daemon.push(r);
+        await settle();
+        expect(b.screen()).toContain(shows);
+        expect(sleeps(b)).toBeNull();
+      };
+      await quiet([], 'STALLED');
+      draw.mockClear();
+      await new Promise((r) => setTimeout(r, 1200));
+      expect(draw).not.toHaveBeenCalled();
+      await quiet([run('r1', [GATE], elsewhere)], 'Plan gate');
+      await quiet([run('r1', [{ ...BLOCKED, started_at: ago(60) }], elsewhere)], 'AGENT');
+      // The one with a time is below what fits.
+      const agents = ['a', 'b', 'c', 'd'].map((id) => ({ ...BLOCKED, id, label: `Coder ${id}` }));
+      await quiet([run('r1', [...agents, gate(30)], elsewhere)], 'Coder a');
+      expect(b.screen()).not.toContain('Plan gate');
+      await b.call('select', { key: 'r1/gate@2' });
+      expect(b.screen()).toContain('Plan gate');
+      expect(sleeps(b)).toBe(30_000);
+      await quiet([run('r1', [], { ...elsewhere, state: 'ended' })], '0 waiting');
+    });
+
+    it('Decisions only: a hold that is left out counts for nothing', async () => {
+      const t = await setup([run('r1', [{ ...HELD, holds: [hold(ago(30))] }])], { now: () => T0 });
+      const b = await t.open('b', 'needs_you');
+      expect(sleeps(b)).toBe(30_000);
+      await b.call('toggle_filter');
+      expect(sleeps(b)).toBeNull();
+    });
+
+    it('Home counts the seconds of a run only while it shows them', async () => {
+      let now = T0;
+      const t = await setup([run('r1', [gate(30)], { repo: '/other' })], { now: () => now });
+      const b = await t.open('h', 'home', { repo: '/repo' }, 100, 12);
       expect(b.screen()).toContain('No run is active.');
-      expect(b.block.ticking()).toBe(true);
-      t.daemon.push(run('r1', [], { repo: '/other', state: 'ended' }));
+      expect(sleeps(b)).toBe(30_000);
+      t.daemon.push(run('r2', [WORKING], { started_at: ago(59) }));
       await settle();
-      expect(b.block.ticking()).toBe(false);
+      expect(b.screen()).toMatch(/● wf · r2 .*59s/);
+      expect(sleeps(b)).toBe(1000);
+      now = T0 + 2 * 3_600_000; // "2h00m"
+      b.block.draw();
+      expect(sleeps(b)).toBe(1000 * (60 - 59));
+      now += 5000;
+      b.block.draw();
+      expect(sleeps(b)).toBe(25_000); // to the next minute of the decision
+      t.daemon.conns.at(-1)!.drop();
+      t.daemon.up = false;
+      await vi.waitFor(() => expect(t.feed.link).toBe('offline'));
+      expect(sleeps(b)).toBeNull();
     });
   });
 

@@ -216,8 +216,8 @@ export type NodeView = {
   block_id?: string | null;
   session_id?: string | null;
   detail?: string | null;
-  /** `seq`: which raising of this hold it is (absent from older daemons). */
-  holds?: { id: string; seq?: number; reason: string; detail: string }[];
+  /** `seq`: which raising of this hold it is, `at`: when that was (both absent from older daemons). */
+  holds?: { id: string; seq?: number; reason: string; detail: string; at?: string }[];
   manual_ports?: string[];
   /** A finished node whose completion routing stopped (nothing went downstream) in the current round: Retry/Restart apply. */
   rerunnable?: boolean;
@@ -304,7 +304,7 @@ export interface RunSnapshot {
     /** Place of `port` among the ports its node declares (absent from older daemons). */
     priority?: number;
   }[];
-  holds: { id: string; seq?: number; node: string; reason: string; detail: string }[];
+  holds: { id: string; seq?: number; node: string; reason: string; detail: string; at?: string }[];
   /** The latest deliveries (at most MAX_TRANSITIONS). A client shows those past the last sequence it saw (absent from older daemons). */
   transitions?: EdgeTransition[];
   overrides: string[];

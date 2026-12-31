@@ -305,24 +305,43 @@ export function commandLines(cmd: string, w: number): string[] {
   return [...out, line];
 }
 
-/** Time from start to finish (or now), as "12s", "3m05s", "1h02m". */
-export function duration(n: Pick<NodeView, 'started_at' | 'finished_at'>, now: number): string {
-  if (!n.started_at) return '–';
-  const ms = (n.finished_at ? Date.parse(n.finished_at) : now) - Date.parse(n.started_at);
-  if (!Number.isFinite(ms)) return '–';
-  const seconds = Math.max(0, Math.floor(ms / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, '0')}s`;
-  if (seconds >= 172_800) return `${Math.floor(seconds / 86_400)}d${String(Math.floor(seconds / 3600) % 24).padStart(2, '0')}h`; // a signal may take weeks
-  return `${Math.floor(seconds / 3600)}h${String(Math.floor(seconds / 60) % 60).padStart(2, '0')}m`;
+const [SECOND, MINUTE, HOUR, DAY] = [1000, 60_000, 3_600_000, 86_400_000];
+/** From here on a time is told in days and hours: a signal may take weeks. */
+const IN_DAYS = 2 * DAY;
+
+/** Milliseconds from `start` to `end`, never fewer than 0. Null when one of them is not known. */
+export function elapsedMs(start: string | null | undefined, end: number): number | null {
+  const ms = start ? end - Date.parse(start) : NaN;
+  return Number.isFinite(ms) ? Math.max(0, ms) : null;
 }
 
-/** For how long a step has waited for the user, to the minute: "<1m", "4m", "1h 2m". '' when that is not known. One that is held waits since it finished. */
-export function waitAge(n: Pick<NodeView, 'started_at' | 'finished_at'>, now: number): string {
-  const time = duration({ started_at: n.started_at && (n.finished_at ?? n.started_at) }, now);
-  if (time === '–') return '';
-  return /^\d+s$/.test(time) ? '<1m' : time.replace(/m\d+s$/, 'm').replace(/([dh])0?(?=\d)/, '$1 ');
+/** Time from start to finish (or now), as "12s", "3m05s", "1h02m". */
+export function duration(n: Pick<NodeView, 'started_at' | 'finished_at'>, now: number): string {
+  const ms = elapsedMs(n.started_at, n.finished_at ? Date.parse(n.finished_at) : now);
+  if (ms === null) return '–';
+  const two = (x: number) => String(x).padStart(2, '0');
+  if (ms < MINUTE) return `${Math.floor(ms / SECOND)}s`;
+  if (ms < HOUR) return `${Math.floor(ms / MINUTE)}m${two(Math.floor(ms / SECOND) % 60)}s`;
+  if (ms >= IN_DAYS) return `${Math.floor(ms / DAY)}d${two(Math.floor(ms / HOUR) % 24)}h`;
+  return `${Math.floor(ms / HOUR)}h${two(Math.floor(ms / MINUTE) % 60)}m`;
 }
+
+/** A wait of `ms`, to the minute: "<1m", "4m", "1h 2m", "2d 3h". */
+export function waitAge(ms: number): string {
+  if (ms < MINUTE) return '<1m';
+  if (ms < HOUR) return `${Math.floor(ms / MINUTE)}m`;
+  if (ms >= IN_DAYS) return `${Math.floor(ms / DAY)}d ${Math.floor(ms / HOUR) % 24}h`;
+  return `${Math.floor(ms / HOUR)}h ${Math.floor(ms / MINUTE) % 60}m`;
+}
+
+/** Milliseconds until `waitAge` says something else. */
+export function waitAgeHolds(ms: number): number {
+  const step = ms >= IN_DAYS ? HOUR : MINUTE;
+  return step - (ms % step);
+}
+
+/** The same of `duration`, which has seconds in the first hour. */
+export const durationHolds = (ms: number): number => (ms < HOUR ? SECOND : waitAgeHolds(ms));
 
 type RunShape = Pick<RunSnapshot, 'nodes' | 'edges'> & Partial<Pick<RunSnapshot, 'transitions' | 'state'>>;
 

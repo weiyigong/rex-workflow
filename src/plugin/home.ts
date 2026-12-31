@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { type Style, fit, textWidth } from '../canvas/buffer.ts';
+import { durationHolds, elapsedMs } from '../canvas/graphModel.ts';
 import { TEMPLATE_HINTS, age, recentRuns, repairHint, runFiles } from '../canvas/homeData.ts';
 import type { Palette } from '../canvas/renderer.ts';
 import { runName } from '../schema/attention.ts';
@@ -15,7 +16,7 @@ import { Discovery, type DiscoveryOptions } from './discovery.ts';
 import type { ActionName } from './keymap.ts';
 import { runSummary } from './monitor.ts';
 import type { Program } from './navigator.ts';
-import { needLines, repoLabels, waiting } from './needsYou.ts';
+import { activeRepos, needLines, repoLabels, waiting } from './needsYou.ts';
 import type { BlockContext } from './rexProtocol.ts';
 import { type BlockDeps, type Entry, type Go, type Line, StepListBlock } from './stepList.ts';
 
@@ -102,11 +103,6 @@ export class HomeBlock extends StepListBlock {
     return '';
   }
 
-  protected ticking(): boolean {
-    // What needs you is of all repositories, and the active runs may be of one.
-    return this.feed.link === 'live' && (this.active().length > 0 || waiting(this.feed.runs.values()).length > 0);
-  }
-
   private start(label: string, args: string[], cwd: string): Go {
     const program: Program = { label, args, cwd };
     return () => this.navigator.start(this.ctx.id, program);
@@ -129,7 +125,8 @@ export class HomeBlock extends StepListBlock {
 
   private needs(): Line[] {
     const all = waiting(this.feed.runs.values());
-    const labels = repoLabels(all.map((w) => w.run.repo));
+    // This Home's own repository is on the screen also when it has no run.
+    const labels = repoLabels([...activeRepos(this.feed.runs.values()), ...(this.repo ? [this.repo] : [])]);
     const { link, seenAt } = this.feed;
     const none = link === 'live' ? 'Nothing needs you.'
       : link === 'connecting' ? 'Connecting to the rex-wf daemon…'
@@ -147,7 +144,10 @@ export class HomeBlock extends StepListBlock {
       return this.row({
         key: `run:${run_id}`, name: run_id, button: ' open canvas ', ways: { open: go, canvas: go },
         data: { kind: 'run', run_id, workflow, repo, state: run?.state ?? null, detail: run?.detail ?? null, current: live },
-      }, () => ({ mark: live ? '●' : '○', tone: live ? 'working' : 'dim', name: runName(a), more: [path.basename(repo), more(run)].join(' · ') }));
+      }, () => ({ mark: live ? '●' : '○', tone: live ? 'working' : 'dim', name: runName(a), more: [path.basename(repo), more(run)].join(' · ') }), () => {
+        const ms = live ? elapsedMs(run?.started_at, this.now()) : null;
+        return ms === null ? null : durationHolds(ms);
+      });
     });
     return this.section('Active Runs', rows.length, rows, 'No run is active.');
   }
@@ -216,10 +216,11 @@ export class HomeBlock extends StepListBlock {
     ];
   }
 
-  private row(place: Entry, look: () => Row): Line {
+  private row(place: Entry, look: () => Row, refreshIn?: Line['refreshIn']): Line {
     return {
       selectable: true,
       entry: place,
+      refreshIn,
       draw: (r, y, { selected }) => {
         const { scr } = this;
         const p = selected ? this.p.sel : this.p;

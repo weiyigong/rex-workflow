@@ -69,8 +69,9 @@ export class MonitorBlock extends StepListBlock {
     return this.runId ? `The daemon does not know a run ${this.runId}.` : 'No run is active.';
   }
 
-  protected ticking(): boolean {
-    return this.shown().some((r) => r.state !== 'ended');
+  /** The header and most rows have a time with seconds. */
+  protected override refreshIn(): number | null {
+    return this.shown().some((r) => r.state !== 'ended') ? 1000 : null;
   }
 
   protected build(): Line[] {
