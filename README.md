@@ -250,8 +250,9 @@ Home is connected, a run that is registered as active and that the daemon does n
 If the selected row goes away, for example because somebody decided that gate elsewhere, nothing is
 selected, and no key opens anything until you choose a row with a key or a click. That holds also when
 the same row comes back, or when another run with the same id takes its place. A click on the selected
-row opens it, but where the list moved since you chose it, the first click only selects. The mouse wheel
-only scrolls: where the selected row is out of sight, the first key for it shows it, and the next one acts.
+row opens it, but where that row is on another line than where you chose it, because the list changed or
+scrolled or the pane has another size, the first click only selects. The mouse wheel only scrolls: where
+the selected row is out of sight, the first key for it shows it, and the next one acts.
 
 Running a workflow or a template from Home first shows the [preview](#preview-and-running-a-template-without-saving-it)
 in a box: the summary, each role's agent, the tests and any problems. Nothing is written until you

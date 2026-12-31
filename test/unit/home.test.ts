@@ -1841,6 +1841,112 @@ describe('a selected row that goes away', () => {
     await vi.waitFor(() => expect(a.result).toMatchObject({ kind: 'canvas', runId: B }));
   });
 
+  describe('that comes to be under a pointer which stands still', () => {
+    /** Five gates in five runs, the newest first, in a pane that is too low for all of them. */
+    const RUNS = [0, 1, 2, 3, 4].map((i) => `solo-1220-1${4 - i}00-run${i}`);
+    const five = (rows: number) => {
+      const { a } = home({ index: RUNS.map((r, i) => entry(r, repo, { started_at: `2026-12-20T1${4 - i}:00:00Z` })), snaps: RUNS.map((r) => snap(r, repo, [gate()])) });
+      a.scr.resize(58, rows);
+      dump(a);
+      return a;
+    };
+    const lineOf = (a: any, run: string) => dump(a).findIndex((l) => l.includes('decision') && l.includes(run.slice(-4)));
+    /** One click there opens nothing and leaves `run` selected where it is. The next one opens it. */
+    const twice = async (a: any, y: number, run: string) => {
+      expect(lineOf(a, run)).toBe(y);
+      a.onMouse(click(8, y));
+      await Promise.resolve();
+      expect([a.closed, a.result]).toEqual([false, { kind: 'quit' }]);
+      expect(lineOf(a, run)).toBe(y);
+      expect(dump(a)[y]).toMatch(/^❯/);
+      a.onMouse(click(8, y));
+      await Promise.resolve();
+      expect(a.result).toEqual({ ...onB, runId: run });
+    };
+
+    it('as the pane grows from 9 to 10 rows, which puts a rule over the list', async () => {
+      const { a } = twoGates();
+      a.scr.resize(58, 9);
+      await a.onKey(named('home'));
+      const y = rowOf(a, 'bbbb');
+      a.scr.resize(58, 10);
+      await twice(a, y, A);
+    });
+
+    it('by the wheel, three lines over the first gate', async () => {
+      const a = five(10);
+      for (let i = 0; i < 3; i++) await a.onKey(named('down'));
+      a.list.scroll = 0;
+      const y = lineOf(a, RUNS[0]!);
+      expect(lineOf(a, RUNS[3]!)).toBe(y + 3);
+      a.onMouse({ ...click(8, y), wheel: 1 });
+      await twice(a, y, RUNS[3]!);
+    });
+
+    it('by the wheel, to the first line of the list: the click does not take it away to show its heading', async () => {
+      const { a } = twoGates();
+      a.scr.resize(58, 8);
+      dump(a);
+      for (let i = 0; i < 3; i++) a.onMouse({ ...click(8, 1), wheel: 1 });
+      const [, first] = dump(a);
+      expect(first).toContain('+ Solo');
+      a.onMouse(click(8, 1));
+      expect(dump(a)[1]).toBe(first!.replace(/^ /, '❯'));
+      a.onMouse(click(8, 1));
+      expect(a.mode.kind).toBe('busy');
+    });
+
+    it('while the help covers the list, or something else has the terminal', async () => {
+      const { a, term } = twoGates();
+      a.scr.resize(58, 9);
+      await a.onKey(named('home'));
+      const y = rowOf(a, 'bbbb');
+      await a.onKey(ch('?'));
+      a.scr.resize(58, 10);
+      dump(a);
+      a.onMouse(click(8, y)); // closes the help
+      await twice(a, y, A);
+
+      // Opened, and back in a pane that is a row lower: the list begins a line higher.
+      const at = rowOf(a, 'aaaa');
+      Object.assign(term, { cols: 58, rows: 9 });
+      a.connect = () => new Promise(() => {});
+      const p = a.run();
+      await vi.waitFor(() => expect(term.listenerCount('mouse')).toBe(1));
+      expect(rowOf(a, 'aaaa')).toBe(at - 1);
+      term.emit('mouse', click(8, at - 1));
+      await new Promise((r) => setImmediate(r));
+      expect(a.closed).toBe(false);
+      term.emit('mouse', click(8, at - 1));
+      expect(await p).toEqual({ ...onB, runId: A });
+    });
+
+    it('in a menu, as the pane grows', async () => {
+      gitRepo();
+      const { a } = home({ opts: { detect: only('claude') } });
+      a.templateMenu();
+      const at = () => dump(a).findIndex((l) => l.includes('│ solo '));
+      const y = at();
+      a.scr.resize(100, 40);
+      const now = at();
+      expect(now).toBeGreaterThan(y);
+      a.onMouse(click(40, now));
+      expect(a.mode.kind).toBe('menu');
+      a.onMouse(click(40, now));
+      expect(a.mode.kind).toBe('busy');
+    });
+  });
+
+  it('is not opened by a click on the keys, which are in its place in two rows', async () => {
+    const { a } = twoGates();
+    a.scr.resize(58, 2);
+    await a.onKey(named('home'));
+    expect(dump(a)[1]).toContain('quit');
+    a.onMouse(click(8, 1));
+    await Promise.resolve();
+    expect(a.closed).toBe(false);
+  });
+
   it('a click where it was only selects what is there now; the next click opens that', async () => {
     const { a, decided } = twoGates();
     const y = rowOf(a, 'aaaa');

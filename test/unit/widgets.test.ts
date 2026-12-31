@@ -104,6 +104,32 @@ describe('list widget', () => {
     expect(st.cursor).toBe(6);
   });
 
+  it('a row that the pointer did not go to is selected by the first click there and activated by the next one', () => {
+    const st = newList();
+    const scr = new Screen(20, 12);
+    const at = (y: number, h: number) => ({ x: 0, y, w: 20, h });
+    const draw = (r: ReturnType<typeof at>) => drawList(scr, palette(true), r, st, SECTIONS, () => {});
+    clampList(st, SECTIONS, 4);
+    draw(at(0, 4)); // a1 is in line 1, and shown as selected
+    const twice = (r: ReturnType<typeof at>, y: number) => {
+      draw(r);
+      expect(listClick(st, SECTIONS, r, click(1, y))).toBe('select');
+      clampList(st, SECTIONS, r.h, true);
+      draw(r);
+      expect(listClick(st, SECTIONS, r, click(1, y))).toBe('activate');
+    };
+    twice(at(1, 4), 2); // the list moved
+    listWheel(st, SECTIONS, 4, 1); // over a1, and b1 is the first of the rows in view
+    expect(st).toMatchObject({ cursor: 5, scroll: 3 });
+    twice(at(1, 4), 3);
+    st.scroll = 5;
+    twice(at(1, 4), 1); // its header stays out of view
+    // What a key selected was chosen, wherever that put it.
+    listKey(st, SECTIONS, named('end'), 4);
+    draw(at(1, 4));
+    expect(listClick(st, SECTIONS, at(1, 4), click(1, 4))).toBe('activate');
+  });
+
   it('drawList highlights the cursor row and marks rows hidden above and below', () => {
     const scr = new Screen(12, 4);
     const p = palette(true);

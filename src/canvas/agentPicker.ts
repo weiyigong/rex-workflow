@@ -7,7 +7,7 @@ import { type Screen, fit, textWidth } from './buffer.ts';
 import { type AgentEntry, GROUP_TITLE, searchAgents } from './agentLibrary.ts';
 import type { Palette } from './renderer.ts';
 import { type Key, type Mouse, isPrintable } from './term.ts';
-import { type ListRow, type ListState, type Rect, clampList, drawBox, drawList, dropLast, listClick, listKey, listWheel, newList } from './widgets.ts';
+import { type ListRow, type ListState, type Rect, chosen, clampList, drawBox, drawList, dropLast, listClick, listKey, listWheel, newList } from './widgets.ts';
 
 export type AgentPick = { kind: 'pick'; entry: AgentEntry } | { kind: 'create'; name: string } | { kind: 'cancel' } | null;
 
@@ -72,6 +72,7 @@ export class AgentPicker {
     const named = (test: (name: string) => boolean) => rows.findIndex((r) => r.kind === 'agent' && [r.entry.name, r.entry.native ?? ''].some((n) => test(n.toLowerCase())));
     const best = t ? [named((n) => n === t), named((n) => n.startsWith(t))].find((i) => i >= 0) : undefined;
     this.list.cursor = best ?? Math.max(0, rows.findIndex((r) => r.selectable));
+    chosen(this.list);
     return null;
   }
 
@@ -127,7 +128,7 @@ export class AgentPicker {
     scr.text(x + w - textWidth(count), y + 1, count, { ...bg, fg: p.dim });
     const r: Rect = { x, y: y + 2, w, h: Math.max(1, Math.min(h, box.inner.h - 4)) };
     this.listRect = r;
-    clampList(this.list, rows, r.h);
+    clampList(this.list, rows, r.h, true);
     drawList(
       scr,
       p,

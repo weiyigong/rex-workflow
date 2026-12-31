@@ -22,10 +22,23 @@ export interface ListRow {
 export interface ListState {
   cursor: number;
   scroll: number;
+  /** The line of the screen that the cursor row was drawn in last. None: not since the user chose that row. */
+  line?: number;
+  /**
+   * That line changed since, whatever moved it: the rows, the wheel or the size of the screen. A pointer that stood
+   * still is on another row then, so the next click there only selects.
+   */
+  slid?: boolean;
 }
 
 export function newList(): ListState {
   return { cursor: 0, scroll: 0 };
+}
+
+/** The user chose the cursor row, where it is or will be drawn. */
+export function chosen(st: ListState): void {
+  st.line = undefined;
+  st.slid = undefined;
 }
 
 function step(rows: readonly ListRow[], from: number, d: 1 | -1): number {
@@ -43,16 +56,18 @@ function nearest(rows: readonly ListRow[], i: number): number {
 
 /**
  * Keep the cursor on a selectable row and on screen in a viewport `h` rows high. When the cursor is
- * the first item under a header, the header (and the blank rows over it) scroll into view with it.
+ * the first item under a header, the header (and the blank rows over it) scroll into view with it, but for a row that
+ * `stays`: one that is in view keeps its line, as a second click on it may follow.
  */
-export function clampList(st: ListState, rows: readonly ListRow[], h: number): void {
+export function clampList(st: ListState, rows: readonly ListRow[], h: number, stays = false): void {
   const c = nearest(rows, st.cursor);
   st.cursor = c < 0 ? 0 : c;
   h = Math.max(1, h);
+  const was = st.scroll;
   if (c >= 0) {
     if (st.cursor < st.scroll) st.scroll = st.cursor;
     if (st.cursor >= st.scroll + h) st.scroll = st.cursor - h + 1;
-    if (st.cursor === st.scroll) while (st.scroll > 0 && !rows[st.scroll - 1]!.selectable && st.cursor - (st.scroll - 1) < h) st.scroll--;
+    if ((!stays || st.scroll !== was) && st.cursor === st.scroll) while (st.scroll > 0 && !rows[st.scroll - 1]!.selectable && st.cursor - (st.scroll - 1) < h) st.scroll--;
   }
   st.scroll = Math.max(0, Math.min(st.scroll, rows.length - h));
 }
@@ -87,6 +102,7 @@ export function listKey(st: ListState, rows: readonly ListRow[], k: Key, h: numb
   } else return null;
   if (to >= 0) st.cursor = to;
   clampList(st, rows, h);
+  chosen(st);
   return 'moved';
 }
 
@@ -96,7 +112,10 @@ export function listWheel(st: ListState, rows: readonly ListRow[], h: number, wh
   st.scroll = Math.max(0, Math.min(Math.max(0, rows.length - h), st.scroll + wheel * 3));
   if (st.cursor < st.scroll || st.cursor >= st.scroll + h) {
     const inView = wheel > 0 ? step(rows, st.scroll - 1, 1) : step(rows, Math.min(rows.length, st.scroll + h), -1);
-    if (inView >= st.scroll && inView < st.scroll + h) st.cursor = inView;
+    if (inView >= st.scroll && inView < st.scroll + h) {
+      st.cursor = inView;
+      st.slid = true; // nobody chose that one
+    }
   }
 }
 
@@ -109,15 +128,15 @@ export function listHit(st: ListState, rows: readonly ListRow[], r: Rect, m: Pic
 
 /**
  * A click on a list: selects a selectable row; a click on the row that is already selected
- * activates it ('activate'). Returns null when the click hit nothing selectable.
+ * activates it ('activate'), unless it `slid` there. Returns null when the click hit nothing selectable.
  */
 export function listClick(st: ListState, rows: readonly ListRow[], r: Rect, m: Mouse): 'select' | 'activate' | null {
   if (m.release || m.drag || m.wheel || m.button !== 0) return null;
   const i = listHit(st, rows, r, m);
   if (i === null || !rows[i]!.selectable) return null;
-  if (i === st.cursor) return 'activate';
+  if (i === st.cursor && !st.slid) return 'activate';
   st.cursor = i;
-  clampList(st, rows, r.h);
+  chosen(st);
   return 'select';
 }
 
@@ -130,6 +149,9 @@ export const hasScrollMark = (st: ListState, rows: readonly ListRow[], h: number
  * paints it; ↑ / ↓ in the right column mark rows hidden above / below.
  */
 export function drawList<T extends ListRow>(scr: Screen, p: Palette, r: Rect, st: ListState, rows: readonly T[], draw: (row: T, y: number, selected: boolean, index: number) => void, o: { focused?: boolean; bg?: string | ((row: T) => string | undefined) } = {}): void {
+  const line = r.y + st.cursor - st.scroll;
+  st.slid ||= st.line !== undefined && st.line !== line;
+  st.line = line;
   for (let i = 0; i < r.h; i++) {
     const idx = st.scroll + i;
     const row = rows[idx];

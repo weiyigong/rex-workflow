@@ -36,7 +36,7 @@ import { type Palette, inkOnSelected, palette } from './renderer.ts';
 import { ReplyReview } from './replyReview.ts';
 import { type Key, type Mouse, Term, cleanPaste } from './term.ts';
 import { type Theme, ThemeProbe } from './theme.ts';
-import { type ListRow, type ListState, MIN_HAIRLINE_ROWS, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawHeader, drawKeys, drawList, inputKey, listClick, listHit, listKey, listWheel, newList, note } from './widgets.ts';
+import { type ListRow, type ListState, MIN_HAIRLINE_ROWS, type Rect, boxScrollKey, boxScrollWheel, chosen, clampList, drawBox, drawHeader, drawKeys, drawList, inputKey, listClick, listHit, listKey, listWheel, newList, note } from './widgets.ts';
 
 
 export type HomeExit =
@@ -184,10 +184,6 @@ export class HomeApp {
    * comes back: no key opens what was not chosen. Null: nothing was listed yet.
    */
   private sel: { key: string | null; of?: Row['of']; name: string } | null = null;
-  /** The line of the selected row on the screen. Null: not drawn since the user chose or scrolled. */
-  private line: number | null = null;
-  /** That line changed by itself, so a click there may be meant for the row that was in it before. */
-  private slid = false;
   /** The wheel has the list, until something is selected again. */
   private wheeled = false;
   private rows: Row[] = [];
@@ -608,11 +604,8 @@ export class HomeApp {
     if (at >= 0) this.list.cursor = at;
     else if (this.sel) this.sel = { key: null, name: this.sel.name };
     if (this.wheeled) this.list.scroll = Math.max(0, Math.min(this.list.scroll, rows.length - h));
-    else clampList(this.list, rows, h);
+    else clampList(this.list, rows, h, true);
     if (!this.sel) this.selectCursor();
-    const line = this.list.cursor - this.list.scroll;
-    this.slid ||= this.line !== null && this.line !== line;
-    this.line = line;
     return rows;
   }
 
@@ -623,9 +616,8 @@ export class HomeApp {
 
   private select(r: Row): void {
     this.sel = { key: r.key, of: r.of, name: r.name ?? r.text };
-    this.line = null;
-    this.slid = false;
     this.wheeled = false;
+    chosen(this.list);
   }
 
   private hairline(): boolean {
@@ -1421,14 +1413,13 @@ export class HomeApp {
       const max = Math.max(0, this.rows.length - r.h);
       this.list.scroll = Math.max(0, Math.min(max, this.list.scroll + m.wheel * 3));
       this.wheeled = true;
-      this.line = null;
       return this.render();
     }
-    if (m.release || m.drag || m.button !== 0) return;
+    if (m.release || m.drag || m.button !== 0 || m.y >= this.scr.rows - 1) return; // the last row has the keys, however low the pane is
     const i = listHit(this.list, this.rows, r, m);
     const row = i === null ? undefined : this.rows[i];
     if (!row?.selectable) return;
-    if (row === this.selected() && !this.slid) return void this.act(row.enter).catch((e: Error) => this.flash(e.message, true));
+    if (row === this.selected() && !this.list.slid) return void this.act(row.enter).catch((e: Error) => this.flash(e.message, true));
     this.select(row);
     this.render();
   }
@@ -1489,7 +1480,7 @@ export class HomeApp {
       return this.render();
     }
     // normal
-    this.layout();
+    this.render(); // what a key is for, and what is on the screen, are the same then
     if (this.move(k)) return this.render();
     if (k.kind === 'key') {
       if (k.name === 'esc') return this.quit();
