@@ -36,7 +36,7 @@ import { type Palette, inkOnSelected, palette } from './renderer.ts';
 import { ReplyReview } from './replyReview.ts';
 import { type Key, type Mouse, Term, cleanPaste } from './term.ts';
 import { type Theme, ThemeProbe } from './theme.ts';
-import { type ListRow, type ListState, MIN_HAIRLINE_ROWS, type Rect, boxScrollKey, boxScrollWheel, chosen, clampList, drawBox, drawHeader, drawKeys, drawList, inputKey, listClick, listHit, listKey, listWheel, newList, note } from './widgets.ts';
+import { type LinkState, type ListRow, type ListState, MIN_HAIRLINE_ROWS, type Rect, boxScrollKey, boxScrollWheel, chosen, clampList, clockTime, drawBox, drawHeader, drawKeys, drawList, inputKey, linkSeg, listClick, listHit, listKey, listWheel, newList, note } from './widgets.ts';
 
 
 export type HomeExit =
@@ -162,7 +162,6 @@ type Item = Omit<Row, 'kind' | 'selectable' | 'section'> & { selectable?: false 
 /** One run, by all that is known of it: when it began may be told in one place only. */
 const known = (a: RunStart, b?: RunStart | null): RunStart => (a.started_at || !b ? a : b);
 
-const clock = (ms: number): string => new Date(ms).toTimeString().slice(0, 5);
 
 /** Templates whose parallel roles `--coders` sizes (the others take their coders through --role). */
 const SCALED = new Set<LaunchTemplate>(['panel', 'team', 'gated', 'race', 'lead']);
@@ -485,7 +484,7 @@ export class HomeApp {
   // Rows
   // ---------------------------------------------------------------------------
 
-  private link(): 'live' | 'connecting' | 'offline' {
+  private link(): LinkState {
     if (this.ipc) return 'live';
     return this.connecting || (this.daemonError === null && this.active(null).length) ? 'connecting' : 'offline';
   }
@@ -559,7 +558,7 @@ export class HomeApp {
     const unreached = this.daemonError !== null && !this.ipc;
 
     if (this.registryError !== null) lines(`⚠ The registry of runs cannot be read, so runs may be missing or old: ${this.registryError}`, GLYPH_X).forEach((text, i) => plain('notice', `notice:registry:${i}`, text));
-    if (stale && this.seenAt !== null && (needs.length || active.some((e) => this.snapOf(e)))) plain('notice', 'notice:stale', `Last known, ${clock(this.seenAt)}. The daemon is offline.`);
+    if (stale && this.seenAt !== null && (needs.length || active.some((e) => this.snapOf(e)))) plain('notice', 'notice:stale', `Last known, ${clockTime(this.seenAt)}. The daemon is offline.`);
 
     section('needs', 'Needs you', needs, !unknown ? [] : lines(unreached ? `daemon not reachable (${this.daemonError}); retrying…` : 'checking the active runs…', NAME_X));
 
@@ -1260,13 +1259,10 @@ export class HomeApp {
     scr.clear();
     const rows = this.layout();
     const { repo, branch } = this.o;
-    const link = this.link();
-    const right = link === 'live' ? { text: '● live', fg: p.dim } : link === 'connecting' ? { text: '… connecting', fg: p.dim }
-      : { text: ['○ offline', ...(this.seenAt === null ? [] : [clock(this.seenAt)])].join(' · '), fg: p.needs };
     drawHeader(scr, p, [
       { text: 'Home', fg: p.fg, bold: true },
       { text: ` · ${repo ? `${path.basename(repo)}${branch ? ` (${branch})` : ''}` : 'not in a Git repository'}`, fg: p.muted },
-    ], [right], this.hairline());
+    ], [linkSeg(p, this.link(), this.seenAt)], this.hairline());
     const r = this.listRect();
     drawList(scr, p, r, this.list, rows, (row, y, sel) => this.drawRow(row, y, sel, r), { focused: this.selected() !== null && (this.mode.kind === 'normal' || this.mode.kind === 'input') });
     if (this.mode.kind === 'launch') this.drawLaunch(this.mode.l, this.mode.box); // before the last row, which says what Enter does then

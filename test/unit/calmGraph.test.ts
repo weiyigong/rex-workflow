@@ -720,8 +720,7 @@ describe('the run canvas', () => {
     expect(foot()).toBe('d decide review_gate · a routes · i inspector · L list · ? help');
     for (const line of [head!, foot()]) expect(line).not.toMatch(/[[\]]/);
     expect(open(teamRun()).screen().at(-1)).not.toContain('decide');
-    t.a.online = false;
-    t.a.render();
+    t.a.setLink('offline', null);
     expect(t.screen()[0]).toContain('○ offline');
     await t.press('L');
     expect(t.screen()[0]).toMatch(/^ wf · r1 · paused/);

@@ -315,6 +315,23 @@ export function drawHeader(scr: Screen, p: Palette, left: readonly Seg[], right:
   return Math.max(1, at);
 }
 
+/** Does the daemon answer? `connecting`: nobody knows yet. */
+export type LinkState = 'live' | 'connecting' | 'offline';
+
+/** `14:05` */
+export const clockTime = (ms: number): string => new Date(ms).toTimeString().slice(0, 5);
+
+/**
+ * How current a screen is, for the right end of its header. Offline it is as the daemon said it last, at `seenAt`: that
+ * time goes where `room` has too few columns.
+ */
+export function linkSeg(p: Palette, link: LinkState, seenAt: number | null, room = Infinity): Seg {
+  if (link !== 'offline') return { text: link === 'live' ? '● live' : '… connecting', fg: p.dim };
+  const since = seenAt === null ? '' : ` · ${clockTime(seenAt)}`;
+  const text = '○ offline';
+  return { text: textWidth(text + since) <= room ? text + since : text, fg: p.needs };
+}
+
 /** What a key does now, and to what: a click on its hint does that, and only while it is still the same. */
 export interface HintAction {
   action: string;

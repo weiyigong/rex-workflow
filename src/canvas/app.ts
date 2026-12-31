@@ -38,7 +38,7 @@ import { type RunRow, drawRunList } from './listView.ts';
 import { LogView } from './logView.ts';
 import { FRAME_MS, MotionModel } from './motion.ts';
 import { graphMotionShows, listMotionShows, paintGraphMotion, paintListMotion } from './motionView.ts';
-import { type BoxScroll, type HintAction, type HintSpot, type KeyHint, type Rect, type Seg, actionId, boxScrollKey, boxScrollWheel, clampList, ctrlKey, drawBox, drawHeader, drawKeys, drawPrompt, hint, keysWidth, listHit, listKey, listWheel, newBoxScroll, newList, note } from './widgets.ts';
+import { type BoxScroll, type HintAction, type HintSpot, type KeyHint, type LinkState, MIN_HAIRLINE_ROWS, type Rect, type Seg, actionId, boxScrollKey, boxScrollWheel, clampList, ctrlKey, drawBox, drawHeader, drawKeys, drawPrompt, hint, keysWidth, linkSeg, listHit, listKey, listWheel, newBoxScroll, newList, note } from './widgets.ts';
 import { PixelTier } from './pixels.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Key, type Mouse, Term, cleanPaste, isDark, isPrintable } from './term.ts';
@@ -96,8 +96,8 @@ export interface CanvasHost {
   keysOf(action: string): string[] | null;
   /** No terminal gets more than this. */
   fit(cols: number, rows: number): { cols: number; rows: number };
-  /** What to say while there is no run to show. */
-  waiting(): string;
+  /** While there is no run to show: the one that it is to be, if that is known, and why it is not there. */
+  waiting(): { run: string | null; why: string };
   /** To be looked at after everything that happens. */
   changed(): void;
   /** Something in here went wrong, which must not take down whatever else the host has. */
@@ -186,8 +186,10 @@ export class CanvasApp {
   /** The step it then shows. */
   private follow: string | null = null;
   private allRoutes = false;
-  /** Does the daemon answer? */
-  private online = true;
+  /** Does the daemon answer? In a host that says so. */
+  private link: LinkState = 'live';
+  /** When it was last heard. */
+  private seenAt: number | null = null;
   private mode: Mode = { kind: 'normal' };
   private message: { text: string; error: boolean; at: number } | null = null;
   private p: Palette = palette(true);
@@ -266,7 +268,7 @@ export class CanvasApp {
       return;
     }
     this.live = true;
-    this.online = false;
+    this.link = 'connecting';
     const { look } = host;
     this.listView = look.listView ?? this.listView;
     this.allRoutes = look.allRoutes ?? this.allRoutes;
@@ -340,9 +342,9 @@ export class CanvasApp {
           await this.lookAtPanes();
           try {
             await this.ipc.call('hello', { protocol: PROTOCOL_VERSION, client: 'canvas' }, 3000);
-            this.setOnline(true);
+            this.setLink('live', Date.now());
           } catch {
-            this.setOnline(false);
+            this.setLink('offline', this.seenAt);
             try {
               const c = await connectDaemon();
               if (this.closed) return c.close();
@@ -350,7 +352,7 @@ export class CanvasApp {
               this.ipc = c;
               this.motion.rebase();
               await subscribe(c);
-              this.setOnline(true);
+              this.setLink('live', Date.now());
             } catch (e) {
               this.flash(e instanceof DaemonVersionError ? e.message : 'daemon not reachable; retrying…', true);
             }
@@ -658,11 +660,13 @@ export class CanvasApp {
     this.render();
   }
 
-  /** Does the daemon answer? */
-  setOnline(on: boolean): void {
-    if (this.online === on || this.closed) return;
-    this.online = on;
-    this.guard(() => this.render());
+  /** Whether the daemon answers, and when it was last heard. */
+  setLink(link: LinkState, seenAt: number | null): void {
+    if (this.closed) return;
+    const same = this.link === link && (link === 'live' || this.seenAt === seenAt);
+    this.link = link;
+    this.seenAt = seenAt;
+    if (!same) this.guard(() => this.render());
   }
 
   private setTheme(t: Theme | null): void {
@@ -983,7 +987,10 @@ export class CanvasApp {
     this.minute = this.minuteOf(now);
     const s = this.snap;
     if (!s && this.host) {
-      wrap(this.host.waiting(), Math.max(10, scr.cols - 4)).forEach((l, i) => scr.text(2, 1 + i, l, { fg: p.dim }));
+      const { run, why } = this.host.waiting();
+      const rule = scr.rows >= MIN_HAIRLINE_ROWS;
+      drawHeader(scr, p, [{ text: 'Canvas', fg: p.fg, bold: true }, ...(run ? [{ text: ` · ${run}`, fg: p.muted }] : [])], [this.linkNow('Canvas')], rule);
+      wrap(why, Math.max(10, scr.cols - 4)).forEach((l, i) => scr.text(2, (rule ? 2 : 1) + i, l, { fg: p.dim }));
     } else if (!s) {
       scr.text(2, 1, `rex-wf canvas — connecting to run ${this.runId}…`, { fg: p.dim });
     } else {
@@ -1104,6 +1111,11 @@ export class CanvasApp {
     if (focused && !this.inspector.usable) this.mode = { kind: 'normal' };
   }
 
+  /** Its time gives way to `beside`, which the header has to say too. */
+  private linkNow(beside: string): Seg {
+    return linkSeg(this.p, this.link, this.seenAt, this.scr.cols - 4 - textWidth(beside));
+  }
+
   private drawHead(s: RunSnapshot): void {
     const p = this.p;
     const held = s.state === 'running' && this.isPaused();
@@ -1118,10 +1130,8 @@ export class CanvasApp {
       ...(s.workflow_changed ? [dot, { text: 'workflow changed', fg: p.muted }] : []),
     ];
     const [done, all] = progressOf(this.graph!, this.scene!);
-    const right: Seg[] = [
-      this.online ? { text: '● live', fg: p.dim } : { text: '○ offline', fg: p.needs, bold: true },
-      { text: `   ${done}/${all}`, fg: p.fg }, { text: ' main path', fg: p.muted },
-    ];
+    const path: Seg[] = [{ text: `   ${done}/${all}`, fg: p.fg }, { text: ' main path', fg: p.muted }];
+    const right: Seg[] = [this.linkNow([s.workflow, s.run_id, ...path.map((x) => x.text)].join(' · ')), ...path];
     drawHeader(this.scr, p, left, right);
   }
 

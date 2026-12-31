@@ -161,7 +161,6 @@ export function openRun(run: Run, cols = 140, rows = 40, { inspector = false } =
   const sent: OpenRun['sent'] = [];
   a.ipc = { call: async (method: string, params: unknown) => (calls.push(method), sent.push({ method, params }), { ok: true }), close() {} };
   a.rex = { openBlocks: async () => new Set() };
-  a.online = true;
   a.scr.resize(cols, rows);
   const update = (r: Run) => a.update(Object.assign({ repo: '/r', detail: '', rex_session: null, canvas_block: null, started_at: null, workflow_changed: false, holds: [], overrides: [], generation: 1 }, structuredClone(r.snap)));
   update(run);

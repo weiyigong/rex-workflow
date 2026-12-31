@@ -186,7 +186,7 @@ export class CanvasBlock implements PluginBlock {
       look,
       keysOf: (action) => this.keysOf(action),
       fit: boundedSize,
-      waiting: () => this.waiting(),
+      waiting: () => ({ run: this.run, why: this.waiting() }),
       changed: () => this.changed(),
       fault: (e) => this.fault(e),
     });
@@ -203,7 +203,7 @@ export class CanvasBlock implements PluginBlock {
     if (this.closed) return;
     const { feed, app } = this;
     const live = feed.link === 'live';
-    app.setOnline(live);
+    app.setLink(feed.link, feed.seenAt);
     if (live && !this.run) this.attachTo(this.activeRun());
     const found = this.run ? feed.runs.get(this.run) : undefined;
     const s = found && this.isMine(found) ? found : undefined;

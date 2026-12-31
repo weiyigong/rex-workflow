@@ -291,6 +291,45 @@ describe('the run it shows', () => {
     expect(no.b.screen()).toContain('There is no run gone.');
   });
 
+  it.each([['none is named', undefined, 'Canvas'], ['a run is named', { run: 'r1' }, 'Canvas · r1']])('without one its header is that of the other blocks, and says how current it is, where %s', async (_what, options, title) => {
+    const t = await setupBlocks([], { rex: viewerRex() });
+    t.daemon.up = false;
+    const head = (b: { lines(): string[] }, link: string) => {
+      expect(b.lines()[0]!.trim().replace(/ {2,}/, '|')).toBe(`${title}|${link}`);
+      expect(b.lines()[0]).toMatch(/^ \S.*\S$/); // to the right end
+    };
+    const b = await t.open('b', 'canvas', options, 58, 12);
+    await vi.waitFor(() => expect(t.feed.link).toBe('offline'));
+    head(b, '○ offline');
+    expect(b.lines()[1]).toBe('─'.repeat(58));
+    expect(b.lines()[2]).toMatch(/^ {2}The rex-wf daemon is not running\. It starts with/);
+    // As low as the lists have none, the line under the header is for what there is to say.
+    const low = await t.open('low', 'canvas', options, 58, 9);
+    head(low, '○ offline');
+    expect(low.lines()[1]).toContain('  The rex-wf daemon is not running.');
+
+    t.feed.link = 'connecting';
+    b.block.update();
+    head(b, '… connecting');
+    expect(b.lines()[2]).toContain('Connecting to the rex-wf daemon…');
+
+    t.daemon.up = true;
+    await vi.waitFor(() => expect(t.feed.link).toBe('live'));
+    await settle();
+    head(b, '● live');
+    expect(b.lines()[2]).toContain(options ? 'There is no run r1.' : 'No run is active.');
+
+    // It was there, so there is a time at which it was.
+    t.daemon.up = false;
+    t.daemon.conns.at(-1)!.drop();
+    await vi.waitFor(() => expect(t.feed.link).toBe('offline'));
+    const time = new Date(t.feed.seenAt!).toTimeString().slice(0, 5);
+    head(b, `○ offline · ${time}`);
+    expect(b.lines()[2]).toContain('The rex-wf daemon stopped.');
+    const narrow = await t.open('narrow', 'canvas', options, 24, 12);
+    expect(narrow.lines()[0]).toMatch(/^ Canvas.* ○ offline$/);
+  });
+
   it('says that the daemon is gone, starts none, and goes on when it is back', async () => {
     const t = await canvas([working()]);
     t.daemon.up = false;
