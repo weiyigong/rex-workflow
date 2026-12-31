@@ -407,8 +407,9 @@ Remote Control. When that is off, or it is unclear which app you are using, noth
 canvas names the session, tab and pane to go to. Run **Workflow: Return to canvas** from the palette
 to come back to it as you left it.
 
-**Graph** shows the workflow ([how to read it](#reading-the-graph)). **List** shows a compact row per node with its provider,
-status, elapsed time and live blocking reason. Use the wheel, arrow keys or `j` / `k` to navigate.
+**Graph** shows the workflow ([how to read it](#reading-the-graph)). **List** shows a row per node: its state,
+name and provider (`↗`: its pane is open), what it waits for or why it is blocked, and its elapsed time. Below 72 columns
+the state is its glyph alone and the provider is left out. Use the wheel, arrow keys or `j` / `k` to navigate.
 
 Open a **Needs you** row in Home to jump to the exact node iteration, or use
 `rex-wf canvas --run <id> --node <id> --iter <n>`. A stale target shows a notice. After an exact

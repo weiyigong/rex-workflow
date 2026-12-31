@@ -348,12 +348,12 @@ describe('V5 and V6: the same truth on card, list, footer and header', () => {
     const t = openRun(run);
     const p = t.a.p;
     const cells = (y: number) => [...t.screen()[y]!].map((c, x) => ({ c, sgr: t.a.scr.back[y * t.a.scr.cols + x].sgr as string }));
-    const says = (y: number, p: { ok: string; muted: string; error: string } = t.a.p) => {
+    const says = (y: number, p: { ok: string; error: string } & Record<typeof tone, string> = t.a.p, ink: string = p[tone]) => {
       const row = cells(y);
       expect(row.filter((x) => x.c !== ' ' && x.sgr.includes(p.ok))).toEqual([]);
       const at = t.screen()[y]!.indexOf(`${icon} ${outcome}`);
       expect(at).toBeGreaterThanOrEqual(0);
-      for (const x of row.slice(at, at + outcome.length + 2)) if (x.c !== ' ') expect(x.sgr).toContain(p[tone]);
+      for (const x of row.slice(at, at + outcome.length + 2)) if (x.c !== ' ') expect(x.sgr).toContain(ink);
     };
     // The graph: at the gate that sent it there.
     const y = t.screen().findIndex((r) => r.includes(`${icon} aborted`));
@@ -365,7 +365,8 @@ describe('V5 and V6: the same truth on card, list, footer and header', () => {
     for (const selected of ['planner', 'aborted']) { // its row on its own, and selected
       t.a.select(selected);
       t.a.render();
-      says(t.screen().findIndex((r, i) => i > 1 && i < t.screen().length - 2 && / aborted\b/.test(r)), selected === 'aborted' ? t.a.p.sel : t.a.p);
+      const at = selected === 'aborted' ? t.a.p.sel : t.a.p;
+      says(t.screen().findIndex((r, i) => i > 1 && i < t.screen().length - 2 && / aborted\b/.test(r)), at, outcome === 'failed' ? at.error : at.dim); // an end is quiet in the list, unless it failed
     }
     says(t.screen().length - 2);
     expect(t.screen().at(-2)).toMatch(new RegExp(`^ aborted ${icon} ${outcome}`));
@@ -411,13 +412,13 @@ describe('V5 and V6: the same truth on card, list, footer and header', () => {
       return [...words].map((_, i) => t.a.scr.back[y * t.a.scr.cols + x + i].sgr as string);
     };
     const p = t.a.p;
-    const check = (cells: string[]) => {
-      expect(cells[0]).toContain(p.ok);
-      for (const c of cells.slice(2)) expect(c).not.toContain(p.ok);
+    const check = (cells: string[], { ok }: { ok: string } = p) => {
+      expect(cells[0]).toContain(ok);
+      for (const c of cells.slice(2)) expect(c).not.toContain(ok);
     };
     check(inks(t.screen().length - 2, '✓ ready'));
     await t.press('L');
-    check(inks(t.screen().findIndex((r) => r.includes(' planner ')), '✓ ready'));
+    check(inks(t.screen().findIndex((r) => r.startsWith('❯')), '✓ ready'), p.sel); // its row is the one in use
   });
 });
 

@@ -339,8 +339,8 @@ describe('the Monitor', () => {
     const t = await setupBlocks([run('r1', [waiting(), waiting({ id: 'other', label: 'Other' })])], { now: () => NOW });
     const b = await t.open('small', 'monitor', { run: 'r1' }, 46, 17);
     const row = (name: string) => b.lines()[b.line(name) - 1]!;
-    expect(row('CI checks')).toMatch(/^› ◷ CI checks ci\.green · 2m47s left +canvas$/);
-    expect(row('Other')).toMatch(/Other ci\.green · 2m47s left/);
+    expect(row('CI checks')).toMatch(/^❯ ◷ CI checks  ci\.green · 2m47s left +canvas$/);
+    expect(row('Other')).toMatch(/Other +ci\.green · 2m47s left/);
     await b.click(44, b.line('CI checks'));
     expect(t.went).toEqual([['open', 'small', 'r1/ci']]);
     // To the left of the short button is the row, not what a long one would cover.
@@ -365,19 +365,19 @@ describe('the Monitor', () => {
     }
   });
 
-  it('leaves out how long it has waited only in its own narrow rows: the List of a canvas always says it', async () => {
+  it('leaves out how long it has waited where the name of the signal has no room beside that, as the List of a canvas does', async () => {
     const n = waiting({ started_at: '2026-01-01T00:00:00.000Z', wait: { signal: 'deployment.production.eu-west-1.finished', deadline: '2026-01-01T00:25:00.000Z', command: COMMAND } });
     const now = T0 + 733_000;
-    for (const cols of [80, 60, 46]) {
+    const t = await setupBlocks([run('r1', [n])], { now: () => now });
+    for (const [cols, said] of [[132, /for signal deployment\S+finished · 12m47s left +12m13s/], [80, /deployment\S+… · 12m47s left/], [60, /deployment\S+… · 12m47s left/], [46, /deploy\S*… · 12m47s left/]] as const) {
       const scr = new Screen(cols, 2);
       drawRunList(scr, P, { x: 0, y: 0, w: cols, h: 2 }, { cursor: 0, scroll: 0 }, [{ ...n, selectable: true }], now);
-      expect(scr.dump(), `${cols}`).toMatch(/12m13s CI checks deploy.*… · 12m47s left/);
+      const b = await t.open(`m${cols}`, 'monitor', { run: 'r1' }, cols, 13);
+      for (const row of [scr.dump().split('\n')[0]!, b.lines()[b.line('CI checks') - 1]!]) {
+        expect(row, `${cols}`).toMatch(said);
+        expect(row.includes('12m13s'), `${cols} ${row}`).toBe(cols === 132);
+      }
     }
-    const t = await setupBlocks([run('r1', [n])], { now: () => now });
-    const b = await t.open('m', 'monitor', { run: 'r1' }, 46, 13);
-    const row = b.lines()[b.line('CI checks') - 1]!;
-    expect(row).toMatch(/◷ CI checks d.*… · 12m47s left/);
-    expect(row).not.toContain('12m13s');
   });
 
   it.each(['left', 'no', 'time', 'limit', 'm'])('a signal named %s is not taken for the words after it', async (signal) => {

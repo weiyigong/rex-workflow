@@ -97,7 +97,7 @@ describe('where it is', () => {
       expect(side(t)).toEqual(said);
       expect(t.a.view.selected).toBe('coder_1');
     }
-    expect(t.screen().join('\n')).toMatch(/^›.*coder_1/m); // the list marks it
+    expect(t.screen().join('\n')).toMatch(/^❯.*coder_1/m); // the list marks it
   });
 
   it('says why `i` does nothing in a narrow pane', async () => {

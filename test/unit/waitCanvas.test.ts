@@ -10,7 +10,7 @@ import { Screen } from '../../src/canvas/buffer.ts';
 import { WorkflowDoc } from '../../src/canvas/editor.ts';
 import { awaitsSignal, commandLines, graphOfRun, runBadge, waitText } from '../../src/canvas/graphModel.ts';
 import { progress } from '../../src/canvas/homeData.ts';
-import { drawRunRow } from '../../src/canvas/listView.ts';
+import { drawRunRow, runColumns } from '../../src/canvas/listView.ts';
 import { type Item, NodeFormModel } from '../../src/canvas/nodeFormModel.ts';
 import { runSummary } from '../../src/plugin/monitor.ts';
 import { presetOf } from '../../src/canvas/presets.ts';
@@ -77,7 +77,7 @@ describe('how a waiting step reads', () => {
     expect(waitText(waiting({}, '2026-02-10T05:00:00.000Z'), T0)).toBe('for signal ci.done · 40d05h left');
     expect(waitText({}, T0)).toBeNull();
     const scr = new Screen(120, 1);
-    drawRunRow(scr, palette(true), { x: 0, y: 0, w: 120, h: 1 }, waiting(), 0, false, T0 + 60_000);
+    drawRunRow(scr, palette(true), { x: 0, y: 0, w: 120, h: 1 }, runColumns([waiting()], 120), waiting(), 0, false, T0 + 60_000);
     expect(scr.dump()).toMatch(/◷ waiting.*59m00s left/);
   });
 

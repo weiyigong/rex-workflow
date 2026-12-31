@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Screen, textWidth } from '../../src/canvas/buffer.ts';
 import { commandLines } from '../../src/canvas/graphModel.ts';
 import { inspectorWidth } from '../../src/canvas/inspectorView.ts';
-import { drawRunRow } from '../../src/canvas/listView.ts';
+import { drawRunRow, runColumns } from '../../src/canvas/listView.ts';
 import { palette } from '../../src/canvas/renderer.ts';
 import type { Key } from '../../src/canvas/term.ts';
 import { TOKENS, contrast, hexRgb } from '../../src/canvas/theme.ts';
@@ -172,7 +172,7 @@ describe('the list beside the Inspector', () => {
     const w = cols - inspectorWidth(cols);
     for (let x = w; x < cols; x++) scr.put(x, 1, '#');
     const n = { id: 'n', type: 'agent', label: 'E'.repeat(105), status: 'working', iter: 1, started_at: new Date(NOW - 923_000).toISOString(), block_id: 'b', provider: 'claude', ...o } as NodeView;
-    drawRunRow(scr, palette(true), { x: 0, y: 0, w, h: 3 }, n, 1, true, NOW, { openPanes: new Set(['b']) });
+    drawRunRow(scr, palette(true), { x: 0, y: 0, w, h: 3 }, runColumns([n], w), n, 1, true, NOW, { openPanes: new Set(['b']) });
     drawn(scr, w);
     return scr.dump().split('\n')[1]!;
   };
@@ -182,10 +182,13 @@ describe('the list beside the Inspector', () => {
     for (const o of [{}, { provider: 'a-provider-with-a-long-name' }, { status: 'needs you', holds: [{ id: 'h', reason: 'timeout', detail: 'no answer '.repeat(20) }] as never }, { type: 'wait', status: 'waiting', wait: { signal: 's'.repeat(90), signal_id: 'x', deadline: null, command: '' } }]) {
       const l = row(cols, o as Partial<NodeView>);
       expect(l.slice(w)).toBe('#'.repeat(cols - w));
-      expect(l).toContain('15m23s');
+      // The name of a signal comes before how long it has been waited for.
+      expect(l.includes('15m23s')).toBe(!('wait' in o));
+      if ('wait' in o) expect(l).toContain('sss');
       expect(l).toContain('E');
     }
-    expect(row(cols, {})).toContain('↗ E');
+    if (w >= 72) expect(row(cols, {})).toContain('claude ↗');
+    else expect(row(cols, {})).not.toMatch(/claude|↗/);
   });
 
   it('nothing of the list is drawn over the Inspector in the canvas either', async () => {

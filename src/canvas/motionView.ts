@@ -2,7 +2,7 @@
 import { type Screen, type Style, textWidth } from './buffer.ts';
 import { type GraphViewModel, drawnEdgeId } from './graphModel.ts';
 import { routeCells } from './layout.ts';
-import { type RunRow, rowBadge } from './listView.ts';
+import { type RunRow, rowBadge, runColumns } from './listView.ts';
 import type { MotionFrame, Moving } from './motion.ts';
 import { type Area, type Palette, type Pan, type Scene, edgesOf, inkOnSelected, labelParts, stateBadge } from './renderer.ts';
 import type { NodeView } from '../schema/ipc.ts';
@@ -90,7 +90,8 @@ export function listMotionShows(m: Moving, r: Rect, st: ListState, nodes: readon
 
 /** Over what drawRunList drew with the same arguments. */
 export function paintListMotion(scr: Screen, f: MotionFrame, p: Palette, r: Rect, st: ListState, nodes: readonly RunRow[], aside = false): void {
+  const cols = runColumns(nodes, r.w);
   nodes.slice(st.scroll, st.scroll + r.h).forEach((n, i) =>
-    paintBadge(f, n.id, (soft) => ({ y: r.y + i, ...rowBadge(n, r, p, !aside && st.scroll + i === st.cursor, soft) }), p, (x, y, ch, style) => scr.overlay(x, y, ch, style)),
+    paintBadge(f, n.id, (soft) => ({ y: r.y + i, ...rowBadge(n, r, cols, p, !aside && st.scroll + i === st.cursor, soft) }), p, (x, y, ch, style) => scr.overlay(x, y, ch, style)),
   );
 }

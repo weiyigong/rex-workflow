@@ -138,7 +138,7 @@ load().setup({ bin = ${lua(BIN)}, node = ${lua(process.execPath)}, state_dir = $
     send(block, 'L');
     const listRow = () => capture(block).split('\n').find((line) => line.includes('Approve scratch access'));
     const row = await waitFor('unselected agent reason in List', listRow);
-    expect(row).toMatch(/⚠ needs you\s+\S+\s+codex\s+(↗\s+)?Worker/);
+    expect(row).toMatch(/◉ blocked\s+Worker\s+codex\s+(↗\s+)?Approve scratch access/);
     await waitFor('elapsed timer ticks without selection changing', () => {
       const current = listRow();
       return current && current !== row && selected(block).startsWith('Second Gate');

@@ -524,7 +524,7 @@ describe('the Monitor', () => {
     const b = await t.open('m', 'monitor', { run: 'r1' });
     expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/gate@2', 'r1/work']);
     expect(b.lines()[0]).toMatch(/r1 +running · 1\/3 done · 2 need you/);
-    expect(b.screen()).toMatch(/claude.*Worker.*Drop the table\?/);
+    expect(b.screen()).toMatch(/◉ blocked +Worker +claude ↗ +Drop the table\?/);
     expect(await b.call('toggle_filter')).toEqual({ filter: 'all' });
     expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/plan', 'r1/gate@2', 'r1/work']);
   });

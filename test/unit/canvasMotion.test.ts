@@ -398,9 +398,9 @@ describe('what is state, not motion', () => {
   });
 
   it('a call stands out from the start and stays so', () => {
-    // Bold and in the colour for it, in the list with its icon.
+    // Bold and in the colour for it, in the list with the mark of its kind.
     const p = palette(true, LOOKS.dark);
-    for (const [list, words, ink] of [[false, 'needs', p.needs], [true, '⚠', p.sel.needs]] as const) expect(monitor(snap({ code: { status: 'needs you' } }), { list }).written()).toMatch(new RegExp(`\\x1b\\[0;1;${ink}(;48;[\\d;]+)?m${words}`));
+    for (const [list, words, ink] of [[false, 'needs', p.needs], [true, '◉', p.sel.needs]] as const) expect(monitor(snap({ code: { status: 'needs you' } }), { list }).written()).toMatch(new RegExp(`\\x1b\\[0;1;${ink}(;48;[\\d;]+)?m${words}`));
   });
 });
 
@@ -459,7 +459,7 @@ describe('badges in the colours of the terminal', () => {
     const p = palette(look.dark, look);
     const list = tier === 'list';
     for (const [id, status, icon, wf] of [
-      ['code', 'needs you', '⚠ needs you', WF], ['ask', 'waiting on you', '◆ your call', WF], ['plan_gate', 'waiting on you', '◆ your call', GATED], ['coder_1', 'needs you', '⚠ needs you', GATED],
+      ['code', 'needs you', '◉ blocked', WF], ['ask', 'waiting on you', '◇ decision', WF], ['plan_gate', 'waiting on you', '◇ decision', GATED], ['coder_1', 'needs you', '◉ blocked', GATED],
     ] as const) for (const selected of [id, 'start']) {
       const words = list ? icon : 'needs you';
       const q = list && selected === id ? p.sel : p;
@@ -546,7 +546,7 @@ describe('the list', () => {
     const rowsOf = m.frames(1000, () => m.shown().split('\n').filter((l) => SPIN.test(l)));
     for (const r of rowsOf) {
       expect(r).toHaveLength(1);
-      expect(r[0]).toMatch(/^› . working \d+s help/);
+      expect(r[0]).toMatch(/^❯ . working +help .* \d+s$/);
     }
     expect(new Set(rowsOf.map(String)).size).toBeGreaterThan(5);
   });
