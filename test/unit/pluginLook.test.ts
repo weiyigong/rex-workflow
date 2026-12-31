@@ -136,6 +136,19 @@ describe('two targets never look the same, whichever is selected or under the po
     expect(named(scr.dump().split('\n'))).toEqual(['alpha', 'beta', 'Land it']);
   });
 
+  it.each([['Deploy', 'Deploy '], ['Deploy', '\u200bDeploy'], ['Deploy\nprod', 'Deploy?prod'], ['Deploy\tprod', 'Deploy\u0007prod'], ['D\u00e9ploy', 'De\u0301ploy'], ['first', '  second ']])('steps whose labels are the same on the screen have their ids: %j and %j (Monitor, List of a canvas)', async (one, two) => {
+    const r = run('r1', [gate({ id: 'first', label: one }), gate({ id: 'second', label: two }), gate({ id: 'other', label: 'Land it' })]);
+    const t = await setupBlocks([r], { now: () => NOW });
+    const b = await t.open('m', 'monitor', undefined, 58, 20);
+    await b.call('select', { key: 'r1/other@1' });
+    const scr = new Screen(58, 3);
+    drawRunList(scr, palette(true), { x: 0, y: 0, w: 58, h: 3 }, { cursor: 2, scroll: 0 }, r.nodes.map((n) => ({ ...n, selectable: true as const })), NOW, new Set());
+    for (const lines of [b.lines(), scr.dump().split('\n')]) {
+      const rows = lines.filter((l) => /^ {2}◇/.test(l));
+      expect(rows.map((l) => l.slice(4, 10))).toEqual(['first ', 'second']);
+    }
+  });
+
   it('nor does a name move or change as steps go on', async () => {
     const names = async (over: Partial<NodeView>) => {
       const t = await setupBlocks([run('r1', ['alpha', 'bravo'].map((x) => agent({ id: x, label: `integration_test_${x}_linux`, ...over })))], { now: () => NOW });

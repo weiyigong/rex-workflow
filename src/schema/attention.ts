@@ -44,11 +44,6 @@ export const isRegistered = (entry: RunStart, run: RunStart): boolean => {
 };
 export type RunStart = Pick<RunSnapshot, 'run_id' | 'repo'> & { started_at?: string | null };
 
-/** What to call each step of a run: its label, or its id where that label is the label or the id of another step. */
-export function stepNames(nodes: readonly Pick<NodeView, 'id' | 'label'>[]): Map<string, string> {
-  return new Map(nodes.map((n) => [n.id, n.label && !nodes.some((o) => o.id !== n.id && (o.label === n.label || o.id === n.label)) ? n.label : n.id]));
-}
-
 /**
  * What to call each of these repositories: its folder, with as many of those above it as tell it from the others. Two
  * spellings of a path have one name. By the paths alone, as it is asked with every change.

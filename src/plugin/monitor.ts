@@ -2,7 +2,8 @@
 import { fitApart, textWidth, wrap } from '../canvas/buffer.ts';
 import { commandLines, duration, statesOf } from '../canvas/graphModel.ts';
 import { drawRunRow, runColumns } from '../canvas/listView.ts';
-import { needsAttention, repoLabels, runName, stepNames } from '../schema/attention.ts';
+import { stepNames } from '../canvas/shapes.ts';
+import { needsAttention, repoLabels, runName } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { signalHelp } from '../schema/signal.ts';
 import { type Step, isLive, isPendingGate, openPaneOf } from './navigator.ts';

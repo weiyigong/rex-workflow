@@ -108,6 +108,12 @@ export function printable(s: string): string {
   return s.replace(/[\x00-\x1f\x7f-\x9f]/g, '?');
 }
 
+/** What a screen shows of a name (`Screen.text`), without the spaces around it: names for which this is the same look the same. */
+export function drawn(s: string): string {
+  const shown = ASCII.test(s) ? s : graphemes(printable(s)).filter((g) => clusterWidth(g) > 0).join('').normalize('NFC').replace(/\s/g, ' ');
+  return shown.trim();
+}
+
 export function textWidth(s: string): number {
   if (ASCII.test(s)) return s.length;
   let w = 0;

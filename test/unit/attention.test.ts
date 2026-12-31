@@ -4,8 +4,8 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { fitApart, fitFields, isApart, textWidth } from '../../src/canvas/buffer.ts';
 import { Readable } from '../../src/canvas/homeData.ts';
-import { fitStep } from '../../src/canvas/shapes.ts';
-import { attentionKind, attentionLine, sameRun, stepNames } from '../../src/schema/attention.ts';
+import { fitStep, stepNames } from '../../src/canvas/shapes.ts';
+import { attentionKind, attentionLine, sameRun } from '../../src/schema/attention.ts';
 import type { NodeView } from '../../src/schema/ipc.ts';
 
 const node = (over: Partial<NodeView>): NodeView => ({ id: 'n', type: 'agent', label: 'n', status: 'working', iter: 1, ...over }) as NodeView;

@@ -1,8 +1,9 @@
 /** The Needs You block: what waits for the user in all runs. */
 import { type Screen, fit, fitFields, textWidth } from '../canvas/buffer.ts';
+import { stepNames } from '../canvas/shapes.ts';
 import { elapsedMs, waitAge, waitAgeHolds } from '../canvas/graphModel.ts';
 import type { Palette } from '../canvas/renderer.ts';
-import { ATTENTION, type AttentionKind, attentionKind, attentionLine, attentionReason, isStalled, needsAttention, repoLabels, runName, stepNames } from '../schema/attention.ts';
+import { ATTENTION, type AttentionKind, attentionKind, attentionLine, attentionReason, isStalled, needsAttention, repoLabels, runName } from '../schema/attention.ts';
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { isPendingGate } from './navigator.ts';
 import { type Entry, type Go, type Line, StepListBlock, stepEntry } from './stepList.ts';

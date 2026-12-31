@@ -10,7 +10,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ATTENTION, type AttentionKind, attentionKind, attentionReason, isRegistered, isStalled, repoLabels, runName, sameRun, stepNames, type RunStart } from '../schema/attention.ts';
+import { ATTENTION, type AttentionKind, attentionKind, attentionReason, isRegistered, isStalled, repoLabels, runName, sameRun, type RunStart } from '../schema/attention.ts';
 import type { FocusTarget, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { recheckPane } from '../engine/panes.ts';
@@ -34,6 +34,7 @@ import { AgentPicker, type AgentPick } from './agentPicker.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
 import { type Palette, inkOnSelected, palette } from './renderer.ts';
 import { ReplyReview } from './replyReview.ts';
+import { stepNames } from './shapes.ts';
 import { type Key, type Mouse, Term, cleanPaste } from './term.ts';
 import { type Theme, ThemeProbe } from './theme.ts';
 import { type LinkState, type ListRow, type ListState, MIN_HAIRLINE_ROWS, type Rect, boxScrollKey, boxScrollWheel, chosen, clampList, clockTime, drawBox, drawHeader, drawKeys, drawList, inputKey, linkSeg, listClick, listHit, listKey, listWheel, newList, note } from './widgets.ts';

@@ -1,9 +1,9 @@
-import { ATTENTION, attentionKind, attentionLine, attentionReason, stepNames } from '../schema/attention.ts';
+import { ATTENTION, attentionKind, attentionLine, attentionReason } from '../schema/attention.ts';
 import type { NodeView } from '../schema/ipc.ts';
 import { type Screen, type Style, fit, textWidth } from './buffer.ts';
 import { type CardState, type GraphBadge, duration, runBadge, signalFits, waitText } from './graphModel.ts';
 import { type Palette, badgeStyle, toneColor } from './renderer.ts';
-import { fitStep } from './shapes.ts';
+import { fitStep, stepNames } from './shapes.ts';
 import { type ListRow, type ListState, type Rect, drawList } from './widgets.ts';
 
 export { duration };
