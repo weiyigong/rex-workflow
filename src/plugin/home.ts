@@ -177,7 +177,7 @@ export class HomeBlock extends StepListBlock {
       const how = (w: number) => (live && run ? runSummary(run, this.now(), w) : run ? `was ${run.state}` : 'state unknown');
       return {
         entry: {
-          key: `run:${run_id}`, name: run_id, verb: 'canvas', ways: { open: go, canvas: go },
+          key: `run:${run_id}`, run: a, name: run_id, verb: 'canvas', ways: { open: go, canvas: go },
           data: { kind: 'run', run_id, workflow, repo, state: run?.state ?? null, detail: run?.detail ?? null, current: live },
         },
         row: { mark: live ? '●' : '○', tone: live ? 'working' : 'dim', name: runName(a), more: (w) => place + how(w - textWidth(place)) },
@@ -235,7 +235,7 @@ export class HomeBlock extends StepListBlock {
   private recent(): Line[] {
     return this.section('Recent', this.rows(recentRuns(this.found.index, this.repo).map((e): Item => ({
       entry: {
-        key: `recent:${e.run_id}`, name: e.run_id, verb: 'read',
+        key: `recent:${e.run_id}`, run: e, name: e.run_id, verb: 'read',
         ways: {
           open: async () => {
             const { files, root } = runFiles(e);

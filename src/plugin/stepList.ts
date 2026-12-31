@@ -9,7 +9,7 @@ import type { Key, Mouse, Term } from '../canvas/term.ts';
 import { ThemeProbe } from '../canvas/theme.ts';
 import type { Submit } from '../canvas/decisionDesk.ts';
 import { type BoxScroll, type HintSpot, type KeyHint, MIN_HAIRLINE_ROWS, type Rect, type Seg, boxScrollKey, boxScrollWheel, clampList, drawBox, drawHeader, drawKeys, drawList, hint, listHit, listKey, listWheel, newBoxScroll, newList } from '../canvas/widgets.ts';
-import { attentionReason } from '../schema/attention.ts';
+import { type RunStart, attentionReason, sameRun } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { BoundInput, blockTerm, boundedSize } from './blockTerm.ts';
 import { CardPanel } from './cardPanel.ts';
@@ -25,6 +25,8 @@ export type Go = () => Promise<Outcome>;
 export interface Entry {
   /** Names it across updates and restarts. */
   key: string;
+  /** The run that it is, or is of. The key has only its id, which a later run may have again. */
+  run?: RunStart;
   name: string;
   /** Not for a run or a workflow. */
   step?: Step;
@@ -36,11 +38,14 @@ export interface Entry {
   data: object;
 }
 
+type Identity = Pick<Entry, 'key' | 'run'>;
+const sameEntry = (a: Identity, b: Identity): boolean => a.key === b.key && (!a.run || !b.run || sameRun(a.run, b.run));
+
 export const stepEntry = (step: Step): Entry => {
   const { key, run, node: n } = step;
   const name = n.label || n.id;
   return {
-    key, name, step,
+    key, run, name, step,
     verb: paneOf(n) ? 'pane' : 'canvas',
     data: {
       kind: 'step', run_id: run.run_id, workflow: run.workflow, node_id: n.id, iter: n.iter, label: name, type: n.type, status: n.status,
@@ -134,7 +139,13 @@ export abstract class StepListBlock implements PluginBlock {
   /** The user selected it: only then is it saved, and only then does a second click open it. */
   private chosen: boolean;
   private readonly list = newList();
+  /** What is lit. */
   private hover: Hover = null;
+  /**
+   * Where the pointer is, as far as anything was heard of it, and what was there when it came or was last pressed. Rows
+   * move under a pointer that stands still, and then something else is there than what the user pointed at.
+   */
+  private pointer: { x: number; y: number; on: Identity | null } | null = null;
   private help: BoxScroll | null = null;
   private message: { text: string; ok: boolean; until: number } | null = null;
   /** What is being opened. */
@@ -581,11 +592,21 @@ export abstract class StepListBlock implements PluginBlock {
     if (e) this.select(e.key);
   }
 
+  private lineAt(m: Mouse): Line | null {
+    const i = listHit(this.list, this.lines, this.listRect(), m);
+    return i === null ? null : this.lines[i]!;
+  }
+
+  /** `on`: what is at the place of `m`. A pointer that was there before keeps what it came to. */
+  private pointsAt(m: Mouse, on: Identity | null): void {
+    const { pointer } = this;
+    if (m.drag || pointer?.x !== m.x || pointer.y !== m.y) this.pointer = { x: m.x, y: m.y, on };
+  }
+
   /** What is under the pointer. A row has its button while it is selected or the pointer is on it (`moving`). */
-  private at(m: Pick<Mouse, 'x' | 'y'>, moving: boolean): Hover {
+  private at(m: Mouse, moving: boolean): Hover {
     const r = this.listRect();
-    const i = listHit(this.list, this.lines, r, m);
-    const line = i === null ? null : this.lines[i];
+    const line = this.lineAt(m);
     if (!line?.entry) return null;
     const { key } = line.entry;
     const pill = moving || key === this.selected || this.hover?.key === key ? this.pill(line.entry) : null;
@@ -593,7 +614,12 @@ export abstract class StepListBlock implements PluginBlock {
   }
 
   private onMouse(m: Mouse): void {
-    if (this.panel.onMouse(m)) return this.draw();
+    if (this.panel.onMouse(m)) {
+      this.pointsAt(m, null);
+      return this.draw();
+    }
+    const entry = this.help ? null : (this.lineAt(m)?.entry ?? null);
+    this.pointsAt(m, entry);
     if (this.help) {
       if (m.wheel) boxScrollWheel(this.help, m.wheel);
       else if (!m.release && !m.drag) this.help = null;
@@ -617,9 +643,12 @@ export abstract class StepListBlock implements PluginBlock {
       this.hover = at;
       return this.draw();
     }
-    if (m.release || m.button !== 0 || !at) return;
+    if (m.release || m.button !== 0 || !at || !entry) return;
+    const seen = this.pointer!.on;
+    this.pointer!.on = entry;
     const again = this.chosen && at.key === this.selected;
     this.select(at.key);
+    if (!seen || !sameEntry(seen, entry)) return;
     const e = this.current();
     const pill = at.kind === 'button' && e ? this.pill(e) : null;
     if (pill) this.run(pill.action, 'person');

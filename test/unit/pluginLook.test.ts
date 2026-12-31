@@ -413,6 +413,108 @@ describe('a click is for the row that the user saw', () => {
   });
 });
 
+/** Rows move under a pointer that stands still: what is there then is not what the user pointed at. */
+describe('the first press on another entry than the one that the pointer came to only selects', () => {
+  const two = () => [run('solo-1', [gate()], { started_at: ago(20) }), run('solo-2', [gate()], { started_at: ago(10) })];
+  const first = 'solo-1/land_gate@1';
+  const second = 'solo-2/land_gate@1';
+  /** Two blocks see the same runs, so each way that rows move needs a pointer that came to the first gate, with the second one selected. */
+  const point = async (flavor: string, x: number, o: { cols?: number; rows?: number; runs?: RunSnapshot[] } = {}) => {
+    let now = NOW;
+    const t = await setupBlocks(o.runs ?? two(), { now: () => now });
+    const b = await t.open('b', flavor, undefined, o.cols ?? 58, o.rows ?? 22);
+    await b.call('select', { key: second });
+    const y = b.line('land_gate');
+    const press = async (at = y) => { now += 1000; await b.type(`\x1b[<0;${x};${at}M`); await b.type(`\x1b[<0;${x};${at}m`); };
+    const did = async () => { const l = await b.list(); return { went: t.went, started: t.started, deciding: l.deciding, selected: l.selected }; };
+    return { t, b, y, press, did, hover: (at = y) => b.type(`\x1b[<35;${x};${at}M`), wait: (ms: number) => { now += ms; } };
+  };
+  const nothing = (selected: string) => ({ went: [], started: [], deciding: null, selected });
+  const cases = FLAVORS.flatMap((f) => [55, 8].map((x) => [f, x] as const));
+
+  it.each(cases)('also where the one that comes there is the selected one (%s, column %i)', async (flavor, x) => {
+    const { t, b, y, hover, press, did } = await point(flavor, x);
+    await hover();
+    t.daemon.push(run('solo-1', [], { state: 'ended' }));
+    await settle();
+    expect(b.line('land_gate')).toBe(y);
+    expect((await did()).selected).toBe(second);
+    await press();
+    expect(await did()).toEqual(nothing(second));
+    await press();
+    const now = await did();
+    if (x === 55 || flavor === 'home') expect(now.deciding).toBe(second);
+    else expect(now.went).toEqual([['open', 'b', second]]);
+  });
+
+  it('nor does a stay out of the block, or a change of its size, make it another pointer', async () => {
+    for (const between of ['\x1b[O\x1b[I', '\x1b[48;22;60;0;0t']) {
+      const { t, hover, press, did, b } = await point('needs_you', 55);
+      await hover();
+      await b.type(between);
+      t.daemon.push(run('solo-1', [], { state: 'ended' }));
+      await settle();
+      await press();
+      expect(await did(), JSON.stringify(between)).toEqual(nothing(second));
+    }
+  });
+
+  it('when a hairline appears, or the list is scrolled, by the wheel or by a key', async () => {
+    const taller = await point('needs_you', 8, { rows: 9 }); // the first gate is one row higher than with a hairline
+    const { y } = taller;
+    await taller.hover(y + 2);
+    await taller.b.call('select', { key: first });
+    await taller.b.type('\x1b[48;10;58;0;0t');
+    expect(taller.b.lines()[y + 1]).not.toContain('land_gate'); // it is the second line of the first gate now
+    await taller.press(y + 2);
+    expect(await taller.did()).toEqual(nothing(first));
+
+    const runs = Array.from({ length: 6 }, (_, i) => run(`solo-${i + 1}`, [gate()], { started_at: ago(20 - i) }));
+    for (const [move, there] of [['\x1b[<65;8;3M', 'solo-2'], ['\x1b[F', 'solo-3']] as const) {
+      const { b, hover, press, did } = await point('needs_you', 8, { rows: 9, runs });
+      expect([1, 2].map((i) => b.lines()[i])).toEqual([expect.stringContaining('solo-1'), expect.stringContaining('Approve')]);
+      await hover(3); // both lines are of the first gate
+      await b.type(move);
+      await b.call('select', { key: `${there}/land_gate@1` });
+      expect(b.lines()[2], b.screen()).toContain(there);
+      await press(3);
+      expect(await did(), there).toEqual(nothing(`${there}/land_gate@1`));
+    }
+  });
+
+  it('when a run of the same id takes the place of the one that was there', async () => {
+    const { t, hover, press, did, b } = await point('monitor', 8, { runs: [run('solo-2', [gate()], { started_at: ago(10) })] });
+    await hover();
+    t.daemon.push(run('solo-2', [gate()], { started_at: ago(1) }));
+    await b.call('select', { key: second });
+    await press();
+    expect(await did()).toEqual(nothing(second));
+    await press();
+    expect((await did()).went).toHaveLength(1);
+  });
+
+  it('when a card was over the list: what is under it was not pointed at', async () => {
+    const { b, hover, press, did } = await point('needs_you', 8);
+    const y = b.line('solo-2');
+    await b.call('decide_selected');
+    await hover(y);
+    await b.press('\x1b[27u');
+    await press(y);
+    expect(await did()).toEqual(nothing(second));
+  });
+
+  it('and a terminal that tells of no pointer needs no more presses than before', async () => {
+    const { t, b, press, did } = await point('needs_you', 8);
+    const y = b.line('solo-1');
+    await press(y);
+    expect(await did()).toEqual(nothing(first));
+    await press(y);
+    expect(t.went).toEqual([['open', 'b', first]]);
+    await b.click(55, y); // the button that is drawn for it
+    expect((await did()).deciding).toBe(first);
+  });
+});
+
 describe('Home', () => {
   let tmp: string;
   let repo: string;

@@ -96,7 +96,7 @@ export function needLines(all: readonly Waiting[], { scr, p: plain, toRun, now }
   return all.flatMap(({ run, node }): Line[] => {
     // Another iteration of a gate is another decision, so it is another entry.
     const entry: Entry = node ? stepEntry({ key: `${run.run_id}/${node.id}@${node.iter}`, run, node }) : {
-      key: `stalled:${run.run_id}`, name: runName(run), verb: 'canvas', ways: { open: toRun(run), canvas: toRun(run) },
+      key: `stalled:${run.run_id}`, run, name: runName(run), verb: 'canvas', ways: { open: toRun(run), canvas: toRun(run) },
       data: { kind: 'stalled', run_id: run.run_id, workflow: run.workflow, repo: run.repo },
     };
     const kind: AttentionKind = (node && attentionKind(node)) ?? 'stalled';
