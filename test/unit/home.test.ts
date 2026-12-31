@@ -195,7 +195,7 @@ function home(o: { index?: RunIndexEntry[]; snaps?: RunSnapshot[]; live?: boolea
   a.closed = false;
   a.scr.resize(100, 30);
   a.refresh();
-  if (o.snaps) a.setSnaps(o.snaps);
+  if (o.snaps) a.setSnaps(new Map(o.snaps.map((s) => [s.run_id, s])));
   if (o.live) a.ipc = ipc;
   return ctx;
 }
@@ -477,6 +477,85 @@ describe('what Home says about how current it is', () => {
     expect(dump(a)[2]).toContain('⚠ The registry of runs cannot be read');
     term.emit('key', ch('q'));
     await expect(p).resolves.toEqual({ kind: 'quit' });
+  });
+});
+
+describe('what the daemon says of the runs', () => {
+  const A = 'solo-1220-1100-aaaa';
+  const B = 'solo-1220-1000-bbbb';
+  const gate = (over: Partial<NodeView> = {}): Partial<NodeView> => ({ id: 'land_gate', type: 'gate', status: 'waiting on you', ...over });
+  const update = (s: RunSnapshot): IpcEvent => ({ event: 'run_update', run_id: s.run_id, snapshot: s });
+  const removed = (run_id: string): IpcEvent => ({ event: 'run_removed', run_id });
+
+  /** Home connected to a daemon that has `runs`, and answers `status` when `hold` lets it. */
+  async function connected(runs: RunSnapshot[], hold: { answer?: Promise<void> } = {}) {
+    const daemon = { runs, push: (_e: IpcEvent) => {}, hold };
+    const ipc: HomeIpc = {
+      call: (async (method: string) => {
+        if (method !== 'status') return { ok: true };
+        const now = daemon.runs;
+        await daemon.hold.answer;
+        return { runs: now };
+      }) as HomeIpc['call'],
+      onEvent: (fn) => void (daemon.push = fn),
+      close() {},
+    };
+    const { a } = home({ index: [entry(A, repo), entry(B, repo, { started_at: '2026-12-20T10:00:00Z' })], opts: { connect: async () => ipc } });
+    a.closedP = new Promise(() => {}); // it is open, as after run()
+    a.maybeConnect();
+    if (!hold.answer) await vi.waitFor(() => expect(dump(a)[0]).toContain('● live'));
+    return { a, daemon };
+  }
+  const waiting = (a: any) => dump(a).filter((l) => l.includes('◇ decision'));
+
+  it('a run it says is gone is not shown as it was, however often it is asked, and Enter opens nothing', async () => {
+    const { a, daemon } = await connected([snap(A, repo, [gate()])]);
+    await a.onKey(named('home'));
+    expect(waiting(a)).toEqual([expect.stringMatching(/^❯ .*aaaa/)]);
+    daemon.runs = [];
+    daemon.push(removed(A));
+    for (let i = 0; i < 2; i++) {
+      expect(waiting(a)).toEqual([]);
+      expect(dump(a)[0]).toContain('● live');
+      await a.onKey(named('enter'));
+      expect(a.closed).toBe(false);
+      await a.tick();
+    }
+  });
+
+  it('nor one that a full answer leaves out, and what it says instead claims nothing and waits for nothing', async () => {
+    const { a, daemon } = await connected([snap(A, repo, [gate()]), snap(B, repo, [gate()])]);
+    daemon.runs = [snap(B, repo, [gate()])];
+    await a.tick();
+    expect(waiting(a)).toEqual([expect.stringContaining(B)]);
+    const lines = dump(a);
+    expect(lines.join('\n')).not.toMatch(/checking|not reachable/);
+    expect(lines).toContain(`❯ ○ unknown   ${A}  the daemon does not have it`);
+    // Offline again, that is not known any more either.
+    a.lost(a.ipc, 'daemon connection closed');
+    expect(dump(a).join('\n')).toContain('daemon not reachable (daemon connection closed); retrying…');
+    expect(dump(a)).toContain(`❯ ○ active    ${A}`);
+    expect(waiting(a)).toHaveLength(1); // the last that was heard of the other one stays
+  });
+
+  it.each(['the first answer', 'a later one'])('what it pushed while %s was under way is newer than that', async (which) => {
+    let release = () => {};
+    const answer = new Promise<void>((r) => (release = r));
+    const first = which === 'the first answer';
+    const { a, daemon } = await connected([snap(A, repo, [gate()])], first ? { answer } : {});
+    let asked: Promise<void> | undefined;
+    if (!first) {
+      daemon.hold = { answer };
+      asked = a.tick();
+    }
+    await new Promise((r) => setImmediate(r));
+    daemon.push(removed(A));
+    daemon.push(update(snap(B, repo, [gate({ iter: 2 })])));
+    release();
+    await asked;
+    await vi.waitFor(() => expect(dump(a)[0]).toContain('● live'));
+    await new Promise((r) => setImmediate(r));
+    expect(waiting(a)).toEqual([expect.stringContaining(`${B} #2`)]);
   });
 });
 
@@ -1701,8 +1780,8 @@ describe('HomeApp.run()', () => {
     await tick();
     await tick();
     expect(ctx.connects).toBe(1);
-    expect(ctx.calls.map((c) => c.method)).toEqual(['status', 'subscribe']);
-    expect(ctx.calls[0]!.params).toEqual({});
+    expect(ctx.calls.map((c) => c.method)).toEqual(['subscribe', 'status']);
+    expect(ctx.calls[1]!.params).toEqual({});
     ctx.events[0]!({ event: 'run_update', run_id: id, snapshot: snap(id, repo, [{ id: 'g', type: 'gate', status: 'waiting on you' }]) });
     expect(dump(a)[3]).toContain('◇ decision');
     expect(dump(a)[0]).toContain('● live');

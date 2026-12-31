@@ -184,7 +184,10 @@ export class HomeApp {
   private wheeled = false;
   private rows: Row[] = [];
   private index: Record<string, RunIndexEntry> = Object.create(null);
-  private snaps = new Map<string, RunSnapshot>();
+  /** What the daemon said of each run. Null: it has none with that id. */
+  private snaps = new Map<string, RunSnapshot | null>();
+  /** What was pushed during each `status` call under way. */
+  private readonly inFlight = new Set<Map<string, RunSnapshot | null>>();
   private workflows: WorkflowEntry[] = [];
   private ipc: HomeIpc | null = null;
   private connecting = false;
@@ -380,11 +383,11 @@ export class HomeApp {
       try {
         c = await this.untilClosed(p);
         c.onEvent((e) => this.guard(() => this.onIpcEvent(e)));
-        const st = await this.untilClosed(c.call('status', {}));
-        await this.untilClosed(c.call('subscribe', {}));
+        await this.untilClosed(c.call('subscribe', {})); // before `status`, so that no change falls between them
+        const snaps = await this.untilClosed(this.readSnaps(c));
         this.ipc = c;
         this.daemonError = null;
-        this.setSnaps(st.runs);
+        this.setSnaps(snaps);
         const now = c;
         c.onClose?.(() => this.guard(() => this.lost(now, 'daemon connection closed')));
       } catch (e) {
@@ -412,14 +415,32 @@ export class HomeApp {
     this.render();
   }
 
-  private setSnaps(runs: RunSnapshot[]): void {
-    for (const s of runs) this.snaps.set(s.run_id, s);
+  /**
+   * All runs of the daemon, and that it has none of the other active ones. What it pushed since it was asked is newer
+   * than its answer. Both can come in one chunk, and the push is then handled before whoever awaits the answer goes on.
+   */
+  private async readSnaps(c: HomeIpc, timeoutMs?: number): Promise<Map<string, RunSnapshot | null>> {
+    const pushed = new Map<string, RunSnapshot | null>();
+    this.inFlight.add(pushed);
+    try {
+      const asked = this.active(null).map((e) => [e.run_id, null] as const);
+      const { runs } = await c.call('status', {}, timeoutMs);
+      return new Map([...asked, ...runs.map((s) => [s.run_id, s] as const), ...pushed]);
+    } finally {
+      this.inFlight.delete(pushed);
+    }
+  }
+
+  private setSnaps(snaps: Map<string, RunSnapshot | null>): void {
+    this.snaps = snaps;
     this.seenAt = this.now();
   }
 
   private onIpcEvent(e: IpcEvent): void {
-    if (this.closed || e.event !== 'run_update') return;
-    this.setSnaps([e.snapshot]);
+    if (this.closed || (e.event !== 'run_update' && e.event !== 'run_removed')) return;
+    const snap = e.event === 'run_update' ? e.snapshot : null;
+    for (const snaps of [this.snaps, ...this.inFlight]) snaps.set(e.run_id, snap);
+    this.seenAt = this.now();
     this.render();
   }
 
@@ -433,7 +454,8 @@ export class HomeApp {
     const c = this.ipc;
     if (c && this.active(null).length) {
       try {
-        this.setSnaps((await c.call('status', {}, 3000)).runs);
+        const snaps = await this.readSnaps(c, 3000);
+        if (this.ipc === c) this.setSnaps(snaps);
       } catch (e) {
         this.lost(c, (e as Error).message);
       }
@@ -503,20 +525,23 @@ export class HomeApp {
         });
       }
     }
-    const unknown = inbox.some((e) => !this.snaps.has(e.run_id));
+    /** The daemon is there and has no such run. While it is not, nothing is known of the run. */
+    const absent = (e: RunIndexEntry) => !!this.ipc && this.snaps.get(e.run_id) === null;
+    const unknown = inbox.some((e) => !this.snaps.get(e.run_id) && !absent(e));
     const unreached = this.daemonError !== null && !this.ipc;
 
     if (this.registryError !== null) lines(`⚠ The registry of runs cannot be read, so runs may be missing or old: ${this.registryError}`, GLYPH_X).forEach((text, i) => plain('notice', `notice:registry:${i}`, text));
-    if (stale && this.seenAt !== null && (needs.length || active.some((e) => this.snaps.has(e.run_id)))) plain('notice', 'notice:stale', `Last known, ${clock(this.seenAt)}. The daemon is offline.`);
+    if (stale && this.seenAt !== null && (needs.length || active.some((e) => this.snaps.get(e.run_id)))) plain('notice', 'notice:stale', `Last known, ${clock(this.seenAt)}. The daemon is offline.`);
 
     section('needs', 'Needs you', needs, !unknown ? [] : lines(unreached ? `daemon not reachable (${this.daemonError}); retrying…` : 'checking the active runs…', NAME_X));
 
     section('active', 'Active runs', active.map((e) => {
       const s = this.snaps.get(e.run_id);
-      const mark = !s ? { glyph: '○', word: 'active', color: p.dim }
+      const gone = absent(e);
+      const mark = !s ? { glyph: '○', word: gone ? 'unknown' : 'active', color: p.dim }
         : s.state === 'paused' ? { glyph: '‖', word: 'paused', color: tone(p.needs) }
         : s.state === 'ended' ? { glyph: '■', word: 'ended', color: p.dim } : { glyph: '●', word: s.state, color: tone(p.working) };
-      const sub = [...(repo ? [] : [labelOf(e.repo)]), ...(s ? [progress(s)] : []), ...(s?.detail ? [s.detail] : [])].join(' · ');
+      const sub = [...(repo ? [] : [labelOf(e.repo)]), ...(s ? [progress(s)] : []), ...(s?.detail ? [s.detail] : []), ...(gone ? ['the daemon does not have it'] : [])].join(' · ');
       return { key: `run:${e.run_id}`, text: runName(s ?? e), mark, sub, does: () => 'canvas', enter: () => ({ kind: 'canvas', runId: e.run_id }) };
     }));
 
