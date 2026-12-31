@@ -170,8 +170,9 @@ export function hookTrouble({ hooks: h, run_id }: Pick<RunSnapshot, 'hooks' | 'r
 export class CanvasApp {
   private term!: Term;
   private scr: Screen;
-  /** Not in a host, which has ways of its own for all that goes out. */
-  private ipc!: CanvasIpc;
+  /** The connection that tells of the run. Null while there is none, and in a host, which has ways of its own for all that goes out. */
+  private ipc: CanvasIpc | null = null;
+  private joining = false;
   private simulated = false;
   /** Attached to a daemon: Rex may be asked about panes. */
   private live = false;
@@ -268,7 +269,7 @@ export class CanvasApp {
     this.shown = !host;
     this.rex = host?.rex ?? new RexClient();
     this.canvasId = host?.block ?? (process.env.REX_BLOCK || randomUUID());
-    this.desk = new DecisionDesk(host?.submit ?? ((params) => this.ipc.call('gate_decide', params)), userNow, () => this.simulated);
+    this.desk = new DecisionDesk(host?.submit ?? (async (params) => this.daemon().call('gate_decide', params)), userNow, () => this.simulated);
     if (!host) {
       this.term = new Term(process.stdin, process.stdout, { releases: true });
       return;
@@ -297,7 +298,7 @@ export class CanvasApp {
     this.simulated = !!local;
     this.live = !local;
     if (local) this.rex = new RexClient({ autostart: false });
-    this.ipc = local ?? await connectDaemon();
+    const ipc = (this.ipc = local ?? await connectDaemon());
     const onExit = () => this.quit();
     const onFatal = (e: unknown) => this.crash(e);
     const onSignal = () => this.quit();
@@ -337,7 +338,7 @@ export class CanvasApp {
           return selected;
         },
       );
-      await this.untilClosed(subscribe(this.ipc));
+      await this.untilClosed(subscribe(ipc));
       // A local simulation has no daemon or pane heartbeat, even after a disconnect.
       if (!local) timers.push(
         setInterval(async () => {
@@ -346,21 +347,35 @@ export class CanvasApp {
           const { self } = this;
           if (self && !(await this.rex.blockExists(self).catch(() => true))) return this.quit();
           await this.lookAtPanes();
+          const { ipc } = this;
           try {
-            await this.ipc.call('hello', { protocol: PROTOCOL_VERSION, client: 'canvas' }, 3000);
-            this.setLink('live', userNow());
-          } catch {
-            this.setLink('offline', this.seenAt);
-            try {
-              const c = await connectDaemon();
-              if (this.closed) return c.close();
-              this.ipc.close();
-              this.ipc = c;
-              await subscribe(c);
-              this.setLink('live', userNow());
-            } catch (e) {
-              this.flash(e instanceof DaemonVersionError ? e.message : 'daemon not reachable; retrying…', true);
+            if (ipc) {
+              await ipc.call('hello', { protocol: PROTOCOL_VERSION, client: 'canvas' }, 3000);
+              return this.setLink('live', userNow());
             }
+          } catch {
+            ipc!.close();
+            if (this.ipc === ipc) {
+              this.ipc = null;
+              this.setLink('offline', this.seenAt);
+            }
+          }
+          // Only one that shows the run is taken: another one would answer, and what is on the screen would pass for live.
+          if (this.closed || this.ipc || this.joining) return;
+          this.joining = true;
+          let c: CanvasIpc | null = null;
+          try {
+            c = await connectDaemon();
+            await this.untilClosed(subscribe(c));
+            if (this.closed) throw CLOSED;
+            this.ipc = c;
+            this.setLink('live', userNow());
+          } catch (e) {
+            c?.close();
+            if (e === CLOSED) return;
+            this.flash(e instanceof DaemonVersionError ? e.message : c ? `the daemon does not show this run: ${(e as Error).message}; retrying…` : 'daemon not reachable; retrying…', true);
+          } finally {
+            this.joining = false;
           }
         }, 5000),
       );
@@ -371,7 +386,7 @@ export class CanvasApp {
     } finally {
       for (const t of timers) clearInterval(t);
       this.quit();
-      this.ipc.close();
+      this.ipc?.close();
       await this.lastWord();
       process.off('exit', onExit);
       process.off('uncaughtException', onFatal);
@@ -379,6 +394,11 @@ export class CanvasApp {
       for (const sig of signals) process.off(sig, onSignal);
     }
     if (this.fatal) throw this.fatal;
+  }
+
+  private daemon(): CanvasIpc {
+    if (!this.ipc) throw new Error('nothing was done: the daemon is not reachable');
+    return this.ipc;
   }
 
   /** What a terminal tells, but for its keys: a host looks those up first. */
@@ -1777,7 +1797,7 @@ export class CanvasApp {
       if (why) throw new Error(`nothing was done: ${why}`);
     };
     check();
-    return this.host ? this.host.control(method, params, check) : this.ipc.call(method, params);
+    return this.host ? this.host.control(method, params, check) : this.daemon().call(method, params);
   }
 
   private askStop(of: Subject): void {

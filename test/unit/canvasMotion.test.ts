@@ -640,6 +640,34 @@ describe('a canvas that runs', () => {
     await done;
   });
 
+  it('is not live again before the daemon shows it the run: a connection that only answers is given up', async () => {
+    const m = running(CODING);
+    const one = m.ipc();
+    const refusing = () => ({ ...m.ipc(), close: vi.fn(), subscribeCanvas: vi.fn(async () => { throw new Error('unknown run'); }) });
+    const refused = [refusing(), refusing(), refusing()];
+    vi.mocked(connectDaemon).mockReset().mockResolvedValueOnce(one as never);
+    for (const c of refused) vi.mocked(connectDaemon).mockResolvedValueOnce(c as never);
+    const done = m.a.run();
+    await vi.advanceTimersByTimeAsync(5500);
+    one.call.mockRejectedValue(new Error('gone'));
+    for (const [i, c] of refused.entries()) {
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(m.shown().split('\n')[0], `try ${i}`).toContain('○ offline');
+      expect(m.shown(), `try ${i}`).toContain(' 5s');
+      expect(m.shown()).not.toMatch(SPIN);
+      expect(c.subscribeCanvas).toHaveBeenCalledTimes(1);
+      expect(c.close).toHaveBeenCalledTimes(1);
+    }
+    // Nothing is sent meanwhile, and it says so.
+    await expect(m.a.desk.submit({} as never)).rejects.toThrow('daemon is not reachable');
+    vi.mocked(connectDaemon).mockResolvedValueOnce(m.ipc() as never);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(m.shown().split('\n')[0]).toContain('● live');
+    m.a.quit();
+    await done;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('replays nothing after a lost connection', async () => {
     const waiting = (sent: O['sent']) => snap({ code: { status: 'quiet' } }, { sent });
     const m = running(waiting([['start.out->code']]));
