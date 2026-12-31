@@ -499,7 +499,7 @@ describe.skipIf(!ok)('UX.4b without the plugin', { timeout: 90_000 }, () => {
       await waitFor('the end', () => events(t, 'plain').some((x) => x.t === 'run_ended'), 20_000);
       expect(events(t, 'plain').filter((x) => x.t === 'gate_decided')).toMatchObject([{ node: 'sign', iter: 1, choice: 'approved' }]);
       const w = JSON.parse(plain('api', 'call', 'session.new_window', JSON.stringify({ session_id: session, window_label: 'home', layout: { block: { flavor: 'com.superlogical.terminal.shell', options: { command: [BIN, 'home'], cwd: t.repo, env: { PATH: process.env.PATH, REX_WF_STATE_DIR: t.env.REX_WF_STATE_DIR, REX_SERVER: SERVER, REX_WF_REX_SERVER: SERVER } } } } })));
-      await on(w.block_ids[0], 'From template…');
+      await on(w.block_ids[0], 'More…');
     } finally {
       await teardown(t, 'plain');
     }
