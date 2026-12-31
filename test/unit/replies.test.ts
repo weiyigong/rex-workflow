@@ -273,6 +273,11 @@ describe('the latest answer', () => {
     for (const before of [PROMPTED.codex, []]) expect(kept('codex', [...before, line, '', '• More.', ...BOX.codex])).toEqual([line, '', '• More.']);
   });
 
+  it('claude: a line like that above the answer is the answer\'s: Claude Code puts its own only below', () => {
+    expect(kept('claude', ['✻ Rest for 30s', 'Repeat twice.'])).toEqual(['✻ Rest for 30s', 'Repeat twice.']);
+    expect(kept('claude', ['❯ q', '', '✻ Wait for 5s', '✻ Retry once'])).toEqual(['✻ Wait for 5s', '✻ Retry once']);
+  });
+
   it('a line like that in the middle of an answer stays', () => {
     const answer = ['⏺ It said:', '✻ Worked for 12s', '  and stopped.'];
     expect(kept('claude', [...PROMPTED.claude, ...answer, '', '✻ Worked for 3s', ...BOX.claude])).toEqual(answer);

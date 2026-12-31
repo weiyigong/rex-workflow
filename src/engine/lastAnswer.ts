@@ -10,7 +10,10 @@ export interface Excerpt {
   /** The lines proposed, both included; none (`to` before `from`) when all there is, is the input box. */
   from: number;
   to: number;
-  /** `from` is where the latest answer starts; false: that was not recognised, and all of the text is proposed. */
+  /**
+   * `from` is where the latest answer starts; false: the prompt was not located, or has nothing under it, and
+   * all of the text is proposed but the input box and the CLI's timer lines, where those are recognised.
+   */
   found: boolean;
 }
 
@@ -20,7 +23,7 @@ const TOOK = String.raw`\d+[dhms](?:\s+\d+[dhms])*`;
 const CLOCK = String.raw`(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?`;
 /**
  * The line under a finished turn: `✻ Baked for 13m 54s · done 11:46 AM`, `  Worked for 1s • 6:46 PM`; Codex also puts
- * it above a final answer. Only what no answer is likely to start or end with: not a bullet (`·`, `•`), nor a time
+ * it above a final answer. Only what no answer is likely to end with: not a bullet (`·`, `•`), nor a time
  * without the clock where the CLI always has it.
  */
 const TIMER: Partial<Record<Provider, RegExp>> = {
@@ -63,10 +66,14 @@ function aboveTimers(lines: readonly string[], from: number, to: number, provide
   return end >= from ? end : to;
 }
 
-/** `from` without the timer lines there and the gaps under them; as it is when that would leave nothing. */
+/**
+ * `from` without the timer lines there and the gaps under them; as it is when that would leave nothing. Codex only:
+ * no other CLI puts one above an answer, and one of Claude's needs no clock, so `✻ Rest for 30s` may be the answer's.
+ */
 function belowTimers(lines: readonly string[], from: number, to: number, provider: Provider): number {
+  if (provider !== 'codex') return from;
   let start = from;
-  while (start <= to && (TIMER[provider]?.test(lines[start]!) || (start > from && blank(lines[start]!)))) start++;
+  while (start <= to && (TIMER.codex!.test(lines[start]!) || (start > from && blank(lines[start]!)))) start++;
   return start <= to ? start : from;
 }
 
