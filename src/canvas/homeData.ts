@@ -165,27 +165,28 @@ export function runFiles(e: RunIndexEntry): { files: string[]; root: string | nu
  * without reading folders, until `forget` or `again`, or until its files are looked up to be opened.
  */
 export class Readable {
-  private readonly known = new Map<string, { e: RunIndexEntry; has: boolean }>();
+  private readonly known = new Map<string, boolean>();
   private static key = (e: RunIndexEntry): string => JSON.stringify([e.run_id, e.repo, e.started_at]);
 
   has(e: RunIndexEntry): boolean {
-    return this.known.get(Readable.key(e))?.has ?? this.files(e).files.length > 0;
+    return this.known.get(Readable.key(e)) ?? this.files(e).files.length > 0;
   }
 
   /** What there is now, to open it. */
   files(e: RunIndexEntry): ReturnType<typeof runFiles> {
     const found = runFiles(e);
-    this.known.set(Readable.key(e), { e, has: found.files.length > 0 });
+    this.known.set(Readable.key(e), found.files.length > 0);
     return found;
   }
 
-  /** Look again at each one that was asked about and is still in the registry. True: one of them has something now, or nothing any more. */
-  again(index: Record<string, RunIndexEntry>): boolean {
+  /** Look again at each one that was asked about and is still among `recent`. True: one of them has something now, or nothing any more. */
+  again(recent: readonly RunIndexEntry[]): boolean {
     let changed = false;
-    for (const [key, { e, has }] of [...this.known]) {
-      const now = index[e.run_id];
-      if (now?.status !== 'ended' || Readable.key(now) !== key) this.known.delete(key);
-      else if (this.files(now).files.length > 0 !== has) changed = true;
+    const listed = new Map(recent.map((e) => [Readable.key(e), e]));
+    for (const [key, has] of [...this.known]) {
+      const e = listed.get(key);
+      if (!e) this.known.delete(key);
+      else if (this.files(e).files.length > 0 !== has) changed = true;
     }
     return changed;
   }

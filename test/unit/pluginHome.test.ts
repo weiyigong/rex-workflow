@@ -570,6 +570,24 @@ describe('what Home opens', () => {
     d.stop();
   });
 
+  it('a run that is not among the recent ones any more is not looked at again', () => {
+    const at = (n: number) => entry(`r${n}`, { started_at: `2026-02-${String(n).padStart(2, '0')}T00:00:00.000Z` });
+    const index: Record<string, RunIndexEntry> = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`r${i + 1}`, at(i + 1)]));
+    const d = new Discovery(repo, () => {}, { readIndex: () => ({ ...index }), pollMs: 10_000 });
+    for (const e of Object.values(index)) d.readable.has(e);
+    index.r11 = at(11);
+    d.read();
+    const { summaryFile } = new RunPaths(repo, 'r1');
+    fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
+    fs.writeFileSync(summaryFile, 'It went well.\n');
+    expect(d.read()).toBe(false);
+    const { summaryFile: recent } = new RunPaths(repo, 'r2');
+    fs.mkdirSync(path.dirname(recent), { recursive: true });
+    fs.writeFileSync(recent, 'It went well.\n');
+    expect(d.read()).toBe(true);
+    d.stop();
+  });
+
   it('the summary of a run that ended, in the block itself where there is no pane', async () => {
     const { summaryFile } = new RunPaths(repo, 'old');
     fs.mkdirSync(path.dirname(summaryFile), { recursive: true });

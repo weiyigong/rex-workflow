@@ -5,7 +5,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { Readable, type WorkflowCheck, type WorkflowEntry, WorkflowScan, checkWorkflow, firstLine } from '../canvas/homeData.ts';
+import { Readable, type WorkflowCheck, type WorkflowEntry, WorkflowScan, checkWorkflow, firstLine, recentRuns } from '../canvas/homeData.ts';
 import { type RunIndexEntry, readRunsIndex } from '../engine/runsIndex.ts';
 
 export interface DiscoveryOptions {
@@ -95,7 +95,7 @@ export class Discovery {
     const first = this.repos[0]?.repo;
     this.startIn = first && inGit(first) ? first : null;
     const now = JSON.stringify([this.index, this.repos, this.missing, this.startIn, this.warning]);
-    const changed = this.readable.again(this.index) || now !== this.seen;
+    const changed = this.readable.again(recentRuns(this.index, this.fixed)) || now !== this.seen;
     this.seen = now;
     return changed;
   }
