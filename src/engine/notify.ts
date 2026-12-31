@@ -69,7 +69,7 @@ export function deliveryLines(p: NotifyPrefs, needsYou: string, api: number, pla
     `  native Canvas block  ${reach(true)}`,
     `  terminal canvas      ${reach(false)}`,
     ...(NOTIFY_EVENTS.some((e) => p[e].includes('rex')) ? [`rex does nothing for a native Canvas: with Rex API ${api}, a com.rexwf.canvas block cannot emit the OSC 7501 that Rex's Activity reads.`] : []),
-    `What waits is always in Needs You: ${needsYou}`,
+    `What waits is always in Needs You. In the session where you want it, run: ${needsYou}`,
     'To be told only when a run needs you',
     ...presets.flatMap((x) => [`  rex-wf notify ${x.args}`, `      ${x.does}`]),
   ];

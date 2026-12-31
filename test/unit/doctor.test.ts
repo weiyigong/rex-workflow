@@ -22,7 +22,7 @@ let state: string;
 let response: (args: string[]) => string | null;
 
 beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rex-wf-doctor-'));
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rex-wf doctor-'));
   config = path.join(dir, 'init.lua');
   state = path.join(dir, 'state');
   vi.stubEnv('REX_WF_STATE_DIR', state);
@@ -57,8 +57,16 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-/** How to restart the plugin of the server that these tests name. */
-const restart = () => `rex -S unix://${path.join(dir, 'missing.sock')} --autostart=false api call server.plugin_restart '{"name":"rex-wf"}'`;
+/** A command as a shell reads it. */
+const words = (command: string): string[] => execFileSync('/bin/bash', ['-c', `printf '%s\\0' ${command}`], { encoding: 'utf8' }).split('\0').slice(0, -1);
+/** The commands for the user that a hint has, whatever program and server they name. */
+const commandsIn = (hint = ''): string[][] =>
+  [...hint.matchAll(/(?:Run |then |restarted: |again: |it: |plugin: |waits \()((?:(?!, and ).)*?(?:config reload(?: on the machine .*?\))?|server\.plugin_restart '.*?'|com\.rexwf\.needs_you))/g)].map(([, c]) => words(c!.replace(/ on the machine.*/, ' REMOTE')));
+const RESTART = ['api', 'call', 'server.plugin_restart', '{"name":"rex-wf"}'];
+const RELOAD = ['config', 'reload'];
+const OPEN = ['block', 'new', 'com.rexwf.needs_you'];
+/** The server that these tests name. */
+const here = () => ['rex', '-S', `unix://${path.join(dir, 'missing.sock')}`, '--autostart=false'];
 
 /** What `ps` says of the running plugin: its command line, or null when it cannot say. */
 let live: string | null = null;
@@ -474,54 +482,93 @@ describe('the running daemon and how a run would open', () => {
     rexWithBlocks({ plugin: { version } });
     const r = await doctor('--json');
     const message = expect.stringContaining(`terminal canvas: the running plugin ${is}, and this rex-wf needs 0.3.2, or a later one of 0.3`);
-    expect(r.check('launch')).toMatchObject({ status: 'warn', message, hint: expect.stringContaining(`until the plugin is restarted: ${restart()}`), details: { mode: 'terminal' } });
-    expect(r.check('plugin')).toMatchObject({ status: 'warn', message: expect.stringContaining('runs use the terminal canvas'), hint: expect.stringContaining(restart()) });
+    expect(r.check('launch')).toMatchObject({ status: 'warn', message, hint: expect.stringContaining('until the plugin is restarted: '), details: { mode: 'terminal' } });
+    expect(r.check('plugin')).toMatchObject({ status: 'warn', message: expect.stringContaining('runs use the terminal canvas'), hint: expect.stringContaining('until the plugin is restarted: ') });
+    for (const name of ['plugin', 'launch']) expect(commandsIn(r.check(name)!.hint), name).toEqual([[...here(), ...RESTART]]);
   });
 
-  /** Every command for the user in what doctor says, as a shell reads it. */
-  const typed = (r: Awaited<ReturnType<typeof doctor>>) => r.checks.flatMap(({ hint }) => [...(hint ?? '').matchAll(/rex (?:-S .*? --autostart=false )?(?:api call server\.plugin_restart '\{.*?\}'|block new [\w.]*\w)/g)].map(([c]) =>
-    execFileSync('/bin/sh', ['-c', `printf '%s\\n' ${c}`], { encoding: 'utf8' }).trimEnd().split('\n')));
-  const RESTART = ['api', 'call', 'server.plugin_restart', '{"name":"rex-wf"}'];
-  const OPEN = ['block', 'new', 'com.rexwf.needs_you'];
   const usual = (home: string) => `unix://${home.replace(/ /g, '%20')}/Library/Application%20Support/rex/server.sock`;
+  const name = (o: { wf?: string; rex?: string; platform?: string }) => {
+    vi.stubEnv('HOME', dir);
+    vi.stubEnv('REX_WF_REX_SERVER', o.wf);
+    vi.stubEnv('REX_SERVER', o.rex);
+    vi.spyOn(process, 'platform', 'get').mockReturnValue((o.platform ?? 'darwin') as NodeJS.Platform);
+  };
+  /** All that doctor tells the user to type in the cases where it does: restart, reload, open. */
+  async function told(): Promise<string[][]> {
+    const all: string[][] = [];
+    const add = async (o: Parameters<typeof rexWithBlocks>[0], ...from: string[]) => {
+      rexWithBlocks(o);
+      const r = await doctor('--json');
+      for (const n of from) {
+        const found = commandsIn(r.check(n)!.hint);
+        expect(found.length, `${n}: ${r.check(n)!.hint}`).toBeGreaterThan(0);
+        all.push(...found);
+      }
+    };
+    // Too old, of another version, and down.
+    for (const plugin of [{ version: '0.3.1' }, { version: '0.3.3' }, { creators: [], availability: { state: 'unavailable' } }]) await add({ plugin }, 'plugin', 'launch');
+    await add({ plugin: null }, 'plugin', 'launch'); // configured, and not registered
+    await add({ stateDir: '/elsewhere' }, 'launch');
+    await add({}, 'notifications');
+    return all;
+  }
 
-  it.each<[string, (home: string) => { wf?: string; rex?: string }]>([
+  it.each<[string, (home: string) => Parameters<typeof name>[0]]>([
     ['nothing is set', () => ({})],
     ['Rex has set its usual server, as in each of its panes', (home) => ({ rex: usual(home) })],
     ['the variable is empty', () => ({ wf: '' })],
   ])('gives the short commands where %s', async (_what, set) => {
-    const { wf, rex } = set(dir);
-    vi.stubEnv('HOME', dir);
-    vi.stubEnv('REX_WF_REX_SERVER', wf);
-    vi.stubEnv('REX_SERVER', rex);
-    for (const version of ['0.3.1', '0.3.3']) {
-      rexWithBlocks({ plugin: { version } });
-      const r = await doctor('--json');
-      for (const name of ['plugin', 'launch']) expect(r.check(name)!.hint, name).toMatch(/: rex api call server\.plugin_restart '\{"name":"rex-wf"\}'/);
-    }
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
-    expect((await doctor('--json')).check('notifications')!.hint).toContain('(rex block new com.rexwf.needs_you)');
+    name(set(dir));
+    const all = await told();
+    for (const c of [RESTART, RELOAD, OPEN]) expect(all).toContainEqual(['rex', ...c]);
+    expect(all.filter((c) => c.includes('-S'))).toEqual([]);
+    rexWithBlocks({ plugin: { version: '0.3.1' } });
+    expect((await doctor('--json')).check('launch')!.hint).toContain(`restarted: rex api call server.plugin_restart '{"name":"rex-wf"}'`);
+    rexWithBlocks({ plugin: null });
+    for (const c of ['plugin', 'launch']) expect((await doctor('--json')).check(c)!.hint).toMatch(/^Run rex config reload\. Until then/);
   });
 
-  it.each<[string, (home: string) => { wf?: string; rex?: string }, string]>([
-    ['REX_WF_REX_SERVER', () => ({ wf: "unix:///tmp/it's mine/$(x).sock" }), "unix:///tmp/it's mine/$(x).sock"],
-    ['REX_SERVER', () => ({ rex: 'unix:///tmp/iso/rex.sock' }), 'unix:///tmp/iso/rex.sock'],
-    ['REX_WF_REX_SERVER before REX_SERVER', (home) => ({ wf: 'unix:///tmp/mine.sock', rex: usual(home) }), 'unix:///tmp/mine.sock'],
-  ])('names the server of %s in each command, quoted for a shell', async (_what, set, server) => {
-    const { wf, rex } = set(dir);
-    vi.stubEnv('HOME', dir);
-    vi.stubEnv('REX_WF_REX_SERVER', wf);
-    vi.stubEnv('REX_SERVER', rex);
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
-    const at = ['rex', '-S', server, '--autostart=false'];
-    // Too old, of another version, and down: the plugin and the launch line each say how to restart it.
-    for (const plugin of [{ version: '0.3.1' }, { version: '0.3.3' }, { creators: [], availability: { state: 'unavailable' } }]) {
-      rexWithBlocks({ plugin });
-      const r = await doctor('--json');
-      expect(typed(r).filter((c) => c.includes('api'))).toEqual([[...at, ...RESTART], [...at, ...RESTART]]);
-    }
-    rexWithBlocks();
-    expect(typed(await doctor('--json'))).toEqual([[...at, ...OPEN]]);
+  it.each<[string, (home: string) => Parameters<typeof name>[0], (home: string) => string]>([
+    ['REX_WF_REX_SERVER', () => ({ wf: "unix:///tmp/it's mine/$(x).sock" }), () => "unix:///tmp/it's mine/$(x).sock"],
+    ['REX_WF_REX_SERVER, a path with spaces', (home) => ({ wf: path.join(home, 'my rex.sock') }), (home) => path.join(home, 'my rex.sock')],
+    ['REX_SERVER', () => ({ rex: 'unix:///tmp/iso/rex.sock' }), () => 'unix:///tmp/iso/rex.sock'],
+    ['REX_WF_REX_SERVER before REX_SERVER', () => ({ wf: 'unix:///tmp/b.sock', rex: 'unix:///tmp/a.sock' }), () => 'unix:///tmp/b.sock'],
+    ['REX_WF_REX_SERVER before the usual one', (home) => ({ wf: 'unix:///tmp/b.sock', rex: usual(home) }), () => 'unix:///tmp/b.sock'],
+    ['REX_SERVER, a control character in it', () => ({ rex: 'unix:///tmp/a\nb\u202e\\\'c.sock' }), () => 'unix:///tmp/a\nb\u202e\\\'c.sock'],
+  ])('names the server of %s in every command', async (_what, set, server) => {
+    name(set(dir));
+    const all = await told();
+    const at = ['rex', '-S', server(dir), '--autostart=false'];
+    for (const c of [RESTART, RELOAD, OPEN]) expect(all).toContainEqual([...at, ...c]);
+    expect(all.filter((c) => c.slice(0, 4).join() !== at.join())).toEqual([]);
+    rexWithBlocks({ plugin: null });
+    expect((await doctor()).out).not.toMatch(/[\x00-\x09\x0b-\x1f\u202e]/);
+  });
+
+  it('names the address of the usual server of macOS on Linux, where it is another one', async () => {
+    name({ rex: usual(dir), platform: 'linux' });
+    rexWithBlocks({ plugin: { version: '0.3.1' } });
+    expect(commandsIn((await doctor('--json')).check('launch')!.hint)).toEqual([['rex', '-S', usual(dir), '--autostart=false', ...RESTART]]);
+  });
+
+  it('sends the user to the machine of a remote server for a reload, which is refused from here', async () => {
+    name({ wf: 'devbox' });
+    rexWithBlocks({ plugin: null });
+    const r = await doctor('--json');
+    for (const n of ['plugin', 'launch']) expect(r.check(n)!.hint).toMatch(/^Run rex config reload on the machine of the Rex server devbox \(it refuses that from another one\)\. Until then/);
+    rexWithBlocks({ plugin: { version: '0.3.1' } });
+    expect(commandsIn((await doctor('--json')).check('launch')!.hint)).toEqual([['rex', '-S', 'devbox', '--autostart=false', ...RESTART]]); // that goes from anywhere
+  });
+
+  it('names the program that is used, too', async () => {
+    const bin = path.join(dir, 'my rex');
+    fs.writeFileSync(bin, '', { mode: 0o755 });
+    vi.stubEnv('REX_WF_REX_BIN', bin);
+    name({});
+    const all = await told();
+    for (const c of [RESTART, RELOAD, OPEN]) expect(all).toContainEqual([bin, ...c]);
+    expect(all.filter(([program]) => program !== bin)).toEqual([]);
   });
 
   it.each<[string, Parameters<typeof rexWithBlocks>[0], RegExp, RegExp]>([

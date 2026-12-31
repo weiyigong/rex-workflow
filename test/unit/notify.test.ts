@@ -10,7 +10,7 @@ import { NOTES_MS, launchNotes } from '../../src/cli/runStart.ts';
 import { Daemon } from '../../src/engine/daemon.ts';
 import { type Notice, Notifier, canvasAlertNotes, effectiveChannels, launchAlertLines, macosArgv, noticesOf, notifyFile, readNotifyPrefs, silentEvents, writeNotifyPrefs } from '../../src/engine/notify.ts';
 import { createRun } from '../../src/engine/reconciler.ts';
-import { RexClient, TERMINAL } from '../../src/engine/rexClient.ts';
+import { RexClient, TERMINAL, rexCommand } from '../../src/engine/rexClient.ts';
 import { type NodeView, type RunSnapshot, targetOf } from '../../src/schema/ipc.ts';
 import { OTHER_STATE, PLUGIN_VERSION, TESTED_API_REVISION } from '../../src/plugin/contract.ts';
 import { needsAttention } from '../../src/schema/attention.ts';
@@ -21,8 +21,10 @@ const saved = process.env.REX_WF_STATE_DIR;
 beforeEach(() => {
   tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-notify-')));
   process.env.REX_WF_STATE_DIR = path.join(tmp, 'state');
+  for (const name of ['REX_SERVER', 'REX_WF_REX_SERVER']) vi.stubEnv(name, undefined);
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   if (saved === undefined) delete process.env.REX_WF_STATE_DIR;
   else process.env.REX_WF_STATE_DIR = saved;
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -78,7 +80,16 @@ describe('preferences', () => {
     expect(line('native Canvas block')).toBe('gate: nothing · hold: nothing · finish: nothing');
     expect(line('terminal canvas')).toBe("gate: Rex's Activity · hold: Rex's Activity · finish: Rex's Activity");
     expect(text).toContain('with Rex API 69, a com.rexwf.canvas block cannot emit the OSC 7501');
-    expect(text).toContain('rex block new com.rexwf.needs_you');
+    for (const [server, at] of [[undefined, ''], ['unix:///tmp/my iso.sock', " -S 'unix:///tmp/my iso.sock' --autostart=false"]] as const) {
+      vi.stubEnv('REX_WF_REX_SERVER', undefined);
+      vi.stubEnv('REX_SERVER', server);
+      await run('darwin');
+      expect(text).toContain(`In the session where you want it, run: rex${at} block new com.rexwf.needs_you\n`);
+      vi.stubEnv('REX_WF_REX_SERVER', '/b.sock');
+      await run('darwin');
+      expect(text).toContain('run: rex -S /b.sock --autostart=false block new com.rexwf.needs_you\n');
+    }
+    vi.unstubAllEnvs();
     for (const preset of ['--gate rex,macos --hold rex,macos --finish none', '--gate rex,sound --hold rex,sound --finish none', '--gate rex --hold rex --finish none']) {
       expect(text).toContain(`  rex-wf notify ${preset}\n`);
       expect(await runNotify(preset.split(' '), { platform: 'darwin', out: () => {} })).toBe(0); // each is one that it takes
@@ -229,6 +240,31 @@ describe('a launch', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('names the server that only REX_SERVER has, which it asks too, and runs nothing otherwise than before', async () => {
+    vi.stubEnv('REX_WF_REX_SERVER', undefined);
+    vi.stubEnv('REX_SERVER', '/a.sock');
+    try {
+      const client = new RexClient({ bin: 'rex', autostart: false });
+      expect((await notes(at([plugin()], { client, flavor: CANVAS })))[0]).toMatch(/: rex -S \/a\.sock --autostart=false block new com\.rexwf\.needs_you$/);
+      expect(client.server).toBeNull();
+      expect((client as unknown as { baseArgs(): string[] }).baseArgs()).toEqual(['--autostart=false']);
+      expect((new RexClient({ bin: 'rex' }) as unknown as { baseArgs(): string[] }).baseArgs()).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(['/bin/sh', '/bin/bash', '/bin/zsh'].filter((shell) => fs.existsSync(shell)))('runs the program that it names, whatever that is called (%s)', (shell) => {
+    const bin = path.join(tmp, 'bin');
+    fs.mkdirSync(bin, { recursive: true });
+    for (const name of ['my=rex', 'rex 2', "it's", 'rex']) {
+      fs.writeFileSync(path.join(bin, name), `#!/bin/sh\nprintf '%s\\n' "$0" "$@"\n`, { mode: 0o755 });
+      const out = execFileSync(shell, ['-c', rexCommand(['a b', '{"x":1}'], { bin: name, server: '/s=1' })], { encoding: 'utf8', env: { PATH: `${bin}:/usr/bin:/bin` } });
+      expect(out.trimEnd().split('\n').map((x) => x.replace(`${bin}/`, ''))).toEqual([name, '-S', '/s=1', '--autostart=false', 'a b', '{"x":1}']);
+    }
+    expect(rexCommand(['x'], { bin: 'my=rex' })).toBe("'my=rex' x");
   });
 
   it('says nothing without the plugin, or of a run without a canvas', async () => {

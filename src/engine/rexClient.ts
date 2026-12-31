@@ -171,18 +171,46 @@ export function shellBlock(b: BlockSpec): LayoutNode {
   return { block: { flavor: TERMINAL, label: b.label, options } };
 }
 
-/** `rex <args>` for a person to type, at `server` if one is named. */
-export const rexCommand = (args: readonly string[], o: { bin?: string; server?: string | null } = {}): string =>
-  [o.bin || 'rex', ...(o.server ? ['-S', o.server, '--autostart=false'] : []), ...args].map(shellQuote).join(' ');
+/** The options that send `rex` to this server, and keep it from starting another one. */
+const serverArgs = (server: string | null | undefined): string[] => (server ? ['-S', server, '--autostart=false'] : []);
+
+/** The program and the server of a command that a person is to type. No server: the usual one. */
+export interface RexTarget {
+  bin?: string;
+  server?: string | null;
+}
+
+/** Control and direction characters, which would break a command over lines or show it as another one. */
+const UNSEEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const octal = (c: string): string => [...Buffer.from(c)].map((b) => `\\${b.toString(8).padStart(3, '0')}`).join('');
+const typed = (word: string): string => (word.search(UNSEEN) < 0 ? shellQuote(word) : `$'${word.replace(/[\\']/g, '\\$&').replace(UNSEEN, octal)}'`);
+
+/** `rex <args>` for a person to type, on one line. */
+export function rexCommand(args: readonly string[], { bin, server }: RexTarget = {}): string {
+  const program = typed(bin || 'rex');
+  // A shell takes a bare `my=rex` in front for a variable.
+  return [program === bin && bin.includes('=') ? `'${bin}'` : program, ...[...serverArgs(server), ...args].map(typed)].join(' ');
+}
+
+/** Whether a server is on this machine, as far as its address says. */
+export const isLocalServer = (server: string | null | undefined): boolean => !server || /^(?:unix:|\/)/.test(server);
+
+/** What to run for Rex to read its config again. It takes that on its own machine only. */
+export const reloadCommand = (to: RexTarget): string =>
+  isLocalServer(to.server) ? rexCommand(['config', 'reload'], to) : `rex config reload on the machine of the Rex server ${typed(to.server!)} (it refuses that from another one)`;
 
 /**
  * The server that `rex` goes to with this environment, or null for the usual one. Rex sets REX_SERVER in all its panes,
- * so the address that the usual one has on macOS names no other server.
+ * so the address that the usual one has on macOS names no other server. Any other spelling of it is kept.
  */
-export function namedServer(env: NodeJS.ProcessEnv): string | null {
-  const usual = pathToFileURL(path.join(env.HOME || os.homedir(), 'Library', 'Application Support', 'rex', 'server.sock')).href.replace(/^file:/, 'unix:');
+export function namedServer(env: NodeJS.ProcessEnv, platform: string = process.platform): string | null {
+  const usual = platform === 'darwin' ? pathToFileURL(path.join(env.HOME || os.homedir(), 'Library', 'Application Support', 'rex', 'server.sock')).href.replace(/^file:/, 'unix:') : null;
   return env.REX_WF_REX_SERVER || (env.REX_SERVER === usual ? null : env.REX_SERVER) || null;
 }
+
+/** Where the commands for the user go: to the server that they named (`server`), or else to that of the environment. */
+export const rexTarget = (env: NodeJS.ProcessEnv, server?: string, platform?: string): RexTarget =>
+  ({ bin: env.REX_WF_REX_BIN, server: server?.trim() || namedServer(env, platform) });
 
 /**
  * Thin wrapper over the `rex` CLI (never the socket directly). Every block-scoped call passes the
@@ -206,13 +234,13 @@ export class RexClient {
     this.signal = opts.signal;
   }
 
-  /** `rex <args>` for a person to type: by this program, and at this server, whatever their shell has set. */
+  /** `rex <args>` for a person to type: by this program, and at the server that it asks, also where only the environment names that. */
   shellCommand(args: readonly string[]): string {
-    return rexCommand(args, this);
+    return rexCommand(args, { bin: this.bin, server: this.server || namedServer(process.env) });
   }
 
   private baseArgs(): string[] {
-    if (this.server) return ['-S', this.server, '--autostart=false'];
+    if (this.server) return serverArgs(this.server);
     return this.autostart ? [] : ['--autostart=false'];
   }
 

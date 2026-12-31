@@ -41,13 +41,14 @@ interface Ran {
   err: string;
 }
 
-async function run(args: string[], extra: { isTTY?: boolean; confirm?: (q: string) => Promise<boolean>; now?: () => Date; rex?: string; stateDir?: string } = {}): Promise<Ran> {
+async function run(args: string[], extra: { isTTY?: boolean; confirm?: (q: string) => Promise<boolean>; now?: () => Date; rex?: string; stateDir?: string; env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform } = {}): Promise<Ran> {
   let out = '';
   let err = '';
   const code = await runInitLua(args, {
     out: (s) => void (out += s),
     err: (s) => void (err += s),
-    env: { HOME: home, REX_WF_REX_BIN: extra.rex, ...(extra.stateDir ? { REX_WF_STATE_DIR: extra.stateDir } : {}) },
+    env: { HOME: home, REX_WF_REX_BIN: extra.rex, ...(extra.stateDir ? { REX_WF_STATE_DIR: extra.stateDir } : {}), ...extra.env },
+    platform: extra.platform ?? 'darwin',
     isTTY: extra.isTTY ?? false,
     confirm: extra.confirm,
     now: extra.now,
@@ -254,13 +255,28 @@ describe('rex-wf init-lua', () => {
     expect((await run(['--rollback', '--plugin', '--config', config])).code).toBe(2);
   });
 
-  it.each([
-    ['unix:///iso/rex.sock', 'unix:///iso/rex.sock'],
-    [" unix:///it's mine/$(x).sock ", `'unix:///it'\\''s mine/$(x).sock'`],
-  ])('--plugin with --server %s says how to restart the plugin of that one', async (server, quoted) => {
-    const r = await run(['--yes', '--plugin', '--server', server, '--config', config]);
+  it.each<[string, string[], NodeJS.ProcessEnv, string]>([
+    ['nothing named', [], {}, ''],
+    ['the usual server in a pane of it', [], { REX_SERVER: 'unix://HOME/Library/Application%20Support/rex/server.sock' }, ''],
+    ['--server', ['--server', 'unix:///iso/rex.sock'], {}, ' -S unix:///iso/rex.sock --autostart=false'],
+    ['--server with what a shell would read', ['--server', " unix:///it's mine/$(x).sock "], {}, ` -S 'unix:///it'\\''s mine/$(x).sock' --autostart=false`],
+    ['--server before the environment', ['--server', '/b.sock'], { REX_WF_REX_SERVER: '/c.sock', REX_SERVER: '/a.sock' }, ' -S /b.sock --autostart=false'],
+    ['REX_WF_REX_SERVER before REX_SERVER', [], { REX_WF_REX_SERVER: '/c.sock', REX_SERVER: '/a.sock' }, ' -S /c.sock --autostart=false'],
+    ['REX_SERVER', [], { REX_SERVER: '/a.sock' }, ' -S /a.sock --autostart=false'],
+  ])('says how to reload and restart at one and the same server: %s', async (_what, args, env, at) => {
+    const r = await run(['--yes', '--plugin', ...args, '--config', config], { env: Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v?.replace('HOME', home.replace(/ /g, '%20'))])) });
     expect(r.code).toBe(0);
-    expect(r.out).toContain(`(a reload does not): rex -S ${quoted} --autostart=false api call server.plugin_restart '{"name":"rex-wf"}'\n`);
+    expect(r.out).toContain(`Rex was not reloaded. When ready, run rex${at} config reload\n`);
+    expect(r.out).toContain(`(a reload does not): rex${at} api call server.plugin_restart '{"name":"rex-wf"}'\n`);
+    // Only what was asked for is written.
+    expect(read(config).includes('server = ')).toBe(args.length > 0);
+    expect(read(config)).not.toMatch(/[ac]\.sock/);
+  });
+
+  it('a remote server is reloaded on its own machine, and its plugin restarted from here', async () => {
+    const r = await run(['--yes', '--plugin', '--server', 'devbox:7777', '--config', config]);
+    expect(r.out).toContain('When ready, run rex config reload on the machine of the Rex server devbox:7777 (');
+    expect(r.out).toContain('rex -S devbox:7777 --autostart=false api call server.plugin_restart');
   });
 
   it('--server and --state-dir reach the plugin, which may be started without either in its environment', async () => {

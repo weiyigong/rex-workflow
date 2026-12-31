@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { defaultStateDir } from '../engine/paths.ts';
-import { rexCommand } from '../engine/rexClient.ts';
+import { reloadCommand, rexCommand, rexTarget } from '../engine/rexClient.ts';
 import { PLUGIN_NAME, RESTART_ARGS, TESTED_API_REVISION } from '../plugin/contract.ts';
 import { checkConfig, rexBinary } from './rexCheck.ts';
 
@@ -57,7 +57,7 @@ PATH); after installing another agent CLI elsewhere, run init-lua --update.
   --rollback [backup-path]  restore the whole file from the newest backup or the given file
 
 Existing files are backed up as init.lua.bak-<timestamp>. If installed, Rex checks the result.
-A failed check undoes the change. Only run "rex config reload" when ready.
+A failed check undoes the change. Rex is not reloaded: the command for that is shown at the end.
 `;
 
 export interface InitLuaIO {
@@ -522,7 +522,9 @@ export async function runInitLua(args: string[], io: InitLuaIO = {}): Promise<nu
     }
     out(`rex config check passed${check.detail ? ': ' + check.detail : ''}.\n`);
   } else out('Rex is unavailable. Run "rex config check" after installing it.\n');
-  out('Rex was not reloaded. Run "rex config reload" when ready.\n');
-  if (values.plugin) out(`After each update of rex-wf, restart its plugin too (a reload does not): ${rexCommand(RESTART_ARGS, { bin: env.REX_WF_REX_BIN, server: values.server?.trim() })}\n`);
+  // What is written to init.lua does not hang on this: there only --server counts.
+  const to = rexTarget(env, values.server, io.platform);
+  out(`Rex was not reloaded. When ready, run ${reloadCommand(to)}\n`);
+  if (values.plugin) out(`After each update of rex-wf, restart its plugin too (a reload does not): ${rexCommand(RESTART_ARGS, to)}\n`);
   return 0;
 }
