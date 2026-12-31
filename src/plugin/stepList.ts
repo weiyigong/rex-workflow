@@ -739,7 +739,8 @@ export abstract class StepListBlock implements PluginBlock {
       if (first && (this.feed.link === 'live' || (this.worksOffline && this.feed.link === 'offline'))) this.selection = { key: first.key, run: first.run, chosen: false, state: 'listed' };
     } else if (s.state !== 'gone') {
       const e = all.find((x) => sameEntry(x, s));
-      if (e) this.selection = { ...s, run: e.run, state: 'listed' };
+      // A run that does not say when it began can be any one of its id: what is known of the selected one stays.
+      if (e) this.selection = { ...s, run: s.run?.started_at ? s.run : e.run, state: 'listed' };
       else if (s.state === 'listed' || this.tells(s)) this.selection = { ...s, state: 'gone' };
     }
     this.keep();

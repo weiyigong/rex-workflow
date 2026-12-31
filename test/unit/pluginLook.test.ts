@@ -790,6 +790,15 @@ describe('a selection that is gone is gone until somebody selects', () => {
     expect((await b.list()).deciding).toBe(KEY);
   });
 
+  it.each(FLAVORS)('when the run that takes its id does not say at first when it began (%s)', async (flavor) => {
+    const { t, b } = await chosen(flavor);
+    t.daemon.push(one({ started_at: null }));
+    await settle();
+    t.daemon.push(one({ started_at: ago(1) }));
+    await settle();
+    await inert(t, b, flavor);
+  });
+
   it('for a run, one that stalled, and one that ended, as well', async () => {
     const index: Record<string, RunIndexEntry> = { old: { run_id: 'old', repo: '/repo', workflow: 'wf', status: 'ended', started_at: ago(99) } };
     const stalled = (at: string) => run('st', [{ id: 'x', status: 'fail' }], { state: 'paused', detail: 'stalled', started_at: at });
@@ -1010,7 +1019,7 @@ describe('Home', () => {
   });
 
   it('a run that waited when the daemon went away is not counted among those of which nothing is known', async () => {
-    const { t, b } = await home({ runs: [run('e0', [gate()], { repo: '/x/a' })], index: [active('e0', '/x/a'), active('e1', '/x/b')] });
+    const { t, b } = await home({ runs: [run('e0', [gate()], { repo: '/x/a', started_at: ago(3) })], index: [active('e0', '/x/a'), active('e1', '/x/b')] });
     await drop(t);
     expect(b.screen()).toContain('land_gate · a · wf · e0');
     expect(b.screen()).toContain('1 active run in another repository: whether it');

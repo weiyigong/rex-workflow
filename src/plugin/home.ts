@@ -10,7 +10,7 @@ import { type Style, fit, fitFields, textWidth } from '../canvas/buffer.ts';
 import { commandLines, durationHolds, elapsedMs } from '../canvas/graphModel.ts';
 import { MORE_TEMPLATES, START_TEMPLATES, TEMPLATE_HINTS, age, recentRuns, repairHint, runFiles } from '../canvas/homeData.ts';
 import type { Palette } from '../canvas/renderer.ts';
-import { repoLabels, runName } from '../schema/attention.ts';
+import { type RunStart, repoLabels, runName, sameRun } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { Discovery, type DiscoveryOptions } from './discovery.ts';
 import { runSummary } from './monitor.ts';
@@ -71,6 +71,8 @@ export class HomeBlock extends StepListBlock {
   private readonly found: Discovery;
   /** What to call each repository on the screen, the same in every section. */
   private names = new Map<string, string>();
+  /** The ids that are of one run for the daemon and of another one for the registry. */
+  private torn: ReadonlySet<string> = new Set();
 
   constructor(ctx: BlockContext, deps: BlockDeps & { discovery?: DiscoveryOptions }, options: Record<string, unknown>, saved: unknown) {
     super(ctx, deps, saved);
@@ -95,17 +97,22 @@ export class HomeBlock extends StepListBlock {
   }
 
   /**
-   * One list for the header and the section. Without a daemon it is what the daemon said last, as far as the
-   * registry does not know better, and the runs that only the registry has.
+   * The active runs that the daemon tells of. While it is there, it wins over the registry: it says at once what
+   * changes, and the registry is read only now and then. Once it is gone, only the registry goes on being read, and so
+   * wins for each run that it has: what the daemon said last is shown where both mean the same run and it did not end.
    */
-  private active(): Active[] {
-    const { runs, link } = this.feed;
-    const all: Active[] = [...runs.values()].filter((r) => r.state !== 'ended').map((run) => ({ run_id: run.run_id, workflow: run.workflow, repo: run.repo, started_at: run.started_at, run }));
+  private told(): RunSnapshot[] {
+    const all = [...this.feed.runs.values()].filter((r) => r.state !== 'ended');
     const { index } = this.found;
-    const told = link === 'live' ? all : all.filter(({ run_id, repo }) => !index[run_id] || (index[run_id].status === 'active' && index[run_id].repo === repo));
-    const now = link === 'live' ? told : [
+    return this.feed.link === 'live' ? all : all.filter((r) => !index[r.run_id] || (index[r.run_id]!.status === 'active' && sameRun(index[r.run_id]!, r)));
+  }
+
+  /** Those, and without a daemon the ones that only the registry has. One list for the header and the section. */
+  private active(): Active[] {
+    const told = this.told().map((run): Active => ({ run_id: run.run_id, workflow: run.workflow, repo: run.repo, started_at: run.started_at, run }));
+    const now = this.feed.link === 'live' ? told : [
       ...told,
-      ...Object.values(index).filter((e) => e.status === 'active' && !told.some((a) => a.run_id === e.run_id)).map(({ run_id, workflow, repo, started_at }) => ({ run_id, workflow, repo, started_at, run: null })),
+      ...Object.values(this.found.index).filter((e) => e.status === 'active' && !told.some((a) => a.run_id === e.run_id)).map(({ run_id, workflow, repo, started_at }) => ({ run_id, workflow, repo, started_at, run: null })),
     ];
     return now.filter((a) => !this.repo || a.repo === this.repo)
       .sort((a, b) => (a.started_at ?? '').localeCompare(b.started_at ?? '') || a.run_id.localeCompare(b.run_id));
@@ -114,7 +121,7 @@ export class HomeBlock extends StepListBlock {
   protected summary(): string[] {
     const repo = this.repo ? [path.basename(this.repo)] : [];
     if (this.feed.link !== 'live') return repo;
-    const needs = waiting(this.feed.runs.values()).length;
+    const needs = waiting(this.told()).length;
     const n = this.active().length;
     return [...repo, needs ? `${needs} waiting` : 'nothing waiting', ...(n ? [`${n} active ${n === 1 ? 'run' : 'runs'}`] : [])];
   }
@@ -125,7 +132,7 @@ export class HomeBlock extends StepListBlock {
   }
 
   protected override showsRuns(): boolean {
-    return waiting(this.feed.runs.values()).length > 0 || this.active().some((a) => a.run);
+    return waiting(this.told()).length > 0 || this.active().some((a) => a.run);
   }
 
   private start(label: string, args: string[], cwd: string): Go {
@@ -135,12 +142,21 @@ export class HomeBlock extends StepListBlock {
 
   protected build(): Line[] {
     const { index, repos } = this.found;
+    this.torn = new Set([...this.feed.runs.values()].filter((r) => r.state !== 'ended' && index[r.run_id] && !sameRun(index[r.run_id]!, r)).map((r) => r.run_id));
     this.names = repoLabels([
-      ...(this.repo ? [this.repo] : []), ...activeRepos(this.feed.runs.values()),
+      ...(this.repo ? [this.repo] : []), ...activeRepos(this.told()),
       ...[...this.active(), ...repos, ...recentRuns(index, this.repo)].map((x) => x.repo),
     ]);
     const all = [...this.warnings(), this.needs(), this.running(), ...(this.filter ? [] : [this.workflows(), this.create(), this.recent()])];
-    return all.filter((s) => s.length).flatMap((s, i) => (i ? [blank, ...s] : s));
+    return all.filter((s) => s.length).flatMap((s, i) => (i ? [blank, ...s] : s)).map((l) => this.withheld(l));
+  }
+
+  /**
+   * A run is opened by its id. While that means two runs, a row still says what is known of one of them, but it is
+   * nothing to select, so a selection of either one is lost.
+   */
+  private withheld(l: Line): Line {
+    return l.entry?.run && this.torn.has(l.entry.run.run_id) ? { ...l, selectable: false, entry: null } : l;
   }
 
   // --- the sections ---------------------------------------------------------------------------------
@@ -158,9 +174,9 @@ export class HomeBlock extends StepListBlock {
   }
 
   private needs(): Line[] {
-    const all = waiting(this.feed.runs.values());
+    const all = waiting(this.told());
     // This Home's own repository is on the screen also when it has no run.
-    const several = namesOf([...activeRepos(this.feed.runs.values()), ...(this.repo ? [this.repo] : [])]);
+    const several = namesOf([...activeRepos(this.told()), ...(this.repo ? [this.repo] : [])]);
     const lines = needLines(all, { scr: this.scr, p: this.inks(), toRun: (run) => this.toRun(run), now: this.clock }, several && this.names);
     return this.section('Needs you', [...lines, ...this.elsewhere(all)]);
   }
@@ -239,7 +255,8 @@ export class HomeBlock extends StepListBlock {
   }
 
   private recent(): Line[] {
-    return this.section('Recent', this.rows(recentRuns(this.found.index, this.repo).map((e): Item => ({
+    const outdated = (e: RunStart) => this.feed.link === 'live' && this.torn.has(e.run_id);
+    return this.section('Recent', this.rows(recentRuns(this.found.index, this.repo).filter((e) => !outdated(e)).map((e): Item => ({
       entry: {
         key: `recent:${e.run_id}`, run: e, name: e.run_id, verb: 'read', ready: () => this.found.readable.has(e),
         ways: {

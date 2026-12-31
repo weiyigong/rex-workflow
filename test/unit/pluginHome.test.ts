@@ -184,6 +184,101 @@ describe('one list of active runs', () => {
   });
 });
 
+describe('two runs of one id, of which the daemon tells one and the registry the other', () => {
+  const T1 = '2026-01-01T00:00:00.000Z';
+  const T2 = '2026-01-02T00:00:00.000Z';
+  const old = (over: Partial<RunSnapshot> = {}) => run('solo-1', [GATE, { ...WORKING, status: 'needs you' }], { repo, started_at: T1, ...over });
+  const at = (over: Partial<RunIndexEntry> = {}) => entry('solo-1', { status: 'active', started_at: T1, ...over });
+  const KEYS = ['solo-1/gate@1', 'solo-1/work@1', 'run:solo-1'];
+  type Setup = Awaited<ReturnType<typeof home>>;
+  const offline = async ({ t }: Setup) => {
+    t.daemon.up = false;
+    t.daemon.conns.at(-1)!.drop();
+    await vi.waitFor(() => expect(t.feed.link).toBe('offline'));
+  };
+  /** No key and no click does anything with it, and nothing of the run can be selected. */
+  async function inert({ t, b, keys }: Setup, what: string) {
+    expect((await b.list()).selected, what).toBeNull();
+    expect((await keys()).filter((k) => k.includes('solo-1')), what).toEqual([]);
+    for (const [key, method] of [['\r', 'open_selected'], ['c', 'focus_selected'], ['d', 'decide_selected']] as const) await b.press(key, [{ method }]);
+    for (const row of b.lines().flatMap((l, i) => (l.includes('solo-1') ? [i + 1] : []))) for (const x of [8, 108]) for (let i = 0; i < 2; i++) await b.click(x, row);
+    expect([t.went, t.started, t.viewed, (await b.list()).deciding, (await b.list()).selected], what).toEqual([[], [], [], null, null]);
+  }
+
+  it.each(['another start', 'another repository'])('while the daemon is away, the registry is right, and what was selected is gone: %s', async (what) => {
+    const over = what === 'another start' ? { started_at: T2 } : { repo: other };
+    for (const key of KEYS) {
+      const h = await home({ options: {}, runs: [old()], index: [at()] });
+      await h.select(key);
+      await offline(h);
+      if (key.startsWith('run:')) expect((await h.b.list()).selected).toBe(key); // both mean the same one until here
+      h.index['solo-1'] = at(over);
+      await vi.waitFor(async () => expect((await h.b.list()).selected).toBeNull());
+      // Only what the registry has: no gate, and nothing of what the daemon said of the other one.
+      expect(h.b.screen()).not.toMatch(/Plan gate|was running/);
+      expect(h.b.screen()).toMatch(new RegExp(`○ wf · solo-1 +${path.basename(over.repo ?? repo)} · state unknown`));
+      await inert(h, key);
+      // The daemon that is there again tells of the same one. That selects nothing.
+      h.t.daemon.runs = [old(over)];
+      h.t.daemon.up = true;
+      await vi.waitFor(async () => expect(await h.keys()).toEqual(expect.arrayContaining(KEYS)));
+      expect((await h.b.list()).selected).toBeNull();
+      await h.b.press('\r', [{ method: 'open_selected' }]);
+      expect([h.t.went, h.t.started]).toEqual([[], []]);
+      await h.select('run:solo-1');
+      await h.b.go('open_selected');
+      expect(h.t.went).toEqual([['canvas', 'h', 'run:solo-1']]);
+    }
+  });
+
+  it('while the daemon is there it is right, whichever of the two is read first', async () => {
+    for (const first of ['daemon', 'registry']) for (const key of KEYS) {
+      const h = await home({ options: {}, runs: [old()], index: [at()] });
+      await h.select(key);
+      if (first === 'daemon') {
+        h.t.daemon.push(old({ repo: other, started_at: T2 }));
+        await settle();
+      } else {
+        h.index['solo-1'] = at({ repo: other, started_at: T2 });
+        await vi.waitFor(async () => expect((await h.b.list()).selected).toBeNull());
+      }
+      expect(h.b.screen()).toMatch(new RegExp(`● wf · solo-1 +${path.basename(first === 'daemon' ? other : repo)} · running`));
+      expect(h.b.screen()).toContain('Plan gate');
+      if (first === 'registry') await inert(h, `${first} ${key}`);
+      expect((await h.b.list()).selected, `${first} ${key}`).toBeNull();
+      h.index['solo-1'] = at({ repo: other, started_at: T2 });
+      if (first === 'registry') h.t.daemon.push(old({ repo: other, started_at: T2 }));
+      await vi.waitFor(async () => expect(await h.keys()).toEqual(expect.arrayContaining(KEYS)));
+      expect((await h.b.list()).selected).toBeNull();
+      await h.b.press('\r', [{ method: 'open_selected' }]);
+      expect([h.t.went, h.t.started]).toEqual([[], []]);
+    }
+  });
+
+  it('nor is a row that only the registry had the one that the daemon then tells of', async () => {
+    const h = await home({ options: {}, down: true, runs: [old({ repo: other, started_at: T2 })], index: [at()], discovery: { pollMs: 10_000 } });
+    await vi.waitFor(() => expect(h.t.feed.link).toBe('offline'));
+    await h.select('run:solo-1');
+    h.t.daemon.up = true;
+    await vi.waitFor(() => expect(h.t.feed.link).toBe('live'));
+    await settle();
+    expect(h.b.screen()).toMatch(/● wf · solo-1 +other-app · running/);
+    await inert(h, 'daemon');
+  });
+
+  it('and one that ended under that id has no summary to read while the other one is there', async () => {
+    const h = await home({ options: {}, index: [at({ status: 'ended' })] });
+    const { summaryFile } = new RunPaths(repo, 'solo-1');
+    fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
+    fs.writeFileSync(summaryFile, 'It went well.\n');
+    await h.select('recent:solo-1');
+    h.t.daemon.push(old({ started_at: T2 }));
+    await settle();
+    expect(h.b.screen()).not.toContain('■');
+    await inert(h, 'recent');
+  });
+});
+
 describe('a run that stalled', () => {
   const stalled = () => run('my-name', [{ id: 'a', status: 'fail' }], { repo, state: 'paused', detail: 'stalled' });
 
