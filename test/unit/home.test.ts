@@ -587,6 +587,52 @@ describe('the rows of Home', () => {
     for (const l of rows) expect(l.length).toBeLessThanOrEqual(cols - 2);
   });
 
+  describe('at 58 columns no two of them look the same, whichever is selected', () => {
+    const gate = (id: string, label = id): Partial<NodeView> => ({ id, label, type: 'gate', status: 'waiting on you' });
+    const nightly = ['a', 'b'].flatMap((x) => ['a', 'b'].map((y) => `nightly-prod-${x}-deployment-${y}-baseline`));
+    const shared = () => path.join(tmp, 'very-long-repository-name-shared');
+    const mate = 'integration_test_of_the_whole_storefront';
+    it.each<[string, () => Parameters<typeof home>[0]]>([
+      ['one gate in runs whose ids differ in two places', () => ({
+        index: [entry('solo-1220-1100-ab12', repo), ...nightly.map((id) => entry(id, shared()))],
+        snaps: [snap('solo-1220-1100-ab12', repo, [gate('land_gate')]), ...nightly.map((id) => snap(id, shared(), [gate('land_gate')]))],
+      })],
+      ['steps whose names differ in the middle', () => ({
+        index: [entry('nightly-1220-1100-ab12', shared())],
+        snaps: [snap('nightly-1220-1100-ab12', shared(), [gate('integration_test_alpha_linux'), gate('integration_test_bravo_linux')])],
+      })],
+      ['steps with one label', () => ({
+        index: [entry('nightly-1220-1100-ab12', shared())],
+        snaps: [snap('nightly-1220-1100-ab12', shared(), [gate('approve_api', 'Approve the release'), gate('approve_web', 'Approve the release')])],
+      })],
+      ['steps, runs and repositories that all differ in two places', () => ({
+        index: nightly.map((id, i) => entry(id, `${shared()}-${i % 2}-of-${i >> 1}-storefronts`)),
+        snaps: nightly.map((id, i) => snap(id, `${shared()}-${i % 2}-of-${i >> 1}-storefronts`, ['a', 'b'].flatMap((x) => ['a', 'b'].map((y) => gate(`integration_test_${x}_of_${y}_linux`))))),
+      })],
+      ['runs that are active, and runs that ended', () => ({
+        repo: null,
+        index: ['a', 'b'].flatMap((x) => ['a', 'b'].flatMap((y) => (['active', 'ended'] as const).map((status) => entry(`${mate}-${x}-on-${y}-${status}`, shared(), { status })))),
+      })],
+      ['workflows', () => {
+        for (const x of ['a', 'b']) for (const y of ['a', 'b']) writeWorkflow(`${mate}_${x}_on_${y}_linux`, generateWorkflow('solo'));
+        return {};
+      }],
+    ])('%s', async (_what, given) => {
+      const { a } = home({ live: true, ...given() });
+      a.scr.resize(58, 60);
+      dump(a);
+      const items = a.rows.filter((r: any) => r.kind === 'item').length;
+      for (let i = 0; i < items; i++) {
+        const lines = dump(a).slice(2, -1);
+        const shown = lines.filter((l) => /^[ ❯] [◇●○■✓✗+] /.test(l)).map((l) => l.slice(2));
+        expect(shown).toHaveLength(items);
+        expect(new Set(shown).size, shown.join('\n')).toBe(items);
+        expect(lines.filter((l) => l.startsWith('❯'))).toHaveLength(1);
+        await a.onKey(named('down'));
+      }
+    });
+  });
+
   it('the footer names what the keys do for each of them, and nothing that does not work', async () => {
     const { a } = busy();
     const said: Record<string, string> = {};

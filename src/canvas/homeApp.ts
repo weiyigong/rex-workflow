@@ -10,7 +10,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ATTENTION, type AttentionKind, attentionKind, attentionReason, isStalled, repoLabels, runName, sameRun, type RunStart } from '../schema/attention.ts';
+import { ATTENTION, type AttentionKind, attentionKind, attentionReason, isStalled, repoLabels, runName, sameRun, stepNames, type RunStart } from '../schema/attention.ts';
 import type { FocusTarget, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { recheckPane } from '../engine/panes.ts';
@@ -25,7 +25,7 @@ import { type AgentDefinitionInput, PROVIDERS } from '../schema/agents.ts';
 import { type LaunchTemplate, MAX_CODERS, TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName } from '../cli/new.ts';
 import { type LaunchFiles, type LaunchPreview, type PreviewSource, buildPreview, previewArgs } from '../cli/preview.ts';
 import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId } from '../cli/workflowFiles.ts';
-import { Screen, fit, fitApart, fitTail, textWidth, wrap } from './buffer.ts';
+import { Screen, fit, fitApart, fitFields, fitTail, textWidth, wrap } from './buffer.ts';
 import { MORE_TEMPLATES, START_TEMPLATES, TEMPLATE_HINTS, type WorkflowCheck, type WorkflowEntry, WorkflowScan, age, firstLine, progress, recentRuns, repairHint, runFiles } from './homeData.ts';
 import { blockingErrors, confirmKeys, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
 import { type AgentEntry, agentEntries, installedAgents, projectAgents, saveProjectAgent } from './agentLibrary.ts';
@@ -521,13 +521,15 @@ export class HomeApp {
           sub: 'open the canvas to recover', does, enter: () => ({ kind: 'canvas', runId: s.run_id }),
         });
       }
+      const names = stepNames(s.nodes);
       for (const n of s.nodes) {
         const kind = attentionKind(n);
         if (!kind) continue;
+        const step = names.get(n.id)!;
         const focus = { node_id: n.id, iter: n.iter, ...(n.type === 'gate' && n.status === 'waiting on you' ? { pending_gate: true } : {}) };
         const why = attentionReason(n);
         needs.push({
-          key: `needs:${s.run_id}:${n.id}:${n.iter}`, of, text: n.label, name: `${n.label} of ${s.run_id}`, mark: mark(kind), place: { ...place, iter: ` #${n.iter}` },
+          key: `needs:${s.run_id}:${n.id}:${n.iter}`, of, text: step, name: `${step} of ${s.run_id}`, mark: mark(kind), place: { ...place, iter: ` #${n.iter}` },
           ...(why === n.status ? {} : { sub: why }), does, enter: () => ({ kind: 'canvas', runId: s.run_id, focus }),
         });
       }
@@ -1265,8 +1267,8 @@ export class HomeApp {
     const same = this.rows.filter((o) => o.kind === 'item' && o.section === row.section);
     const names = same.map((o) => o.text);
     const nameW = Math.max(...names.map(textWidth));
-    const cell = (at: number, text: string, fg: string) => scr.text(at, y, text, { bg, fg });
-    const name = (w: number) => scr.text(x, y, fitApart(row.text, names, w), { bg, fg: p.fg, bold: sel });
+    const cell = (at: number, text: string, fg: string, bold = false) => scr.text(at, y, text, { bg, fg, bold });
+    const name = (w: number) => cell(x, fitApart(row.text, names, w), p.fg, sel);
     const more = (at: number, fg: string) => {
       if (row.sub && end - at >= Math.min(MIN_REASON, textWidth(row.sub))) cell(at, fit(row.sub, end - at), fg);
     };
@@ -1282,9 +1284,12 @@ export class HomeApp {
       cell(x + nameW + 2, placeText(row.place), p.dim);
       return more(x + nameW + 2 + placeW + 2, p.muted);
     }
-    // No room for columns: the reason goes first, then the middle of the names, as far as each still differs from the others.
-    const at = name(Math.max(Math.floor(room * 0.4), room - 2 - placeWidth(row.place)));
-    more(cell(at + 2, fitPlace(row.place, places, end - at - 2), p.dim) + 2, p.muted);
+    // No room for columns: the reason goes first, then what the names can lose without being read as one another.
+    const fields = (o: Row) => [o.text, o.place!.repo, o.place!.run];
+    const { iter } = row.place;
+    const [text, repo, run] = fitFields(fields(row), same.map(fields), room - 5 - textWidth(iter), [0, 2, 1]);
+    const at = cell(x, text!, p.fg, sel);
+    more(cell(at + 2, placeText({ repo: repo!, run: run!, iter }), p.dim) + 2, p.muted);
   }
 
   private drawBar(): void {
@@ -1487,15 +1492,6 @@ export class HomeApp {
 type Place = NonNullable<Row['place']>;
 const placeText = (o: Place): string => `${o.repo} · ${o.run}${o.iter}`;
 const placeWidth = (o: Place): number => textWidth(placeText(o));
-
-/** A repository and a run in `width` columns, each still told from those of the other rows. The iteration stays whole. */
-function fitPlace(place: Place, all: Place[], width: number): string {
-  if (placeWidth(place) <= width) return placeText(place);
-  const room = Math.max(2, width - 3 - textWidth(place.iter));
-  const run = textWidth(place.run);
-  const repoW = Math.min(textWidth(place.repo), Math.max(Math.floor(room * 0.35), room - run));
-  return `${fitApart(place.repo, all.map((o) => o.repo), repoW)} · ${fitApart(place.run, all.map((o) => o.run), room - repoW)}${place.iter}`;
-}
 
 const HELP = [
   'rex-wf Home',
