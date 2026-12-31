@@ -10,7 +10,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ATTENTION, type AttentionKind, attentionKind, attentionReason, isStalled, repoLabels, runName } from '../schema/attention.ts';
+import { ATTENTION, type AttentionKind, attentionKind, attentionReason, isStalled, repoLabels, runName, sameRun, type RunStart } from '../schema/attention.ts';
 import type { FocusTarget, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { recheckPane } from '../engine/panes.ts';
@@ -89,6 +89,8 @@ interface Row extends ListRow {
   kind: 'header' | 'blank' | 'info' | 'notice' | 'item';
   /** Stable identity, so the selection survives a refresh that reorders or inserts rows. */
   key: string;
+  /** The run it is about, by the registry and by the daemon: another run can have the same id, and so the same key. */
+  of?: [RunStart, RunStart?];
   section?: Section;
   /** The name, for an item. */
   text: string;
@@ -178,8 +180,11 @@ export class HomeApp {
   private message: { text: string; error: boolean; at: number } | null = null;
   /** The place in the list: of the selected row while there is one, and else of where it was. */
   private list: ListState = newList();
-  /** What the user is on. A row that is gone stays selected, so that no key opens what moved into its place. */
-  private sel: { key: string; name: string } | null = null;
+  /**
+   * What the user is on. Once it was seen gone it has no key, and nothing is selected until somebody selects, also when it
+   * comes back: no key opens what was not chosen. Null: nothing was listed yet.
+   */
+  private sel: { key: string | null; of?: Row['of']; name: string } | null = null;
   /** The wheel has the list, until something is selected again. */
   private wheeled = false;
   private rows: Row[] = [];
@@ -362,13 +367,14 @@ export class HomeApp {
 
   /** Re-read runs.json and the workflows folder (validation is cached per file version). */
   private refresh(): void {
+    const before = this.index;
     try {
       this.index = this.readIndex();
       this.registryError = null;
     } catch (e) {
       this.registryError = firstLine((e as Error).message);
     }
-    const live = new Set(this.active(null).map((e) => e.run_id));
+    const live = new Set(this.active(null).filter((e) => !before[e.run_id] || sameRun(before[e.run_id]!, e)).map((e) => e.run_id));
     for (const id of [...this.snaps.keys()]) if (!live.has(id)) this.snaps.delete(id);
     this.workflows = this.scan?.read() ?? [];
   }
@@ -507,10 +513,11 @@ export class HomeApp {
       if (!s || s.state === 'ended') continue;
       const mark = (kind: AttentionKind) => ({ ...ATTENTION[kind], color: tone(kind === 'hold' ? p.error : p.needs) });
       const place = { repo: labelOf(e.repo), run: runName(s) };
+      const of: Row['of'] = [e, s];
       const does = () => 'canvas';
       if (isStalled(s)) {
         needs.push({
-          key: `needs:${s.run_id}:stalled`, text: s.workflow, name: s.run_id, mark: mark('stalled'), place: { ...place, iter: '' },
+          key: `needs:${s.run_id}:stalled`, of, text: s.workflow, name: s.run_id, mark: mark('stalled'), place: { ...place, iter: '' },
           sub: 'open the canvas to recover', does, enter: () => ({ kind: 'canvas', runId: s.run_id }),
         });
       }
@@ -520,7 +527,7 @@ export class HomeApp {
         const focus = { node_id: n.id, iter: n.iter, ...(n.type === 'gate' && n.status === 'waiting on you' ? { pending_gate: true } : {}) };
         const why = attentionReason(n);
         needs.push({
-          key: `needs:${s.run_id}:${n.id}:${n.iter}`, text: n.label, name: `${n.label} of ${s.run_id}`, mark: mark(kind), place: { ...place, iter: ` #${n.iter}` },
+          key: `needs:${s.run_id}:${n.id}:${n.iter}`, of, text: n.label, name: `${n.label} of ${s.run_id}`, mark: mark(kind), place: { ...place, iter: ` #${n.iter}` },
           ...(why === n.status ? {} : { sub: why }), does, enter: () => ({ kind: 'canvas', runId: s.run_id, focus }),
         });
       }
@@ -542,10 +549,11 @@ export class HomeApp {
         : s.state === 'paused' ? { glyph: '‖', word: 'paused', color: tone(p.needs) }
         : s.state === 'ended' ? { glyph: '■', word: 'ended', color: p.dim } : { glyph: '●', word: s.state, color: tone(p.working) };
       const sub = [...(repo ? [] : [labelOf(e.repo)]), ...(s ? [progress(s)] : []), ...(s?.detail ? [s.detail] : []), ...(gone ? ['the daemon does not have it'] : [])].join(' · ');
-      return { key: `run:${e.run_id}`, text: runName(s ?? e), mark, sub, does: () => 'canvas', enter: () => ({ kind: 'canvas', runId: e.run_id }) };
+      return { key: `run:${e.run_id}`, of: [e, s ?? undefined], text: runName(s ?? e), mark, sub, does: () => 'canvas', enter: () => ({ kind: 'canvas', runId: e.run_id }) };
     }));
 
     section('workflows', 'Workflows', this.workflows.map((w) => ({
+      // By its path alone: the editor saves a new file in its place, so nothing else tells one that was edited from one that was made anew.
       key: `wf:${w.file}`,
       text: w.base,
       mark: w.ok ? { glyph: '✓', color: p.ok } : { glyph: '✗', color: p.error },
@@ -578,19 +586,20 @@ export class HomeApp {
     ]);
 
     section('recent', 'Recent', recent.map((e) => ({
-      key: `recent:${e.run_id}`, text: runName(e), mark: { glyph: '■', word: 'ended', color: p.dim },
+      key: `recent:${e.run_id}`, of: [e], text: runName(e), mark: { glyph: '■', word: 'ended', color: p.dim },
       sub: [...(repo ? [] : [labelOf(e.repo)]), age(this.now() - Date.parse(e.started_at))].filter(Boolean).join(' · '),
       does: () => (runFiles(e).files.length ? 'summary' : null), enter: () => this.viewRecent(e),
     })));
     return rows;
   }
 
-  /** Rebuild the rows. The selection is a key, never a place; only a first look selects by itself. */
+  /** Rebuild the rows. The selection is what was chosen, never a place; only a first look selects by itself. */
   private layout(): Row[] {
     const rows = (this.rows = this.buildRows());
     const { h } = this.listRect();
-    const at = this.sel ? rows.findIndex((r) => r.selectable && r.key === this.sel!.key) : -1;
+    const at = rows.indexOf(this.selected()!);
     if (at >= 0) this.list.cursor = at;
+    else if (this.sel) this.sel = { key: null, name: this.sel.name };
     if (this.wheeled) this.list.scroll = Math.max(0, Math.min(this.list.scroll, rows.length - h));
     else clampList(this.list, rows, h);
     if (!this.sel) this.selectCursor();
@@ -603,7 +612,7 @@ export class HomeApp {
   }
 
   private select(r: Row): void {
-    this.sel = { key: r.key, name: r.name ?? r.text };
+    this.sel = { key: r.key, of: r.of, name: r.name ?? r.text };
     this.wheeled = false;
   }
 
@@ -618,7 +627,8 @@ export class HomeApp {
 
   /** The selected row, if it is still listed. Never another one in its place. */
   private selected(): Row | null {
-    return this.rows.find((r) => r.selectable && r.key === this.sel?.key) ?? null;
+    const { key, of } = this.sel ?? {};
+    return this.rows.find((r) => r.selectable && r.key === key && !of?.some((run, i) => run && r.of?.[i] && !sameRun(run, r.of[i]))) ?? null;
   }
 
   private open(way: 'enter' | 'run' | 'edit'): Promise<void> | void {
@@ -632,7 +642,7 @@ export class HomeApp {
       }
       return this.act(row[way]);
     }
-    const why = ' is no longer in the list: choose another';
+    const why = ' went away: choose a row';
     if (this.sel) this.flash(fit(this.sel.name, Math.max(8, this.scr.cols - 2 - why.length)) + why, true);
   }
 
@@ -1395,7 +1405,7 @@ export class HomeApp {
     const i = listHit(this.list, this.rows, r, m);
     const row = i === null ? undefined : this.rows[i];
     if (!row?.selectable) return;
-    if (row.key === this.sel?.key) return void this.act(row.enter).catch((e: Error) => this.flash(e.message, true));
+    if (row === this.selected()) return void this.act(row.enter).catch((e: Error) => this.flash(e.message, true));
     this.select(row);
     this.render();
   }

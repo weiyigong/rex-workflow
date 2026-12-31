@@ -181,7 +181,7 @@ function home(o: { index?: RunIndexEntry[]; snaps?: RunSnapshot[]; live?: boolea
     branch: 'main',
     bin: '/abs/bin/rex-wf',
     term: term as unknown as Term,
-    readIndex: () => index,
+    readIndex: () => Object.assign(Object.create(null), index),
     now: () => NOW,
     connect: async () => {
       ctx.connects++;
@@ -1663,7 +1663,7 @@ describe('a selected row that goes away', () => {
     decided();
     await a.onKey(named('enter'));
     expect([a.closed, a.result]).toEqual([false, { kind: 'quit' }]);
-    expect(dump(a).at(-1)).toMatch(/land_gate.*aaaa is no longer in the list: choose another/);
+    expect(dump(a).at(-1)).toMatch(/land_gate.*aaaa went away: choose a row/);
     // Nor after the list was read again.
     a.refresh();
     await a.onKey(named('enter'));
@@ -1702,15 +1702,94 @@ describe('a selected row that goes away', () => {
     a.refresh();
     await a.onKey(ch(key));
     expect([a.closed, a.mode.kind]).toEqual([false, 'normal']);
-    expect(dump(a).at(-1)).toContain('alpha is no longer in the list: choose another');
+    expect(dump(a).at(-1)).toContain('alpha went away: choose a row');
   });
 
-  it('is selected again when it comes back', async () => {
-    const { a, decided } = twoGates();
-    decided();
-    a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: snap(A, repo, [gate()]) });
+  /** Nothing is selected, and no key opens anything until a row is chosen. */
+  const lost = async (a: any, name: string) => {
+    expect(dump(a).filter((l) => l.startsWith('❯'))).toEqual([]);
+    expect(dump(a).at(-1)).toContain('↑↓ select · q quit');
+    for (const k of [named('enter'), ch('r'), ch('e')]) {
+      await a.onKey(k);
+      expect([a.closed, a.mode.kind]).toEqual([false, 'normal']);
+      expect(dump(a).at(-1)).toContain(`${name} went away: choose a row`);
+    }
+  };
+
+  it('is not selected again when it comes back: only a key or a click that selects does that', async () => {
+    const back = () => {
+      const { a, decided } = twoGates();
+      decided();
+      a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: snap(A, repo, [gate()]) });
+      return a;
+    };
+    const a = back();
+    await lost(a, `land_gate of ${A}`);
+    await a.onKey(named('down'));
+    expect(a.closed).toBe(false);
     await a.onKey(named('enter'));
     expect(a.result).toEqual({ ...onB, runId: A });
+
+    const b = back();
+    const y = rowOf(b, 'aaaa');
+    b.onMouse(click(10, y));
+    await Promise.resolve();
+    expect([b.closed, dump(b)[y]!.slice(0, 3)]).toEqual([false, '❯ ◇']);
+    b.onMouse(click(10, y));
+    await Promise.resolve();
+    expect(b.result).toEqual({ ...onB, runId: A });
+  });
+
+  describe.each([
+    ['another repository', (e: RunIndexEntry) => ({ ...e, repo: path.join(tmp, 'other') })],
+    ['another start', (e: RunIndexEntry) => ({ ...e, started_at: '2026-12-20T11:45:00Z' })],
+  ])('a run with the same id from %s', (_what, other) => {
+    const old = () => entry(A, repo);
+    const snapOf = (e: RunIndexEntry) => snap(e.run_id, e.repo, [gate()], { started_at: e.started_at });
+
+    it('does not take the place of a selected step, also when nobody saw the first one go', async () => {
+      const { a, index } = home({ index: [old()], snaps: [snapOf(old())], live: true, repo: null });
+      dump(a);
+      index[A] = other(old());
+      a.refresh();
+      expect(dump(a).join('\n')).not.toContain('land_gate'); // nothing is known of the steps of this one
+      a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: snapOf(index[A]!) });
+      await lost(a, `land_gate of ${A}`);
+    });
+
+    it('nor when the daemon says so before the registry was read again', async () => {
+      const { a } = home({ index: [old()], snaps: [snapOf(old())], live: true, repo: null });
+      dump(a);
+      a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: snapOf(other(old())) });
+      await lost(a, `land_gate of ${A}`);
+    });
+
+    it.each(['active', 'ended'] as const)('nor of a selected run that is %s', async (status) => {
+      const e = { ...old(), status };
+      const { a, index } = home({ index: [e], repo: null });
+      await select(a, A);
+      index[A] = other(e);
+      a.refresh();
+      await lost(a, A);
+    });
+  });
+
+  it('a workflow that was gone and is there again is not run or edited unasked', async () => {
+    gitRepo();
+    const file = writeWorkflow('alpha', generateWorkflow('solo'));
+    const { a } = home({ opts: { detect: only('claude') } });
+    await select(a, 'alpha');
+    // Saved in the editor, which replaces the file: still the one that is selected.
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(generateWorkflow('pair')));
+    fs.renameSync(`${file}.tmp`, file);
+    a.refresh();
+    expect(dump(a)).toContainEqual(expect.stringMatching(/^❯ ✓ alpha/));
+    fs.rmSync(file);
+    a.refresh();
+    dump(a);
+    writeWorkflow('alpha', generateWorkflow('solo'));
+    a.refresh();
+    await lost(a, 'alpha');
   });
 
   it('the wheel scrolls and selects nothing, no update takes the list back, and a key first shows the row it is for', async () => {
@@ -1747,7 +1826,7 @@ describe('a selected row that goes away', () => {
     a.snaps.set(A, snap(A, repo, [gate({ status: 'approved' })]));
     a.connect = async () => { throw new Error('gone'); };
     const p = session(named('enter'));
-    await vi.waitFor(() => expect(dump(a).at(-1)).toContain('is no longer in the list'));
+    await vi.waitFor(() => expect(dump(a).at(-1)).toContain('went away: choose a row'));
     term.emit('key', ch('q'));
     expect(await p).toEqual({ kind: 'quit' });
   });
