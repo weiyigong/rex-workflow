@@ -9,6 +9,7 @@ import { drawRunList } from '../../src/canvas/listView.ts';
 import { palette } from '../../src/canvas/renderer.ts';
 import { TOKENS, contrast, hexRgb } from '../../src/canvas/theme.ts';
 import type { RunIndexEntry } from '../../src/engine/runsIndex.ts';
+import { needLines } from '../../src/plugin/needsYou.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
 import { run, settle, setupBlocks } from './helpers/plugin.ts';
 import { snapped } from './helpers/rexTheme.ts';
@@ -212,6 +213,32 @@ describe('what an entry of Needs You gives up', () => {
       const b = await t.open(`b${cols}`, 'needs_you', undefined, cols, 8);
       for (const l of b.lines().filter((l) => l.includes('◇'))) expect(l).toMatch(form);
     }
+  });
+});
+
+describe('a run in which many steps wait', () => {
+  /** How often the list reads what a step is called, for a run in which `count` of `of` steps wait. */
+  const reads = (count: number, of = 60, runs = 1) => {
+    let n = 0;
+    const scr = new Screen(58, 20);
+    const all = Array.from({ length: runs }, (_, i) => {
+      const r = run(`r${i}`, Array.from({ length: of }, (_, k) => gate({ id: `g${k}`, label: `gate ${k}` })));
+      for (const node of r.nodes) {
+        const { label } = node;
+        Object.defineProperty(node, 'label', { get: () => (n++, label) });
+      }
+      return r.nodes.slice(0, count).map((node) => ({ run: r, node }));
+    }).flat();
+    const lines = needLines(all, { scr, p: palette(true), toRun: () => 'no', now: () => NOW }, null);
+    expect(lines).toHaveLength(2 * count * runs);
+    return n;
+  };
+
+  it('has its steps named once for the list, and not again for each that waits', () => {
+    const one = reads(1);
+    expect(one).toBeGreaterThan(0);
+    expect(reads(60)).toBeLessThan(2 * one);
+    expect(reads(20, 20, 3)).toBeLessThan(6 * reads(1, 20)); // each run has its own names
   });
 });
 

@@ -81,7 +81,8 @@ function arrange({ names, iter, provider }: Words, age: string, room: number, al
 export function needLines(all: readonly Waiting[], { scr, p: plain, toRun, now }: Place, repos: ReadonlyMap<string, string> | null): Line[] {
   const wide = scr.cols >= WIDE_W;
   const indent = wide ? 14 : 4;
-  const names = all.map(({ run, node }): Words['names'] => [node ? stepNames(run.nodes).get(node.id)! : '', repos?.get(run.repo) ?? '', runName(run)]);
+  const called = new Map([...new Set(all.map((w) => w.run))].map((run) => [run, stepNames(run.nodes)]));
+  const names = all.map(({ run, node }): Words['names'] => [node ? called.get(run)!.get(node.id)! : '', repos?.get(run.repo) ?? '', runName(run)]);
   return all.flatMap(({ run, node }, nth): Line[] => {
     // Another iteration of a gate is another decision, so it is another entry.
     const entry: Entry = node ? stepEntry({ key: `${run.run_id}/${node.id}@${node.iter}`, run, node }) : {
