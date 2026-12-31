@@ -1184,7 +1184,8 @@ that only the lists can do, such as `com.rexwf.toggle_filter`, does nothing in a
   nothing is selected until you select again: with a key that moves in the list, a click, or `select` from a script. That
   holds also when the row comes back. For as long as the daemon and `runs.json` have two different runs under one id, Home
   shows one of them, and it cannot be selected or opened there.
-- The footer has only the keys that do something for the selected row now, as many as fit. `?` lists them all.
+- The footer has only the keys that do something for the selected row now, as many as fit. `?` lists them all. Where a pane is too
+  narrow for `enter review · c canvas`, a word can stand there without its key: a click on it does the same.
 - `pane` and `↗` are for an agent whose pane is not known to be gone. After a hold that says it is, the row leads to the canvas.
 - **You decide on the card, or in the Inspector of a Canvas block, and nowhere else.** It is the card of the canvas, with the same steps: a landing
   shows its commit and asks again, untested code has to be accepted for that commit, and a card whose turn is

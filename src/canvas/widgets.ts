@@ -333,13 +333,25 @@ const hintWidth = ({ label, words }: KeyHint) => textWidth(label) + (label && wo
 export const keysWidth = (keys: readonly KeyHint[]): number => keys.reduce((n, k) => n + hintWidth(k) + 3, -3);
 
 /**
- * Bold keys with quiet words on row `y` from `x` on, as many as fit whole. The last one (help) always does, unless it
- * takes the room of one of the first `primary`: then the first of all stays longest. Returns the columns of each.
+ * What of `keys` has room in `w` columns. First the ones after the first `primary` give way, the last one of all (help) at
+ * the end; then the keys of the primary ones, so that their words can still be clicked; and then the last of them.
  */
+function fitKeys(keys: readonly KeyHint[], w: number, primary: number): readonly KeyHint[] {
+  const shown = [...keys];
+  while (shown.length > Math.max(1, primary) && keysWidth(shown) > w) shown.splice(shown.length > primary + 1 ? -2 : -1, 1);
+  for (; ; shown.pop()) {
+    const bare = shown.map((k, i) => (i < primary && k.words ? { ...k, label: '' } : k));
+    // One key less may be enough, of the last one if it can be.
+    const ways = [shown, ...shown.map((_, i) => shown.map((k, j) => (j === i ? bare[j]! : k))).reverse(), bare];
+    const way = ways.find((ks) => keysWidth(ks) <= w);
+    if (way || shown.length <= 1) return way ?? bare;
+  }
+}
+
+/** Bold keys with quiet words on row `y` from `x` on, as many as fit whole (`fitKeys`). Returns the columns of each. */
 export function drawKeys(scr: Screen, p: Palette, y: number, keys: readonly KeyHint[], x = 1, primary = 0): HintSpot[] {
   scr.fill(x, y, scr.cols - x, 1, ' ', {});
-  const shown = [...keys];
-  while (shown.length > 1 && keysWidth(shown) > scr.cols - 1 - x) shown.splice(shown.length > primary + 1 ? -2 : -1, 1);
+  const shown = fitKeys(keys, scr.cols - 1 - x, primary);
   const out: HintSpot[] = [];
   shown.forEach((k, i) => {
     if (i) x = scr.text(x, y, ' · ', { fg: p.hairline });

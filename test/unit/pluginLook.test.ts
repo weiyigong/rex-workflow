@@ -487,11 +487,15 @@ describe('the footer', () => {
     }
   });
 
-  it('in Home, too, keeps both ways to go on with a decision before help, however long their keys are', async () => {
+  it('in Home, too, keeps both ways to go on with a decision before help, and before their keys, however long these are', async () => {
     const long: [string, string][] = [['ctrl+shift+enter', 'open_selected'], ['ctrl+shift+space', 'focus_selected'], ['r', 'refresh'], ['?', 'toggle_help']];
+    const longer: [string, string][] = [['ctrl+alt+shift+enter', 'open_selected'], ['ctrl+alt+shift+space', 'focus_selected'], ['?', 'toggle_help']];
     for (const [cols, list, want] of [
-      [32, null, 'enter review · c canvas'], [40, null, 'enter review · c canvas · ? help'], [20, null, 'enter review'],
-      [58, long, 'ctrl+shift+enter review · ctrl+shift+space canvas'], [64, long, 'ctrl+shift+enter review · ctrl+shift+space canvas · ? help'], [40, long, 'ctrl+shift+enter review'],
+      [32, null, 'enter review · c canvas'], [40, null, 'enter review · c canvas · ? help'],
+      [58, long, 'ctrl+shift+enter review · ctrl+shift+space canvas'], [64, long, 'ctrl+shift+enter review · ctrl+shift+space canvas · ? help'],
+      // Where not both keys fit, one of them, and then none: a word can still be clicked.
+      [58, longer, 'ctrl+alt+shift+enter review · canvas'], [40, long, 'ctrl+shift+enter review · canvas'], [30, longer, 'review · canvas'],
+      [20, null, 'review · c canvas'], [17, null, 'review · canvas'], [16, null, 'enter review'],
     ] as const) {
       const t = await setupBlocks([running()], { now: () => NOW });
       const h = await t.open('h', 'home', undefined, cols, 22);
@@ -504,6 +508,18 @@ describe('the footer', () => {
       expect((await h.list()).deciding).toBeNull();
       await h.click(h.lines().at(-1)!.indexOf('review') + 2, 22);
       expect((await h.list()).deciding).toBe('r1/land_gate@1');
+    }
+  });
+
+  it('in 20 columns, too, a decision in Needs You and in the Monitor has both, and each click does what its word says', async () => {
+    for (const flavor of ['needs_you', 'monitor']) {
+      const t = await setupBlocks([running()], { now: () => NOW });
+      const b = await t.open('b', flavor, undefined, 20, 22);
+      expect(footer(b)).toBe('canvas · d review');
+      await b.click(3, 22);
+      expect(t.went).toEqual([['open', 'b', 'r1/land_gate@1']]);
+      await b.click(b.lines().at(-1)!.indexOf('review') + 2, 22);
+      expect((await b.list()).deciding).toBe('r1/land_gate@1');
     }
   });
 
