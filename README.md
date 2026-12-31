@@ -1222,7 +1222,8 @@ that only the lists can do, such as `com.rexwf.toggle_filter`, does nothing in a
   the runs that it told of stay, if there were any, under `Last known, 14:05. The daemon is offline.`: their times stand still, and
   only what works without the daemon has a key or a button. The header has that time, too, unless the title is too long for
   both. A block that never had a list does not say that nothing waits or runs, as it cannot know. Home still lists workflows,
-  past runs, and the active ones as they were last known (`○`). Opening one starts its canvas, and that starts the daemon. `rex-wf` in a terminal does not start it by itself either.
+  past runs, and the active ones as they were last known (`○`). Opening one starts its canvas, and that
+  starts the daemon. `rex-wf` in a terminal does not start it by itself either.
 - A block keeps its filter and its selection, with the run that it is of, when Rex or the plugin restarts. A selection that is
   gone, or whose run is another one by then, does not come back. A Canvas block also keeps its run, graph or list, all routes,
   Inspector and which file viewer is its own, so the next file opens in that same viewer. Nothing else is saved.
