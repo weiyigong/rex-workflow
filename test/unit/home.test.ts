@@ -1826,6 +1826,21 @@ describe('a selected row that goes away', () => {
     expect(a.result).toEqual(onB);
   });
 
+  it('that only moved is not opened by the click that was for the row in its place before; the next click opens it', async () => {
+    const { a } = twoGates();
+    const at = (run: string) => dump(a).findIndex((l) => l.includes('land_gate') && l.includes(run.slice(-4)));
+    const y = at(A);
+    a.onMouse(click(8, at(B)));
+    expect(dump(a)[at(B)]).toMatch(/^❯/);
+    a.snaps.set(A, snap(A, repo, [gate({ status: 'approved' })]));
+    expect(at(B)).toBe(y); // under the pointer now, and still selected
+    a.onMouse(click(8, y));
+    await Promise.resolve();
+    expect([a.closed, dump(a)[y]!.startsWith('❯')]).toEqual([false, true]);
+    a.onMouse(click(8, y));
+    await vi.waitFor(() => expect(a.result).toMatchObject({ kind: 'canvas', runId: B }));
+  });
+
   it('a click where it was only selects what is there now; the next click opens that', async () => {
     const { a, decided } = twoGates();
     const y = rowOf(a, 'aaaa');

@@ -184,6 +184,10 @@ export class HomeApp {
    * comes back: no key opens what was not chosen. Null: nothing was listed yet.
    */
   private sel: { key: string | null; of?: Row['of']; name: string } | null = null;
+  /** The line of the selected row on the screen. Null: not drawn since the user chose or scrolled. */
+  private line: number | null = null;
+  /** That line changed by itself, so a click there may be meant for the row that was in it before. */
+  private slid = false;
   /** The wheel has the list, until something is selected again. */
   private wheeled = false;
   private rows: Row[] = [];
@@ -606,6 +610,9 @@ export class HomeApp {
     if (this.wheeled) this.list.scroll = Math.max(0, Math.min(this.list.scroll, rows.length - h));
     else clampList(this.list, rows, h);
     if (!this.sel) this.selectCursor();
+    const line = this.list.cursor - this.list.scroll;
+    this.slid ||= this.line !== null && this.line !== line;
+    this.line = line;
     return rows;
   }
 
@@ -616,6 +623,8 @@ export class HomeApp {
 
   private select(r: Row): void {
     this.sel = { key: r.key, of: r.of, name: r.name ?? r.text };
+    this.line = null;
+    this.slid = false;
     this.wheeled = false;
   }
 
@@ -1412,13 +1421,14 @@ export class HomeApp {
       const max = Math.max(0, this.rows.length - r.h);
       this.list.scroll = Math.max(0, Math.min(max, this.list.scroll + m.wheel * 3));
       this.wheeled = true;
+      this.line = null;
       return this.render();
     }
     if (m.release || m.drag || m.button !== 0) return;
     const i = listHit(this.list, this.rows, r, m);
     const row = i === null ? undefined : this.rows[i];
     if (!row?.selectable) return;
-    if (row === this.selected()) return void this.act(row.enter).catch((e: Error) => this.flash(e.message, true));
+    if (row === this.selected() && !this.slid) return void this.act(row.enter).catch((e: Error) => this.flash(e.message, true));
     this.select(row);
     this.render();
   }
