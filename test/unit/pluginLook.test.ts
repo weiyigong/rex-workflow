@@ -405,6 +405,26 @@ describe('the footer', () => {
     }
   });
 
+  it('in Home, too, keeps both ways to go on with a decision before help, however long their keys are', async () => {
+    const long: [string, string][] = [['ctrl+shift+enter', 'open_selected'], ['ctrl+shift+space', 'focus_selected'], ['r', 'refresh'], ['?', 'toggle_help']];
+    for (const [cols, list, want] of [
+      [32, null, 'enter review · c canvas'], [40, null, 'enter review · c canvas · ? help'], [20, null, 'enter review'],
+      [58, long, 'ctrl+shift+enter review · ctrl+shift+space canvas'], [64, long, 'ctrl+shift+enter review · ctrl+shift+space canvas · ? help'], [40, long, 'ctrl+shift+enter review'],
+    ] as const) {
+      const t = await setupBlocks([running()], { now: () => NOW });
+      const h = await t.open('h', 'home', undefined, cols, 22);
+      if (list) await keys(t, 'h', [...list]);
+      await h.call('select', { key: 'r1/land_gate@1' });
+      expect(footer(h), `${cols}`).toBe(want);
+      if (!want.includes('canvas')) continue;
+      await h.click(h.lines().at(-1)!.indexOf('canvas') + 2, 22);
+      expect(t.went).toEqual([['canvas', 'h', 'r1/land_gate@1']]);
+      expect((await h.list()).deciding).toBeNull();
+      await h.click(h.lines().at(-1)!.indexOf('review') + 2, 22);
+      expect((await h.list()).deciding).toBe('r1/land_gate@1');
+    }
+  });
+
   it('with nothing selected, says first how to select, and that opens nothing', async () => {
     const t = await setupBlocks([run('r1', [gate(), agent({ status: 'needs you' })])], { now: () => NOW });
     const b = await t.open('b', 'needs_you', undefined, 80, 12);

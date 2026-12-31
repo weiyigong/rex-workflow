@@ -118,6 +118,8 @@ const MESSAGE_MS = 8000;
 const MESSAGE_LINES = 3;
 /** What a caller can still do while a card or a file covers the list. */
 const BESIDE_CARD = new Set<ActionName>(['list', 'refresh', 'decide_selected']);
+/** The ways to go on with the selected entry, which `keysNow` has first. */
+const PRIMARY: ReadonlySet<string> = new Set<ActionName>(['open_selected', 'decide_selected', 'focus_selected']);
 /** Where to go from the selected entry: what it is itself, its place in the canvas, or its editor. */
 export type Where = 'open' | 'canvas' | 'edit';
 /** Pointer moves without a button (hover), which Term does not ask for. */
@@ -776,7 +778,8 @@ export abstract class StepListBlock implements PluginBlock {
       if (!this.lines.length) wrap(this.blank(), Math.max(10, r.w - 4)).slice(0, r.h).forEach((l, i) => scr.text(2, r.y + i, l, { fg: p.dim }));
     }
     this.messageLines().forEach((l, i) => scr.text(1, r.y + r.h + i, l, { fg: this.message!.ok ? p.accent : p.quiet }));
-    this.hints = drawKeys(scr, p, scr.rows - 1, this.keysNow());
+    const keys = this.keysNow();
+    this.hints = drawKeys(scr, p, scr.rows - 1, keys, 1, keys.filter((k) => k.does && PRIMARY.has(k.does.action)).length);
     if (this.panel.active) this.panel.draw(scr, p);
     else if (this.help) drawBox(scr, p, this.helpLines(), { wrap: true, scroll: this.help });
     this.term.write(scr.flush());

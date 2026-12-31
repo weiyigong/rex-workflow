@@ -332,11 +332,14 @@ const hintWidth = ({ label, words }: KeyHint) => textWidth(label) + (label && wo
 /** Columns that all of `keys` take. */
 export const keysWidth = (keys: readonly KeyHint[]): number => keys.reduce((n, k) => n + hintWidth(k) + 3, -3);
 
-/** Bold keys with quiet words on row `y` from `x` on, as many as fit whole. The last one (help) always does. Returns the columns of each. */
-export function drawKeys(scr: Screen, p: Palette, y: number, keys: readonly KeyHint[], x = 1): HintSpot[] {
+/**
+ * Bold keys with quiet words on row `y` from `x` on, as many as fit whole. The last one (help) always does, unless it
+ * takes the room of one of the first `primary`: then the first of all stays longest. Returns the columns of each.
+ */
+export function drawKeys(scr: Screen, p: Palette, y: number, keys: readonly KeyHint[], x = 1, primary = 0): HintSpot[] {
   scr.fill(x, y, scr.cols - x, 1, ' ', {});
   const shown = [...keys];
-  while (shown.length > 1 && keysWidth(shown) > scr.cols - 1 - x) shown.splice(-2, 1);
+  while (shown.length > 1 && keysWidth(shown) > scr.cols - 1 - x) shown.splice(shown.length > primary + 1 ? -2 : -1, 1);
   const out: HintSpot[] = [];
   shown.forEach((k, i) => {
     if (i) x = scr.text(x, y, ' · ', { fg: p.hairline });
