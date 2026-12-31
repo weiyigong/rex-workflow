@@ -31,6 +31,14 @@ const isFolder = (dir: string): boolean => {
   }
 };
 
+/** Whether a workflow can run in `dir`: it, or a folder above it, is a Git work tree. */
+function inGit(dir: string): boolean {
+  for (let at = dir; ; at = path.dirname(at)) {
+    if (fs.existsSync(path.join(at, '.git'))) return true;
+    if (at === path.dirname(at)) return false;
+  }
+}
+
 /** Only the entries that have what is shown of them. */
 function sound(index: Record<string, RunIndexEntry>): Record<string, RunIndexEntry> {
   const out: Record<string, RunIndexEntry> = Object.create(null);
@@ -45,6 +53,8 @@ export class Discovery {
   repos: RepoWorkflows[] = [];
   /** The folder of the option is not there. */
   missing = false;
+  /** The first of `repos`, if it is a Git work tree: where a new workflow can begin. */
+  startIn: string | null = null;
   /** Why what is shown may be old. */
   warning: string | null = null;
 
@@ -80,7 +90,9 @@ export class Discovery {
     } catch (e) {
       this.warning ??= `The saved workflows cannot be read: ${firstLine((e as Error).message)}`;
     }
-    const now = JSON.stringify([this.index, this.repos, this.missing, this.warning]);
+    const first = this.repos[0]?.repo;
+    this.startIn = first && inGit(first) ? first : null;
+    const now = JSON.stringify([this.index, this.repos, this.missing, this.startIn, this.warning]);
     const changed = now !== this.seen;
     this.seen = now;
     return changed;

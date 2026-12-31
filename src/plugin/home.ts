@@ -6,26 +6,30 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { type Style, fit, textWidth } from '../canvas/buffer.ts';
-import { durationHolds, elapsedMs } from '../canvas/graphModel.ts';
-import { TEMPLATE_HINTS, age, recentRuns, repairHint, runFiles } from '../canvas/homeData.ts';
+import { type Style, fit, fitApart, textWidth } from '../canvas/buffer.ts';
+import { commandLines, durationHolds, elapsedMs } from '../canvas/graphModel.ts';
+import { MORE_TEMPLATES, START_TEMPLATES, TEMPLATE_HINTS, age, recentRuns, repairHint, runFiles } from '../canvas/homeData.ts';
 import type { Palette } from '../canvas/renderer.ts';
 import { repoLabels, runName } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { Discovery, type DiscoveryOptions } from './discovery.ts';
-import type { ActionName } from './keymap.ts';
 import { runSummary } from './monitor.ts';
 import type { Program } from './navigator.ts';
-import { activeRepos, needLines, waiting } from './needsYou.ts';
+import { type Waiting, activeRepos, namesOf, needLines, waiting } from './needsYou.ts';
 import type { BlockContext } from './rexProtocol.ts';
 import { type BlockDeps, type Entry, type Go, type Line, StepListBlock } from './stepList.ts';
 
 interface Row {
   mark: string;
-  tone: keyof Pick<Palette, 'ok' | 'error' | 'dim' | 'working' | 'accent'>;
+  tone: keyof Pick<Palette, 'ok' | 'error' | 'dim' | 'working'>;
   name: string;
-  more: string;
+  /** In `w` columns. */
+  more: (w: number) => string;
 }
+
+/** Where the hints of the ways to begin stand, counted from the name. */
+const HINT_AT = 10;
+const OPEN_FOR = commandLines("rex block new com.rexwf.home '{\"repo\":\"<folder>\"}'", 56);
 
 /** The folder that the option names, as the registry of runs writes it. */
 function repoOption(value: unknown): string | null {
@@ -47,13 +51,24 @@ interface Active {
   run: RunSnapshot | null;
 }
 
+interface Item {
+  entry: Entry;
+  row: Row;
+  refreshIn?: Line['refreshIn'];
+}
+
+const blank: Line = { selectable: false, entry: null, draw: () => {} };
+
 export class HomeBlock extends StepListBlock {
   protected readonly name = 'Home';
-  protected override readonly footer: ActionName[] = ['open_selected', 'decide_selected', 'edit_selected', 'focus_selected', 'toggle_filter', 'refresh', 'toggle_help'];
+  protected readonly views = ['all', 'runs'] as const;
+  protected override readonly edits = true;
   protected override readonly decidesOnOpen = true;
   protected override readonly worksOffline = true;
   private readonly repo: string | null;
   private readonly found: Discovery;
+  /** What to call each repository on the screen, the same in every section. */
+  private names = new Map<string, string>();
 
   constructor(ctx: BlockContext, deps: BlockDeps & { discovery?: DiscoveryOptions }, options: Record<string, unknown>, saved: unknown) {
     super(ctx, deps, saved);
@@ -89,18 +104,21 @@ export class HomeBlock extends StepListBlock {
       .sort((a, b) => (a.started_at ?? '').localeCompare(b.started_at ?? '') || a.run_id.localeCompare(b.run_id));
   }
 
-  protected summary(): string {
+  protected summary(): string[] {
+    const repo = this.repo ? [path.basename(this.repo)] : [];
+    if (this.feed.link !== 'live') return repo;
     const needs = waiting(this.feed.runs.values()).length;
     const n = this.active().length;
-    return [...(this.repo ? [path.basename(this.repo)] : []), `${needs} waiting`, `${n} active ${n === 1 ? 'run' : 'runs'}`].join(' · ');
+    return [...repo, needs ? `${needs} waiting` : 'nothing waiting', ...(n ? [`${n} active ${n === 1 ? 'run' : 'runs'}`] : [])];
   }
 
-  protected filterName(): string {
-    return this.filter ? 'runs' : 'all';
-  }
-
+  /** With the filter on: all else always has a way to begin. */
   protected empty(): string {
-    return '';
+    return this.repo ? `No active run in ${path.basename(this.repo)}.` : 'No active run.';
+  }
+
+  protected override showsRuns(): boolean {
+    return waiting(this.feed.runs.values()).length > 0 || this.active().some((a) => a.run);
   }
 
   private start(label: string, args: string[], cwd: string): Go {
@@ -109,130 +127,155 @@ export class HomeBlock extends StepListBlock {
   }
 
   protected build(): Line[] {
-    const lines = [...this.warnings(), ...this.needs(), ...this.running()];
-    return this.filter ? lines : [...lines, ...this.workflows(), ...this.create(), ...this.recent()];
+    const { index, repos } = this.found;
+    this.names = repoLabels([
+      ...(this.repo ? [this.repo] : []), ...activeRepos(this.feed.runs.values()),
+      ...[...this.active(), ...repos, ...recentRuns(index, this.repo)].map((x) => x.repo),
+    ]);
+    const all = [...this.warnings(), this.needs(), this.running(), ...(this.filter ? [] : [this.workflows(), this.create(), this.recent()])];
+    return all.filter((s) => s.length).flatMap((s, i) => (i ? [blank, ...s] : s));
   }
 
   // --- the sections ---------------------------------------------------------------------------------
 
-  private warnings(): Line[] {
-    const { warning } = this.found;
-    return warning ? [
-      { selectable: false, entry: null, draw: (r, y) => this.scr.text(r.x + 1, y, fit(`⚠ ${warning}`, r.w - 2), { fg: this.p.needs }) },
-      { selectable: false, entry: null, draw: () => {} },
-    ] : [];
+  private warnings(): Line[][] {
+    const { warning, missing } = this.found;
+    return [
+      warning ? this.prose(`⚠ ${warning}`, this.p.needs) : [],
+      missing ? [...this.prose(`There is no folder ${this.repo}. Open Home with one that exists:`, this.p.muted), ...this.openFor()] : [],
+    ];
+  }
+
+  private openFor(): Line[] {
+    return OPEN_FOR.map((text) => ({ selectable: false, entry: null, draw: (r, y) => void this.scr.text(r.x + 2, y, text, { fg: this.p.dim }) }));
   }
 
   private needs(): Line[] {
     const all = waiting(this.feed.runs.values());
     // This Home's own repository is on the screen also when it has no run.
-    const labels = repoLabels([...activeRepos(this.feed.runs.values()), ...(this.repo ? [this.repo] : [])]);
-    const { link, seenAt } = this.feed;
-    const none = link === 'live' ? 'Nothing needs you.'
-      : link === 'connecting' ? 'Connecting to the rex-wf daemon…'
-      : seenAt === null ? 'The rex-wf daemon is not running. It starts with the next run.' : 'Nothing needed you when the rex-wf daemon was last there.';
-    return this.section('Needs You', all.length, all.flatMap((w) => needLines(w, { scr: this.scr, p: this.p, toRun: (run) => this.toRun(run), now: this.now }, labels.get(w.run.repo))), none);
+    const several = namesOf([...activeRepos(this.feed.runs.values()), ...(this.repo ? [this.repo] : [])]);
+    const lines = needLines(all, { scr: this.scr, p: this.inks(), toRun: (run) => this.toRun(run), now: this.clock }, several && this.names);
+    return this.section('Needs you', [...lines, ...this.elsewhere(all)]);
+  }
+
+  /** Only the registry knows of these runs now, and it does not say whether they wait for somebody. */
+  private elsewhere(shown: readonly Waiting[]): Line[] {
+    if (!this.repo || this.feed.link !== 'offline') return [];
+    const n = Object.values(this.found.index).filter((e) => e.status === 'active' && e.repo !== this.repo && !shown.some((w) => w.run.run_id === e.run_id)).length;
+    if (!n) return [];
+    const runs = n === 1 ? '1 active run in another repository: whether it needs' : `${n} active runs in other repositories: whether they need`;
+    return this.prose(`${runs} you is not known while the daemon is offline.`, this.p.muted);
   }
 
   private running(): Line[] {
     const live = this.feed.link === 'live';
-    const rows = this.active().map((a) => {
+    return this.section('Active runs', this.rows(this.active().map((a): Item => {
       const { run_id, workflow, repo, run } = a;
       // Without a daemon the canvas starts it, and only when it is asked for.
       const go = live && run ? this.toRun(run) : this.start('rex-wf canvas', ['canvas', '--run', run_id], repo);
-      const more = (now: RunSnapshot | null) => (live && now ? runSummary(now, this.now()) : now ? `was ${now.state} before the daemon went away` : 'state unknown without the daemon');
-      return this.row({
-        key: `run:${run_id}`, name: run_id, button: ' open canvas ', ways: { open: go, canvas: go },
-        data: { kind: 'run', run_id, workflow, repo, state: run?.state ?? null, detail: run?.detail ?? null, current: live },
-      }, () => ({ mark: live ? '●' : '○', tone: live ? 'working' : 'dim', name: runName(a), more: [path.basename(repo), more(run)].join(' · ') }), () => {
-        const ms = live ? elapsedMs(run?.started_at, this.now()) : null;
-        return ms === null ? null : durationHolds(ms);
-      });
-    });
-    return this.section('Active Runs', rows.length, rows, 'No run is active.');
+      const place = [...this.place(repo), ''].join(' · ');
+      const how = (w: number) => (live && run ? runSummary(run, this.now(), w) : run ? `was ${run.state}` : 'state unknown');
+      return {
+        entry: {
+          key: `run:${run_id}`, name: run_id, verb: 'canvas', ways: { open: go, canvas: go },
+          data: { kind: 'run', run_id, workflow, repo, state: run?.state ?? null, detail: run?.detail ?? null, current: live },
+        },
+        row: { mark: live ? '●' : '○', tone: live ? 'working' : 'dim', name: runName(a), more: (w) => place + how(w - textWidth(place)) },
+        refreshIn: () => {
+          const ms = live ? elapsedMs(run?.started_at, this.now()) : null;
+          return ms === null ? null : durationHolds(ms);
+        },
+      };
+    })));
   }
 
   private workflows(): Line[] {
-    const { repos } = this.found;
-    const rows = repos.flatMap(({ repo, workflows }) => workflows.map((w) => {
+    return this.section('Workflows', this.rows(this.found.repos.flatMap(({ repo, workflows }) => workflows.map((w): Item => {
       const invalid = w.editable ? `${w.base} is not valid${w.error ? `: ${w.error}` : ''}. Edit it first` : repairHint(w);
-      const place: Entry = {
-        key: `wf:${w.file}`, name: w.base, button: w.ok ? ' run ' : ' invalid ',
-        ways: {
-          open: w.ok ? this.start(`run ${w.base}`, ['home', '--run', w.file], repo) : invalid,
-          edit: w.editable ? this.start(`edit ${w.base}`, ['canvas', '--edit', w.file], repo) : invalid,
+      return {
+        entry: {
+          key: `wf:${w.file}`, name: w.base, verb: 'preview',
+          ways: {
+            open: w.ok ? this.start(`run ${w.base}`, ['home', '--run', w.file], repo) : invalid,
+            edit: w.editable ? this.start(`edit ${w.base}`, ['canvas', '--edit', w.file], repo) : invalid,
+          },
+          data: { kind: 'workflow', name: w.base, file: w.file, repo, valid: w.ok, editable: w.editable, error: w.error ?? null },
         },
-        data: { kind: 'workflow', name: w.base, file: w.file, repo, valid: w.ok, editable: w.editable, error: w.error ?? null },
+        row: {
+          mark: w.ok ? '✓' : '✗', tone: w.ok ? 'ok' : 'error', name: w.base,
+          more: () => [...this.place(repo), ...(w.ok ? (w.shape ? [w.shape] : []) : [w.error ?? 'not valid'])].join(' · '),
+        },
       };
-      return this.row(place, () => ({ mark: w.ok ? '✓' : '✗', tone: w.ok ? 'ok' : 'error', name: w.base, more: [...(this.repo ? [] : [path.basename(repo)]), ...(w.ok ? [] : [w.error ?? 'not valid'])].join(' · ') }));
-    }));
-    const none = this.found.missing ? `There is no folder ${this.repo}. Open Home with one that exists:\nrex block new com.rexwf.home '{"repo":"<folder>"}'` : this.repo ? `${path.basename(this.repo)} has no saved workflow yet.` : 'No repository with saved workflows had a run yet. Open Home with one:\nrex block new com.rexwf.home \'{"repo":"<folder>"}\'';
-    return this.section('Saved Workflows', rows.length, rows, none);
+    }))));
   }
 
+  /** Each opens a new tab with a preview, a question or the demo. A run only begins there. */
   private create(): Line[] {
-    const repo = this.found.missing ? undefined : (this.repo ?? this.found.repos[0]?.repo);
-    const at = repo && !this.repo ? ` in ${path.basename(repo)}` : '';
-    const item = (id: string, name: string, more: string, args: string[], cwd: string) =>
-      this.row({ key: `create:${id}`, name, button: ' open ', ways: { open: this.start(`rex-wf ${args.join(' ')}`, args, cwd) }, data: { kind: 'create', name, repo: repo ?? null } }, () => ({ mark: '+', tone: 'accent', name, more }));
-    return this.section('Create', null, [
-      // The repository is part of the key: when another one ran last, the selected entry must not turn into its.
-      ...(repo ? [
-        item(`new:${repo}`, `New workflow${at}`, 'name it, then draw it', ['home', '--new'], repo),
-        item(`template:${repo}`, `From a template${at}`, Object.keys(TEMPLATE_HINTS).join(', '), ['home', '--template'], repo),
-        item(`more:${repo}`, `More ways to begin${at}`, 'open agents, combined replies', ['home'], repo),
+    const { missing, startIn } = this.found;
+    const item = (id: string, name: string, hint: string, verb: string, args: string[], cwd: string): Item => ({
+      entry: { key: `create:${id}`, name, verb, ways: { open: this.start(`rex-wf ${args.join(' ')}`, args, cwd) }, data: { kind: 'create', name, repo: startIn } },
+      row: { mark: '+', tone: 'dim', name, more: () => hint },
+    });
+    // The folder is part of the key: when another repository ran last, the selected entry must not turn into its.
+    const folder = startIn ?? this.repo ?? os.homedir();
+    const items = [
+      ...(startIn ? [
+        ...START_TEMPLATES.map((t) => item(`${t}:${startIn}`, `${t[0]!.toUpperCase()}${t.slice(1)}`, TEMPLATE_HINTS[t], 'preview', ['home', '--template', t], startIn)),
+        item(`template:${startIn}`, 'More…', MORE_TEMPLATES.join(', '), 'choose', ['home', '--template'], startIn),
+        item(`new:${startIn}`, 'New…', 'name a workflow, then draw it', 'name', ['home', '--new'], startIn),
       ] : []),
-      item('demo', 'Try the demo', 'a sample run with fake agents', ['demo'], repo ?? os.homedir()),
-    ], '');
+      ...(missing ? [] : [item(`attach:${folder}`, 'Attach…', 'ask open agents, or combine their replies', 'open', ['home'], folder)]),
+      item('demo', 'Try demo', 'a sample run with fake agents', 'try', ['demo'], missing ? os.homedir() : folder),
+    ];
+    const title = startIn && !this.repo ? `Start in ${this.names.get(startIn)}` : 'Start';
+    const other = this.repo || startIn ? [] : [blank, ...this.prose('For the workflows of one repository:', this.p.dim), ...this.openFor()];
+    return [...this.section(title, this.rows(items, HINT_AT)), ...other];
   }
 
   private recent(): Line[] {
-    const rows = recentRuns(this.found.index, this.repo).map((e) => this.row({
-      key: `recent:${e.run_id}`, name: e.run_id, button: ' read ',
-      ways: {
-        open: async () => {
-          const { files, root } = runFiles(e);
-          return files.length ? this.showFiles(`the summary of ${e.run_id}`, files, root) : { status: 'failed', message: `${e.run_id} left no summary` };
+    return this.section('Recent', this.rows(recentRuns(this.found.index, this.repo).map((e): Item => ({
+      entry: {
+        key: `recent:${e.run_id}`, name: e.run_id, verb: 'read',
+        ways: {
+          open: async () => {
+            const { files, root } = runFiles(e);
+            return files.length ? this.showFiles(`the summary of ${e.run_id}`, files, root) : { status: 'failed', message: `${e.run_id} left no summary` };
+          },
         },
+        data: { kind: 'recent', run_id: e.run_id, workflow: e.workflow, repo: e.repo, started_at: e.started_at },
       },
-      data: { kind: 'recent', run_id: e.run_id, workflow: e.workflow, repo: e.repo, started_at: e.started_at },
-    }, () => ({ mark: '■', tone: 'dim', name: runName(e), more: [...(this.repo ? [] : [path.basename(e.repo)]), age(this.now() - Date.parse(e.started_at))].join(' · ') })));
-    return this.section('Recent Runs', rows.length, rows, 'No run has ended yet.');
+      row: { mark: '■', tone: 'dim', name: runName(e), more: () => [...this.place(e.repo), age(this.now() - Date.parse(e.started_at))].join(' · ') },
+    }))));
   }
 
   // --- their lines ----------------------------------------------------------------------------------
 
-  /** `none`: the lines to show without rows. */
-  private section(title: string, count: number | null, rows: Line[], none: string): Line[] {
-    const plain = (draw: Line['draw']): Line => ({ selectable: false, entry: null, draw });
-    const { scr, p } = this;
-    return [
-      plain((r, y) => {
-        const x = scr.text(r.x + 1, y, title, { bold: true, fg: p.accent });
-        if (count !== null) scr.text(x + 1, y, `(${count})`, { fg: p.dim });
-      }),
-      ...(rows.length ? rows : none.split('\n').map((text) => plain((r, y) => scr.text(r.x + 2, y, fit(text, r.w - 3), { fg: p.dim })))),
-      plain(() => {}),
-    ];
+  /** Where something is. A Home for one repository says so in its header, and nowhere else. */
+  private place(repo: string): string[] {
+    return this.repo ? [] : [this.names.get(repo)!];
   }
 
-  private row(place: Entry, look: () => Row, refreshIn?: Line['refreshIn']): Line {
-    return {
+  private section(title: string, lines: Line[]): Line[] {
+    return lines.length ? [{ selectable: false, entry: null, draw: (r, y) => void this.scr.text(r.x + 2, y, title, { bold: true, fg: this.p.muted }) }, ...lines] : [];
+  }
+
+  /** What is said about each stands in one column, `at` columns after the names begin. A longer name moves only its own. */
+  private rows(items: Item[], at = Math.min(Math.floor(this.scr.cols * 0.4), Math.max(0, ...items.map((i) => textWidth(i.row.name))) + 2)): Line[] {
+    const { scr } = this;
+    const names = items.map((i) => i.row.name);
+    return items.map(({ entry, row: { mark, tone, name, more }, refreshIn }) => ({
       selectable: true,
-      entry: place,
+      entry,
       refreshIn,
       draw: (r, y, { selected }) => {
-        const { scr } = this;
         const p = selected ? this.p.sel : this.p;
-        const { mark, tone, name, more } = look();
         const on: Style = { bg: selected ? p.selBg : null };
-        scr.text(r.x, y, selected ? '› ' : '  ', { ...on, fg: p.accent });
-        const x = scr.text(r.x + 2, y, mark, { ...on, fg: p[tone] }) + 1;
-        const w = Math.min(textWidth(name), Math.max(8, r.w - 4));
-        scr.text(x, y, fit(name, w), { ...on, bold: true });
-        const at = x + w + 2;
-        if (at < r.x + r.w) scr.text(at, y, fit(more, r.x + r.w - at), { ...on, fg: p.dim });
+        if (selected) scr.text(r.x, y, '❯', { ...on, fg: p.accent });
+        scr.text(r.x + 2, y, mark, { ...on, fg: p[tone] });
+        const [from, end] = [r.x + 4, r.x + r.w];
+        const x = Math.max(from + at, scr.text(from, y, fitApart(name, names, end - from), { ...on, fg: p.fg, bold: selected }) + 2);
+        if (x < end) scr.text(x, y, fit(more(end - x), end - x), { ...on, fg: p.dim });
       },
-    };
+    }));
   }
 }

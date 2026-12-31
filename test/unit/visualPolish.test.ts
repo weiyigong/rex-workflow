@@ -329,7 +329,7 @@ describe('the Monitor', () => {
       const other = b.line('Other') - 1;
       const end = other > 0 ? other : rows - 1;
       expect(end - first).toBeGreaterThan(2);
-      const button = lines[first]!.search(/ (go to )?canvas /);
+      const button = lines[first]!.search(/ canvas$/);
       for (let y = first; y < end; y++) for (let x = 0; x < (y === first ? button : cols); x++) expect(bgAt(scr, x, y), `${cols}x${rows} ${x},${y}`).toBe(p.selBg);
       if (other > 0) for (let y = other; y < rows - 1; y++) for (let x = 0; x < cols; x++) expect(bgAt(scr, x, y), `${cols}x${rows} ${x},${y}`).toBeNull();
     }
@@ -350,9 +350,10 @@ describe('the Monitor', () => {
     expect(t.went).toHaveLength(1);
   });
 
-  it('buttons say where they go in full only where there is room', async () => {
+  it('a button says in a word what it does, and is there only on the row in use', async () => {
     const t = await setupBlocks([run('r1', [waiting(), { id: 'a', label: 'Coder', status: 'working', started_at: '2026-01-01T00:00:00.000Z', block_id: 'block:a' }, { id: 'g', type: 'gate', label: 'Plan', status: 'waiting on you' }])], { now: () => NOW });
-    for (const [cols, said] of [[59, [' canvas ', ' pane ', ' decide ']], [60, [' go to canvas ', ' go to pane ', ' decide ']]] as const) {
+    const said = [' canvas ', ' pane ', ' review '];
+    for (const cols of [58, 132]) {
       const b = await t.open(`w${cols}`, 'monitor', { run: 'r1' }, cols, 20);
       for (const [i, name] of ['CI checks', 'Coder', 'Plan'].entries()) {
         const { key } = (await b.list()).items[i];
@@ -360,7 +361,7 @@ describe('the Monitor', () => {
         expect(b.screen()).toContain(name);
         const row = b.lines()[b.line(name) - 1]!.padEnd(cols);
         expect(row.endsWith(` ${said[i]}`), row).toBe(true);
-        expect(row.includes('go to')).toBe(said[i]!.includes('go to'));
+        expect(b.lines().slice(0, -1).filter((l) => / (canvas|pane|review)$/.test(l))).toHaveLength(1);
       }
     }
   });
@@ -410,7 +411,7 @@ describe('the Monitor', () => {
     const b = await t.open('m', 'monitor', { run: 'r1' }, 60, 20);
     const y = b.line('CI checks');
     const lit = (cols: number) => bgAt(b.block.scr, cols - 3, y - 1) === b.block.p.accent.replace(/^38;/, '48;');
-    await b.type(`\x1b[<35;48;${y}M`);
+    await b.type(`\x1b[<35;58;${y}M`);
     expect(lit(60)).toBe(true);
     b.block.resize({ cols: 59, rows: 20 });
     expect(b.lines()[y - 1]).toMatch(/ canvas$/);

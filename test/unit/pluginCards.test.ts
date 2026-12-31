@@ -300,7 +300,7 @@ describe('keys', () => {
       const { b, sent } = await desk([needs()]);
       await b.type('j'); // the first row is chosen, so it has its button
       await holdEnter(b);
-      await b.clickOn(' decide ');
+      await b.clickOn(' review ');
       expect((await b.list()).deciding).toBe(KEY);
       await b.type('y');
       await b.type('\r');
@@ -418,17 +418,17 @@ describe('the mouse', () => {
   it('opens the card on the button of the decision, and its double click picks nothing', async () => {
     let now = 1_000_000;
     const { t, b, sent } = await desk([], { now: () => now });
-    await b.clickOn(' decide ');
+    await b.clickOn(' review ');
     expect((await b.list()).deciding).toBe(KEY);
     await b.clickOn('1 Approve');
     expect(sent).toEqual([]);
     now += 500;
     await b.clickOn('Cancel');
     expect((await b.list()).deciding).toBeNull();
-    await b.click(98, b.line('DECISION')); // the second click
+    await b.click(98, b.line('decision')); // the second click
     expect((await b.list()).deciding).toBeNull();
     now += 500;
-    await b.clickOn(' decide ');
+    await b.clickOn(' review ');
     now += 500;
     await b.clickOn('1 Approve');
     expect(sent).toEqual([]);

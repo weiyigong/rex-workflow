@@ -34,10 +34,10 @@ describe('Needs You', () => {
       ['r1/coder@1', 'needs you', false, 'Run npm install?'],
       ['r2/loop@1', 'fail', false, 'loop exhausted: 3 of 3'],
     ]);
-    expect(b.lines()[0]).toMatch(/Needs You +3 waiting · 2 runs.*● live/);
-    expect(b.screen()).toMatch(/› DECISION Plan gate wf · r1 · iter 2/);
-    expect(b.screen()).toMatch(/AGENT Coder wf · r1 · codex/);
-    expect(b.screen()).toContain('HOLD Tests');
+    expect(b.lines()[0]).toMatch(/^ Needs You · 3 waiting +● live$/);
+    expect(b.screen()).toMatch(/❯ ◇ decision  Plan gate · wf · r1 · iter 2/);
+    expect(b.screen()).toMatch(/◉ blocked   Coder · wf · r1 · codex/);
+    expect(b.screen()).toContain('⚠ hold      Tests');
     expect(b.stream.text()).toContain('\x1b[?1003h');
   });
 
@@ -45,38 +45,38 @@ describe('Needs You', () => {
     const at = (id: string, repo: string, nodes: Partial<NodeView>[] = [GATE]) => run(id, nodes, { repo });
     const t = await setup([at('r1', '/a/app'), at('r2', '/a/app')]);
     const b = await t.open('b', 'needs_you');
-    expect(b.screen()).toMatch(/DECISION Plan gate wf · r1 · iter 2/);
+    expect(b.screen()).toMatch(/decision  Plan gate · wf · r1 · iter 2/);
     expect(b.screen()).not.toContain('app');
     // Also where nothing waits in the other one.
     t.daemon.push(at('r3', '/a/web', [WORKING]));
     await settle();
-    expect(b.screen()).toMatch(/DECISION Plan gate app · wf · r1 · iter 2/);
+    expect(b.screen()).toMatch(/decision  Plan gate · app · wf · r1 · iter 2/);
     t.daemon.push(run('r4', [{ id: 'x', status: 'fail' }], { repo: '/b/app', state: 'paused', detail: 'stalled' }));
     t.daemon.push(at('r5', '/a/web', [BLOCKED]));
     await settle();
-    expect(b.screen()).toMatch(/DECISION Plan gate a\/app · wf · r1/);
-    expect(b.screen()).toMatch(/STALLED wf · r4 b\/app/);
-    expect(b.screen()).toMatch(/AGENT Coder web · wf · r5 · codex/);
+    expect(b.screen()).toMatch(/decision  Plan gate · a\/app · wf · r1/);
+    expect(b.screen()).toMatch(/⊘ stalled   wf · r4 · b\/app/);
+    expect(b.screen()).toMatch(/blocked   Coder · web · wf · r5 · codex/);
     const h = await t.open('h', 'home', undefined, 100, 40);
-    expect(h.screen()).toMatch(/DECISION Plan gate a\/app · wf · r1/);
+    expect(h.screen()).toMatch(/decision  Plan gate · a\/app · wf · r1/);
     // A run that ended counts for nothing.
     for (const [id, repo] of [['r3', '/a/web'], ['r4', '/b/app'], ['r5', '/a/web']] as const) t.daemon.push(run(id, [], { repo, state: 'ended' }));
     await settle();
-    expect(b.screen()).toMatch(/DECISION Plan gate wf · r1 · iter 2/);
+    expect(b.screen()).toMatch(/decision  Plan gate · wf · r1 · iter 2/);
   });
 
   it('in Home, too, where the other one of that name is what Home is for', async () => {
     const other = run('r2', [GATE], { repo: '/b/app' });
     const t = await setup([run('r1', [WORKING], { repo: '/a/app' }), other]);
     const h = await t.open('h', 'home', { repo: '/a/app' });
-    expect(h.screen()).toMatch(/DECISION Plan gate b\/app · wf · r2/);
+    expect(h.screen()).toMatch(/decision  Plan gate · b\/app · wf · r2/);
     // Also with no run of its own.
     t.daemon.push(run('r1', [], { repo: '/a/app', state: 'ended' }));
     await settle();
-    expect(h.screen()).toContain('No run is active.');
-    expect(h.screen()).toMatch(/DECISION Plan gate b\/app · wf · r2/);
+    expect(h.screen()).not.toContain('Active runs');
+    expect(h.screen()).toMatch(/decision  Plan gate · b\/app · wf · r2/);
     const alone = await t.open('x', 'home', { repo: '/a/web' });
-    expect(alone.screen()).toMatch(/DECISION Plan gate app · wf · r2/);
+    expect(alone.screen()).toMatch(/decision  Plan gate · app · wf · r2/);
   });
 
   it('takes as many folders for a name as it needs, and no more', () => {
@@ -111,11 +111,11 @@ describe('Needs You', () => {
       for (const flavor of ['needs_you', 'home']) {
         const b = await t.open(flavor, flavor, undefined, 100, 40);
         const line = (what: string) => b.lines()[b.line(what) - 1];
-        expect(line('Plan gate')).toMatch(/r1 · iter 2 · <1m( |$)/);
-        expect(line('HOLD Tests')).toMatch(/r1 · 1h 2m( |$)/);
-        expect(line('HOLD Held gate')).toMatch(/r1 · iter 2 · 4m( |$)/);
-        expect(line('Old gate')).toMatch(/iter 2 · 2d 3h( |$)/);
-        expect(line('Ahead gate')).toMatch(/iter 2 · <1m( |$)/);
+        expect(line('Plan gate')).toMatch(/r1 · iter 2 .* <1m( |$)/);
+        expect(line('hold      Tests')).toMatch(/r1 .* 1h 2m( |$)/);
+        expect(line('hold      Held gate')).toMatch(/r1 · iter 2 .* 4m( |$)/);
+        expect(line('Old gate')).toMatch(/iter 2 .* 2d 3h( |$)/);
+        expect(line('Ahead gate')).toMatch(/iter 2 .* <1m( |$)/);
       }
     });
 
@@ -130,24 +130,27 @@ describe('Needs You', () => {
       const t = await setup([run('r1', nodes)], { now: () => T0 });
       const b = await t.open('b', 'needs_you', undefined, 100, 40);
       const line = (what: string) => b.lines()[b.line(what) - 1];
-      for (const what of ['AGENT Coder', 'AGENT Silent']) expect(line(what)).toMatch(/r1 · codex *(go to pane)? *$/);
-      expect(line('HOLD Tests')).toMatch(/r1 *$/);
+      for (const what of ['blocked   Coder', 'quiet     Silent']) expect(line(what)).toMatch(/r1 · codex *(pane)? *$/);
+      expect(line('hold      Tests')).toMatch(/r1 *$/);
       for (const what of ['Bare gate', 'Odd gate']) expect(line(what)).toMatch(/iter 2 *$/);
-      expect(b.screen()).not.toMatch(/ · (<?\d+m|\d+h)/);
+      expect(b.screen()).not.toMatch(/ (<?\d+m|\d+h)( |$)/m);
       expect(b.block.changesIn()).toBeNull();
     });
 
-    it.each([60, 80])('stays in a row of %i columns, selected or not: the names give way', async (cols) => {
+    it('goes before any name is cut: the runs can still be told apart', async () => {
       const long = (id: string, label: string) => run(id, [gate(299, { iter: 1, label })], { workflow: 'zero-token-smoke', repo: `/x/${id.slice(-4)}` });
       const t = await setup([long('zero-token-smoke-1230-1125-abcd', 'Look at the result'), long('zero-token-smoke-1230-1126-bcde', 'A label that alone is as long as all of the row, and then goes on for a while')], { now: () => T0 });
-      for (const flavor of ['needs_you', 'home']) {
-        const b = await t.open(flavor, flavor, undefined, cols, 30);
+      for (const cols of [60, 80, 180]) for (const flavor of ['needs_you', 'home']) {
+        const b = await t.open(`${flavor}${cols}`, flavor, undefined, cols, 30);
         for (const { key } of (await b.list()).items.slice(0, 2)) {
           await b.call('select', { key });
-          const rows = b.lines().filter((l) => l.includes('DECISION'));
+          const rows = b.lines().filter((l) => l.includes('◇'));
           expect(rows).toHaveLength(2);
-          for (const l of rows) expect(l, `${flavor} ${key}`).toMatch(/ · 4m( |$)/);
-          expect(rows.filter((l) => /… · 4m +decide *$/.test(l)), rows.join('\n')).toHaveLength(1);
+          for (const [i, id] of ['abcd', 'bcde'].entries()) {
+            expect(rows[i], `${flavor} ${cols} ${key}`).toMatch(new RegExp(` · ${id} · \\S*${id}( |$)`));
+            expect(/ 4m( +review)?$/.test(rows[i]!)).toBe(!rows[i]!.includes('…'));
+          }
+          expect(rows.some((l) => l.includes('…'))).toBe(cols < 180);
         }
       }
     });
@@ -166,9 +169,9 @@ describe('Needs You', () => {
       }
       now = T0 + 59_900;
       b.block.draw();
-      expect(b.screen()).toContain('iter 2 · <1m');
+      expect(b.screen()).toMatch(/iter 2 .* <1m/);
       now = T0 + 60_000;
-      await vi.waitFor(() => expect(b.screen()).toContain('iter 2 · 1m'), 2000); // nothing was pushed
+      await vi.waitFor(() => expect(b.screen()).toMatch(/iter 2 .* 1m/), 2000); // nothing was pushed
       expect(sleeps(b)).toBe(60_000);
     });
 
@@ -195,12 +198,12 @@ describe('Needs You', () => {
         expect(b.screen()).toContain(shows);
         expect(sleeps(b)).toBeNull();
       };
-      await quiet([], 'STALLED');
+      await quiet([], 'stalled');
       draw.mockClear();
       await new Promise((r) => setTimeout(r, 1200));
       expect(draw).not.toHaveBeenCalled();
       await quiet([run('r1', [GATE], elsewhere)], 'Plan gate');
-      await quiet([run('r1', [{ ...BLOCKED, started_at: ago(60) }], elsewhere)], 'AGENT');
+      await quiet([run('r1', [{ ...BLOCKED, started_at: ago(60) }], elsewhere)], 'blocked');
       // The one with a time is below what fits.
       const agents = ['a', 'b', 'c', 'd'].map((id) => ({ ...BLOCKED, id, label: `Coder ${id}` }));
       await quiet([run('r1', [...agents, gate(30)], elsewhere)], 'Coder a');
@@ -208,7 +211,7 @@ describe('Needs You', () => {
       await b.call('select', { key: 'r1/gate@2' });
       expect(b.screen()).toContain('Plan gate');
       expect(sleeps(b)).toBe(30_000);
-      await quiet([run('r1', [], { ...elsewhere, state: 'ended' })], '0 waiting');
+      await quiet([run('r1', [], { ...elsewhere, state: 'ended' })], flavor === 'home' ? 'nothing waiting' : '0 waiting');
     });
 
     it('Decisions only: a hold that is left out counts for nothing', async () => {
@@ -223,7 +226,7 @@ describe('Needs You', () => {
       let now = T0;
       const t = await setup([run('r1', [gate(30)], { repo: '/other' })], { now: () => now });
       const b = await t.open('h', 'home', { repo: '/repo' }, 100, 12);
-      expect(b.screen()).toContain('No run is active.');
+      expect(b.screen()).not.toContain('Active runs');
       expect(sleeps(b)).toBe(30_000);
       t.daemon.push(run('r2', [WORKING], { started_at: ago(59) }));
       await settle();
@@ -256,10 +259,10 @@ describe('Needs You', () => {
     const b = await t.open('b', 'needs_you');
     t.daemon.push(r2());
     await settle();
-    expect(b.screen()).toContain('HOLD Tests');
+    expect(b.screen()).toContain('hold      Tests');
     t.daemon.push(run('r2', [HELD], { state: 'ended' }));
     await settle();
-    expect(b.screen()).not.toContain('HOLD Tests');
+    expect(b.screen()).not.toContain('hold      Tests');
     expect(t.daemon.asked('status')).toBe(1);
   });
 
@@ -282,7 +285,7 @@ describe('Needs You', () => {
     await b.type('\x1b[B\x1b[B\x1b[B');
     expect(await selected()).toBe('r2/loop@1');
     await b.type('k');
-    await b.click(6, b.line('DECISION'));
+    await b.click(6, b.line('decision'));
     expect(await selected()).toBe('r1/gate@2');
     await b.type('\x1b[F');
     expect(await selected()).toBe('r2/loop@1');
@@ -305,16 +308,16 @@ describe('Needs You', () => {
     const b = await t.open('b', 'needs_you');
     await b.type('\r');
     expect(t.went).toEqual([['open', 'b', 'r1/gate@2']]);
-    const y = b.line('AGENT Coder');
+    const y = b.line('blocked   Coder');
     await b.click(6, y);
     expect(t.went).toHaveLength(1);
     await b.click(6, y);
     expect(t.went.at(-1)).toEqual(['open', 'b', 'r1/coder@1']);
     await b.type('c');
     expect(t.went.at(-1)).toEqual(['canvas', 'b', 'r1/coder@1']);
-    const other = b.line('HOLD Tests');
+    const other = b.line('hold      Tests');
     await b.type(`\x1b[<35;6;${other}M`);
-    expect(b.lines()[other - 1]).toContain('go to canvas');
+    expect(b.lines()[other - 1]).toMatch(/ canvas$/);
     await b.click(98, other);
     expect(t.went.at(-1)).toEqual(['open', 'b', 'r2/loop@1']);
   });
@@ -322,8 +325,8 @@ describe('Needs You', () => {
   it('selects, and does not open, on the first click where an unselected row shows no button', async () => {
     const t = await setup([r1(), r2()]);
     const b = await t.open('b', 'needs_you');
-    const y = b.line('HOLD Tests');
-    expect(b.lines()[y - 1]).not.toContain('go to');
+    const y = b.line('hold      Tests');
+    expect(b.lines()[y - 1]).not.toMatch(/ canvas$/);
     for (const x of [100, 90]) {
       await b.call('select', { key: 'r1/gate@2' });
       await b.click(x, y);
@@ -367,7 +370,7 @@ describe('Needs You', () => {
     await settle();
     expect(b.checkpoints()).toBe(checkpoints);
     expect((await b.list()).selected).toBeNull();
-    expect(b.screen()).not.toContain('›');
+    expect(b.screen()).not.toContain('❯');
     expect(await b.go('open_selected')).toMatchObject({ status: 'stale', message: expect.stringContaining('r1/gate@2') });
     expect(t.went).toEqual([]);
     expect((await b.list()).selected).toBe('r1/coder@1');
@@ -440,7 +443,7 @@ describe('Needs You', () => {
     t.daemon.up = false;
     t.daemon.conns[0]!.drop();
     await settle();
-    expect(b.lines()[0]).toMatch(/○ .*as of \d\d:\d\d/);
+    expect(b.lines()[0]).toMatch(/Needs You · 2 last known +○ offline · \d\d:\d\d$/);
     expect(b.screen()).toContain('Plan gate');
     t.daemon.up = true;
     await vi.waitFor(() => expect(b.lines()[0]).toContain('● live'));
@@ -450,7 +453,7 @@ describe('Needs You', () => {
     const t = await setup([]);
     t.daemon.up = false;
     const b = await t.open('b', 'needs_you');
-    expect(b.screen()).toContain('daemon is not running');
+    expect(b.screen()).toContain('Daemon offline — live state unavailable. It connects automatically when the next run starts.');
     t.daemon.up = true;
     await vi.waitFor(() => expect(b.screen()).toContain('Nothing needs you.'));
   });
@@ -460,11 +463,10 @@ describe('keys', () => {
   it('footer and help show the keys that work, and an unbound one does nothing', async () => {
     const t = await setup([r1()]);
     const b = await t.open('b', 'needs_you');
-    expect(b.lines().at(-1)).toMatch(/enter open.*c canvas.*f filter.*r refresh.*\? help/);
+    expect(b.lines().at(-1)).toBe(' enter canvas · d review · f decisions · r refresh · ? help');
     t.rex.event('b', 'keys_changed', { keys: [{ key: 'x', action: 'open_selected' }, { key: '?', action: 'toggle_help' }] });
     await settle();
-    expect(b.lines().at(-1)).toMatch(/x open/);
-    expect(b.lines().at(-1)).not.toMatch(/enter|canvas|refresh/);
+    expect(b.lines().at(-1)).toBe(' x canvas · ? help');
     await b.type('\rc');
     expect(t.went).toEqual([]);
     await b.type('x');
@@ -476,14 +478,14 @@ describe('keys', () => {
     await vi.waitFor(() => expect(b.screen()).not.toContain('(no key)'));
     t.rex.event('b', 'keys_changed', {});
     await settle();
-    expect(b.lines().at(-1)).toMatch(/enter open.*c canvas/);
+    expect(b.lines().at(-1)).toMatch(/enter canvas · d review/);
   });
 
   it('a click on the footer runs what it names', async () => {
     const t = await setup([r1(), r2()]);
     const b = await t.open('b', 'needs_you');
     const footer = b.lines().at(-1)!;
-    await b.click(footer.indexOf('f filter') + 2, 20);
+    await b.click(footer.indexOf('f decisions') + 2, 20);
     expect((await b.list()).filter).toBe('decisions');
   });
 });
@@ -523,7 +525,7 @@ describe('the Monitor', () => {
     const t = await setup([r1([DONE, GATE, { ...WORKING, status: 'needs you', detail: 'Drop the table?' }]), r2()]);
     const b = await t.open('m', 'monitor', { run: 'r1' });
     expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/gate@2', 'r1/work']);
-    expect(b.lines()[0]).toMatch(/r1 +running · 1\/3 done · 2 need you/);
+    expect(b.lines()[0]).toMatch(/^ r1 · running · 1\/3 done · 2 need you/);
     expect(b.screen()).toMatch(/◉ blocked +Worker +claude ↗ +Drop the table\?/);
     expect(await b.call('toggle_filter')).toEqual({ filter: 'all' });
     expect((await b.list()).items.map((i: any) => i.key)).toEqual(['r1/plan', 'r1/gate@2', 'r1/work']);
@@ -532,7 +534,7 @@ describe('the Monitor', () => {
   it('without a run, shows all active ones under their names, and headers cannot be selected', async () => {
     const t = await setup([r1(), r2()]);
     const b = await t.open('m', 'monitor');
-    expect(b.lines()[0]).toContain('2 active runs');
+    expect(b.lines()[0]).toMatch(/^ Monitor · 2 runs +● live$/);
     const before = (await b.list()).selected;
     await b.click(4, b.line('r2'));
     expect((await b.list()).selected).toBe(before);

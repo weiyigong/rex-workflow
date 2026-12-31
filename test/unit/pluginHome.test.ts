@@ -22,7 +22,7 @@ let other: string;
 beforeEach(() => {
   tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-homeblock-')));
   [repo, other] = [path.join(tmp, 'my-app'), path.join(tmp, 'other-app')];
-  for (const r of [repo, other]) fs.mkdirSync(path.join(r, '.rex-wf', 'workflows'), { recursive: true });
+  for (const r of [repo, other]) for (const dir of ['.git', '.rex-wf/workflows']) fs.mkdirSync(path.join(r, dir), { recursive: true });
 });
 afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
@@ -31,6 +31,8 @@ const save = (name: string, content: string | object = generateWorkflow('solo'),
   fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
   return file;
 };
+/** What there is to begin in a Git repository. */
+const START = (at: string) => [...['solo', 'discuss', 'panel', 'template', 'new', 'attach'].map((k) => `create:${k}:${at}`), 'create:demo'];
 const entry = (run_id: string, over: Partial<RunIndexEntry> = {}): RunIndexEntry => ({ run_id, repo, workflow: 'wf', status: 'ended', started_at: '2026-01-01T00:00:00.000Z', ...over });
 
 interface HomeSetup extends BlockSetup { runs?: RunSnapshot[]; index?: RunIndexEntry[]; options?: object; down?: boolean; rows?: number }
@@ -51,13 +53,12 @@ describe('what Home lists', () => {
       index: [entry('old-1'), entry('old-2', { started_at: '2026-01-03T00:00:00.000Z' }), entry('elsewhere', { repo: other })],
     });
     const screen = b.screen();
-    const at = ['Needs You (2)', 'Active Runs (1)', 'Saved Workflows (1)', 'Create', 'Recent Runs (2)'].map((s) => screen.indexOf(s));
-    expect(at.every((x, i) => x > (at[i - 1] ?? 0)), screen).toBe(true);
+    expect(b.lines().filter((l) => /^ {2}[A-Z]/.test(l)).map((l) => l.trim())).toEqual(['Needs you', 'Active runs', 'Workflows', 'Start', 'Recent']);
     // What needs you is of all repositories, and says of which. The rest is of this one.
-    expect(await keys()).toEqual(['r1/gate@1', 'r2/gate@1', 'run:r1', `wf:${plan}`, `create:new:${repo}`, `create:template:${repo}`, `create:more:${repo}`, 'create:demo', 'recent:old-2', 'recent:old-1']);
-    expect(screen).toMatch(/DECISION Plan gate other-app · wf · r2/);
-    expect(b.lines()[0]).toMatch(/Home +my-app · 2 waiting · 1 active run.*● live/);
-    expect(screen).toMatch(/● wf · r1 +my-app · running · 0\/2 done · 1 needs you/);
+    expect(await keys()).toEqual(['r1/gate@1', 'r2/gate@1', 'run:r1', `wf:${plan}`, ...START(repo), 'recent:old-2', 'recent:old-1']);
+    expect(screen).toMatch(/decision  Plan gate · other-app · wf · r2/);
+    expect(b.lines()[0]).toMatch(/^ Home · my-app · 2 waiting · 1 active run +● live$/);
+    expect(screen).toMatch(/● wf · r1 +running · 0\/2 done · 1 needs you/);
   });
 
   it('without a repository, has the workflows of those used last', async () => {
@@ -72,10 +73,13 @@ describe('what Home lists', () => {
 
   it('says what is missing where there is nothing', async () => {
     const { b } = await home();
-    for (const s of ['Nothing needs you.', 'No run is active.', 'my-app has no saved workflow yet.', 'No run has ended yet.']) expect(b.screen()).toContain(s);
+    expect(b.lines()[0]).toMatch(/^ Home · my-app · nothing waiting +● live$/);
+    // No heading over nothing: what can be done comes first.
+    expect(b.lines()[2]).toBe('  Start');
+    expect(b.screen()).not.toMatch(/\(0\)|Needs you|Active runs|Workflows|Recent/);
     const none = await home({ options: {} });
     expect(none.b.screen()).toContain('{"repo":"<folder>"}');
-    expect((await none.b.list()).items.map((i: any) => i.key)).toEqual(['create:demo']);
+    expect((await none.b.list()).items.map((i: any) => i.key)).toEqual([`create:attach:${os.homedir()}`, 'create:demo']);
   });
 
   it('follows runs that are pushed, and files as they change, without being asked', async () => {
@@ -130,9 +134,8 @@ describe('without a daemon', () => {
   it('shows what the files say, starts nothing, and is live once there is one', async () => {
     const file = save('plan');
     const { t, b, keys } = await home({ down: true, index: [entry('r9', { status: 'active' })] });
-    expect(b.lines()[0]).toContain('○ daemon not running');
-    expect(b.screen()).toContain('It starts with the next run.');
-    expect(b.screen()).toMatch(/○ wf · r9 +my-app · state unknown without the daemon/);
+    expect(b.lines()[0]).toMatch(/^ Home · my-app +○ offline$/);
+    expect(b.screen()).toMatch(/○ wf · r9 +state unknown( |$)/);
     expect((await keys()).slice(0, 2)).toEqual(['run:r9', `wf:${file}`]);
     expect(t.started).toEqual([]);
     // Only an explicit opening starts the canvas, which starts the daemon.
@@ -146,24 +149,27 @@ describe('without a daemon', () => {
 });
 
 describe('one list of active runs', () => {
-  const header = (b: { lines(): string[] }) => /(\d+) active run/.exec(b.lines()[0]!)?.[1];
-  const section = (b: { screen(): string }) => /Active Runs \((\d+)\)/.exec(b.screen())?.[1];
+  const header = (b: { lines(): string[] }) => Number(/(\d+) active run/.exec(b.lines()[0]!)?.[1] ?? NaN);
+  const section = (b: { lines(): string[] }) => {
+    const from = b.lines().indexOf('  Active runs');
+    return b.lines().slice(from + 1).findIndex((l) => !l);
+  };
 
-  it('is counted the same in the header and in the section when the daemon was never there', async () => {
+  it('is not counted in the header when the daemon was never there: the registry may be old', async () => {
     const { b } = await home({ down: true, index: [entry('r1', { status: 'active' }), entry('r2', { status: 'active' }), entry('r3'), entry('x', { status: 'active', repo: other })] });
-    expect([header(b), section(b)], b.screen()).toEqual(['2', '2']);
+    expect([header(b), section(b)], b.screen()).toEqual([NaN, 2]);
     expect(b.screen()).not.toContain('●');
   });
 
   it('keeps the runs of a daemon that went away as old ones, and opening one starts its canvas', async () => {
     const { t, b, index, keys } = await home({ runs: [run('r1', [WORKING], { repo }), run('r2', [WORKING], { repo })], index: [entry('r1', { status: 'active' }), entry('r2', { status: 'active' }), entry('r3', { status: 'active' })] });
-    expect([header(b), section(b)]).toEqual(['2', '2']); // the daemon knows better than the registry
+    expect([header(b), section(b)]).toEqual([2, 2]); // the daemon knows better than the registry
     t.daemon.up = false;
     t.daemon.conns.at(-1)!.drop();
     await vi.waitFor(() => expect(t.feed.link).toBe('offline'));
-    await vi.waitFor(() => expect([header(b), section(b)], b.screen()).toEqual(['3', '3']));
+    await vi.waitFor(() => expect([header(b), section(b)], b.screen()).toEqual([NaN, 3]));
     expect(b.screen()).not.toContain('●');
-    expect(b.screen()).toContain('was running before the daemon went away');
+    expect(b.screen()).toContain('was running');
     for (const id of ['r1', 'r3']) {
       await b.call('select', { key: `run:${id}` });
       await b.go('open_selected');
@@ -174,7 +180,7 @@ describe('one list of active runs', () => {
     index.r1 = entry('r1');
     await vi.waitFor(async () => expect(await keys()).toEqual(expect.arrayContaining(['recent:r1', 'run:r2', 'run:r3'])));
     expect(await keys()).not.toContain('run:r1');
-    expect([header(b), section(b)]).toEqual(['2', '2']);
+    expect(section(b)).toBe(2);
   });
 });
 
@@ -185,7 +191,7 @@ describe('a run that stalled', () => {
     const { t, b: h } = await home({ runs: [stalled()] });
     const b = flavor === 'home' ? h : await t.open('n', flavor);
     expect(b.lines()[0]).toContain('1 waiting');
-    expect(b.screen()).toMatch(/STALLED wf · my-name/);
+    expect(b.screen()).toMatch(/⊘ stalled   wf · my-name/);
     expect((await b.list()).items[0]).toMatchObject({ key: 'stalled:my-name', kind: 'stalled', run_id: 'my-name' });
     await b.call('select', { key: 'stalled:my-name' });
     await b.go('open_selected');
@@ -202,8 +208,8 @@ describe('a run that stalled', () => {
 
   it('says the workflow only where the id does not', async () => {
     const { b } = await home({ runs: [run('wf-20260101-abc', [GATE], { repo }), run('mine', [GATE], { repo })], index: [entry('old'), entry('wf-old')] });
-    expect(b.screen()).toMatch(/my-app · wf-20260101-abc/);
-    expect(b.screen()).toMatch(/my-app · wf · mine/);
+    expect(b.screen()).toMatch(/Plan gate · wf-20260101-abc/);
+    expect(b.screen()).toMatch(/Plan gate · wf · mine/);
     expect(b.screen()).toMatch(/■ wf · old/);
     expect(b.screen()).toMatch(/■ wf-old/);
   });
@@ -277,7 +283,7 @@ describe('files that are not as they should be', () => {
     expect(t.started.map((p) => p.cwd)).toEqual([os.homedir()]);
     fs.rmSync(gone, { force: true });
     fs.mkdirSync(gone);
-    await vi.waitFor(async () => expect(await keys()).toContain(`create:new:${gone}`));
+    await vi.waitFor(async () => expect(await keys()).toEqual([`create:attach:${gone}`, 'create:demo']));
   });
 });
 
@@ -364,7 +370,7 @@ describe('what Home opens', () => {
     expect(t.viewed).toHaveLength(1);
     expect(b.screen()).toContain('It went well.');
     await b.press('\x1b[27u');
-    expect(b.screen()).toContain('Recent Runs');
+    expect(b.lines()).toContain('  Recent');
   });
 });
 
@@ -389,11 +395,12 @@ describe('what Home saves', () => {
   });
 
   it('shows the keys that work now, and names editing only here', async () => {
+    save('plan');
     const { t, b } = await home();
-    expect(b.lines().at(-1)).toMatch(/enter open.*d decide.*e edit.*c canvas.*f filter.*r refresh.*\? help/);
+    expect(b.lines().at(-1)).toBe(' enter preview · e edit · f runs · r refresh · ? help');
     t.rex.event('h', 'keys_changed', { keys: [{ key: 'x', action: 'edit_selected' }, { key: '?', action: 'toggle_help' }] });
     await settle();
-    expect(b.lines().at(-1)).toMatch(/x edit.*\? help/);
+    expect(b.lines().at(-1)).toBe(' x edit · ? help');
     await b.press('?', [{ method: 'toggle_help' }]);
     expect(b.screen()).toMatch(/x +Edit the Selected Workflow/);
     const n = await t.open('n', 'needs_you');

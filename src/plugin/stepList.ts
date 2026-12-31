@@ -3,12 +3,12 @@
  * and a help box with the keys that work now, and the mouse. The list itself only shows and navigates.
  * A decision is made on the card that can be opened over it (cardPanel.ts), and nowhere else.
  */
-import { Screen, type Style, fit, textWidth, wrap } from '../canvas/buffer.ts';
+import { Screen, textWidth, wrap } from '../canvas/buffer.ts';
 import { type Palette, palette } from '../canvas/renderer.ts';
 import type { Key, Mouse, Term } from '../canvas/term.ts';
 import { ThemeProbe } from '../canvas/theme.ts';
 import type { Submit } from '../canvas/decisionDesk.ts';
-import { type BoxScroll, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, hasScrollMark, listHit, listKey, listWheel, newBoxScroll, newList } from '../canvas/widgets.ts';
+import { type BoxScroll, type HintSpot, type KeyHint, MIN_HAIRLINE_ROWS, type Rect, type Seg, boxScrollKey, boxScrollWheel, clampList, drawBox, drawHeader, drawKeys, drawList, hint, listHit, listKey, listWheel, newBoxScroll, newList } from '../canvas/widgets.ts';
 import { attentionReason } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { BoundInput, blockTerm, boundedSize } from './blockTerm.ts';
@@ -30,8 +30,8 @@ export interface Entry {
   step?: Step;
   /** Where one without a step leads. A text says why it leads nowhere. */
   ways?: Partial<Record<Where, Go | string>>;
-  /** What its button says. */
-  button: string;
+  /** What opening it does, in a word. */
+  verb: string;
   /** What `list` tells about it besides the key. */
   data: object;
 }
@@ -41,7 +41,7 @@ export const stepEntry = (step: Step): Entry => {
   const name = n.label || n.id;
   return {
     key, name, step,
-    button: paneOf(n) ? ' go to pane ' : isPendingGate(n) ? ' decide ' : ' go to canvas ',
+    verb: paneOf(n) ? 'pane' : 'canvas',
     data: {
       kind: 'step', run_id: run.run_id, workflow: run.workflow, node_id: n.id, iter: n.iter, label: name, type: n.type, status: n.status,
       provider: n.provider ?? null, reason: attentionReason(n), pending_gate: isPendingGate(n), block_id: n.block_id ?? null, started_at: n.started_at ?? null,
@@ -49,10 +49,6 @@ export const stepEntry = (step: Step): Entry => {
     },
   };
 };
-
-/** Below this many columns a button says only where it goes, so that the row keeps its words. */
-const NARROW_W = 60;
-const buttonIn = (e: Entry, w: number): string => (w < NARROW_W ? e.button.replace(/^ (?:go to|open) (?=\S)/, ' ') : e.button);
 
 /** A line of the list. The lines of one entry share it; the first of them is the selectable one. */
 export interface Line {
@@ -79,7 +75,23 @@ export interface BlockDeps {
 
 /** Who asked: a person at the block, or someone else (a script, the Command Palette). */
 type Asker = 'person' | 'call';
-type Hover = { kind: 'entry' | 'button'; key: string } | { kind: 'hint'; action: ActionName } | null;
+type Hover = { kind: 'entry' | 'button'; key: string } | null;
+
+/** What a click on the button of a row runs, and the word for it there. */
+interface Pill {
+  action: ActionName;
+  text: string;
+}
+
+/** Of a connection that is gone: these say no more than that there is no daemon. */
+const NO_DAEMON = new Set(['', 'daemon not running', 'daemon stopped', 'daemon connection closed']);
+
+/** The same colours without those of the states: for what may not be true any more. */
+function faded(p: Palette): Palette {
+  const { dim } = p;
+  const quiet = { working: dim, needs: dim, quiet: dim, gate: dim, ok: dim, error: dim, queued: dim };
+  return { ...p, ...quiet, sel: { ...p.sel, working: p.sel.dim, needs: p.sel.dim, quiet: p.sel.dim, gate: p.sel.dim, ok: p.sel.dim, error: p.sel.dim, queued: p.sel.dim } };
+}
 
 const MESSAGE_MS = 8000;
 const MESSAGE_LINES = 3;
@@ -130,7 +142,7 @@ export abstract class StepListBlock implements PluginBlock {
   /** How the last opening ended. */
   private last: Outcome | null = null;
   private readonly bound = new BoundInput();
-  private hints: { action: ActionName; x: number; w: number }[] = [];
+  private hints: HintSpot[] = [];
   private timer: NodeJS.Timeout | null = null;
 
   constructor(ctx: BlockContext, deps: BlockDeps, saved: unknown) {
@@ -152,22 +164,27 @@ export abstract class StepListBlock implements PluginBlock {
   }
 
   protected abstract readonly name: string;
-  /** Beside the name in the header. */
-  protected abstract summary(): string;
+  /** Beside the name in the header. Only what is known now. */
+  protected abstract summary(): string[];
   protected abstract build(): Line[];
-  /** Shown instead of an empty list. */
+  /** Shown instead of an empty list while the daemon is there. */
   protected abstract empty(): string;
   /** Milliseconds until a time on the screen says something else, wherever the list is scrolled to. A single line has its own. */
   protected refreshIn(): number | null {
     return null;
   }
-  protected abstract filterName(): string;
+  /** What the list shows without and with the filter. */
+  protected abstract readonly views: readonly [string, string];
   /** After each change of the runs, before the list is built. */
   protected observe(): void {}
-  /** The actions named at the bottom, the most useful first: a narrow block leaves out the last ones. */
-  protected readonly footer: ActionName[] = ['open_selected', 'decide_selected', 'focus_selected', 'toggle_filter', 'refresh', 'toggle_help'];
+  /** Whether there is something to edit. */
+  protected readonly edits: boolean = false;
   /** Whether opening a decision opens its card here. Otherwise it goes to the canvas. */
   protected readonly decidesOnOpen: boolean = false;
+  /** Whether anything listed is what the daemon said. */
+  protected showsRuns(): boolean {
+    return true;
+  }
   /** Whether there is something to select also when there never was a daemon. */
   protected readonly worksOffline: boolean = false;
 
@@ -180,8 +197,33 @@ export abstract class StepListBlock implements PluginBlock {
     return () => this.navigator[where](this.ctx.id, step);
   }
 
+  /** Whether going there can work now. Trying it all the same says why not. */
+  private reaches(e: Entry, where: Where): boolean {
+    if (typeof this.way(e, where) === 'string') return false;
+    const { step } = e;
+    if (!step || e.ways?.[where] || (where === 'open' && paneOf(step.node))) return true;
+    return this.feed.link === 'live' && step.run.state !== 'ended' && step.node.iter > 0; // the daemon finds the canvas
+  }
+
+  private canDecide(e: Entry): boolean {
+    return this.feed.link === 'live' && !!e.step && isPendingGate(e.step.node);
+  }
+
+  /** The word for what `open_selected` does with it. Null where that leads nowhere. */
+  private opening(e: Entry): string | null {
+    if (this.decidesOnOpen && e.step && isPendingGate(e.step.node)) return this.canDecide(e) ? 'review' : null;
+    return this.reaches(e, 'open') ? e.verb : null;
+  }
+
+  private pill(e: Entry): Pill | null {
+    if (this.canDecide(e)) return { action: 'decide_selected', text: ' review ' };
+    const verb = this.opening(e);
+    return verb && { action: 'open_selected', text: ` ${verb} ` } || null;
+  }
+
   /** To the canvas of a whole run. */
   protected toRun(run: RunSnapshot): Go | string {
+    if (this.feed.link !== 'live') return 'The rex-wf daemon is not running, so the canvas cannot be shown';
     const step = stepToShow(run);
     return step ? () => this.navigator.canvas(this.ctx.id, step) : 'The run has only just begun: try again in a moment';
   }
@@ -319,7 +361,7 @@ export abstract class StepListBlock implements PluginBlock {
         this.filter = !this.filter;
         this.ctx.checkpoint();
         this.update();
-        return { filter: this.filterName() };
+        return { filter: this.views[Number(this.filter) as 0 | 1] };
       case 'refresh':
         return this.refresh();
       case 'toggle_help':
@@ -344,7 +386,7 @@ export abstract class StepListBlock implements PluginBlock {
     return {
       link: this.feed.link,
       seen_at: this.feed.seenAt === null ? null : new Date(this.feed.seenAt).toISOString(),
-      filter: this.filterName(),
+      filter: this.views[Number(this.filter) as 0 | 1],
       selected: this.current()?.key ?? null,
       opening: this.busy,
       /** That a card is open, and nothing of what is on it. */
@@ -541,17 +583,13 @@ export abstract class StepListBlock implements PluginBlock {
 
   /** What is under the pointer. A row has its button while it is selected or the pointer is on it (`moving`). */
   private at(m: Pick<Mouse, 'x' | 'y'>, moving: boolean): Hover {
-    if (m.y === this.scr.rows - 1) {
-      const hint = this.hints.find((h) => m.x >= h.x && m.x < h.x + h.w);
-      return hint ? { kind: 'hint', action: hint.action } : null;
-    }
     const r = this.listRect();
     const i = listHit(this.list, this.lines, r, m);
     const line = i === null ? null : this.lines[i];
     if (!line?.entry) return null;
     const { key } = line.entry;
-    const button = moving || key === this.selected || (!!this.hover && 'key' in this.hover && this.hover.key === key);
-    return { kind: button && line.selectable && m.x >= r.x + r.w - buttonIn(line.entry, r.w).length ? 'button' : 'entry', key };
+    const pill = moving || key === this.selected || this.hover?.key === key ? this.pill(line.entry) : null;
+    return { kind: pill && line.selectable && m.x >= r.x + r.w - pill.text.length ? 'button' : 'entry', key };
   }
 
   private onMouse(m: Mouse): void {
@@ -568,6 +606,11 @@ export abstract class StepListBlock implements PluginBlock {
       if (this.list.cursor !== cursor) return this.selectCursor();
       return this.draw();
     }
+    if (m.y === this.scr.rows - 1 && !m.drag) {
+      const spot = this.hints.find((h) => m.x >= h.x && m.x < h.x + h.w);
+      if (spot?.does && !m.release && m.button === 0) this.run(spot.does.action, 'person');
+      return;
+    }
     const at = this.at(m, m.drag);
     if (m.drag) {
       if (JSON.stringify(at) === JSON.stringify(this.hover)) return;
@@ -575,19 +618,19 @@ export abstract class StepListBlock implements PluginBlock {
       return this.draw();
     }
     if (m.release || m.button !== 0 || !at) return;
-    if (at.kind === 'hint') return this.run(at.action, 'person');
     const again = this.chosen && at.key === this.selected;
     this.select(at.key);
     const e = this.current();
-    if (at.kind === 'button') this.run(e?.step && isPendingGate(e.step.node) ? 'decide_selected' : 'open_selected', 'person');
+    const pill = at.kind === 'button' && e ? this.pill(e) : null;
+    if (pill) this.run(pill.action, 'person');
     else if (again) this.run('open_selected', 'person');
   }
 
   // --- drawing --------------------------------------------------------------------------------------
 
   private listRect(): Rect {
-    const below = 1 + this.messageLines().length;
-    return { x: 0, y: 1, w: this.scr.cols, h: Math.max(0, this.scr.rows - 1 - below) };
+    const y = this.scr.rows < MIN_HAIRLINE_ROWS ? 1 : 2;
+    return { x: 0, y, w: this.scr.cols, h: Math.max(0, this.scr.rows - y - 1 - this.messageLines().length) };
   }
 
   private messageLines(): string[] {
@@ -598,7 +641,7 @@ export abstract class StepListBlock implements PluginBlock {
   protected update(): void {
     this.panel.observe();
     this.observe();
-    this.lines = this.build();
+    this.lines = this.listed();
     const all = this.entries();
     // A selection that is gone stays gone until the user acts, so that a key pressed at that moment
     // never opens what moved into its place. Only an empty list, or a first look, starts afresh.
@@ -610,8 +653,43 @@ export abstract class StepListBlock implements PluginBlock {
 
   /** The same list in lines for the size it has now. */
   private arrange(): void {
-    this.lines = this.build();
+    this.lines = this.listed();
     this.follow();
+  }
+
+  /** With a line over what a daemon that is gone said last. */
+  private listed(): Line[] {
+    const lines = this.build();
+    if (this.feed.link !== 'offline' || !lines.length) return lines;
+    const why = this.whyOffline();
+    if (this.feed.seenAt !== null && this.showsRuns()) return [...this.prose([`Last known, ${this.seen()}. The daemon is offline.`, why].filter(Boolean).join(' '), this.p.muted), ...lines];
+    return why ? [...this.prose(this.offline(), this.p.muted), ...lines] : lines;
+  }
+
+  /** `text` over as many lines as it takes, which nothing can be done with. */
+  protected prose(text: string, fg: string): Line[] {
+    return wrap(text, Math.max(10, this.scr.cols - 3)).map((l) => ({ selectable: false, entry: null, draw: (r, y) => void this.scr.text(r.x + 2, y, l, { fg }) }));
+  }
+
+  /** The time that runs are told at. It stands still once nobody says any more how they go on. */
+  protected readonly clock = (): number => (this.feed.link === 'live' ? this.now() : (this.feed.seenAt ?? this.now()));
+
+  /** The colours for what the daemon tells: once it is gone, none of it is under way or urgent for certain. */
+  protected inks(): Palette {
+    return this.feed.link === 'offline' ? faded(this.p) : this.p;
+  }
+
+  private seen(): string {
+    return new Date(this.feed.seenAt!).toTimeString().slice(0, 5);
+  }
+
+  private whyOffline(): string {
+    return NO_DAEMON.has(this.feed.why) ? '' : this.feed.why;
+  }
+
+  protected offline(): string {
+    const why = this.whyOffline();
+    return why ? `Daemon offline — live state unavailable: ${why}` : 'Daemon offline — live state unavailable. It connects automatically when the next run starts.';
   }
 
   protected draw(): void {
@@ -619,72 +697,69 @@ export abstract class StepListBlock implements PluginBlock {
     if (this.message && this.now() >= this.message.until) this.message = null;
     const { scr, p } = this;
     scr.clear();
-    this.drawHeader();
+    this.drawHead();
     const r = this.listRect();
     if (r.h > 0) {
       this.keepInView(r.h);
       const selected = this.current()?.key;
-      const hover = this.hover && 'key' in this.hover ? this.hover : null;
+      const { hover } = this;
       drawList(scr, p, r, this.list, this.lines, (line, y, _sel, i) => {
         const look = { selected: !!line.entry && line.entry.key === selected, hover: !!line.entry && line.entry.key === hover?.key };
         if (look.selected) scr.fill(r.x, y, r.w, 1, ' ', { bg: p.selBg });
-        const button = line.selectable && line.entry && (look.selected || look.hover) ? buttonIn(line.entry, r.w) : '';
-        // A scroll mark goes over the space that ends a button; without one it needs a column.
-        const taken = button ? button.length + 1 : hasScrollMark(this.list, this.lines, r.h, i) ? 1 : 0;
-        line.draw({ ...r, w: r.w - taken }, y, look);
-        if (button) scr.text(r.x + r.w - button.length, y, button, hover?.kind === 'button' && look.hover ? { fg: p.onTone, bg: p.accent.replace(/^38;/, '48;') } : { fg: p.accent, bg: p.pillBg });
+        const pill = line.selectable && line.entry && (look.selected || look.hover) ? this.pill(line.entry) : null;
+        // The last column is for the marks of what is above and below, which may go over the space that ends a button.
+        line.draw({ ...r, w: r.w - 1 - (pill?.text.length ?? 0) }, y, look);
+        if (pill) scr.text(r.x + r.w - pill.text.length, y, pill.text, hover?.kind === 'button' && look.hover ? { fg: p.onTone, bg: p.accent.replace(/^38;/, '48;') } : { fg: p.accent, bg: p.pillBg });
       }, { focused: selected !== undefined, bg: (line) => (line.entry && line.entry.key === selected ? p.selBg : undefined) });
       if (!this.lines.length) wrap(this.blank(), Math.max(10, r.w - 4)).slice(0, r.h).forEach((l, i) => scr.text(2, r.y + i, l, { fg: p.dim }));
     }
     this.messageLines().forEach((l, i) => scr.text(1, r.y + r.h + i, l, { fg: this.message!.ok ? p.accent : p.quiet }));
-    this.drawFooter();
+    this.hints = drawKeys(scr, p, scr.rows - 1, this.keysNow());
     if (this.panel.active) this.panel.draw(scr, p);
     else if (this.help) drawBox(scr, p, this.helpLines(), { wrap: true, scroll: this.help });
     this.term.write(scr.flush());
     this.schedule();
   }
 
-  private blank(): string {
+  /** What to say where nothing is listed. That nothing waits or runs is only known while the daemon is there. */
+  protected blank(): string {
     if (this.feed.link === 'connecting') return 'Connecting to the rex-wf daemon…';
-    if (this.feed.link === 'offline' && this.feed.seenAt === null) return 'The rex-wf daemon is not running. It starts with the next run or rex-wf command, and this block then connects by itself.';
-    return this.empty();
+    return this.feed.link === 'offline' ? this.offline() : this.empty();
   }
 
-  private drawHeader(): void {
+  private drawHead(): void {
     const { scr, p, feed } = this;
-    const w = scr.cols;
-    const bar: Style = { bg: p.barBg };
-    scr.fill(0, 0, w, 1, ' ', bar);
-    const link = feed.link === 'live' ? '● live' : feed.link === 'connecting' ? '… connecting' : `○ ${feed.why || 'offline'}${feed.seenAt === null ? '' : `, as of ${new Date(feed.seenAt).toTimeString().slice(0, 5)}`}`;
-    const right = fit(link, Math.max(6, w - this.name.length - 4));
-    scr.text(w - textWidth(right) - 1, 0, right, { ...bar, fg: feed.link === 'live' ? p.ok : p.needs });
-    const x = scr.text(1, 0, this.name, { ...bar, bold: true }, w - textWidth(right) - 3);
-    scr.text(x + 2, 0, fit(this.summary(), w - textWidth(right) - x - 4), { ...bar, fg: p.dim });
+    const offline = '○ offline';
+    let link = feed.link === 'live' ? '● live' : feed.link === 'connecting' ? '… connecting' : feed.seenAt === null ? offline : `${offline} · ${this.seen()}`;
+    if (feed.link === 'offline' && textWidth(this.name) + textWidth(link) + 4 > scr.cols) link = offline;
+    const facts = this.summary().map((text): Seg => ({ text: ` · ${text}`, fg: p.muted }));
+    drawHeader(scr, p, [{ text: this.name, fg: p.fg, bold: true }, ...facts], [{ text: link, fg: feed.link === 'offline' ? p.needs : p.dim }], scr.rows >= MIN_HAIRLINE_ROWS);
   }
 
-  private drawFooter(): void {
-    const { scr, p, keymap } = this;
-    const y = scr.rows - 1;
-    this.hints = [];
-    let x = 1;
-    const [up, down] = [keymap.of('select_previous')[0], keymap.of('select_next')[0]];
-    const move = [up, down].filter(Boolean).join(up?.length === 1 && down?.length === 1 ? '' : '/');
-    if (move) x = scr.text(scr.text(x, y, move, { fg: p.accent }) + 1, y, 'select', { fg: p.dim }) + 3;
-    for (const action of this.footer) {
-      const key = keymap.of(action)[0];
-      if (!key) continue; // unbound: the Command Palette still has it
-      const w = textWidth(key) + 1 + ACTIONS[action].hint.length;
-      if (x + w > scr.cols - 1) break;
-      const on = this.hover?.kind === 'hint' && this.hover.action === action;
-      scr.text(scr.text(x, y, key, { fg: p.accent, underline: on }) + 1, y, ACTIONS[action].hint, { fg: p.dim, underline: on });
-      this.hints.push({ action, x, w });
-      x += w + 3;
+  /** What the keys do now, the most useful first: only what works for the selected entry, and nothing twice. */
+  private keysNow(): KeyHint[] {
+    const e = this.current();
+    const does: [ActionName, string | null | false][] = [
+      ['select_next', !e && this.entries().length > 0 && 'select'],
+      ['open_selected', e && this.opening(e)],
+      ['decide_selected', !!e && this.canDecide(e) && 'review'],
+      ['focus_selected', !!e && this.reaches(e, 'canvas') && 'canvas'],
+      ['edit_selected', !!e && this.reaches(e, 'edit') && 'edit'],
+      ['toggle_filter', this.views[this.filter ? 0 : 1]],
+      ['refresh', 'refresh'],
+      ['toggle_help', 'help'],
+    ];
+    const out: KeyHint[] = [];
+    for (const [action, words] of does) {
+      const key = this.keymap.of(action)[0]; // unbound: the Command Palette still has it
+      if (key && words && !out.some((h) => h.words === words)) out.push(hint(key, words, action));
     }
+    return out;
   }
 
   private helpLines(): string[] {
     const { keymap } = this;
-    const rows = (Object.keys(ACTIONS) as ActionName[]).filter((a) => ACTIONS[a].hint && listCan(a) && (a !== 'edit_selected' || this.footer.includes(a))).map((a) => [keymap.of(a).join(' ') || '(no key)', ACTIONS[a].title.replace(/^rex-wf: /, '')] as const);
+    const rows = (Object.keys(ACTIONS) as ActionName[]).filter((a) => ACTIONS[a].hint && listCan(a) && (a !== 'edit_selected' || this.edits)).map((a) => [keymap.of(a).join(' ') || '(no key)', ACTIONS[a].title.replace(/^rex-wf: /, '')] as const);
     const w = Math.max(...rows.map(([keys]) => textWidth(keys)), 'pgup pgdn home end'.length);
     const pad = (s: string) => s + ' '.repeat(w - textWidth(s));
     return [
