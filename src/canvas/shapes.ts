@@ -5,7 +5,7 @@
  * says what it is. What only structures the graph (start, join, report, end) is a marker of one cell.
  * All coordinates here are local to the box: cells for the first half of the file, device pixels for the second.
  */
-import { fit, textWidth } from './buffer.ts';
+import { fit, fitApart, isApart, textWidth } from './buffer.ts';
 
 export type ShapeKind = 'card' | 'marker';
 
@@ -68,6 +68,13 @@ export function fitName(s: string, w: number): string {
     out += ch;
   }
   return out ? `${out}…${tail}` : fit(s, w);
+}
+
+/** The same, or cut elsewhere where that could be read as one of `others`. */
+export function fitNameApart(s: string, others: Iterable<string>, w: number): string {
+  const rest = [...others].filter((o) => o !== s);
+  const cut = fitName(s, w);
+  return isApart(cut, rest) ? cut : fitApart(s, rest, w);
 }
 
 /** A card's first line: what the step is, and its name. */

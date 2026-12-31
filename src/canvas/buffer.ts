@@ -146,23 +146,107 @@ export function fitTail(s: string, width: number): string {
   return '…' + out;
 }
 
+/** Whether `cut`, with an ellipsis wherever something was left out, can be read as `name`. */
+function readsAs(cut: string, name: string): boolean {
+  const parts = cut.split('…');
+  if (parts.length === 1) return cut === name;
+  const [head, tail] = [parts[0]!, parts.at(-1)!];
+  if (name.length < head.length + tail.length || !name.startsWith(head) || !name.endsWith(tail)) return false;
+  let at = head.length;
+  for (const part of parts.slice(1, -1)) {
+    const found = name.indexOf(part, at);
+    if (found < 0) return false;
+    at = found + part.length;
+  }
+  return at <= name.length - tail.length;
+}
+
+/** Whether `cut` stands for none of `others`, in whatever width they are written. */
+export const isApart = (cut: string, others: Iterable<string>): boolean => [...others].every((o) => !readsAs(cut, o));
+
+/** The few characters of `s` that together tell it from all of `rest`, with as much around them as has room. Null: they have none. */
+function fragments(s: string, rest: readonly string[], width: number): string | null {
+  const gs = graphemes(s);
+  const kept = new Set<number>();
+  const show = (at: ReadonlySet<number>) => gs.map((g, i) => (at.has(i) ? g : at.has(i - 1) || i === 0 ? '…' : '')).join('');
+  for (let left = rest; left.length; ) {
+    let best: { at: Set<number>; left: string[] } | null = null;
+    for (let i = 0; i + 3 <= gs.length; i++) {
+      const at = new Set([...kept, i, i + 1, i + 2]);
+      const still = left.filter((o) => readsAs(show(at), o));
+      if (still.length < (best?.left ?? left).length) best = { at, left: still };
+    }
+    if (!best || textWidth(show(best.at)) > width) return null;
+    best.at.forEach((i) => kept.add(i));
+    left = best.left;
+  }
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const i of gs.keys()) {
+      if (kept.has(i) || !(kept.has(i - 1) || kept.has(i + 1)) || textWidth(show(new Set([...kept, i]))) > width) continue;
+      kept.add(i);
+      grew = true;
+    }
+  }
+  return show(kept);
+}
+
 /**
- * `s` within a display width, cut in the middle, or wherever else it still differs from each of `others` cut the same
- * way: two runs in a list never look like one.
+ * `s` within a display width, cut in the middle, or wherever else it cannot be read as one of `others`: two runs in a
+ * list never look like one. Only where nothing in that width tells it from them, it is cut in the middle all the same.
  */
 export function fitApart(s: string, others: Iterable<string>, width: number): string {
   if (width <= 0) return '';
   if (textWidth(s) <= width) return s;
   const rest = [...new Set(others)].filter((o) => o !== s);
-  const middle = (head: number) => (t: string) => {
-    if (textWidth(t) <= width) return t;
-    const start = head ? fit(t, head + 1).slice(0, -1) : '';
-    return start + fitTail(t, width - textWidth(start));
+  const gs = graphemes(s);
+  const middle = (head: number) => {
+    const start = head ? fit(s, head + 1).slice(0, -1) : '';
+    return start + fitTail(s, width - textWidth(start));
   };
-  const from = (i: number) => (t: string) => fit(`…${graphemes(t).slice(i).join('')}`, width);
-  const cuts = [middle(Math.floor(width / 3)), ...Array.from({ length: width }, (_, i) => middle(i)), ...graphemes(s).map((_, i) => from(i + 1))];
-  const cut = cuts.find((c) => rest.every((o) => c(o) !== c(s))) ?? cuts[0]!;
-  return cut(s);
+  const usual = middle(Math.floor(width / 3));
+  if (isApart(usual, rest)) return usual;
+  const key = [width, s, ...rest].join('\0');
+  const cut = CUTS.get(key) ?? apart(s, gs, rest, width, middle) ?? usual;
+  if (CUTS.size >= MAX_CUTS) CUTS.clear();
+  CUTS.set(key, cut);
+  return cut;
+}
+
+/** Cuts that took a search: a list is drawn again with each move of the pointer. */
+const CUTS = new Map<string, string>();
+const MAX_CUTS = 2000;
+
+function apart(s: string, gs: string[], rest: readonly string[], width: number, middle: (head: number) => string): string | null {
+  for (let i = 0; i < width; i++) if (isApart(middle(i), rest)) return middle(i);
+  for (let i = 1; i < gs.length; i++) {
+    const cut = fit(`…${gs.slice(i).join('')}`, width);
+    if (isApart(cut, rest)) return cut;
+  }
+  return fragments(s, rest, width);
+}
+
+/** Less than this of a name says little, where there is a choice. */
+const MIN_FIELD = 8;
+
+/**
+ * The names in one row of a list in `room` columns together. Each first gets what tells it from the others in its column
+ * (`rows`: all rows, this one too), and then what is left goes to them in `order`. So no two rows that differ look the same.
+ */
+export function fitFields(row: readonly string[], rows: readonly (readonly string[])[], room: number, order: readonly number[] = [...row.keys()]): string[] {
+  const full = row.map(textWidth);
+  const sum = (widths: readonly number[]) => widths.reduce((a, b) => a + b, 0);
+  if (sum(full) <= room) return [...row];
+  const peers = row.map((s, j) => [...new Set(rows.map((r) => r[j]!))].filter((o) => o !== s));
+  const least = (from: number) => row.map((s, j) => {
+    let w = Math.min(full[j]!, from);
+    while (w < full[j]! && !isApart(fitApart(s, peers[j]!, w), peers[j]!)) w++;
+    return w;
+  });
+  let widths = least(MIN_FIELD);
+  if (sum(widths) > room) widths = least(1);
+  for (const j of order) widths[j] = Math.max(0, Math.min(full[j]!, widths[j]! + room - sum(widths)));
+  return row.map((s, j) => fitApart(s, peers[j]!, widths[j]!));
 }
 
 /** Word-wrap to a display width; '\n' starts a new line, over-long words are broken. */

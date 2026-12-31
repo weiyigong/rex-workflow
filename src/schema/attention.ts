@@ -11,13 +11,13 @@ export const isStalled = (s: Pick<RunSnapshot, 'state' | 'detail'>): boolean => 
 /** What somebody has to do about a step, or (`stalled`) about a whole run. */
 export type AttentionKind = 'decision' | 'blocked' | 'quiet' | 'hold' | 'stalled';
 
-/** How every list marks it: a glyph of its own and a word, so that it needs no colour. */
-export const ATTENTION: Record<AttentionKind, { glyph: string; word: string }> = {
-  decision: { glyph: '◇', word: 'decision' },
-  blocked: { glyph: '◉', word: 'blocked' },
-  quiet: { glyph: '◉', word: 'quiet' },
-  hold: { glyph: '⚠', word: 'hold' },
-  stalled: { glyph: '⊘', word: 'stalled' },
+/** How every list marks it: a glyph of its own and a word, so that it needs no colour, and the ink of the palette for both. */
+export const ATTENTION: Record<AttentionKind, { glyph: string; word: string; tone: 'needs' | 'error' }> = {
+  decision: { glyph: '◇', word: 'decision', tone: 'needs' },
+  blocked: { glyph: '◉', word: 'blocked', tone: 'needs' },
+  quiet: { glyph: '◉', word: 'quiet', tone: 'needs' },
+  hold: { glyph: '⚠', word: 'hold', tone: 'error' },
+  stalled: { glyph: '⊘', word: 'stalled', tone: 'needs' },
 };
 
 /** Null for a step that needs nobody. A hold comes before what the step itself says: nothing goes on until it is cleared. */
@@ -31,6 +31,16 @@ export function attentionKind(n: NodeView): Exclude<AttentionKind, 'stalled'> | 
 /** How an inbox names a run. The usual id begins with the workflow's name; one that the user chose needs it beside it. */
 export const runName = (r: Pick<RunSnapshot, 'run_id' | 'workflow'>): string =>
   (!r.workflow || r.run_id.startsWith(`${r.workflow}-`) ? r.run_id : `${r.workflow} · ${r.run_id}`);
+
+/** Whether both are one run and not two with the same id: an id is free again once its run was deleted. */
+export const sameRun = (a: RunStart, b: RunStart): boolean =>
+  a.run_id === b.run_id && a.repo === b.repo && (!a.started_at || !b.started_at || Date.parse(a.started_at) === Date.parse(b.started_at));
+export type RunStart = Pick<RunSnapshot, 'run_id' | 'repo'> & { started_at?: string | null };
+
+/** What to call each step of a run: its label, or its id where another step has the same label. */
+export function stepNames(nodes: readonly Pick<NodeView, 'id' | 'label'>[]): Map<string, string> {
+  return new Map(nodes.map((n) => [n.id, n.label && !nodes.some((o) => o.id !== n.id && (o.label || o.id) === n.label) ? n.label : n.id]));
+}
 
 /**
  * What to call each of these repositories: its folder, with as many of those above it as tell it from the others. Two

@@ -160,6 +160,25 @@ export function runFiles(e: RunIndexEntry): { files: string[]; root: string | nu
   return { files: [paths.summaryFile, ...reportFiles(paths, root)].filter((f) => checkFile(f, root).status !== 'gone'), root };
 }
 
+/**
+ * Whether there is anything to read about a run that ended. Looked up once for each until `forget`, so that a list can be
+ * drawn again without reading folders. Opening it looks again.
+ */
+export class Readable {
+  private readonly known = new Map<string, boolean>();
+
+  has(e: RunIndexEntry): boolean {
+    const key = JSON.stringify([e.run_id, e.repo, e.started_at]);
+    const known = this.known.get(key) ?? runFiles(e).files.length > 0;
+    this.known.set(key, known);
+    return known;
+  }
+
+  forget(): void {
+    this.known.clear();
+  }
+}
+
 /** `done/total` over the work nodes (start / end markers do not count). */
 export function progress(s: RunSnapshot): string {
   const work = s.nodes.filter((n: NodeView) => n.type !== 'start' && n.type !== 'end');
