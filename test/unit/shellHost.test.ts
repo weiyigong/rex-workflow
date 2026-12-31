@@ -344,6 +344,7 @@ describe('in the worktree of an agent', () => {
     const mine = ['b', 's', 't'];
     const wt = host.paths.checkoutDir('a');
     const seen = new Set<string>();
+    let released = false;
     const isOver = (id: string) => host.core.node(id).history.some((x) => !!x.completedAt);
     for (let i = 0; i < 400 && !mine.every(isOver); i++) {
       await host.kick();
@@ -356,25 +357,34 @@ describe('in the worktree of an agent', () => {
       if (on[0] === 's' && fs.existsSync(path.join(wt, 's')) && !fs.existsSync(path.join(wt, 'go'))) {
         await passes(host, 3);
         expect(mine.filter((id) => host.core.node(id).phase === 'active')).toEqual(['s']);
+        expect(fs.existsSync(path.join(wt, 's'))).toBe(true); // it still runs, and holds the others up
         fs.writeFileSync(path.join(wt, 'go'), '');
+        released = true;
       }
       await sleep(20);
     }
     expect([...seen].sort()).toEqual(mine);
     expect(mine.filter(isOver)).toEqual(mine);
+    expect(released).toBe(true);
+    expect(fs.existsSync(path.join(wt, 's'))).toBe(false);
     // What no look saw is in the log: each begins only after the one before it has ended.
     const events = readEvents(host.paths.eventsFile);
-    const turns = events.flatMap((e) => ((e.t === 'node_activated' || e.t === 'node_completed') && mine.includes(e.node) ? [`${e.node} ${e.t}`] : []));
-    const order = turns.filter((_, i) => i % 2 === 0).map((turn) => turn.split(' ')[0]!);
+    const turns = events.flatMap((e) => ((e.t === 'node_activated' || e.t === 'node_completed') && mine.includes(e.node) ? [{ node: e.node, t: e.t }] : []));
+    const order = turns.filter(({ t }) => t === 'node_activated').map(({ node }) => node);
     expect([...order].sort()).toEqual(mine);
-    expect(turns).toEqual(order.flatMap((id) => [`${id} node_activated`, `${id} node_completed`]));
-    expect(events.find((x) => x.t === 'node_completed' && x.node === 't')).toMatchObject({ verdicts: ['ok'] });
+    expect(turns).toEqual(order.flatMap((node) => [{ node, t: 'node_activated' }, { node, t: 'node_completed' }]));
+    // A command that fails is over, too, and would have held nobody up.
+    for (const node of ['s', 't']) expect(events.find((x) => x.t === 'node_completed' && x.node === node), node).toMatchObject({ verdicts: ['ok'] });
   });
 
   it('without a worktree yet it is held, with the reason, and the agent can still start', async () => {
     const { host } = await setup([sh('s', { cmd: 'true', cwd: 'worktree:a' }), agent('a')], [['start.out', 's'], ['s.ok', 'a'], ['s.fail', 'a'], ['a.done', 'done']]);
     await until(host, 'held', () => holds(host, 's').length > 0);
-    expect(holds(host, 's')[0]).toMatchObject({ reason: 'workspace_failed', detail: expect.stringMatching(/^a has no worktree yet/) });
+    const [hold] = holds(host, 's');
+    expect(hold).toMatchObject({ reason: 'workspace_failed', detail: expect.stringMatching(/^a has no worktree yet/), at: expect.stringMatching(/^\d{4}-/) });
+    // A client is told since when.
+    expect(view(host, 's').holds).toMatchObject([{ id: hold!.id, at: hold!.at }]);
+    expect(host.snapshot().holds).toMatchObject([{ id: hold!.id, node: 's', at: hold!.at }]);
     expect(fs.existsSync(host.paths.checkoutDir('a'))).toBe(false);
   });
 
