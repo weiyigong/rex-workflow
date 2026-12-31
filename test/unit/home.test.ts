@@ -2152,7 +2152,8 @@ describe('a selected row that goes away', () => {
       const { a } = start();
       dump(a);
       a.onIpcEvent({ event: 'run_removed', run_id: A });
-      await select(a, A);
+      await a.onKey(named('home'));
+      expect(dump(a).find((l) => l.startsWith('❯'))).toContain(`○ unknown   ${A}`);
       push(a, NEXT);
       await lost(a, A);
     });
