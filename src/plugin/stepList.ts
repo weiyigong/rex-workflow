@@ -34,6 +34,8 @@ export interface Entry {
   ways?: Partial<Record<Where, Go | string>>;
   /** What opening it does, in a word. */
   verb: string;
+  /** Whether there is anything to open, where only a look at files tells. Asked while it is drawn, so it must know. */
+  ready?: () => boolean;
   /** What `list` tells about it besides the key. */
   data: object;
 }
@@ -251,7 +253,7 @@ export abstract class StepListBlock implements PluginBlock {
   /** The word for what `open_selected` does with it. Null where that leads nowhere. */
   private opening(e: Entry): string | null {
     if (this.decidesOnOpen && e.step && isPendingGate(e.step.node)) return this.canDecide(e) ? 'review' : null;
-    return this.reaches(e, 'open') ? e.verb : null;
+    return this.reaches(e, 'open') && (e.ready?.() ?? true) ? e.verb : null;
   }
 
   private pill(e: Entry): Pill | null {

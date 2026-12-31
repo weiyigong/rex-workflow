@@ -5,7 +5,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { type WorkflowCheck, type WorkflowEntry, WorkflowScan, checkWorkflow, firstLine } from '../canvas/homeData.ts';
+import { Readable, type WorkflowCheck, type WorkflowEntry, WorkflowScan, checkWorkflow, firstLine } from '../canvas/homeData.ts';
 import { type RunIndexEntry, readRunsIndex } from '../engine/runsIndex.ts';
 
 export interface DiscoveryOptions {
@@ -51,6 +51,8 @@ function sound(index: Record<string, RunIndexEntry>): Record<string, RunIndexEnt
 export class Discovery {
   index: Record<string, RunIndexEntry> = Object.create(null);
   repos: RepoWorkflows[] = [];
+  /** Which of the runs that ended left something to read, as of the last `read`. */
+  readonly readable = new Readable();
   /** The folder of the option is not there. */
   missing = false;
   /** The first of `repos`, if it is a Git work tree: where a new workflow can begin. */
@@ -80,6 +82,7 @@ export class Discovery {
   read(): boolean {
     this.missing = !!this.fixed && !isFolder(this.fixed);
     this.warning = null;
+    this.readable.forget();
     try {
       this.index = sound(this.o.readIndex());
     } catch (e) {

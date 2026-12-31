@@ -241,7 +241,7 @@ export class HomeBlock extends StepListBlock {
   private recent(): Line[] {
     return this.section('Recent', this.rows(recentRuns(this.found.index, this.repo).map((e): Item => ({
       entry: {
-        key: `recent:${e.run_id}`, run: e, name: e.run_id, verb: 'read',
+        key: `recent:${e.run_id}`, run: e, name: e.run_id, verb: 'read', ready: () => this.found.readable.has(e),
         ways: {
           open: async () => {
             const { files, root } = runFiles(e);

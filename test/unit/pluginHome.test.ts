@@ -374,6 +374,40 @@ describe('what Home opens', () => {
     expect((await b.go('edit_selected')).status).toBe('focused');
   });
 
+  it('a run that ended has a key and a button only if it left something to read, which no drawing looks up again', async () => {
+    const { summaryFile } = new RunPaths(repo, 'old');
+    fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
+    fs.writeFileSync(summaryFile, 'It went well.\n');
+    const { t, b, select } = await home({ index: [entry('old'), entry('bare', { started_at: '2025-01-01T00:00:00.000Z' })], discovery: { pollMs: 10_000 } });
+    const footer = () => b.lines().at(-1)!.trim();
+    await select('recent:old');
+    expect(footer()).toBe('enter read · f runs · r refresh · ? help');
+    await select('recent:bare');
+    expect(footer()).toBe('f runs · r refresh · ? help');
+    const y = b.line('wf · bare');
+    await b.type(`\x1b[<35;8;${y}M`);
+    expect(b.lines()[y - 1]).not.toMatch(/ read$/);
+    // Of all the files, only what the runs left counts here: the rest is read by the clock, not by a drawing.
+    const looks = vi.spyOn(fs, 'readdirSync');
+    const stats = [vi.spyOn(fs, 'openSync'), vi.spyOn(fs, 'lstatSync'), vi.spyOn(fs, 'statSync'), vi.spyOn(fs, 'realpathSync')];
+    for (let i = 0; i < 3; i++) b.block.draw();
+    await b.type(`\x1b[<35;8;${b.line('wf · old')}M`);
+    await b.type(`\x1b[<35;8;${y}M`);
+    t.daemon.push(run('r1', [WORKING], { repo: other }));
+    await settle();
+    expect([looks, ...stats].map((s) => s.mock.calls.length)).toEqual([0, 0, 0, 0, 0]);
+    vi.restoreAllMocks();
+    // Opening it looks again, and so does what reads the files again.
+    const late = new RunPaths(repo, 'bare').summaryFile;
+    fs.mkdirSync(path.dirname(late), { recursive: true });
+    fs.writeFileSync(late, 'Late.\n');
+    expect(await b.go('open_selected')).toMatchObject({ status: 'focused' });
+    await b.call('refresh');
+    expect(footer()).toBe('enter read · f runs · r refresh · ? help');
+    fs.rmSync(late);
+    expect(await b.go('open_selected')).toMatchObject({ status: 'failed', message: 'bare left no summary' });
+  });
+
   it('the summary of a run that ended, in the block itself where there is no pane', async () => {
     const { summaryFile } = new RunPaths(repo, 'old');
     fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
