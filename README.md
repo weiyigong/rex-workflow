@@ -237,16 +237,20 @@ started solo-1219-0930-ab12 in Rex session "solo solo-1219-0930-ab12" (session:�
 
 Or run `rex-wf` with no arguments for Home, which lists what needs you, the active runs, this repo's
 workflows, ways to start, and recent runs, and opens any of them in the same terminal. A section with
-nothing in it is left out. **Start** has the templates Solo, Discuss and Panel; **More…** has the
-others, and **New…** begins an empty workflow. `rex-wf home --template` opens the list of templates,
-and `rex-wf home --template solo` the preview of that one.
+nothing in it is left out. **Start** has the templates Solo, Discuss and Panel; **More…** lists all
+templates, and **New…** begins an empty workflow. `rex-wf home --template` opens that same list, and
+`rex-wf home --template solo` the preview of that one.
 
 The right end of the first line says how current the list is: `● live`, `… connecting`, or `○ offline`.
-Home connects to the daemon only while a run is active. When the daemon goes away, Home keeps what it
-said last, without its colours, and says from when that is. If the selected row goes away, for example
-because somebody decided that gate elsewhere, nothing is selected and `Enter` opens nothing until you
-choose another row. The mouse wheel only scrolls: where the selected row is out of sight, the first key
-for it shows it, and the next one acts.
+Home connects to the daemon only while a run is active. When the daemon goes away, the time beside
+`○ offline` is when it last said something. Rows that came from it stay, without their colours, and
+only where there are such rows, `Last known, 14:05. The daemon is offline.` stands over the list. While
+Home is connected, a run that is registered as active and that the daemon does not have is `unknown`.
+
+If the selected row goes away, for example because somebody decided that gate elsewhere, nothing is
+selected, and no key opens anything until you choose a row with a key or a click. That holds also when
+the same row comes back, or when another run with the same id takes its place. The mouse wheel only
+scrolls: where the selected row is out of sight, the first key for it shows it, and the next one acts.
 
 Running a workflow or a template from Home first shows the [preview](#preview-and-running-a-template-without-saving-it)
 in a box: the summary, each role's agent, the tests and any problems. Nothing is written until you
@@ -264,8 +268,10 @@ ones. For agents already open, and for any workflow with attach slots, you pick 
 from a list of open agent panes across your Rex sessions. A panel has as many slots as you pick
 panes: press `d` when done, then choose who writes the synthesis. Each slot needs a different pane. Before the
 run starts, each picked pane is checked again; if it has closed, the list opens again so you can
-pick another. The box then also says `Use empty prompts. These panes will receive tasks.`: rex-wf
-cannot see whether something is already typed in a pane, and never clears it.
+pick another. The box from which you start such a run also says `Use empty prompts. These panes will
+receive tasks.`: rex-wf cannot see whether something is already typed in a pane, and never clears it.
+Start waits until that was on the screen. In a pane too small to show it at once, `Enter` first
+scrolls to it.
 
 In the editor (`rex-wf canvas --edit`), `R` works the same way: the preview, a pane for each attach
 slot, the task, and a confirmation. The run then starts in a split below the editor. The split
