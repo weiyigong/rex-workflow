@@ -512,7 +512,7 @@ export class HomeApp {
     for (const e of inbox) {
       const s = this.snaps.get(e.run_id);
       if (!s || s.state === 'ended') continue;
-      const mark = (kind: AttentionKind) => ({ ...ATTENTION[kind], color: tone(kind === 'hold' ? p.error : p.needs) });
+      const mark = (kind: AttentionKind) => ({ ...ATTENTION[kind], color: tone(p[ATTENTION[kind].tone]) });
       const place = { repo: labelOf(e.repo), run: runName(s) };
       const of: Row['of'] = [e, s];
       const does = () => 'canvas';

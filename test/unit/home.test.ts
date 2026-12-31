@@ -692,6 +692,26 @@ describe('the rows of Home', () => {
     expect(dump(a).slice(1, 3)).toEqual(['─'.repeat(58), '  Start']);
   });
 
+  it.each(['dark', 'light'] as const)('a hold has the ink of what failed, selected or not, and the other kinds that of what needs somebody (%s)', async (theme) => {
+    const { a } = busy();
+    a.p = palette(theme === 'dark');
+    a.scr.resize(100, 40);
+    const p = a.p;
+    const seen: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      dump(a).forEach((l, y) => {
+        const word = /^[ ❯] (?:⚠ (hold)|[◇◉⊘] (decision|blocked|quiet|stalled)) /.exec(l);
+        if (!word) return;
+        const on = l.startsWith('❯');
+        const ink = (on ? p.sel : p)[word[1] ? 'error' : 'needs'];
+        for (const x of [2, 4]) expect(a.scr.back[y * 100 + x].sgr, l).toContain(ink);
+        if (on) seen.push((word[1] ?? word[2])!);
+      });
+      await a.onKey(named('down'));
+    }
+    expect(seen).toEqual(['stalled', 'decision', 'blocked', 'quiet', 'hold']);
+  });
+
   it.each(['dark', 'light'] as const)('all text can be read in the %s theme, as sent and as Rex may draw it', async (theme) => {
     const { a } = busy();
     a.p = palette(theme === 'dark');
