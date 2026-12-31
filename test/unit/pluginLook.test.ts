@@ -628,6 +628,113 @@ describe('the first press on another entry than the one that the pointer came to
     await b.click(55, y); // the button that is drawn for it
     expect((await did()).deciding).toBe(first);
   });
+
+  /** The footer: a hint is for the entry in use, so it is another one with another entry, and so is the place where it came to. */
+  describe('a hint in the footer is one of them', () => {
+    const three = () => [30, 20, 10].map((m, i) => run(`solo-${i + 1}`, [gate()], { started_at: ago(m) }));
+    const size = (rows: number) => `\x1b[48;${rows};58;0;0t`;
+    /** Column `x` of the footer is on the hint that says `what`. */
+    const spot = (b: Block, what: string) => b.lines().at(-1)!.indexOf(what) + 2;
+    const open = async (flavor: string, runs: RunSnapshot[], key: string, rows = 22) => {
+      let now = NOW;
+      const t = await setupBlocks(runs, { now: () => now });
+      const b = await t.open('b', flavor, undefined, 58, rows);
+      await b.call('select', { key });
+      const press = async (x: number, y: number) => { now += 1000; await b.type(`\x1b[<0;${x};${y}M`); await b.type(`\x1b[<0;${x};${y}m`); };
+      const did = async () => { const l = await b.list(); return { went: t.went.map(([where, , k]) => [where, k]), deciding: l.deciding, selected: l.selected }; };
+      return { t, b, press, did, hover: (x: number, y: number) => b.type(`\x1b[<35;${x};${y}M`), none: (selected: string) => ({ went: [], deciding: null, selected }) };
+    };
+
+    it.each(FLAVORS)('when the block shrinks until it is where a row was (%s)', async (flavor) => {
+      const { b, press, did, hover, none } = await open(flavor, three(), first);
+      const y = b.lines().findLastIndex((l) => l.includes('land_gate')) + 1;
+      await hover(8, y);
+      await b.type(size(y));
+      expect(footer(b), b.screen()).toMatch(/^enter (canvas|review) · /);
+      await press(8, y);
+      expect(await did()).toEqual(none(first));
+      await press(8, y);
+      expect(await did()).toEqual(flavor === 'home' ? { ...none(first), deciding: first } : { ...none(first), went: [['open', first]] });
+    });
+
+    it.each(FLAVORS)('and when it grows until a row is where the footer was (%s)', async (flavor) => {
+      const { b, press, did, hover, none } = await open(flavor, three(), first);
+      const y = b.lines().findLastIndex((l) => l.includes('land_gate')) + 1;
+      await b.type(size(y));
+      await hover(8, y);
+      await b.type(size(22));
+      await b.call('select', { key: 'solo-3/land_gate@1' });
+      expect(b.line('❯')).toBe(y);
+      await press(8, y);
+      expect(await did()).toEqual(none('solo-3/land_gate@1'));
+    });
+
+    it('when another entry is in use, when the entry leads somewhere else, and when the keys are bound anew', async () => {
+      const coder = agent({ status: 'needs you' });
+      const held = agent({ status: 'needs you', holds: [{ id: 'h', reason: 'dead_agent', detail: 'gone', at: ago(1) }] } as Partial<NodeView>);
+      const change = {
+        entry: async ({ b }: { t: Setup; b: Block }) => void (await b.call('select', { key: 'r1/asks@1' })),
+        lead: async ({ t }: { t: Setup; b: Block }) => { t.daemon.push(run('r1', [held, agent({ id: 'asks', label: 'asks', status: 'needs you' })])); await settle(); },
+        keys: async ({ t }: { t: Setup; b: Block }) => { t.rex.event('b', 'keys_changed', { keys: [['c', 'focus_selected'], ['?', 'toggle_help']].map(([key, action]) => ({ key, action })) }); await settle(); },
+      };
+      for (const [what, says] of [['entry', 'enter pane'], ['lead', 'enter canvas'], ['keys', 'c canvas']] as const) {
+        const o = await open('needs_you', [run('r1', [coder, agent({ id: 'asks', label: 'asks', status: 'needs you' })])], 'r1/coder@1');
+        await o.hover(3, 22);
+        await change[what](o);
+        expect(footer(o.b).startsWith(says), footer(o.b)).toBe(true);
+        const { selected } = await o.did();
+        await o.press(3, 22);
+        expect(await o.did(), what).toEqual(o.none(selected));
+        await o.press(3, 22);
+        expect((await o.did()).went, what).toEqual([[what === 'keys' ? 'canvas' : 'open', selected]]);
+      }
+    });
+
+    it('but one that says the same as before works at the first press, however much else has changed', async () => {
+      const { t, b, press, did, hover } = await open('needs_you', three(), second);
+      await hover(3, 22);
+      t.daemon.push(run('solo-1', [gate({ detail: 'the plan' }), agent()], { started_at: ago(30) }));
+      t.daemon.push(run('solo-2', [gate({ detail: 'the plan' })], { started_at: ago(20) }));
+      t.daemon.remove('solo-3');
+      await settle();
+      await press(3, 22);
+      expect((await did()).went).toEqual([['open', second]]);
+      // What is for no entry is the same whatever is selected, and turns on and off at one place.
+      const x = spot(b, 'f decisions');
+      await hover(x, 22);
+      await b.call('select', { key: first });
+      for (const filter of ['decisions', 'all', 'decisions']) {
+        await press(x, 22);
+        expect((await b.list()).filter).toBe(filter);
+      }
+    });
+
+    it('nor is a row whose button says something else now the one that was pointed at', async () => {
+      const { t, b, press, did, hover, none } = await open('monitor', [run('r1', [agent()])], 'r1/coder');
+      const y = b.line('coder');
+      expect(b.lines()[y - 1]).toMatch(/ pane$/);
+      await hover(55, y);
+      t.daemon.push(run('r1', [agent({ holds: [{ id: 'h', reason: 'dead_agent', detail: 'gone', at: ago(1) }] } as Partial<NodeView>)]));
+      await settle();
+      expect(b.lines()[y - 1]).toMatch(/ canvas$/);
+      await press(55, y);
+      expect(await did()).toEqual(none('r1/coder'));
+      await press(55, y);
+      expect((await did()).went).toHaveLength(1);
+    });
+
+    it('and what was pressed on the help is none of what is under it', async () => {
+      const { b, press, did, hover, none } = await open('needs_you', three(), first);
+      const y = b.line('solo-1');
+      await hover(8, y);
+      await b.call('toggle_help');
+      await press(8, y); // which closes it
+      await press(8, y);
+      expect(await did()).toEqual(none(first));
+      await press(8, y);
+      expect((await did()).went).toEqual([['open', first]]);
+    });
+  });
 });
 
 describe('a selection that is gone is gone until somebody selects', () => {

@@ -98,7 +98,23 @@ export interface BlockDeps {
 
 /** Who asked: a person at the block, or someone else (a script, the Command Palette). */
 type Asker = 'person' | 'call';
-type Hover = { kind: 'entry' | 'button'; key: string } | null;
+type Hover = { kind: 'row' | 'button'; key: string } | null;
+
+/**
+ * What a press at one place is for: a row, the button that it has while it is lit, or a hint in the footer. Two of them
+ * are the same if they do the same with the same entry, as `sameTarget` says, wherever they are.
+ */
+interface Target {
+  kind: 'row' | 'button' | 'hint';
+  action: ActionName;
+  /** Null for a hint that is for no entry. */
+  entry: Entry | null;
+  /** Where `open_selected` leads, in the word that says it. It can change while the entry stays. */
+  leads: string | null;
+}
+type Seen = Omit<Target, 'entry'> & { entry: Identity | null };
+const sameTarget = (a: Seen, b: Seen): boolean =>
+  a.kind === b.kind && a.action === b.action && a.leads === b.leads && (a.entry && b.entry ? sameEntry(a.entry, b.entry) : a.entry === b.entry);
 
 /** What a click on the button of a row runs, and the word for it there. */
 interface Pill {
@@ -122,6 +138,8 @@ const MESSAGE_LINES = 3;
 const BESIDE_CARD = new Set<ActionName>(['list', 'refresh', 'decide_selected']);
 /** The ways to go on with the selected entry, which `keysNow` has first. */
 const PRIMARY: ReadonlySet<string> = new Set<ActionName>(['open_selected', 'decide_selected', 'focus_selected']);
+/** What a key does with the selected entry, and with no other one. */
+const OF_ENTRY: ReadonlySet<string> = new Set<ActionName>(['open_selected', 'decide_selected', 'focus_selected', 'edit_selected']);
 /** Where to go from the selected entry: what it is itself, its place in the canvas, or its editor. */
 export type Where = 'open' | 'canvas' | 'edit';
 /** Pointer moves without a button (hover), which Term does not ask for. */
@@ -169,9 +187,9 @@ export abstract class StepListBlock implements PluginBlock {
   private hover: Hover = null;
   /**
    * Where the pointer is, as far as anything was heard of it, and what was there when it came or was last pressed. Rows
-   * move under a pointer that stands still, and then something else is there than what the user pointed at.
+   * and hints change under a pointer that stands still, and then something else is there than what the user pointed at.
    */
-  private pointer: { x: number; y: number; on: Identity | null } | null = null;
+  private pointer: { x: number; y: number; on: Seen | null } | null = null;
   private help: BoxScroll | null = null;
   private message: { text: string; ok: boolean; until: number } | null = null;
   /** What is being opened. */
@@ -629,28 +647,37 @@ export abstract class StepListBlock implements PluginBlock {
   }
 
   /** `on`: what is at the place of `m`. A pointer that was there before keeps what it came to. */
-  private pointsAt(m: Mouse, on: Identity | null): void {
+  private pointsAt(m: Mouse, on: Target | null): void {
     const { pointer } = this;
     if (m.drag || pointer?.x !== m.x || pointer.y !== m.y) this.pointer = { x: m.x, y: m.y, on };
   }
 
-  /** What is under the pointer. A row has its button while it is selected or the pointer is on it (`moving`). */
-  private at(m: Mouse, moving: boolean): Hover {
+  /** What a press there would be for. A row counts as lit: it is as soon as the pointer moves. */
+  private target(m: Mouse): Target | null {
+    const leads = (action: ActionName, e: Entry | null) => (e && action === 'open_selected' ? this.opening(e) : null);
+    if (m.y === this.scr.rows - 1) {
+      const action = this.hints.find((h) => m.x >= h.x && m.x < h.x + h.w)?.does?.action;
+      if (!action || !isAction(action)) return null;
+      const entry = OF_ENTRY.has(action) ? this.current() : null;
+      return { kind: 'hint', action, entry, leads: leads(action, entry) };
+    }
     const r = this.listRect();
     const line = this.lineAt(m);
     if (!line?.entry) return null;
-    const { key } = line.entry;
-    const pill = moving || this.isSelected(line.entry) || this.hover?.key === key ? this.pill(line.entry) : null;
-    return { kind: pill && line.selectable && m.x >= r.x + r.w - pill.text.length ? 'button' : 'entry', key };
+    const { entry } = line;
+    const pill = line.selectable ? this.pill(entry) : null;
+    const button = pill && m.x >= r.x + r.w - pill.text.length;
+    const action = button ? pill.action : 'open_selected';
+    return { kind: button ? 'button' : 'row', action, entry, leads: leads(action, entry) };
   }
 
   private onMouse(m: Mouse): void {
-    if (this.panel.onMouse(m)) {
-      this.pointsAt(m, null);
-      return this.draw();
-    }
-    const entry = this.help ? null : (this.lineAt(m)?.entry ?? null);
-    this.pointsAt(m, entry);
+    const covered = this.panel.active || !!this.help;
+    const forPanel = this.panel.onMouse(m);
+    const on = covered || forPanel ? null : this.target(m);
+    this.pointsAt(m, on);
+    if (covered && !m.release && !m.wheel) this.pointer!.on = null; // it was pressed on the box, and not on what is under it
+    if (forPanel) return this.draw();
     if (this.help) {
       if (m.wheel) boxScrollWheel(this.help, m.wheel);
       else if (!m.release && !m.drag) this.help = null;
@@ -663,27 +690,23 @@ export abstract class StepListBlock implements PluginBlock {
       if (this.list.cursor !== cursor && this.current()) return this.selectCursor(); // it takes the selection along
       return this.draw();
     }
-    if (m.y === this.scr.rows - 1 && !m.drag) {
-      const spot = this.hints.find((h) => m.x >= h.x && m.x < h.x + h.w);
-      if (spot?.does && !m.release && m.button === 0) this.run(spot.does.action, 'person');
-      return;
-    }
-    const at = this.at(m, m.drag);
     if (m.drag) {
-      if (JSON.stringify(at) === JSON.stringify(this.hover)) return;
-      this.hover = at;
+      const hover: Hover = on?.entry && on.kind !== 'hint' ? { kind: on.kind, key: on.entry.key } : null;
+      if (JSON.stringify(hover) === JSON.stringify(this.hover)) return;
+      this.hover = hover;
       return this.draw();
     }
-    if (m.release || m.button !== 0 || !at || !entry) return;
+    if (m.release || m.button !== 0) return;
+    // A press on something else than what the pointer came to only takes note of it, and selects a row.
     const seen = this.pointer!.on;
-    this.pointer!.on = entry;
-    const again = this.isSelected(entry) && !!this.selection?.chosen;
-    this.select(entry);
-    if (!seen || !sameEntry(seen, entry)) return;
-    const e = this.current();
-    const pill = at.kind === 'button' && e ? this.pill(e) : null;
-    if (pill) this.run(pill.action, 'person');
-    else if (again) this.run('open_selected', 'person');
+    this.pointer!.on = on;
+    if (!on) return;
+    const known = !!seen && sameTarget(seen, on);
+    if (on.kind === 'hint') return void (known && this.run(on.action, 'person'));
+    const again = this.isSelected(on.entry) && !!this.selection?.chosen;
+    const lit = this.isSelected(on.entry) || this.hover?.key === on.entry!.key;
+    this.select(on.entry!);
+    if (known && (on.kind === 'button' ? lit : again)) this.run(on.action, 'person');
   }
 
   // --- drawing --------------------------------------------------------------------------------------

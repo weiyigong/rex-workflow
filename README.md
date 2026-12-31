@@ -1178,8 +1178,8 @@ that only the lists can do, such as `com.rexwf.toggle_filter`, does nothing in a
   pointer where the terminal tells of it: a click on that one selects the row and opens it at once. The button says what it
   does: `review` opens the card of a decision, `canvas` and `pane` go there. A row that leads nowhere now has none. A click on a
   key in the footer does the same as the key.
-- When the list moves under a pointer that stands still, and another row comes there, the first click only selects that row,
-  also if it was selected already. The next one opens it.
+- When something else comes under a pointer that stands still, the first click there opens nothing. That is another row, which
+  the click selects, or a row or a key of the footer that now leads somewhere else. The next click does what it says.
 - When the selected row leaves the list (it was decided, its run ended, the filter hides it), or another run has its id,
   nothing is selected until you select again: with a key that moves in the list, a click, or `select` from a script. That
   holds also when the row comes back.
