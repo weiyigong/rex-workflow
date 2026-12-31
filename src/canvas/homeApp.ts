@@ -195,8 +195,9 @@ export class HomeApp {
   /** What the daemon said of each run. Null: it has none with that id. */
   private snaps = new Map<string, RunSnapshot | null>();
   /**
-   * Which run of the daemon each active one of the registry is, as first seen. Their starts can differ a little, but from
-   * then on the daemon has to go on telling the same one: another start is another run, however close.
+   * Which run of the daemon each one of the registry is, as first seen while it was active. Their starts can differ a
+   * little, but from then on the daemon has to go on telling the same one, also when it ends: another start is another
+   * run, however close.
    */
   private readonly paired = new Map<string, { entry: RunStart; run: RunStart }>();
   /** Runs that ended, as the registry has them, whose id another run was seen to have. That holds until the registry has another one. */
@@ -389,8 +390,9 @@ export class HomeApp {
         if (!e && s && this.index[id] && this.reused(this.index[id])) continue;
         if (!e || (s ? !this.ipc && !isRegistered(e, s) : before[id] && !sameRun(before[id], e))) this.snaps.delete(id);
       }
-      for (const id of [...this.paired.keys()]) if (!live.has(id)) this.paired.delete(id);
-      for (const [id, e] of [...this.outdated]) if (!this.index[id] || !sameRun(e, this.index[id])) this.outdated.delete(id);
+      const listed = (e: RunStart) => !!this.index[e.run_id] && sameRun(e, this.index[e.run_id]!);
+      for (const [id, { entry }] of [...this.paired]) if (!listed(entry)) this.paired.delete(id);
+      for (const [id, e] of [...this.outdated]) if (!listed(e)) this.outdated.delete(id);
     } catch (e) {
       this.registryError = firstLine((e as Error).message);
     }
@@ -507,6 +509,11 @@ export class HomeApp {
     return !this.ipc && this.daemonError !== null;
   }
 
+  private pairOf(e: RunIndexEntry): RunStart | null {
+    const pair = this.paired.get(e.run_id);
+    return pair && sameRun(pair.entry, e) ? pair.run : null;
+  }
+
   /**
    * What the daemon said of a run in the registry. Not of another run that has its id now: one of the two is behind then,
    * and as a run is opened by its id alone, neither is offered until both agree.
@@ -514,17 +521,21 @@ export class HomeApp {
   private snapOf(e: RunIndexEntry): RunSnapshot | null {
     const s = this.snaps.get(e.run_id);
     if (!s || !isRegistered(e, s)) return null;
-    const pair = this.paired.get(e.run_id);
-    const known = pair && sameRun(pair.entry, e) ? pair.run : null;
+    const known = this.pairOf(e);
     if (known && !sameRun(known, s)) return null;
     if (!known?.started_at) this.paired.set(e.run_id, { entry: e, run: { run_id: s.run_id, repo: s.repo, started_at: s.started_at } });
     return s;
   }
 
-  /** The daemon told of another run with the id of `e`, which ended: what there is to read under that id is of the other one. */
+  /**
+   * The daemon told of another run with the id of `e`, which ended: what there is to read under that id is of the other
+   * one. Not if that began before `e`: then `e` is the one that took the id, and the daemon, or what is left of it, is behind.
+   */
   private reused(e: RunIndexEntry): boolean {
     const s = this.snaps.get(e.run_id);
-    if (s && !sameRun(e, s)) this.outdated.set(e.run_id, e);
+    const behind = !!s?.started_at && Date.parse(s.started_at) < Date.parse(e.started_at);
+    const pair = this.pairOf(e);
+    if (s && !behind && !sameRun(pair?.started_at ? pair : e, s)) this.outdated.set(e.run_id, e);
     const old = this.outdated.get(e.run_id);
     return !!old && sameRun(old, e);
   }

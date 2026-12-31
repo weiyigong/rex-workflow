@@ -2251,6 +2251,55 @@ describe('a selected row that goes away', () => {
       expect(a.result).toMatchObject({ kind: 'pager' });
     });
 
+    const T = '2026-12-20T11:00:00.000Z';
+    const at = (started_at: string, over: Partial<RunSnapshot> = {}) => snap(A, repo, [], { started_at, ...over });
+    const reads = async (a: any) => {
+      await select(a, A);
+      expect(dump(a).find((l) => l.startsWith('❯'))).toContain('■ ended');
+      await a.onKey(named('enter'));
+      expect(a.result).toMatchObject({ kind: 'pager' });
+    };
+
+    it.each([true, false])('but what was known of an earlier one says nothing against the one that the registry has by now (offline: %s)', async (offline) => {
+      const { a, index } = setup({ index: [entry(A, repo, { started_at: T }), entry(B, repo)], snaps: [at(T)], live: true });
+      dump(a);
+      const { ipc } = a;
+      if (offline) a.lost(ipc, 'daemon connection closed');
+      index[A] = entry(A, repo, { status: 'ended', started_at: '2026-12-20T11:01:30Z' });
+      a.refresh();
+      expect(dump(a).join('\n')).toContain('■ ended');
+      a.ipc = ipc;
+      a.setSnaps(new Map([[A, at(T)]])); // a daemon that did not notice yet
+      expect(dump(a).join('\n')).toContain('■ ended');
+      a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: later('ended') });
+      await reads(a);
+    });
+
+    it('and one that was seen under way is still that one when it ends, though its log began later than its entry; no other one is, however close', async () => {
+      const [LOG, NEXT] = ['2026-12-20T11:00:01.300Z', '2026-12-20T11:00:02.000Z'];
+      const ended = () => {
+        const c = setup({ index: [entry(A, repo, { started_at: T }), entry(B, repo)], snaps: [at(LOG)], live: true });
+        expect(dump(c.a).join('\n')).toContain(`● running   ${A}`);
+        c.a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: at(LOG, { state: 'ended' }) });
+        c.index[A] = entry(A, repo, { status: 'ended', started_at: T });
+        c.a.refresh();
+        expect(dump(c.a).join('\n')).toContain('■ ended');
+        return c.a;
+      };
+      const a = ended();
+      a.setSnaps(new Map([[A, at(LOG, { state: 'ended' })]]));
+      dump(a);
+      a.setSnaps(new Map([[B, snap(B, repo, [])]]));
+      a.refresh();
+      await reads(a);
+      for (const state of ['running', 'ended']) {
+        const b = ended();
+        await select(b, A);
+        b.onIpcEvent({ event: 'run_update', run_id: A, snapshot: at(NEXT, { state }) });
+        await hidden(b);
+      }
+    });
+
     it('is looked at once more before its files are', async () => {
       const { a } = setup({ live: true });
       await select(a, A);
