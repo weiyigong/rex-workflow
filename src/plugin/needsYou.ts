@@ -57,7 +57,7 @@ interface Words {
 
 /**
  * The parts of an entry in `room` columns. What matters least is left out first: the provider, the iteration, the age.
- * Only then are names cut, and so that no two entries read the same (`all`: the names of each).
+ * Only then are names cut, and so that no two entries read the same (`all`: the names of each). There may be room for none.
  */
 function arrange({ names, iter, provider }: Words, age: string, room: number, all: readonly Words['names'][]): { parts: string[]; age: string } {
   /** The step comes first, or the run that has none. */
@@ -67,7 +67,14 @@ function arrange({ names, iter, provider }: Words, age: string, room: number, al
     if (width(parts) + (time ? textWidth(time) + 2 : 0) <= room) return { parts, age: time };
   }
   const shortest = [0, 1, 2].sort((a, b) => textWidth(names[a]!) - textWidth(names[b]!)); // so that as many as can be are whole
-  return { parts: place(fitFields(names, all, room - 3 * (place(names).length - 1), shortest)), age: '' };
+  // A name that cannot have a cell goes with the mark before it: the repository first, as the id of the run says more.
+  const [step, repo, run] = names;
+  for (const some of [[step, repo, run], [step, '', run], [step, '', '']]) {
+    const count = place(some).length;
+    const cells = room - 3 * (count - 1);
+    if (count && cells >= count) return { parts: place(fitFields(some, all, cells, shortest)), age: '' };
+  }
+  return { parts: [], age: '' };
 }
 
 /** What waits, where and for how long, and on the line below why. `repos`: what to call them, where they are to be told apart. */
@@ -101,9 +108,9 @@ export function needLines(all: readonly Waiting[], { scr, p: plain, toRun, now }
           if (selected) scr.text(r.x, y, '❯', { fg: p.accent, bg });
           scr.text(r.x + 2, y, wide ? `${glyph} ${word}` : glyph, { fg: p[tone], bold: true, bg });
           const ms = waited();
-          const { parts: [name, ...place], age } = arrange(words, ms === null ? '' : waitAge(ms), r.w - indent, names);
+          const { parts: [name = '', ...place], age } = arrange(words, ms === null ? '' : waitAge(ms), r.w - indent, names);
           const end = r.x + r.w;
-          const x = scr.text(r.x + indent, y, fit(name!, r.w - indent), { fg: p.fg, bold: true, bg });
+          const x = scr.text(r.x + indent, y, fit(name, r.w - indent), { fg: p.fg, bold: true, bg });
           if (place.length) scr.text(x, y, fit(` · ${place.join(' · ')}`, end - x), { fg: p.dim, bg });
           if (age) scr.text(end - textWidth(age), y, age, { fg: p.dim, bg });
         },

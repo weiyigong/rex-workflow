@@ -289,7 +289,7 @@ export class HomeBlock extends StepListBlock {
   private rows(items: Item[], at = Math.min(Math.floor(this.scr.cols * 0.4), Math.max(0, ...items.map((i) => textWidth(i.row.name))) + 2)): Line[] {
     const { scr } = this;
     const fields = items.map(({ row }) => [row.name, row.place ?? '']);
-    return items.map(({ entry, row: { mark, tone, more }, refreshIn }, nth) => ({
+    return items.map(({ entry, row, row: { mark, tone, more }, refreshIn }, nth) => ({
       selectable: true,
       entry,
       refreshIn,
@@ -299,7 +299,9 @@ export class HomeBlock extends StepListBlock {
         if (selected) scr.text(r.x, y, '❯', { ...on, fg: p.accent });
         scr.text(r.x + 2, y, mark, { ...on, fg: p[tone] });
         const [from, end] = [r.x + 4, r.x + r.w];
-        const [name, place] = fitFields(fields[nth]!, fields, end - from - (fields[nth]![1] ? 2 : 0)) as [string, string];
+        // The name and the place with two columns between, or the name alone.
+        const both = !!fields[nth]![1] && end - from >= 4;
+        const [name, place] = fitFields(both ? fields[nth]! : [row.name, ''], fields, end - from - (both ? 2 : 0)) as [string, string];
         const then = scr.text(from, y, name, { ...on, fg: p.fg, bold: selected }) + 2;
         const x = Math.max(then, Math.min(from + at, place ? end - textWidth(place) : Infinity));
         const facts = place ? scr.text(x, y, place, { ...on, fg: p.dim }) + 3 : x;

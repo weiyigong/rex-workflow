@@ -215,6 +215,48 @@ describe('what an entry of Needs You gives up', () => {
   });
 });
 
+describe('in the smallest panes', () => {
+  /** The guard of the plugin catches what a drawing throws, and then nothing is written: so each size has to write a frame. */
+  const small = async (flavor: string) => {
+    const runs = [['solo-1', '/x/web-shop'], ['solo-2', '/y/billing']].map(([id, repo], i) => run(id!, [gate(), agent({ label: 'a step with a long name' })], { repo: repo!, started_at: ago(20 - i) }));
+    const t = await setupBlocks(runs, { now: () => NOW });
+    const b = await t.open('b', flavor, undefined, 58, 22);
+    await b.call('select', { key: 'solo-2/land_gate@1' });
+    /** The size, and the pointer on `y` with the button of that row lit. */
+    const at = async (cols: number, rows: number, y: number) => {
+      const before = b.stream.text().length;
+      await b.type(`\x1b[48;${rows};${cols};0;0t`);
+      const drawn = b.stream.text().length;
+      await b.type(`\x1b[<35;1;${y}M`);
+      expect([t.rex.logs, drawn > before], `${cols}x${rows}`).toEqual([[], true]);
+      expect(b.lines()).toHaveLength(rows);
+      for (const l of b.lines()) expect(textWidth(l), `${cols}x${rows}\n${b.screen()}`).toBeLessThanOrEqual(cols);
+    };
+    return { t, b, at };
+  };
+
+  it.each(FLAVORS)('two decisions in two repositories are drawn at 19 columns, and at 58 as before (%s)', async (flavor) => {
+    const { b, at } = await small(flavor);
+    const before = b.screen();
+    for (const y of [3, 5]) {
+      await at(19, 12, y);
+      expect(b.screen()).toMatch(/◇ \S/);
+      if (flavor !== 'monitor') expect(new Set(entries(b).slice(0, 2)).size, b.screen()).toBe(2);
+      await at(20, 12, y);
+    }
+    await at(58, 22, 1);
+    expect(b.screen()).toBe(before);
+  });
+
+  it.each(FLAVORS)('every width up to 30 and every height up to 12 has its frame, with a row in use and one under the pointer (%s)', async (flavor) => {
+    const { b, at } = await small(flavor);
+    const before = b.screen();
+    for (let cols = 30; cols; cols--) for (let rows = 1; rows <= 12; rows++) await at(cols, rows, rows < 10 ? 2 : 3);
+    await at(58, 22, 1);
+    expect(b.screen()).toBe(before);
+  }, 30_000);
+});
+
 describe('the same step in the same width reads the same in the Monitor and in the List of a canvas', () => {
   it.each(WIDTHS)('%i columns', async (cols) => {
     const nodes = [gate(), agent(), agent({ id: 'asks', label: 'asks', status: 'needs you', detail: 'Drop the table?', provider: null }), { id: 'ci', type: 'wait', label: 'ci', status: 'waiting', started_at: ago(2), wait: { signal: 'ci.done', deadline: ago(-10), command: 'x' } }] as Partial<NodeView>[];
