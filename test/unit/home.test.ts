@@ -2032,6 +2032,55 @@ describe('a selected row that goes away', () => {
       await lost(a, `land_gate of ${A}`);
     });
 
+    /** The daemon has the other run while the registry has the first one still, or the other way round. */
+    const between = (a: any) => {
+      const lines = dump(a);
+      expect(lines.join('\n')).not.toMatch(/land_gate|decision/);
+      expect(lines.join('\n')).toContain('checking the active runs…');
+      expect(lines.find((l) => l.includes('○'))).toMatch(new RegExp(`^  ○ unknown   ${A} .*the daemon has another run with this id`));
+    };
+
+    it('nor of one that was selected before the daemon said anything of it, and neither can be opened until both agree', async () => {
+      const { a, index } = home({ index: [old()], live: true, repo: null });
+      expect(dump(a).find((l) => l.startsWith('❯'))).toContain(`○ active    ${A}`);
+      a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: snapOf(other(old())) });
+      between(a);
+      await lost(a, A);
+      // It cannot be chosen either.
+      const y = dump(a).findIndex((l) => l.includes('○ unknown'));
+      for (let i = 0; i < 2; i++) a.onMouse(click(8, y));
+      await Promise.resolve();
+      expect([a.closed, dump(a)[y]!.slice(0, 3)]).toEqual([false, '  ○']);
+      await a.onKey(named('down'));
+      expect(dump(a).find((l) => l.startsWith('❯'))).toContain('Try demo');
+      // The registry was read again: now it is that run which is listed, and chosen as any other one.
+      index[A] = other(old());
+      a.refresh();
+      const shown = dump(a).findIndex((l) => l.includes('◇ decision'));
+      expect(dump(a)[shown]).toContain(path.basename(index[A]!.repo));
+      for (const closed of [false, true]) {
+        a.onMouse(click(8, shown));
+        await Promise.resolve();
+        expect(a.closed).toBe(closed);
+      }
+      expect(a.result).toEqual({ ...onB, runId: A });
+    });
+
+    it('nor while the registry is ahead of the daemon, and what an offline daemon said of the first one is dropped', async () => {
+      const { a, index } = home({ index: [old()], snaps: [snapOf(old())], live: true, repo: null });
+      await select(a, A);
+      index[A] = other(old());
+      a.refresh();
+      between(a);
+      await lost(a, A);
+      a.lost(a.ipc, 'daemon connection closed');
+      a.refresh();
+      expect(dump(a).slice(1).find((l) => l.includes('○'))).toMatch(new RegExp(`^  ○ active    ${A}`));
+      expect(dump(a).join('\n')).not.toContain('land_gate ');
+      a.message = null;
+      await lost(a, A);
+    });
+
     it.each(['active', 'ended'] as const)('nor of a selected run that is %s', async (status) => {
       const e = { ...old(), status };
       const { a, index } = home({ index: [e], repo: null });
@@ -2040,6 +2089,16 @@ describe('a selected row that goes away', () => {
       a.refresh();
       await lost(a, A);
     });
+  });
+
+  it('a run without a start in the registry is the one that the daemon has, until that one has another start', async () => {
+    const { a } = home({ index: [entry(A, repo, { started_at: '' })], live: true });
+    await a.onKey(named('home'));
+    const push = (started_at: string) => a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: snap(A, repo, [], { started_at }) });
+    push('2026-12-20T11:00:00Z');
+    expect(dump(a).find((l) => l.startsWith('❯'))).toContain(`● running   ${A}`);
+    push('2026-12-20T11:45:00Z');
+    await lost(a, A);
   });
 
   it('a workflow that was gone and is there again is not run or edited unasked', async () => {

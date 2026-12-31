@@ -89,8 +89,8 @@ interface Row extends ListRow {
   kind: 'header' | 'blank' | 'info' | 'notice' | 'item';
   /** Stable identity, so the selection survives a refresh that reorders or inserts rows. */
   key: string;
-  /** The run it is about, by the registry and by the daemon: another run can have the same id, and so the same key. */
-  of?: [RunStart, RunStart?];
+  /** The run it is about: another run can have the same id, and so the same key. */
+  of?: RunStart;
   section?: Section;
   /** The name, for an item. */
   text: string;
@@ -156,6 +156,11 @@ const STATE_NAME_X = 14;
 const HINT_GAP = 10;
 /** A reason that has less than this says nothing. */
 const MIN_REASON = 10;
+
+type Item = Omit<Row, 'kind' | 'selectable' | 'section'> & { selectable?: false };
+
+/** One run, by all that is known of it: when it began may be told in one place only. */
+const known = (a: RunStart, b?: RunStart | null): RunStart => (a.started_at || !b ? a : b);
 
 const clock = (ms: number): string => new Date(ms).toTimeString().slice(0, 5);
 
@@ -371,11 +376,15 @@ export class HomeApp {
     try {
       this.index = this.readIndex();
       this.registryError = null;
+      // Of a run that is not active any more nothing is told, and a daemon that is not there has nothing newer than the registry.
+      const live = new Map(this.active(null).map((e) => [e.run_id, e]));
+      for (const [id, s] of [...this.snaps]) {
+        const e = live.get(id);
+        if (!e || (s ? !this.ipc && !sameRun(e, s) : before[id] && !sameRun(before[id], e))) this.snaps.delete(id);
+      }
     } catch (e) {
       this.registryError = firstLine((e as Error).message);
     }
-    const live = new Set(this.active(null).filter((e) => !before[e.run_id] || sameRun(before[e.run_id]!, e)).map((e) => e.run_id));
-    for (const id of [...this.snaps.keys()]) if (!live.has(id)) this.snaps.delete(id);
     this.workflows = this.scan?.read() ?? [];
     this.readable.forget(); // a report may have been written since
   }
@@ -486,13 +495,22 @@ export class HomeApp {
     return !this.ipc && this.daemonError !== null;
   }
 
+  /**
+   * What the daemon said of a run in the registry. Not of another run that has its id now: one of the two is behind then,
+   * and as a run is opened by its id alone, neither is offered until both agree.
+   */
+  private snapOf(e: RunIndexEntry): RunSnapshot | null {
+    const s = this.snaps.get(e.run_id);
+    return s && sameRun(e, s) ? s : null;
+  }
+
   private buildRows(): Row[] {
     const rows: Row[] = [];
     const p = this.p;
     const { repo } = this.o;
     const plain = (kind: Exclude<Row['kind'], 'item'>, key: string, text: string, section?: Section) => rows.push({ kind, key, text, section, selectable: false });
     /** A section without rows is not there at all. */
-    const section = (id: Section, title: string, items: Omit<Row, 'kind' | 'selectable' | 'section'>[], info: string[] = []) => {
+    const section = (id: Section, title: string, items: Item[], info: string[] = []) => {
       if (!items.length && !info.length) return;
       if (rows.length) plain('blank', `blank:${id}`, '');
       plain('header', `header:${id}`, title, id);
@@ -508,13 +526,13 @@ export class HomeApp {
     const stale = this.stale();
     const tone = (color: string) => (stale ? p.dim : color);
 
-    const needs: Omit<Row, 'kind' | 'selectable' | 'section'>[] = [];
+    const needs: Item[] = [];
     for (const e of inbox) {
-      const s = this.snaps.get(e.run_id);
+      const s = this.snapOf(e);
       if (!s || s.state === 'ended') continue;
       const mark = (kind: AttentionKind) => ({ ...ATTENTION[kind], color: tone(p[ATTENTION[kind].tone]) });
       const place = { repo: labelOf(e.repo), run: runName(s) };
-      const of: Row['of'] = [e, s];
+      const of = known(e, s);
       const does = () => 'canvas';
       if (isStalled(s)) {
         needs.push({
@@ -537,22 +555,26 @@ export class HomeApp {
     }
     /** The daemon is there and has no such run. While it is not, nothing is known of the run. */
     const absent = (e: RunIndexEntry) => !!this.ipc && this.snaps.get(e.run_id) === null;
-    const unknown = inbox.some((e) => !this.snaps.get(e.run_id) && !absent(e));
+    const unknown = inbox.some((e) => !this.snapOf(e) && !absent(e));
     const unreached = this.daemonError !== null && !this.ipc;
 
     if (this.registryError !== null) lines(`⚠ The registry of runs cannot be read, so runs may be missing or old: ${this.registryError}`, GLYPH_X).forEach((text, i) => plain('notice', `notice:registry:${i}`, text));
-    if (stale && this.seenAt !== null && (needs.length || active.some((e) => this.snaps.get(e.run_id)))) plain('notice', 'notice:stale', `Last known, ${clock(this.seenAt)}. The daemon is offline.`);
+    if (stale && this.seenAt !== null && (needs.length || active.some((e) => this.snapOf(e)))) plain('notice', 'notice:stale', `Last known, ${clock(this.seenAt)}. The daemon is offline.`);
 
     section('needs', 'Needs you', needs, !unknown ? [] : lines(unreached ? `daemon not reachable (${this.daemonError}); retrying…` : 'checking the active runs…', NAME_X));
 
     section('active', 'Active runs', active.map((e) => {
-      const s = this.snaps.get(e.run_id);
+      const s = this.snapOf(e);
+      const other = !s && !!this.snaps.get(e.run_id);
       const gone = absent(e);
-      const mark = !s ? { glyph: '○', word: gone ? 'unknown' : 'active', color: p.dim }
+      const mark = !s ? { glyph: '○', word: gone || other ? 'unknown' : 'active', color: p.dim }
         : s.state === 'paused' ? { glyph: '‖', word: 'paused', color: tone(p.needs) }
         : s.state === 'ended' ? { glyph: '■', word: 'ended', color: p.dim } : { glyph: '●', word: s.state, color: tone(p.working) };
-      const sub = [...(repo ? [] : [labelOf(e.repo)]), ...(s ? [progress(s)] : []), ...(s?.detail ? [s.detail] : []), ...(gone ? ['the daemon does not have it'] : [])].join(' · ');
-      return { key: `run:${e.run_id}`, of: [e, s ?? undefined], text: runName(s ?? e), mark, sub, does: () => 'canvas', enter: () => ({ kind: 'canvas', runId: e.run_id }) };
+      const sub = [...(repo ? [] : [labelOf(e.repo)]), ...(s ? [progress(s)] : []), ...(s?.detail ? [s.detail] : []), ...(gone ? ['the daemon does not have it'] : other ? ['the daemon has another run with this id'] : [])].join(' · ');
+      return {
+        key: `run:${e.run_id}`, of: known(e, s), text: runName(s ?? e), mark, sub,
+        ...(other ? { selectable: false } : { does: () => 'canvas', enter: () => ({ kind: 'canvas', runId: e.run_id }) }),
+      };
     }));
 
     section('workflows', 'Workflows', this.workflows.map((w) => ({
@@ -589,7 +611,7 @@ export class HomeApp {
     ]);
 
     section('recent', 'Recent', recent.map((e) => ({
-      key: `recent:${e.run_id}`, of: [e], text: runName(e), mark: { glyph: '■', word: 'ended', color: p.dim },
+      key: `recent:${e.run_id}`, of: e, text: runName(e), mark: { glyph: '■', word: 'ended', color: p.dim },
       sub: [...(repo ? [] : [labelOf(e.repo)]), age(this.now() - Date.parse(e.started_at))].filter(Boolean).join(' · '),
       does: () => (this.readable.has(e) ? 'summary' : null), enter: () => this.viewRecent(e),
     })));
@@ -601,8 +623,10 @@ export class HomeApp {
     const rows = (this.rows = this.buildRows());
     const { h } = this.listRect();
     const at = rows.indexOf(this.selected()!);
-    if (at >= 0) this.list.cursor = at;
-    else if (this.sel) this.sel = { key: null, name: this.sel.name };
+    if (at >= 0) {
+      this.list.cursor = at;
+      if (this.sel!.of) this.sel!.of = known(this.sel!.of, rows[at]!.of);
+    } else if (this.sel) this.sel = { key: null, name: this.sel.name };
     if (this.wheeled) this.list.scroll = Math.max(0, Math.min(this.list.scroll, rows.length - h));
     else clampList(this.list, rows, h, true);
     if (!this.sel) this.selectCursor();
@@ -632,7 +656,7 @@ export class HomeApp {
   /** The selected row, if it is still listed. Never another one in its place. */
   private selected(): Row | null {
     const { key, of } = this.sel ?? {};
-    return this.rows.find((r) => r.selectable && r.key === key && !of?.some((run, i) => run && r.of?.[i] && !sameRun(run, r.of[i]))) ?? null;
+    return this.rows.find((r) => r.selectable && r.key === key && (!of || !r.of || sameRun(of, r.of))) ?? null;
   }
 
   private open(way: 'enter' | 'run' | 'edit'): Promise<void> | void {

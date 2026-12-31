@@ -246,6 +246,8 @@ Home connects to the daemon only while a run is active. When the daemon goes awa
 `○ offline` is when it last said something. Rows that came from it stay, without their colours, and
 only where there are such rows, `Last known, 14:05. The daemon is offline.` stands over the list. While
 Home is connected, a run that is registered as active and that the daemon does not have is `unknown`.
+So is a run while the daemon has another one with its id: Home shows nothing of that one and opens
+neither, until the registry and the daemon agree, which they usually do within seconds.
 
 If the selected row goes away, for example because somebody decided that gate elsewhere, nothing is
 selected, and no key opens anything until you choose a row with a key or a click. That holds also when
