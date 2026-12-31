@@ -1527,6 +1527,64 @@ describe('Home navigation and actions', () => {
     expect(dump(a).join('\n')).not.toContain('Use empty prompts');
   });
 
+  const NOTICE = 'Use empty prompts. These panes will receive tasks.';
+  it.each([[80, 24], [58, 8], [58, 7], [58, 6], [58, 5], [30, 7], [20, 7], [16, 5]])('a box of any size starts nothing before all of that was on the screen (%ix%i)', async (cols, rows) => {
+    gitRepo();
+    const { a } = home({ opts: { detect: only('claude'), panes: fakePanes().rex } });
+    await discussBox(a);
+    const { l } = a.mode;
+    a.mode = { kind: 'normal' };
+    a.scr.resize(cols, rows);
+    a.confirmBox(l);
+    const words = NOTICE.split(' ');
+    let read = 0; // how many of the words were on the screen, one after the other
+    const look = () => {
+      const seen = dump(a).join(' ').split(/[ │]+/);
+      for (let at = 0; read < words.length && (at = seen.indexOf(words[read]!, at)) >= 0; at++) read++;
+    };
+    look();
+    if (rows > 6) expect(dump(a).join('\n')).toContain(' lines 1–'); // the plan can still be read
+    if (cols === 58 && rows > 5) expect(read).toBe(words.length); // without a key
+    for (let i = 0; i < 20 && a.mode.kind === 'launch'; i++) {
+      const start = dump(a).at(-1)!.includes('[S/Enter] St');
+      expect(start).toBe(read === words.length);
+      await a.onKey(i % 2 ? ch('s') : named('enter'));
+      expect(a.mode.kind).toBe(start ? 'input' : 'launch');
+      look();
+    }
+    expect(a.mode.kind).toBe('input');
+  });
+
+  it.each([[58, 4], [58, 3], [12, 24]])('where there is no room for that, Start says so and starts nothing (%ix%i)', async (cols, rows) => {
+    gitRepo();
+    const { a } = home({ opts: { detect: only('claude'), panes: fakePanes().rex } });
+    await discussBox(a);
+    const { l } = a.mode;
+    a.mode = { kind: 'normal' };
+    a.scr.resize(cols, rows);
+    a.confirmBox(l);
+    for (const k of [named('enter'), ch('s'), named('enter')]) {
+      await a.onKey(k);
+      expect(a.mode.kind).toBe('launch');
+      expect(dump(a).at(-1)).toContain(cols > 12 ? 'Too small to show what to know first: enlarge this pane' : 'Too small');
+    }
+    a.scr.resize(58, 20);
+    a.message = null;
+    dump(a);
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('input');
+  });
+
+  it('a box without that starts at once in the smallest pane', async () => {
+    gitRepo();
+    const { a } = home({ opts: { detect: only('claude') } });
+    a.scr.resize(58, 5);
+    await a.act(() => a.openLaunch({ kind: 'template', name: 'solo', opts: {} }, 'solo'));
+    expect(dump(a).at(-1)).toContain('[S/Enter] Start');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('input');
+  });
+
   it('Esc while Start re-checks the panes (twice, out of the box too) starts nothing', async () => {
     gitRepo();
     const { rex, live } = fakePanes();

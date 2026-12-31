@@ -27,7 +27,7 @@ import { type LaunchFiles, type LaunchPreview, type PreviewSource, buildPreview,
 import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId } from '../cli/workflowFiles.ts';
 import { Screen, fit, fitApart, fitFields, fitTail, textWidth, wrap } from './buffer.ts';
 import { MORE_TEMPLATES, START_TEMPLATES, TEMPLATE_HINTS, type WorkflowCheck, type WorkflowEntry, WorkflowScan, age, firstLine, progress, recentRuns, repairHint, runFiles } from './homeData.ts';
-import { blockingErrors, confirmKeys, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
+import { ConfirmBox, NO_ROOM, blockingErrors, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
 import { type AgentEntry, agentEntries, installedAgents, projectAgents, saveProjectAgent } from './agentLibrary.ts';
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
 import { AgentPicker, type AgentPick } from './agentPicker.ts';
@@ -36,7 +36,7 @@ import { type Palette, inkOnSelected, palette } from './renderer.ts';
 import { ReplyReview } from './replyReview.ts';
 import { type Key, type Mouse, Term, cleanPaste } from './term.ts';
 import { type Theme, ThemeProbe } from './theme.ts';
-import { type BoxScroll, type ListRow, type ListState, MIN_HAIRLINE_ROWS, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawHeader, drawKeys, drawList, inputKey, listClick, listHit, listKey, listWheel, newBoxScroll, newList, note } from './widgets.ts';
+import { type ListRow, type ListState, MIN_HAIRLINE_ROWS, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawHeader, drawKeys, drawList, inputKey, listClick, listHit, listKey, listWheel, newList, note } from './widgets.ts';
 
 
 export type HomeExit =
@@ -126,8 +126,7 @@ type Mode =
   /** `save` throws to keep the form open (its message shows there). */
   | { kind: 'agentForm'; form: AgentForm; save: (name: string, def: AgentDefinitionInput) => ActResult | Promise<ActResult>; back: () => void }
   | { kind: 'review'; review: ReplyReview; done: (keep: boolean) => ActResult | Promise<ActResult> }
-  /** `scroll`: the confirmation's position when it does not fit (↑↓ PgUp PgDn, the wheel). */
-  | { kind: 'launch'; l: Launch; scroll: BoxScroll };
+  | { kind: 'launch'; l: Launch; box: ConfirmBox };
 
 /**
  * One launch of a workflow or a template in progress. Nothing is written until Start (which execs `rex-wf run`
@@ -943,7 +942,7 @@ export class HomeApp {
       }
       return this.pickSlots(l, slots, 0);
     }
-    this.mode = { kind: 'launch', l, scroll: newBoxScroll() };
+    this.mode = { kind: 'launch', l, box: new ConfirmBox() };
     if (note) return this.flash(note, true);
     this.message = null;
     this.render();
@@ -975,26 +974,34 @@ export class HomeApp {
   }
 
   private backToLaunch(l: Launch): void {
-    this.mode = { kind: 'launch', l, scroll: newBoxScroll() };
+    this.mode = { kind: 'launch', l, box: new ConfirmBox() };
   }
 
   private onLaunchKey(m: Extract<Mode, { kind: 'launch' }>, k: Key): Promise<void> | void {
     const l = m.l;
-    if (boxScrollKey(m.scroll, k)) return this.render();
+    if (boxScrollKey(m.box.scroll, k)) return this.render();
     if (k.kind === 'key' && k.name === 'esc') {
       this.mode = { kind: 'normal' };
       return this.render();
     }
-    if (k.kind === 'key' && k.name === 'enter') return this.act(() => this.start(l));
+    if (k.kind === 'key' && k.name === 'enter') return this.confirmed(m);
     if (k.kind !== 'char' || k.ctrl || k.alt) return;
     const c = k.ch.toLowerCase();
-    if (c === 's') return this.act(() => this.start(l));
+    if (c === 's') return this.confirmed(m);
     if (c === 'e') return this.settingsMenu(l);
     if (c === 'w') return this.saveAs(l);
     if (c === 'q' || c === 'n') {
       this.mode = { kind: 'normal' };
       return this.render();
     }
+  }
+
+  /** Start, but first show what has to be known before it. */
+  private confirmed({ l, box }: Extract<Mode, { kind: 'launch' }>): Promise<void> | void {
+    if (box.read) return this.act(() => this.start(l));
+    if (!box.reveal()) return this.flash(NO_ROOM, true);
+    this.message = null;
+    this.render();
   }
 
   /**
@@ -1235,6 +1242,7 @@ export class HomeApp {
     ], [right], this.hairline());
     const r = this.listRect();
     drawList(scr, p, r, this.list, rows, (row, y, sel) => this.drawRow(row, y, sel, r), { focused: this.selected() !== null && (this.mode.kind === 'normal' || this.mode.kind === 'input') });
+    if (this.mode.kind === 'launch') this.drawLaunch(this.mode.l, this.mode.box); // before the last row, which says what Enter does then
     this.drawBar();
     this.menuRect = null;
     if (this.mode.kind === 'help') drawBox(scr, p, HELP, { keepLast: true });
@@ -1243,7 +1251,6 @@ export class HomeApp {
     if (this.mode.kind === 'panes' || this.mode.kind === 'agents') this.mode.picker.draw(scr, p);
     if (this.mode.kind === 'agentForm') this.mode.form.draw(scr, p);
     if (this.mode.kind === 'review') this.mode.review.draw(scr, p);
-    if (this.mode.kind === 'launch') this.drawLaunch(this.mode.l, this.mode.scroll);
     const out = scr.flush();
     if (out) this.term.write(out);
   }
@@ -1311,7 +1318,7 @@ export class HomeApp {
     else if (m.kind === 'menu') scr.text(1, y, fit('↑↓ select  ·  Enter pick  ·  Esc cancel', width), { fg: p.dim });
     else if (m.kind === 'busy') scr.text(1, y, fit(`${m.text}  ·  Esc cancel`, width), { fg: p.dim });
     else if (m.kind === 'panes' || m.kind === 'agents') scr.text(1, y, fit(m.picker.title, width), strong);
-    else if (m.kind === 'launch') scr.text(1, y, fit(launchKeys(m.l), width), strong);
+    else if (m.kind === 'launch') scr.text(1, y, fit(m.box.read ? launchKeys(m.l) : '[S/Enter] more · [Esc] cancel', width), strong);
     else {
       const row = this.selected();
       const does = row?.does?.();
@@ -1341,12 +1348,11 @@ export class HomeApp {
   }
 
   /** The confirmation box: what would run (the preview), the task once given, and the choices. */
-  private drawLaunch(l: Launch, scroll: BoxScroll): void {
+  private drawLaunch(l: Launch, box: ConfirmBox): void {
     const kind = l.source.kind === 'template' ? `template ${l.source.name}` : 'workflow';
     const lines = [`Run ${l.title} (${kind})`, '', ...previewLines(l.preview, l.labels)];
     if (l.task !== null) lines.push(`Task: ${l.task}`);
-    lines.push('', confirmKeys(l.preview, launchKeys(l)));
-    drawBox(this.scr, this.p, lines, { wrap: true, keepLast: true, scroll });
+    box.draw(this.scr, this.p, l.preview, lines, launchKeys(l));
   }
 
   // ---------------------------------------------------------------------------
@@ -1395,7 +1401,7 @@ export class HomeApp {
     if (mode.kind === 'review') return mode.review.mouse(m), this.render();
     if (mode.kind === 'launch') {
       if (!m.wheel) return;
-      boxScrollWheel(mode.scroll, m.wheel);
+      boxScrollWheel(mode.box.scroll, m.wheel);
       return this.render();
     }
     if (mode.kind !== 'normal') return;

@@ -6,6 +6,9 @@
 import { type LaunchPreview, PLAN_NOTE, effectLines, discussionLines, hookPreviewLines, roleSettings, scriptLines, testCmdParam } from '../cli/preview.ts';
 import { inputLine } from '../engine/runInputs.ts';
 import type { Diagnostic } from '../schema/validate.ts';
+import { type Screen, textWidth, wrap } from './buffer.ts';
+import type { Palette } from './renderer.ts';
+import { boxWidth, drawBox, newBoxScroll } from './widgets.ts';
 
 const NAMES: Record<string, string> = { claude: 'Claude', agy: 'Agy', codex: 'Codex' };
 
@@ -43,8 +46,52 @@ export function diagnosticLine(d: Diagnostic): string {
 /** That an agent waits does not say that nothing is typed in its pane, and nobody here reads or clears that. */
 export const ATTACH_NOTICE = 'Use empty prompts. These panes will receive tasks.';
 
-/** The last line of a confirmation box, which the box shows wherever it is scrolled to: `keys`, under the notice where a task goes to an open pane. */
-export const confirmKeys = (p: LaunchPreview, keys: string): string => (p.attach.length ? `${ATTACH_NOTICE}\n${keys}` : keys);
+/** Narrower than this, words of the notice are broken up. */
+const NOTICE_MIN_W = Math.max(...ATTACH_NOTICE.split(' ').map(textWidth));
+/** Why Start does nothing where the notice cannot be shown. */
+export const NO_ROOM = 'Too small to show what to know first: enlarge this pane';
+
+/**
+ * The confirmation of a launch while it is open. Where a task goes to an open pane it says ATTACH_NOTICE, and Start has to
+ * wait until all of that was on the screen, in whatever size the pane is.
+ */
+export class ConfirmBox {
+  readonly scroll = newBoxScroll();
+  /** Nothing is left to be shown before Start. */
+  read = false;
+  /** While it is not `read`: how many rows of the notice were shown, of how many, and where the first of them is. */
+  private rows = { shown: 0, of: 0, at: 0 };
+
+  /** `keys` stay in view, under the notice. Where both do not fit, the notice alone does, as the last row of the screen has the keys too. */
+  draw(scr: Screen, p: Palette, preview: LaunchPreview, lines: readonly string[], keys: string): ReturnType<typeof drawBox> {
+    const box = (...last: string[]) => drawBox(scr, p, [...lines, '', ...last], { wrap: true, keepLast: true, scroll: this.scroll });
+    if (!preview.attach.length) {
+      this.read = true;
+      return box(keys);
+    }
+    const w = boxWidth(scr);
+    const both = `${ATTACH_NOTICE}\n${keys}`;
+    // The box keeps its last line in view only with a row for the rest: four rows go to its border and around it.
+    const b = wrap(both, w).length < scr.rows - 4 ? box(both) : box(keys, ATTACH_NOTICE);
+    if (this.read) return b;
+    const of = b && w >= NOTICE_MIN_W ? wrap(ATTACH_NOTICE, w).length : 0;
+    const { top, page, max } = this.scroll;
+    const at = page + max - of; // it ends the box
+    let shown = of === this.rows.of ? this.rows.shown : 0;
+    if (b?.foot.h) shown = of;
+    while (shown < of && at + shown >= top && at + shown < top + page) shown++;
+    this.rows = { shown, of, at };
+    this.read = of > 0 && shown === of;
+    return b;
+  }
+
+  /** Scroll to what was not shown yet of the notice. False: it cannot be shown. */
+  reveal(): boolean {
+    const { shown, of, at } = this.rows;
+    this.scroll.top = Math.min(this.scroll.max, at + shown);
+    return of > 0;
+  }
+}
 
 /** The first error, for a refused Start. */
 export function firstError(p: LaunchPreview): string {

@@ -176,6 +176,9 @@ export function boxScrollWheel(st: BoxScroll, wheel: -1 | 0 | 1): void {
   st.top = Math.max(0, Math.min(st.max, st.top + wheel * 3));
 }
 
+/** How wide the lines of a box may be. */
+export const boxWidth = (scr: Screen): number => Math.max(1, scr.cols - 8);
+
 /**
  * A centred rounded box on `barBg` with `lines` (the first is bold unless `plainTitle`). With
  * `wrap`, long lines wrap to the box instead of being cut; with `keepLast`, an overflowing box keeps
@@ -187,7 +190,7 @@ export function boxScrollWheel(st: BoxScroll, wheel: -1 | 0 | 1): void {
  * none when the box cut it off).
  */
 export function drawBox(scr: Screen, p: Palette, lines: readonly string[], o: { wrap?: boolean; keepLast?: boolean; plainTitle?: boolean; minWidth?: number; scroll?: BoxScroll } = {}): { box: Rect; inner: Rect; foot: Rect } | null {
-  const maxInner = Math.max(1, scr.cols - 8);
+  const maxInner = boxWidth(scr);
   const wrapped = (l: string) => (o.wrap ? (l ? wrap(l, maxInner) : ['']) : [l]);
   const body = lines.flatMap(wrapped);
   const h = Math.min(scr.rows - 2, body.length + 2);

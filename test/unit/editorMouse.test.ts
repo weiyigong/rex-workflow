@@ -436,6 +436,42 @@ describe('header and last row', () => {
     expect(h.a.doc.node('done').ui).toEqual({ x: 240, y: 40 });
   });
 
+  it.each([[58, 8], [58, 7], [58, 6], [58, 5], [30, 7]].flatMap(([c, r]) => (['Enter', 'S', 'a click'] as const).map((by) => [c!, r!, by] as const)))('a confirmation of any size starts nothing before the reminder was on the screen (%ix%i, %s)', async (cols, rows, by) => {
+    process.env.REX_BLOCK = 'b-editor';
+    const { h, splits } = launchSetup(generateWorkflow('discuss', { attach: true, coders: ['claude', 'codex'] }));
+    apps.push(h);
+    await h.key(ch('R'));
+    for (const slot of ['agent_a', 'agent_b']) {
+      await until(() => h.a.mode.kind === 'panes' && h.a.mode.picker.title.includes(slot));
+      await h.a.mode.picker.refresh();
+      await h.key(named('enter'));
+    }
+    await until(() => h.a.mode.kind === 'input');
+    h.a.scr.resize(cols, rows);
+    await h.key(named('enter'));
+    await until(() => h.a.mode.kind === 'launch');
+    const words = 'Use empty prompts. These panes will receive tasks.'.split(' ');
+    let read = 0;
+    const look = () => {
+      const seen = h.dump().split(/[ │\n]+/);
+      for (let at = 0; read < words.length && (at = seen.indexOf(words[read]!, at)) >= 0; at++) read++;
+    };
+    look();
+    if (cols === 58 && rows > 5) expect(read).toBe(words.length);
+    for (let i = 0; i < 20 && h.a.mode.kind === 'launch'; i++) {
+      const start = read === words.length;
+      expect(barLine(h).includes('enter start')).toBe(start);
+      // One that shows the reminder does not start with the second half of a double click.
+      if (by === 'a click') h[start ? 'click' : 'dblclick'](hotspot(h, (k, hs) => isKey(k, 'enter') && hs.y === h.a.layout().barRow));
+      else await h.key(by === 'S' ? ch('s') : named('enter'));
+      if (!start) await tick();
+      else await until(() => splits.length === 1);
+      expect([h.a.mode.kind === 'launch', splits.length]).toEqual([!start, start ? 1 : 0]);
+      if (!start) look();
+    }
+    expect(splits).toHaveLength(1);
+  });
+
   it('r run with the R setup() fake rex reaches the same picker → task → launch box as R; clicking [Enter/S] Start records the same newSplit argv (incl. --expect-plan) as R', async () => {
     process.env.REX_BLOCK = 'b-editor';
     const { h, file, splits } = launchSetup(generateWorkflow('discuss', { attach: true, coders: ['claude', 'codex'] }));

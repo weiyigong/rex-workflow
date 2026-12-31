@@ -27,8 +27,8 @@ import type { ProviderProbe } from '../engine/providers/detect.ts';
 import { launcherArgv, runEnv } from '../cli/launch.ts';
 import { type LaunchPreview, buildPreview, previewArgs } from '../cli/preview.ts';
 import { Screen, fit, fitTail, textWidth, wrap } from './buffer.ts';
-import { blockingErrors, confirmKeys, diagnosticLine, firstError, previewLines, slotsToPick } from './launchBox.ts';
-import { type BoxScroll, type HintSpot, type KeyHint, type Seg, boxScrollKey, boxScrollWheel, ctrlKey, drawBox, drawFrame, drawHeader, drawKeys, drawPrompt, hint, keysWidth, note, newBoxScroll } from './widgets.ts';
+import { ConfirmBox, NO_ROOM, blockingErrors, diagnosticLine, firstError, previewLines, slotsToPick } from './launchBox.ts';
+import { type HintSpot, type KeyHint, type Seg, boxScrollKey, boxScrollWheel, ctrlKey, drawBox, drawFrame, drawHeader, drawKeys, drawPrompt, hint, keysWidth, note } from './widgets.ts';
 import { type RawNode, WorkflowDoc } from './editor.ts';
 import { type FormEvent, FormView } from './formView.ts';
 import { type Ask, EdgeFormModel, NodeFormModel } from './nodeFormModel.ts';
@@ -72,8 +72,7 @@ type Mode =
   | { kind: 'agents'; picker: AgentPicker; done: (r: Exclude<AgentPick, null>) => void }
   /** `save` throws to keep the form open (its message shows there). */
   | { kind: 'agentForm'; form: AgentForm; save: (name: string, def: AgentDefinitionInput) => void }
-  /** `scroll`: the confirmation's position when it does not fit (↑↓ PgUp PgDn, the wheel). */
-  | { kind: 'launch'; l: Launch; scroll: BoxScroll }
+  | { kind: 'launch'; l: Launch; box: ConfirmBox }
   /** `R` waiting on a preview or pane check: keys do not reach the document; Esc cancels unless `locked`. */
   | { kind: 'busy'; text: string; locked?: boolean };
 
@@ -597,9 +596,10 @@ export class EditorApp {
     if (this.mode.kind === 'busy') over = drawBox(scr, p, [this.mode.text, '', this.mode.locked ? '' : 'Esc cancel'], { wrap: true })?.box ?? null;
     if (this.mode.kind === 'launch') {
       const l = this.mode.l;
-      const lines = [`Run ${this.doc.json.name}?`, '', ...previewLines(l.preview, l.labels), `Task: ${l.task || '(empty)'}`, '', confirmKeys(l.preview, LAUNCH_KEYS)];
+      const lines = [`Run ${this.doc.json.name}?`, '', ...previewLines(l.preview, l.labels), `Task: ${l.task || '(empty)'}`];
       // It shows the user's task, pane labels and commands: only the key hints it draws are keys.
-      const b = drawBox(scr, p, lines, { wrap: true, keepLast: true, scroll: this.mode.scroll });
+      const b = this.mode.box.draw(scr, p, l.preview, lines, LAUNCH_KEYS);
+      this.drawBar(L.barRow); // again: the box says what Enter does now
       over = b?.box ?? null;
       keysIn = b?.foot ?? null;
     }
@@ -698,7 +698,7 @@ export class EditorApp {
     if (m.kind === 'target') return say(`Connect ${m.from}.${m.port} → ${m.cursor ?? '?'}`, p.fg, [note('←→', 'pick'), hint('enter', 'connect', 'connect', m.cursor ? { node: m.cursor } : {}), cancel]);
     if (m.kind === 'panes' || m.kind === 'agents') return say(m.picker.title);
     if (m.kind === 'busy') return say(m.text, p.fg, m.locked ? [] : [cancel]);
-    if (m.kind === 'launch') return say(`Run ${this.doc.json.name}`, p.fg, [hint('enter', 'start', 'start'), cancel]);
+    if (m.kind === 'launch') return say(`Run ${this.doc.json.name}`, p.fg, [m.box.read ? hint('enter', 'start', 'start') : hint('enter', 'more', 'reveal'), cancel]);
     if (m.kind === 'form' && !drag) {
       const v = this.form!.view;
       return v.picker ? say(v.picker.title) : say(v.model.title, p.fg, [hint(ctrlKey('s'), 'apply', 'apply'), hint('esc', 'close', 'close')]);
@@ -837,7 +837,7 @@ export class EditorApp {
     }
     if (m.wheel) {
       if (this.mode.kind === 'launch') {
-        boxScrollWheel(this.mode.scroll, m.wheel);
+        boxScrollWheel(this.mode.box.scroll, m.wheel);
         return this.render();
       }
       // The wheel pans the graph (a mouse pan: the view stops following the selection).
@@ -2080,7 +2080,7 @@ export class EditorApp {
       return this.confirmBox(l, p);
     }
     this.message = null;
-    this.mode = { kind: 'launch', l, scroll: newBoxScroll() };
+    this.mode = { kind: 'launch', l, box: new ConfirmBox() };
   }
 
   /** The confirm box for preview `p` (after the pickers its attach slots need), `note` flashed on it. */
@@ -2094,18 +2094,25 @@ export class EditorApp {
       }
       return this.pickSlots(l, again, 0, () => this.confirmLaunch(l));
     }
-    this.mode = { kind: 'launch', l, scroll: newBoxScroll() };
+    this.mode = { kind: 'launch', l, box: new ConfirmBox() };
     if (note) return this.flash(note, true);
     this.message = null;
   }
 
   private async onLaunchKey(m: Extract<Mode, { kind: 'launch' }>, k: Key): Promise<void> {
-    if (boxScrollKey(m.scroll, k)) return this.render();
+    if (boxScrollKey(m.box.scroll, k)) return this.render();
     if ((k.kind === 'key' && k.name === 'esc') || (k.kind === 'char' && (k.ch === 'n' || k.ch === 'q'))) {
       this.mode = { kind: 'normal' };
       return this.flash('run cancelled: nothing was started');
     }
-    if ((k.kind === 'key' && k.name === 'enter') || (k.kind === 'char' && (k.ch === 'S' || k.ch === 's'))) await this.startLaunch(m.l);
+    if ((k.kind === 'key' && k.name === 'enter') || (k.kind === 'char' && (k.ch === 'S' || k.ch === 's'))) {
+      if (m.box.read) await this.startLaunch(m.l);
+      else if (!m.box.reveal()) return this.flash(NO_ROOM, true);
+      else {
+        this.mode = { ...m }; // another one, for the second half of a double click
+        this.message = null;
+      }
+    }
     this.render();
   }
 
