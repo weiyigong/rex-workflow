@@ -562,6 +562,9 @@ describe('without a connection', () => {
     expect(sent).toEqual([]);
     await b.press('\x1b[27u');
     await b.press('d', D);
+    expect((await b.list()).deciding).toBeNull(); // nobody selected the gate of the new one yet
+    await b.call('select', { key: KEY });
+    await b.press('d', D);
     await b.press('n');
     await b.press('\r');
     expect(b.screen()).toContain('Feedback for Reject');
@@ -693,7 +696,7 @@ describe('what is written on a card', () => {
       await t.rex.request({ type: 'block.snapshot', block_id: 'b', dir: t.rex.dir });
       return JSON.parse(fs.readFileSync(path.join(t.rex.dir, 'state.json'), 'utf8'));
     };
-    expect(await saved()).toEqual({ selected: KEY, filter: false });
+    expect(await saved()).toEqual({ selected: KEY, filter: false, run: { run_id: 'r1', repo: '/repo', started_at: '2026-01-01T00:00:00.000Z' } });
     expect(b.checkpoints()).toBe(checkpoints);
     expect(JSON.stringify(await b.list())).not.toContain(SECRET);
     expect(JSON.stringify(t.rex.sent)).not.toContain(SECRET);
@@ -703,7 +706,7 @@ describe('what is written on a card', () => {
     await b.press('y');
     await b.press('\r');
     expect(b.screen()).toContain(SHA);
-    expect(await saved()).toEqual({ selected: KEY, filter: false });
+    expect(await saved()).toEqual({ selected: KEY, filter: false, run: { run_id: 'r1', repo: '/repo', started_at: '2026-01-01T00:00:00.000Z' } });
     expect(sent).toHaveLength(1);
     // What a restart brings back: the selection, and neither the card nor the text.
     await t.rex.request({ type: 'block.restore', block_id: 'again', flavor, dir: t.rex.dir });
@@ -749,6 +752,7 @@ describe('what is written on a card', () => {
     await settle();
     t.daemon.push(waiting());
     await settle();
+    await b.call('select', { key: KEY });
     await b.press('d', D);
     await b.press('n');
     await b.press('\r');

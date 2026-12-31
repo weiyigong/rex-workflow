@@ -336,7 +336,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await call(b, 'refresh');
     const states = () => holding(at('server'), key).filter((f) => path.basename(f) === 'state.json');
     await waitFor('Rex to save the block', () => states().length, 20_000, 100); // a while after a checkpoint
-    for (const f of states()) expect(JSON.parse(fs.readFileSync(f, 'utf8'))).toEqual({ selected: key, filter: false });
+    for (const f of states()) expect(JSON.parse(fs.readFileSync(f, 'utf8'))).toEqual({ selected: key, filter: false, run: { run_id: 'signing', repo: expect.any(String), started_at: expect.any(String) } });
     expect(holding(at('server'), SECRET)).toEqual([]);
 
     const { pid } = await plugin();

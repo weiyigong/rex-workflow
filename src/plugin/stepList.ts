@@ -14,7 +14,7 @@ import type { RunSnapshot } from '../schema/ipc.ts';
 import { BoundInput, blockTerm, boundedSize } from './blockTerm.ts';
 import { CardPanel } from './cardPanel.ts';
 import type { DaemonFeed } from './daemonFeed.ts';
-import { ACTIONS, type ActionName, Keymap, isAction, listCan } from './keymap.ts';
+import { ACTIONS, type ActionName, Keymap, MAX_PATH, MAX_TEXT, isAction, listCan } from './keymap.ts';
 import { type Navigator, type Outcome, type Step, isPendingGate, paneOf, stepToShow } from './navigator.ts';
 import { type BlockContext, type BoundAction, type KeyBinding, MethodError, type PluginBlock, type Size } from './rexProtocol.ts';
 
@@ -38,8 +38,22 @@ export interface Entry {
   data: object;
 }
 
-type Identity = Pick<Entry, 'key' | 'run'>;
+export type Identity = Pick<Entry, 'key' | 'run'>;
+/**
+ * A workflow has nothing but its path. Saving it in the editor replaces the file, so neither its time nor its inode
+ * tells a new one from one that was edited: only when it was seen gone is the next one another.
+ */
 const sameEntry = (a: Identity, b: Identity): boolean => a.key === b.key && (!a.run || !b.run || sameRun(a.run, b.run));
+
+interface Selection extends Identity {
+  /** The user selected it: only then is it saved, and only then does a second click open it. */
+  chosen: boolean;
+  /**
+   * `awaited`: it was saved, and no list was there yet that could have it. `gone`: a list did not have it. Then nothing
+   * is selected until somebody selects, whatever comes back: a key pressed at that moment must open nothing else.
+   */
+  state: 'awaited' | 'listed' | 'gone';
+}
 
 export const stepEntry = (step: Step): Entry => {
   const { key, run, node: n } = step;
@@ -68,6 +82,8 @@ export interface Line {
 export interface Preferences {
   selected: string | null;
   filter: boolean;
+  /** Which run `selected` is, or is of. Not in what an earlier version saved. */
+  run?: RunStart;
 }
 
 export interface BlockDeps {
@@ -109,7 +125,12 @@ const HOVER = { on: '\x1b[?1003h', off: '\x1b[?1003l' };
 
 export function readPreferences(saved: unknown): Preferences {
   const s = (saved && typeof saved === 'object' ? saved : {}) as Partial<Record<keyof Preferences, unknown>>;
-  return { selected: typeof s.selected === 'string' && s.selected.length <= 512 ? s.selected : null, filter: s.filter === true };
+  const text = (v: unknown, max = MAX_TEXT): v is string => typeof v === 'string' && v.length <= max;
+  const r = (s.run && typeof s.run === 'object' ? s.run : {}) as Partial<Record<keyof RunStart, unknown>>;
+  return {
+    selected: text(s.selected) ? s.selected : null, filter: s.filter === true,
+    ...(text(s.selected) && text(r.run_id) && text(r.repo, MAX_PATH) ? { run: { run_id: r.run_id, repo: r.repo, started_at: text(r.started_at) ? r.started_at : null } } : {}),
+  };
 }
 
 /** Rex passes on whatever a caller gives, whatever `input_schema` says. */
@@ -135,9 +156,10 @@ export abstract class StepListBlock implements PluginBlock {
   private readonly unwatch: () => void;
   private term: Term | null = null;
   private lines: Line[] = [];
-  private selected: string | null;
-  /** The user selected it: only then is it saved, and only then does a second click open it. */
-  private chosen: boolean;
+  /** Null: there was never anything to select. */
+  private selection: Selection | null;
+  /** What Rex was last told to save. */
+  private kept: string;
   private readonly list = newList();
   /** What is lit. */
   private hover: Hover = null;
@@ -162,9 +184,9 @@ export abstract class StepListBlock implements PluginBlock {
     this.feed = deps.feed;
     this.navigator = deps.navigator;
     this.now = deps.now ?? Date.now;
-    this.selected = prefs.selected;
-    this.chosen = prefs.selected !== null;
+    this.selection = prefs.selected === null ? null : { key: prefs.selected, run: prefs.run, chosen: true, state: 'awaited' };
     this.filter = prefs.filter;
+    this.kept = JSON.stringify(this.save());
     this.panel = new CardPanel({
       feed: deps.feed, submit: deps.submit, now: this.now,
       view: (label, files, root) => this.navigator.view(ctx.id, label, files, root),
@@ -198,6 +220,10 @@ export abstract class StepListBlock implements PluginBlock {
   }
   /** Whether there is something to select also when there never was a daemon. */
   protected readonly worksOffline: boolean = false;
+  /** Whether the list would have this if it were still there. */
+  protected tells(_: Identity): boolean {
+    return this.feed.link === 'live';
+  }
 
   /** How to go where the entry leads, or why that is not possible. */
   private way(e: Entry, where: Where): Go | string {
@@ -320,7 +346,16 @@ export abstract class StepListBlock implements PluginBlock {
 
   /** Never the card: what is written or half confirmed on it ends with this process. */
   save(): Preferences {
-    return { selected: this.chosen ? this.selected : null, filter: this.filter };
+    const s = this.selection;
+    if (!s?.chosen || s.state === 'gone') return { selected: null, filter: this.filter };
+    return { selected: s.key, filter: this.filter, ...(s.run ? { run: { run_id: s.run.run_id, repo: s.run.repo, started_at: s.run.started_at ?? null } } : {}) };
+  }
+
+  private keep(): void {
+    const now = JSON.stringify(this.save());
+    if (now === this.kept) return;
+    this.kept = now;
+    this.ctx.checkpoint();
   }
 
   close(): void {
@@ -370,7 +405,6 @@ export abstract class StepListBlock implements PluginBlock {
         return this.decide(by);
       case 'toggle_filter':
         this.filter = !this.filter;
-        this.ctx.checkpoint();
         this.update();
         return { filter: this.views[Number(this.filter) as 0 | 1] };
       case 'refresh':
@@ -388,9 +422,13 @@ export abstract class StepListBlock implements PluginBlock {
     return this.lines.flatMap((l) => (l.selectable && l.entry ? [l.entry] : []));
   }
 
+  private isSelected(e: Entry | null): boolean {
+    return !!e && this.selection?.state === 'listed' && sameEntry(e, this.selection);
+  }
+
   /** The selected entry, if it is still listed. Never another one in its place. */
   private current(): Entry | null {
-    return this.entries().find((s) => s.key === this.selected) ?? null;
+    return this.entries().find((e) => this.isSelected(e)) ?? null;
   }
 
   private data(): object {
@@ -408,18 +446,18 @@ export abstract class StepListBlock implements PluginBlock {
   }
 
   private selectKey(key: unknown): object {
-    if (!this.entries().some((e) => e.key === key)) throw new MethodError('not_found', `${String(key)} is not in the list`);
-    this.select(key as string);
-    return { selected: this.selected };
+    const e = this.entries().find((x) => x.key === key);
+    if (!e) throw new MethodError('not_found', `${String(key)} is not in the list`);
+    this.select(e);
+    return { selected: e.key };
   }
 
-  private select(key: string): void {
+  private select(e: Entry): void {
     this.message = null;
-    if (key !== this.selected || !this.chosen) {
-      this.selected = key;
-      this.chosen = true;
-      this.ctx.emit('selection_changed', { key });
-      this.ctx.checkpoint();
+    if (!this.isSelected(e) || !this.selection?.chosen) {
+      this.selection = { key: e.key, run: e.run, chosen: true, state: 'listed' };
+      this.ctx.emit('selection_changed', { key: e.key });
+      this.keep();
     }
     this.follow();
     this.draw();
@@ -427,7 +465,7 @@ export abstract class StepListBlock implements PluginBlock {
 
   /** Put the cursor of the list on the selected entry. */
   private follow(): void {
-    const at = this.lines.findIndex((l) => l.selectable && l.entry?.key === this.selected);
+    const at = this.lines.findIndex((l) => l.selectable && this.isSelected(l.entry));
     if (at < 0 || at === this.list.cursor) return;
     this.list.cursor = at;
     this.list.scroll = Math.min(this.list.scroll, at); // of more lines than fit, the first ones show first
@@ -463,11 +501,11 @@ export abstract class StepListBlock implements PluginBlock {
 
   private move(by: 1 | -1): object {
     const all = this.entries();
-    const at = all.findIndex((e) => e.key === this.selected);
+    const at = all.findIndex((e) => this.isSelected(e));
     // With nothing selected, what is nearest to where the selection was.
     const to = at < 0 ? this.nearest() : all[Math.max(0, Math.min(all.length - 1, at + by))];
     // At either end there is no other entry to go to, but there may be more of this one to read.
-    if (to && (to !== all[at] || !this.within(by))) this.select(to.key);
+    if (to && (to !== all[at] || !this.within(by))) this.select(to);
     return { selected: this.current()?.key ?? null };
   }
 
@@ -503,7 +541,11 @@ export abstract class StepListBlock implements PluginBlock {
   }
 
   private nothing(): Outcome {
-    return { status: 'stale', message: this.selected && this.entries().length ? `${this.selected} is no longer in the list; choose another` : 'nothing is selected' };
+    const { selection: s } = this;
+    const all = this.entries();
+    if (!s || !all.length) return { status: 'stale', message: 'nothing is selected' };
+    const again = all.some((e) => e.key === s.key); // or another one by that name
+    return { status: 'stale', message: again ? `${s.key} is not the one that was selected any more; select it again` : `${s.key} is no longer in the list; choose another` };
   }
 
   /** Opens the card of exactly the selected gate and iteration. Deciding takes a person at the card. */
@@ -522,27 +564,12 @@ export abstract class StepListBlock implements PluginBlock {
   }
 
   private async arrived(r: Outcome): Promise<Outcome> {
-    if (r.status === 'stale') {
-      // Show what is true now. The next step is only marked: opening it takes another key.
-      await this.feed.refresh().catch(() => undefined);
-      if (!this.current()) {
-        const saved = this.chosen;
-        this.mark(this.nearest());
-        if (saved) this.ctx.checkpoint(); // or a restart would bring the old choice back
-      }
-    }
+    if (r.status === 'stale') await this.feed.refresh().catch(() => undefined); // to show what is true now
     this.busy = null;
     this.last = r;
     this.ctx.emit('opened', { status: r.status, message: r.message });
     this.say(r.message, r.status === 'focused');
     return r;
-  }
-
-  /** Select for the user, who did not choose it. */
-  private mark(e: Entry | null): void {
-    this.selected = e?.key ?? null;
-    this.chosen = false;
-    this.follow();
   }
 
   private say(text: string, ok: boolean): void {
@@ -589,7 +616,7 @@ export abstract class StepListBlock implements PluginBlock {
 
   private selectCursor(): void {
     const e = this.lines[this.list.cursor]?.entry;
-    if (e) this.select(e.key);
+    if (e) this.select(e);
   }
 
   private lineAt(m: Mouse): Line | null {
@@ -609,7 +636,7 @@ export abstract class StepListBlock implements PluginBlock {
     const line = this.lineAt(m);
     if (!line?.entry) return null;
     const { key } = line.entry;
-    const pill = moving || key === this.selected || this.hover?.key === key ? this.pill(line.entry) : null;
+    const pill = moving || this.isSelected(line.entry) || this.hover?.key === key ? this.pill(line.entry) : null;
     return { kind: pill && line.selectable && m.x >= r.x + r.w - pill.text.length ? 'button' : 'entry', key };
   }
 
@@ -629,7 +656,7 @@ export abstract class StepListBlock implements PluginBlock {
       if (this.within(m.wheel * Math.min(3, this.listRect().h))) return;
       const { cursor } = this.list;
       listWheel(this.list, this.lines, this.listRect().h, m.wheel);
-      if (this.list.cursor !== cursor) return this.selectCursor();
+      if (this.list.cursor !== cursor && this.current()) return this.selectCursor(); // it takes the selection along
       return this.draw();
     }
     if (m.y === this.scr.rows - 1 && !m.drag) {
@@ -646,8 +673,8 @@ export abstract class StepListBlock implements PluginBlock {
     if (m.release || m.button !== 0 || !at || !entry) return;
     const seen = this.pointer!.on;
     this.pointer!.on = entry;
-    const again = this.chosen && at.key === this.selected;
-    this.select(at.key);
+    const again = this.isSelected(entry) && !!this.selection?.chosen;
+    this.select(entry);
     if (!seen || !sameEntry(seen, entry)) return;
     const e = this.current();
     const pill = at.kind === 'button' && e ? this.pill(e) : null;
@@ -670,19 +697,25 @@ export abstract class StepListBlock implements PluginBlock {
   protected update(): void {
     this.panel.observe();
     this.observe();
-    this.lines = this.listed();
-    const all = this.entries();
-    // A selection that is gone stays gone until the user acts, so that a key pressed at that moment
-    // never opens what moved into its place. Only an empty list, or a first look, starts afresh.
-    if (!all.length && !this.chosen) this.selected = null;
-    if (this.selected === null && all.length && (this.feed.link === 'live' || (this.worksOffline && this.feed.link === 'offline'))) this.mark(all[0]!);
-    this.follow();
+    this.arrange();
     this.draw();
   }
 
-  /** The same list in lines for the size it has now. */
+  /** Lay the list out for the size it has now, and see whether what was selected is still there. */
   private arrange(): void {
     this.lines = this.listed();
+    const all = this.entries();
+    const s = this.selection;
+    const [first] = all;
+    // At a first look the first entry is marked for the user, who did not choose it.
+    if (!s) {
+      if (first && (this.feed.link === 'live' || (this.worksOffline && this.feed.link === 'offline'))) this.selection = { key: first.key, run: first.run, chosen: false, state: 'listed' };
+    } else if (s.state !== 'gone') {
+      const e = all.find((x) => sameEntry(x, s));
+      if (e) this.selection = { ...s, run: e.run, state: 'listed' };
+      else if (s.state === 'listed' || this.tells(s)) this.selection = { ...s, state: 'gone' };
+    }
+    this.keep();
     this.follow();
   }
 

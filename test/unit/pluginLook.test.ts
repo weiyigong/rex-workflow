@@ -515,6 +515,161 @@ describe('the first press on another entry than the one that the pointer came to
   });
 });
 
+describe('a selection that is gone is gone until somebody selects', () => {
+  const KEY = 'solo-1/land_gate@1';
+  const one = (over: Partial<RunSnapshot> = {}) => run('solo-1', [gate(), agent({ status: 'needs you' })], { started_at: ago(20), ...over });
+  const other = () => run('solo-2', [gate()], { started_at: ago(10) });
+  const state = (t: Setup) => path.join(t.rex.dir, 'state.json');
+  const restore = async (t: Setup, flavor: string, saved: object, options?: object) => {
+    fs.writeFileSync(state(t), JSON.stringify(saved));
+    await t.rex.request({ type: 'block.restore', block_id: 'back', flavor, dir: t.rex.dir, ...(options ? { options } : {}) });
+    await settle();
+    return t.attach('back', 80, 24);
+  };
+  /** Neither key does anything, however often, and then the arrow selects and Enter works. */
+  async function inert(t: Setup, b: Block, what: string) {
+    expect((await b.list()).selected, what).toBeNull();
+    expect(b.screen(), what).not.toContain('❯');
+    for (let i = 0; i < 2; i++) for (const [key, method] of [['\r', 'open_selected'], ['d', 'decide_selected'], ['c', 'focus_selected']] as const) await b.press(key, [{ method }]);
+    expect([t.went, t.started, (await b.list()).deciding, (await b.list()).selected], what).toEqual([[], [], null, null]);
+  }
+  const chosen = async (flavor: string, runs = [one(), other()]) => {
+    const t = await setupBlocks(runs, { now: () => NOW });
+    const b = await t.open('b', flavor, undefined, 80, 24);
+    await b.call('select', { key: KEY });
+    return { t, b };
+  };
+
+  it.each(FLAVORS)('when the same key comes back (%s)', async (flavor) => {
+    const { t, b } = await chosen(flavor);
+    t.daemon.remove('solo-1');
+    await settle();
+    await inert(t, b, 'gone');
+    t.daemon.push(one());
+    await settle();
+    expect((await b.list()).items.map((i: { key: string }) => i.key)).toContain(KEY);
+    await inert(t, b, 'back');
+    await b.press('j', [{ method: 'select_next' }]);
+    const { selected } = await b.list();
+    expect(selected).not.toBeNull();
+    await b.call('select', { key: KEY });
+    await b.press('d', [{ method: 'decide_selected' }]);
+    expect((await b.list()).deciding).toBe(KEY);
+  });
+
+  it.each(FLAVORS.flatMap((f) => ([['another repository', { repo: '/other' }], ['another start', { started_at: ago(1) }]] as const).map(([what, over]) => [f, what, over] as const)))('when another run has its id, though nothing was ever seen without it (%s, %s)', async (flavor, what, over) => {
+    const { t, b } = await chosen(flavor);
+    t.daemon.push(one(over));
+    await settle();
+    await inert(t, b, what);
+    expect(await b.call('open_selected')).toMatchObject({ status: 'stale', message: expect.stringContaining(KEY) });
+    await b.call('select', { key: KEY });
+    await b.press('d', [{ method: 'decide_selected' }]);
+    expect((await b.list()).deciding).toBe(KEY);
+  });
+
+  it('for a run, one that stalled, and one that ended, as well', async () => {
+    const index: Record<string, RunIndexEntry> = { old: { run_id: 'old', repo: '/repo', workflow: 'wf', status: 'ended', started_at: ago(99) } };
+    const stalled = (at: string) => run('st', [{ id: 'x', status: 'fail' }], { state: 'paused', detail: 'stalled', started_at: at });
+    const t = await setupBlocks([one(), stalled(ago(30))], { now: () => NOW, discovery: { readIndex: () => ({ ...index }), pollMs: 10_000 } });
+    const b = await t.open('b', 'home', undefined, 80, 40);
+    for (const [key, change] of [
+      ['run:solo-1', () => t.daemon.push(one({ started_at: ago(1) }))], ['stalled:st', () => t.daemon.push(stalled(ago(2)))],
+      ['recent:old', () => { index.old = { ...index.old!, started_at: ago(50) }; return b.call('refresh'); }],
+    ] as const) {
+      await b.call('select', { key });
+      await change();
+      await settle();
+      await inert(t, b, key);
+    }
+  });
+
+  it('when the filter hid it, when the daemon was started again, and when all that needed somebody was done', async () => {
+    const hidden = await chosen('needs_you');
+    await hidden.b.call('select', { key: 'solo-1/coder@1' });
+    for (let i = 0; i < 2; i++) await hidden.b.call('toggle_filter');
+    expect(hidden.b.screen()).toContain('coder');
+    await inert(hidden.t, hidden.b, 'filter');
+
+    const again = await chosen('needs_you');
+    await drop(again.t);
+    expect((await again.b.list()).selected).toBe(KEY); // what was said last
+    again.t.daemon.runs = [other()];
+    again.t.daemon.up = true;
+    await vi.waitFor(() => expect(again.t.feed.link).toBe('live'));
+    await settle();
+    again.t.daemon.push(one());
+    await settle();
+    await inert(again.t, again.b, 'daemon');
+
+    // Also one that nobody chose: it was only the first one.
+    const t = await setupBlocks([one()], { now: () => NOW });
+    const b = await t.open('b', 'needs_you', undefined, 80, 24);
+    expect((await b.list()).selected).toBe(KEY);
+    t.daemon.remove('solo-1');
+    await settle();
+    t.daemon.push(other());
+    await settle();
+    await inert(t, b, 'empty');
+  });
+
+  it('the wheel only scrolls then, and the arrow goes to what is nearest to where it was', async () => {
+    const runs = Array.from({ length: 9 }, (_, i) => run(`solo-${i + 1}`, [gate()], { started_at: ago(20 - i) }));
+    const t = await setupBlocks(runs, { now: () => NOW });
+    const b = await t.open('b', 'needs_you', undefined, 80, 10);
+    await b.call('select', { key: 'solo-4/land_gate@1' });
+    t.daemon.remove('solo-4');
+    await settle();
+    await b.type('j');
+    expect((await b.list()).selected).toBe('solo-5/land_gate@1');
+    t.daemon.remove('solo-5');
+    await settle();
+    await b.type('\x1b[<65;6;4M\x1b[<65;6;4M\x1b[<65;6;4M');
+    expect(b.screen()).toContain('solo-9');
+    await inert(t, b, 'wheel');
+  });
+
+  it('is saved as what it is: over a restart it is found again, and neither one that was gone nor another run of its id is', async () => {
+    const { t, b } = await chosen('needs_you');
+    const snapshot = async () => { await t.rex.request({ type: 'block.snapshot', block_id: 'b', dir: t.rex.dir }); return JSON.parse(fs.readFileSync(state(t), 'utf8')); };
+    const saved = await snapshot();
+    expect(saved).toEqual({ selected: KEY, filter: false, run: { run_id: 'solo-1', repo: '/repo', started_at: ago(20) } });
+    const count = b.checkpoints();
+    t.daemon.push(one({ repo: '/other' }));
+    await settle();
+    expect(b.checkpoints()).toBe(count + 1);
+    expect(await snapshot()).toEqual({ selected: null, filter: false });
+    for (const [what, runs, state, want] of [
+      ['the same', [one()], saved, KEY], ['another start', [one({ started_at: ago(3) })], saved, null], ['gone', [other()], saved, null],
+      ['of an earlier version', [one({ started_at: ago(3) })], { selected: KEY, filter: false }, KEY],
+      ['not to be trusted', [one()], { selected: KEY, filter: false, run: { run_id: 5, repo: [] } }, KEY],
+    ] as const) for (const flavor of FLAVORS) {
+      const u = await setupBlocks([...runs], { now: () => NOW });
+      const back = await restore(u, flavor, state);
+      expect((await back.list()).selected, `${what} ${flavor}`).toBe(want);
+      if (what !== 'gone') continue;
+      u.daemon.push(one());
+      await settle();
+      await inert(u, back, what);
+    }
+  });
+
+  it('what was saved waits for the first list: for the daemon, and for an ended run of the Monitor', async () => {
+    const saved = { selected: KEY, filter: true, run: { run_id: 'solo-1', repo: '/repo', started_at: ago(20) } };
+    for (const flavor of ['needs_you', 'home']) {
+      const t = await setupBlocks([one()], { now: () => NOW });
+      t.daemon.up = false;
+      const b = await restore(t, flavor, saved);
+      await vi.waitFor(() => expect(t.feed.link).toBe('offline'));
+      t.daemon.up = true;
+      await vi.waitFor(async () => expect((await b.list()).selected).toBe(KEY));
+    }
+    const t = await setupBlocks([one({ state: 'ended', detail: 'completed' })], { now: () => NOW });
+    const b = await restore(t, 'monitor', saved, { run: 'solo-1' });
+    expect((await b.list()).selected).toBe(KEY);
+  });
+});
+
 describe('Home', () => {
   let tmp: string;
   let repo: string;

@@ -361,22 +361,23 @@ describe('Needs You', () => {
     expect(t.rex.logs).toEqual([]);
   });
 
-  it('refuses a step that is gone, marks the nearest, and opens that only when asked again', async () => {
+  it('refuses a step that is gone, however often it is asked, and opens the nearest only once it was selected', async () => {
     const t = await setup([r1(), r2()]);
     const b = await t.open('b', 'needs_you');
     await b.call('select', { key: 'r1/gate@2' });
     const checkpoints = b.checkpoints();
     t.daemon.push(r1([DONE, BLOCKED]));
     await settle();
-    expect(b.checkpoints()).toBe(checkpoints);
     expect((await b.list()).selected).toBeNull();
     expect(b.screen()).not.toContain('❯');
-    expect(await b.go('open_selected')).toMatchObject({ status: 'stale', message: expect.stringContaining('r1/gate@2') });
+    for (let i = 0; i < 2; i++) expect(await b.go('open_selected')).toMatchObject({ status: 'stale', message: expect.stringContaining('r1/gate@2') });
     expect(t.went).toEqual([]);
-    expect((await b.list()).selected).toBe('r1/coder@1');
+    expect((await b.list()).selected).toBeNull();
     // The old choice is not what a restart may bring back.
     expect(b.checkpoints()).toBe(checkpoints + 1);
     expect(b.block.save()).toEqual({ selected: null, filter: false });
+    await b.type('j');
+    expect((await b.list()).selected).toBe('r1/coder@1');
     await b.go('open_selected');
     expect(t.went).toEqual([['open', 'b', 'r1/coder@1']]);
   });
@@ -498,7 +499,7 @@ describe('what is saved', () => {
     await b.call('select', { key: 'r2/loop@1' });
     await t.rex.request({ type: 'block.snapshot', block_id: 'b', dir: t.rex.dir });
     const { default: fs } = await import('node:fs');
-    expect(JSON.parse(fs.readFileSync(`${t.rex.dir}/state.json`, 'utf8'))).toEqual({ selected: 'r2/loop@1', filter: false });
+    expect(JSON.parse(fs.readFileSync(`${t.rex.dir}/state.json`, 'utf8'))).toEqual({ selected: 'r2/loop@1', filter: false, run: { run_id: 'r2', repo: '/repo', started_at: '2026-01-02T00:00:00.000Z' } });
     await t.rex.request({ type: 'block.restore', block_id: 'again', flavor: 'needs_you', dir: t.rex.dir });
     await settle();
     expect((await t.rex.call('again', 'list')).result.selected).toBe('r2/loop@1');

@@ -288,6 +288,22 @@ describe('files that are not as they should be', () => {
 });
 
 describe('what Home opens', () => {
+  it('not a workflow that was made anew where the selected one was deleted, but still one that was edited', async () => {
+    const file = save('plan');
+    const { t, b, index, select } = await home({ discovery: { pollMs: 10_000 } });
+    await select(`wf:${file}`);
+    fs.renameSync(save('new', { ...generateWorkflow('solo'), description: 'edited' }), file); // as the editor saves
+    await b.call('refresh');
+    expect((await b.list()).selected).toBe(`wf:${file}`);
+    fs.rmSync(file);
+    await b.call('refresh');
+    save('plan');
+    await b.call('refresh');
+    expect(b.screen()).toContain('✓ plan');
+    for (const key of ['\r', 'e']) await b.press(key, [{ method: key === 'e' ? 'edit_selected' : 'open_selected' }]);
+    expect([t.started, (await b.list()).selected, index]).toEqual([[], null, {}]);
+  });
+
   it('never the same action in another repository, when that one ran last meanwhile', async () => {
     for (const r of [repo, other]) save('w', undefined, r);
     const { t, b, index, keys, select } = await home({ options: {}, index: [entry('a')] });
@@ -381,17 +397,21 @@ describe('what Home saves', () => {
     const before = b.checkpoints();
     await select(`wf:${file}`);
     expect(b.checkpoints()).toBe(before + 1);
-    expect(await b.call('toggle_filter')).toEqual({ filter: 'runs' });
-    expect(b.checkpoints()).toBe(before + 2);
-    expect(await keys()).toEqual(['r1/gate@1', 'run:r1']);
-    await t.rex.request({ type: 'block.snapshot', block_id: 'h', dir: t.rex.dir });
-    const text = fs.readFileSync(path.join(t.rex.dir, 'state.json'), 'utf8');
-    expect(JSON.parse(text)).toEqual({ selected: `wf:${file}`, filter: true });
-    await b.call('toggle_filter');
-    await t.rex.request({ type: 'block.snapshot', block_id: 'h', dir: t.rex.dir });
+    const saved = async () => {
+      await t.rex.request({ type: 'block.snapshot', block_id: 'h', dir: t.rex.dir });
+      return JSON.parse(fs.readFileSync(path.join(t.rex.dir, 'state.json'), 'utf8'));
+    };
+    expect(await saved()).toEqual({ selected: `wf:${file}`, filter: false });
     await t.rex.request({ type: 'block.restore', block_id: 'again', flavor: 'home', options: { repo }, dir: t.rex.dir });
     await settle();
     expect((await t.rex.call('again', 'list')).result).toMatchObject({ selected: `wf:${file}`, filter: 'all' });
+    // The filter hides it, and so it is no longer selected, whatever is shown later.
+    expect(await b.call('toggle_filter')).toEqual({ filter: 'runs' });
+    expect(b.checkpoints()).toBe(before + 2);
+    expect(await keys()).toEqual(['r1/gate@1', 'run:r1']);
+    expect(await saved()).toEqual({ selected: null, filter: true });
+    await b.call('toggle_filter');
+    expect(await b.list()).toMatchObject({ selected: null, filter: 'all' });
   });
 
   it('shows the keys that work now, and names editing only here', async () => {

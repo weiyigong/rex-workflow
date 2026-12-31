@@ -17,7 +17,7 @@ import { runSummary } from './monitor.ts';
 import type { Program } from './navigator.ts';
 import { type Waiting, activeRepos, namesOf, needLines, waiting } from './needsYou.ts';
 import type { BlockContext } from './rexProtocol.ts';
-import { type BlockDeps, type Entry, type Go, type Line, StepListBlock } from './stepList.ts';
+import { type BlockDeps, type Entry, type Go, type Identity, type Line, StepListBlock } from './stepList.ts';
 
 interface Row {
   mark: string;
@@ -79,6 +79,11 @@ export class HomeBlock extends StepListBlock {
   override close(): void {
     this.found.stop();
     super.close();
+  }
+
+  /** What is in files is known from the first look on. */
+  protected override tells(what: Identity): boolean {
+    return super.tells(what) || (this.feed.link === 'offline' && /^(wf|create|recent):/.test(what.key));
   }
 
   protected override async refresh(): Promise<object> {

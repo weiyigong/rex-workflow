@@ -8,7 +8,7 @@ import { signalHelp } from '../schema/signal.ts';
 import { type Step, isLive, isPendingGate, paneOf } from './navigator.ts';
 import { byStart } from './needsYou.ts';
 import type { BlockContext } from './rexProtocol.ts';
-import { type BlockDeps, type Line, StepListBlock, stepEntry } from './stepList.ts';
+import { type BlockDeps, type Identity, type Line, StepListBlock, stepEntry } from './stepList.ts';
 
 export function monitorSteps(run: RunSnapshot, all: boolean): Step[] {
   // Follows a step through its iterations. Not a decision: the next one is another, as in Needs You.
@@ -58,6 +58,11 @@ export class MonitorBlock extends StepListBlock {
   private shown(): RunSnapshot[] {
     if (this.runId) return [...this.feed.runs.values()].filter((r) => r.run_id === this.runId);
     return [...this.feed.runs.values()].filter((r) => r.state !== 'ended').sort(byStart);
+  }
+
+  /** A run that ended is asked for by itself, and comes later. */
+  protected override tells(what: Identity): boolean {
+    return super.tells(what) && (!this.runId || this.shown().length > 0);
   }
 
   protected override observe(): void {
