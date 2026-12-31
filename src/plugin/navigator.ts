@@ -41,13 +41,13 @@ export function stepToShow(run: RunSnapshot): Step | null {
 
 export const stepName = (s: Step): string => `${s.node.label || s.node.id} · iter ${s.node.iter} of ${s.run.run_id}`;
 
-/** The agent pane that `open` goes to, if the step has one. */
-export const paneOf = (n: NodeView): string | null => (n.type === 'agent' ? (n.block_id ?? null) : null);
-
-/** Holds that say that this pane is gone, or that the agent in it is. The step keeps the id of the pane. */
+/** Holds that say that the pane of an agent is gone, or that the agent in it is. The step keeps the id of the pane. */
 const PANE_GONE: ReadonlySet<string> = new Set<HoldReason>(['dead_agent', 'missing_attach']);
-/** That pane as long as nothing says that it is gone. `open` tries the other ones, too: a pane may be back. */
-export const openPaneOf = (n: NodeView): string | null => (n.holds?.some((h) => PANE_GONE.has(h.reason)) ? null : paneOf(n));
+/**
+ * The agent pane that `open` goes to, if the step has one and nothing says that it is gone. Where the agent is gone, its
+ * pane can still be there with a shell in it, which is not what the user asked for.
+ */
+export const openPaneOf = (n: NodeView): string | null => (n.type !== 'agent' || n.holds?.some((h) => PANE_GONE.has(h.reason)) ? null : (n.block_id ?? null));
 
 export function focusTargetOf(n: NodeView): FocusTarget {
   const at = { node_id: n.id, iter: n.iter };
@@ -80,7 +80,7 @@ export class Navigator {
 
   /** An agent's pane while there is one; else the step in the canvas. */
   async open(from: string, s: Step): Promise<Outcome> {
-    const pane = paneOf(s.node);
+    const pane = openPaneOf(s.node);
     if (pane) {
       const r = await this.rex.jump(from, pane);
       if (r.status === 'focused') return { status: 'focused', message: `opened ${stepName(s)}`, block_id: pane };

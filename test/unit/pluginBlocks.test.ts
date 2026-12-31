@@ -546,7 +546,7 @@ describe('the Monitor', () => {
       expect(row()).toMatch(/ canvas$/);
       expect(b.screen()).toContain('pane block:b is gone');
       expect(b.lines().at(-1)).toMatch(/^ enter canvas · f /);
-      // Asked to open it, it tries the pane all the same: it may be back.
+      // Where the navigator goes with it is under `navigation`.
       await b.go('open_selected');
       expect(t.went.at(-1)).toEqual(['open', flavor, gone]);
       await b.call('select', { key: there });
@@ -661,6 +661,25 @@ describe('navigation', () => {
     await c.nav.open('b', step(BLOCKED));
     expect(c.calls.map((x) => x[0])).toEqual(['jump', 'focus']);
     expect((await navigator({}, { status: 'stale' }).nav.open('b', step(GATE)))).toMatchObject({ status: 'stale', message: 'Plan gate · iter 2 of r1 no longer needs you' });
+  });
+
+  it.each(['dead_agent', 'missing_attach'])('an agent whose pane is said to be gone: the canvas, also where a shell is left in that pane (%s)', async (reason) => {
+    const gone = { ...BLOCKED, holds: [{ id: 'h', reason, detail: 'gone' }] } as Partial<NodeView>;
+    const a = navigator({ status: 'focused' });
+    expect(await a.nav.open('b', step(gone))).toMatchObject({ status: 'focused', block_id: 'block:canvas', message: 'showing Coder · iter 1 of r1 in its canvas' });
+    expect(a.calls.map((x) => x[0])).toEqual(['focus']);
+    // As the row and the footer of the Monitor say it.
+    const m = navigator({ status: 'focused' });
+    const t = await setup([r1([gone])], (where, s) => m.nav[where as 'open' | 'canvas']('m', s));
+    const b = await t.open('m', 'monitor');
+    expect(b.lines().at(-1)).toMatch(/^ enter canvas · /);
+    await b.press('\r', [{ method: 'open_selected' }]);
+    expect((await b.list()).last).toMatchObject({ status: 'focused', block_id: 'block:canvas' });
+    expect(m.calls.map((x) => x[0])).toEqual(['focus']);
+    // Another hold says nothing of the pane.
+    const other = navigator({ status: 'focused' });
+    await other.nav.open('b', step({ ...BLOCKED, holds: [{ id: 'h', reason: 'loop_exhausted', detail: '' }] }));
+    expect(other.calls).toEqual([['jump', 'b', 'block:coder']]);
   });
 
   it('does not ask for what cannot be shown', async () => {
