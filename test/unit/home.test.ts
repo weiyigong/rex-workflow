@@ -1328,6 +1328,108 @@ describe('Home navigation and actions', () => {
   });
 });
 
+describe('a selected row that goes away', () => {
+  const A = 'solo-1220-1100-aaaa';
+  const B = 'solo-1220-1000-bbbb';
+  const gate = (over: Partial<NodeView> = {}): Partial<NodeView> => ({ id: 'land_gate', type: 'gate', status: 'waiting on you', ...over });
+  const twoGates = () => {
+    const ctx = home({ index: [entry(A, repo), entry(B, repo, { started_at: '2026-12-20T10:00:00Z' })], snaps: [snap(A, repo, [gate()]), snap(B, repo, [gate()])] });
+    dump(ctx.a);
+    /** The first gate is decided somewhere else: the same gate of the other run takes its row. */
+    const decided = () => ctx.a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: snap(A, repo, [gate({ status: 'approved', finished_at: '2026-12-20T11:30:00Z' })]) });
+    return { ...ctx, decided };
+  };
+  const rowOf = (a: any, text: string) => dump(a).findIndex((l) => l.includes('land_gate') && l.includes(text));
+  const onB = { kind: 'canvas', runId: B, focus: { node_id: 'land_gate', iter: 1, pending_gate: true } };
+
+  it('Enter opens nothing in its place, and says what is gone', async () => {
+    const { a, decided } = twoGates();
+    decided();
+    await a.onKey(named('enter'));
+    expect([a.closed, a.result]).toEqual([false, { kind: 'quit' }]);
+    expect(dump(a).at(-1)).toMatch(/land_gate.*aaaa is no longer in the list: choose another/);
+    // Nor after the list was read again.
+    a.refresh();
+    await a.onKey(named('enter'));
+    expect(a.closed).toBe(false);
+  });
+
+  it.each([['down', named('down')], ['up', named('up')], ['j', ch('j')], ['k', ch('k')]])('the first move (%s) selects the nearest row and opens nothing; Enter then opens that', async (_name, key) => {
+    const { a, decided } = twoGates();
+    decided();
+    await a.onKey(key);
+    expect(a.closed).toBe(false);
+    await a.onKey(named('enter'));
+    expect(a.result).toEqual(onB);
+  });
+
+  it('a click where it was only selects what is there now; the next click opens that', async () => {
+    const { a, decided } = twoGates();
+    const y = rowOf(a, 'aaaa');
+    decided();
+    expect(rowOf(a, 'bbbb')).toBe(y);
+    a.onMouse(click(10, y));
+    await Promise.resolve();
+    expect(a.closed).toBe(false);
+    a.onMouse(click(10, y));
+    await Promise.resolve();
+    expect(a.result).toEqual(onB);
+  });
+
+  it.each(['e', 'r'])('%s does nothing to the workflow that takes the place of a removed one', async (key) => {
+    gitRepo();
+    const alpha = writeWorkflow('alpha', generateWorkflow('solo'));
+    writeWorkflow('beta', generateWorkflow('solo'));
+    const { a } = home({ opts: { detect: only('claude') } });
+    await select(a, 'alpha');
+    fs.rmSync(alpha);
+    a.refresh();
+    await a.onKey(ch(key));
+    expect([a.closed, a.mode.kind]).toEqual([false, 'normal']);
+    expect(dump(a).at(-1)).toContain('alpha is no longer in the list: choose another');
+  });
+
+  it('is selected again when it comes back', async () => {
+    const { a, decided } = twoGates();
+    decided();
+    a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: snap(A, repo, [gate()]) });
+    await a.onKey(named('enter'));
+    expect(a.result).toEqual({ ...onB, runId: A });
+  });
+
+  it('the wheel scrolls and selects nothing, and no update takes the list back', async () => {
+    const { a } = twoGates();
+    a.scr.resize(100, 8);
+    dump(a);
+    for (let i = 0; i < 3; i++) a.onMouse({ ...click(5, 4), wheel: 1 });
+    const seen = dump(a);
+    expect(seen.join('\n')).not.toContain('land_gate');
+    a.refresh();
+    expect(dump(a)).toEqual(seen);
+    await a.onKey(named('enter'));
+    expect(a.result).toEqual({ ...onB, runId: A });
+  });
+
+  it('stays gone when Home comes back from what it opened', async () => {
+    const { a, term } = twoGates();
+    const session = async (key: Key) => {
+      a.closed = true;
+      const p = a.run();
+      await vi.waitFor(() => expect(term.listenerCount('key')).toBe(1));
+      term.emit('key', key);
+      return p;
+    };
+    expect(await session(named('enter'))).toMatchObject({ kind: 'canvas', runId: A });
+    // Decided in that canvas.
+    a.snaps.set(A, snap(A, repo, [gate({ status: 'approved' })]));
+    a.connect = async () => { throw new Error('gone'); };
+    const p = session(named('enter'));
+    await vi.waitFor(() => expect(dump(a).at(-1)).toContain('is no longer in the list'));
+    term.emit('key', ch('q'));
+    expect(await p).toEqual({ kind: 'quit' });
+  });
+});
+
 describe('HomeApp.run()', () => {
   const tick = () => new Promise((r) => setImmediate(r));
 
