@@ -203,7 +203,6 @@ export class CanvasBlock implements PluginBlock {
     if (this.closed) return;
     const { feed, app } = this;
     const live = feed.link === 'live';
-    app.setLink(feed.link, feed.seenAt);
     if (live && !this.run) this.attachTo(this.activeRun());
     const found = this.run ? feed.runs.get(this.run) : undefined;
     const s = found && this.isMine(found) ? found : undefined;
@@ -213,6 +212,7 @@ export class CanvasBlock implements PluginBlock {
       if (s !== this.fed && !(this.fed && sameRun(s, this.fed) && isOlder(s, this.fed))) this.show(s);
     } else if (live && found) this.lose();
     else if (live && this.run) void this.seek(this.run);
+    app.setLink(feed.link, feed.seenAt); // after the run, which is as it is now only then
     const run = app.snapshot;
     if (run) {
       this.link ??= new CanvasLink({ run_id: run.run_id, canvas_id: this.ctx.id, connect: this.deps.join, focus: (e) => this.focus(e, e.snapshot), fault: (e) => this.fault(e) });

@@ -602,6 +602,44 @@ describe('a canvas that runs', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('stands still while the daemon does not answer: no time goes on, no spinner turns and nothing is written for them', async () => {
+    const m = running(CODING);
+    const [one, two] = [m.ipc(), m.ipc()];
+    vi.mocked(connectDaemon).mockResolvedValueOnce(one as never);
+    const done = m.a.run();
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(m.shown()).toContain(' 5s ');
+    one.call.mockRejectedValue(new Error('gone'));
+    vi.mocked(connectDaemon).mockRejectedValue(new Error('none'));
+    await vi.advanceTimersByTimeAsync(5000);
+    // It was heard last five seconds after the start, and that is what is on the screen.
+    const heard = new Date(T0 + 5000).toTimeString().slice(0, 5);
+    expect(m.shown().split('\n')[0]).toContain(`○ offline · ${heard}`);
+    for (const listView of [false, true]) {
+      m.a.listView = listView;
+      m.a.render();
+      const seen = m.shown();
+      expect(seen).toContain(' 5s');
+      expect(seen).not.toMatch(SPIN);
+      m.written();
+      await vi.advanceTimersByTimeAsync(4000); // until it tries again
+      expect(m.shown()).toBe(seen);
+      expect(m.written()).toBe('');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(m.shown().split('\n').slice(1, -1)).toEqual(seen.split('\n').slice(1, -1));
+    }
+    vi.mocked(connectDaemon).mockResolvedValueOnce(two as never);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(m.shown().split('\n')[0]).toContain('● live');
+    const [, now] = / (\d+)s/.exec(m.shown().split('\n').slice(1).join('\n'))!;
+    expect(Number(now)).toBe(Math.floor((Date.now() - T0) / 1000));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(m.shown()).toContain(` ${Number(now) + 1}s`);
+    expect(m.written()).toMatch(SPIN);
+    m.a.quit();
+    await done;
+  });
+
   it('replays nothing after a lost connection', async () => {
     const waiting = (sent: O['sent']) => snap({ code: { status: 'quiet' } }, { sent });
     const m = running(waiting([['start.out->code']]));

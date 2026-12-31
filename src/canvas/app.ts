@@ -151,6 +151,12 @@ const IDLE_LOOK_MS = 5000;
 const LAST_WORD_MS = 3000;
 const CLOSED = Symbol('canvas closed');
 
+/**
+ * The clock of whoever is at the canvas: for what they press, what they are told, and how often something is looked at.
+ * How long anything of the run takes goes by another one, which can stand still (`runNow`).
+ */
+const userNow = (): number => Date.now();
+
 /** What is wrong with the run's notifications, in one line; null when nothing is. `brief`: only that something is. */
 export function hookTrouble({ hooks: h, run_id }: Pick<RunSnapshot, 'hooks' | 'run_id'>, brief = false): string | null {
   if (!h) return null;
@@ -188,7 +194,7 @@ export class CanvasApp {
   private allRoutes = false;
   /** Does the daemon answer? In a host that says so. */
   private link: LinkState = 'live';
-  /** When it was last heard. */
+  /** When it was last heard, by its `hello` or a run that it pushed. A host says that, too. */
   private seenAt: number | null = null;
   private mode: Mode = { kind: 'normal' };
   private message: { text: string; error: boolean; at: number } | null = null;
@@ -245,7 +251,7 @@ export class CanvasApp {
   private pauseRequested = false;
   /** The keys on the last row, where a click presses them. */
   private spots: HintSpot[] = [];
-  private readonly gesture = new GestureTracker<Pressed>({ now: Date.now, doubleMs: DOUBLE_CLICK_MS, key: (t) => (t ? `${t.kind} ${t.id}` : '') });
+  private readonly gesture = new GestureTracker<Pressed>({ now: userNow, doubleMs: DOUBLE_CLICK_MS, key: (t) => (t ? `${t.kind} ${t.id}` : '') });
   /** Agent panes that still exist (drawn with ↗). */
   private openPanes: ReadonlySet<string> = new Set();
   /** The user went from here to an agent pane: keep the selection for their return. */
@@ -262,7 +268,7 @@ export class CanvasApp {
     this.shown = !host;
     this.rex = host?.rex ?? new RexClient();
     this.canvasId = host?.block ?? (process.env.REX_BLOCK || randomUUID());
-    this.desk = new DecisionDesk(host?.submit ?? ((params) => this.ipc.call('gate_decide', params)), Date.now, () => this.simulated);
+    this.desk = new DecisionDesk(host?.submit ?? ((params) => this.ipc.call('gate_decide', params)), userNow, () => this.simulated);
     if (!host) {
       this.term = new Term(process.stdin, process.stdout, { releases: true });
       return;
@@ -342,7 +348,7 @@ export class CanvasApp {
           await this.lookAtPanes();
           try {
             await this.ipc.call('hello', { protocol: PROTOCOL_VERSION, client: 'canvas' }, 3000);
-            this.setLink('live', Date.now());
+            this.setLink('live', userNow());
           } catch {
             this.setLink('offline', this.seenAt);
             try {
@@ -350,9 +356,8 @@ export class CanvasApp {
               if (this.closed) return c.close();
               this.ipc.close();
               this.ipc = c;
-              this.motion.rebase();
               await subscribe(c);
-              this.setLink('live', Date.now());
+              this.setLink('live', userNow());
             } catch (e) {
               this.flash(e instanceof DaemonVersionError ? e.message : 'daemon not reachable; retrying…', true);
             }
@@ -390,13 +395,13 @@ export class CanvasApp {
       setInterval(() =>
         this.guard(() => {
           let changed = this.maybeFollow();
-          if (this.message && Date.now() - this.message.at > 6000) {
+          if (this.message && userNow() - this.message.at > 6000) {
             this.message = null;
             changed = true;
           }
           if (this.mode.kind === 'log' && this.mode.view.poll()) changed = true;
           if (this.lookAgain()) changed = true;
-          if (changed || this.ticking() || this.minuteOf(Date.now()) !== this.minute) this.render();
+          if (changed || this.ticking() || this.minuteOf(this.runNow()) !== this.minute) this.render();
         }),
       1000),
       setInterval(() => void this.viewer?.tick(), VIEWER_TICK_MS),
@@ -660,10 +665,21 @@ export class CanvasApp {
     this.render();
   }
 
+  /**
+   * The clock of the run: for how long anything in it takes, waits or moves. Nobody knows how that goes on while the daemon
+   * does not answer, so it stands still at when that was last heard. What the user does goes by `userNow`.
+   */
+  private runNow(): number {
+    return this.link === 'live' ? userNow() : (this.seenAt ?? userNow());
+  }
+
   /** Whether the daemon answers, and when it was last heard. */
   setLink(link: LinkState, seenAt: number | null): void {
     if (this.closed) return;
     const same = this.link === link && (link === 'live' || this.seenAt === seenAt);
+    // What happened while nobody told of it is no news when it is told, which is before this says `live` again.
+    if (this.link === 'live' && link !== 'live') this.motion.rebase();
+    else if (this.link !== 'live' && link === 'live' && this.snap) this.motion.observe(this.snap, userNow());
     this.link = link;
     this.seenAt = seenAt;
     if (!same) this.guard(() => this.render());
@@ -678,6 +694,7 @@ export class CanvasApp {
 
   private update(s: RunSnapshot, focus?: FocusTarget): void {
     if (this.closed) return;
+    if (!this.host) this.seenAt = userNow(); // the daemon says it
     const first = !this.snap;
     const replaced = !!this.snap && !sameRun(this.snap, s);
     const prev = new Map((this.snap?.nodes ?? []).map((n) => [n.id, n.status]));
@@ -689,9 +706,9 @@ export class CanvasApp {
       this.select(null);
       this.follow = this.pendingUrgent = null;
       this.pauseRequested = false;
-      this.message = { text: OTHER_RUN, error: true, at: Date.now() };
+      this.message = { text: OTHER_RUN, error: true, at: userNow() };
     }
-    this.motion.observe(s, Date.now());
+    this.motion.observe(s, this.runNow());
     this.facts.refresh();
     if (this.live && s.nodes.some((n) => n.block_id && !this.openPanes.has(n.block_id) && prev.get(n.id) !== n.status)) void this.refreshPanes();
     this.setRows();
@@ -751,7 +768,7 @@ export class CanvasApp {
       this.mode = { kind: 'normal' };
       if (open?.phase.kind === 'writing') {
         this.wrote = true;
-        if (!gate) this.message = { text: WROTE, error: false, at: Date.now() };
+        if (!gate) this.message = { text: WROTE, error: false, at: userNow() };
       }
       if (gate) this.openCard(n, { guarded: true });
     } else card!.armGuard();
@@ -759,7 +776,7 @@ export class CanvasApp {
     this.select(n.id);
     this.away = false;
     this.pendingUrgent = null;
-    this.lastInputAt = Date.now();
+    this.lastInputAt = userNow();
     this.render();
     return true;
   }
@@ -896,7 +913,7 @@ export class CanvasApp {
     if (!urgent || !URGENT.has(urgent.status) || this.current() === urgent.id) this.pendingUrgent = null;
     if (this.unbound) return false;
     // The demo has one scripted prompt at a time, which its Enter hint is about.
-    if (this.mode.kind !== 'normal' || (!this.simulated && Date.now() - this.lastInputAt < AUTO_SELECT_IDLE_MS)) return false;
+    if (this.mode.kind !== 'normal' || (!this.simulated && userNow() - this.lastInputAt < AUTO_SELECT_IDLE_MS)) return false;
     const was = this.current();
     const cur = this.selected();
     const held = this.follow === null ? undefined : this.node(this.follow);
@@ -954,7 +971,7 @@ export class CanvasApp {
   }
 
   flash(text: string, error = false): void {
-    this.message = { text, error, at: Date.now() };
+    this.message = { text, error, at: userNow() };
     this.render();
   }
 
@@ -981,7 +998,7 @@ export class CanvasApp {
   private draw(): void {
     const scr = this.scr;
     const p = this.p;
-    const now = Date.now();
+    const now = this.runNow();
     scr.clear();
     this.facts.begin();
     this.minute = this.minuteOf(now);
@@ -1050,7 +1067,7 @@ export class CanvasApp {
     if (this.mode.kind === 'card' && !this.inline) this.mode.card.draw(scr, p);
     if (this.mode.kind === 'file') this.mode.view.draw(scr, p);
     if (this.mode.kind === 'panes') this.mode.picker.draw(scr, p);
-    if (this.mode.kind === 'log') this.mode.view.draw(scr, p, { x: 0, y: 2, w: scr.cols, h: scr.rows - 3 });
+    if (this.mode.kind === 'log') this.mode.view.draw(scr, p, { x: 0, y: 2, w: scr.cols, h: scr.rows - 3 }, now);
     this.paintMotion(now);
     const area = this.graphRect();
     const spr = this.pixels.frame(this.listView ? null : this.graph, this.seen, this.view, p, { cols: area.w, rows: area.h, left: area.x, top: area.y }, this.overlayOpen());
@@ -1062,7 +1079,7 @@ export class CanvasApp {
   }
 
   /** What the Inspector says about step `n`. `decision`: one that is being made in it. */
-  private inspect(n: NodeView, now = Date.now(), decision?: DecisionModel): StepInspectorModel {
+  private inspect(n: NodeView, now = this.runNow(), decision?: DecisionModel): StepInspectorModel {
     const snap = this.snap!;
     let open = decision ?? null;
     if (!open && n.type === 'gate' && n.status === 'waiting on you') {
@@ -1138,7 +1155,7 @@ export class CanvasApp {
   /** Put what moves at `now` over the drawn picture. */
   private paintMotion(now: number): void {
     this.scr.clearOverlay();
-    if (this.overlayOpen()) return;
+    if (this.overlayOpen() || this.link !== 'live') return;
     const f = this.motion.frame(now);
     if (this.listView) paintListMotion(this.scr, f, this.p, this.listRect(), this.list, this.listRows, this.aside());
     else if (this.graph && this.seen) paintGraphMotion(this.scr, f, this.graph, this.seen, screenView(this.view, this.graphRect()), this.p, this.graphRect(), this.pixels.on);
@@ -1146,7 +1163,7 @@ export class CanvasApp {
 
   /** Is something in motion at `now` where it can be seen? */
   private motionShows(now: number): boolean {
-    if (this.overlayOpen()) return false;
+    if (this.overlayOpen() || this.link !== 'live') return false;
     const m = this.motion.inMotion(now);
     if (this.listView) return listMotionShows(m, this.listRect(), this.list, this.listRows);
     return !!this.graph && !!this.seen && graphMotionShows(m, this.graph, this.seen, screenView(this.view, this.graphRect()), this.p, this.graphRect(), this.pixels.on);
@@ -1161,7 +1178,7 @@ export class CanvasApp {
     }
     this.nextFrame ??= setTimeout(() => this.guard(() => {
       this.nextFrame = null;
-      const at = Date.now();
+      const at = this.runNow();
       this.paintMotion(at);
       const out = this.scr.flush();
       if (out) this.term.write(out);
@@ -1171,7 +1188,7 @@ export class CanvasApp {
 
   /** Look at the files that the view tells about: with every beat while the run is at work, else less often. True: they are different. */
   private lookAgain(): boolean {
-    const now = Date.now();
+    const now = userNow();
     if (!this.dock() || (!this.ticking() && now - this.lookedAt < IDLE_LOOK_MS)) return false;
     this.lookedAt = now;
     return this.facts.refresh();
@@ -1186,7 +1203,7 @@ export class CanvasApp {
   /** Does the view show a time that goes on by the second? The list also times what waits. */
   private ticking(): boolean {
     const shown = this.dock() && this.current();
-    return !!this.snap && this.snap.state !== 'ended' && this.snap.nodes.some((n) => atWork(n) || awaitsSignal(n) || ((this.listView || (n.id === shown && n.status !== 'waiting on you')) && n.started_at && !n.finished_at));
+    return this.link === 'live' && !!this.snap && this.snap.state !== 'ended' && this.snap.nodes.some((n) => atWork(n) || awaitsSignal(n) || ((this.listView || (n.id === shown && n.status !== 'waiting on you')) && n.started_at && !n.finished_at));
   }
 
   /** A filled box is drawn over the graph: hide the sprites (they would show through). */
@@ -1229,8 +1246,8 @@ export class CanvasApp {
 
   /** What a waiting step waits for, since when and for how much longer; null for any other step. */
   private waitLine(n: NodeView): string | null {
-    const text = waitText(n, Date.now());
-    return text && `${text} · waiting ${duration(n, Date.now())}`;
+    const text = waitText(n, this.runNow());
+    return text && `${text} · waiting ${duration(n, this.runNow())}`;
   }
 
   /** What the keys do now. A message, or a question, takes their place. */
@@ -1433,7 +1450,7 @@ export class CanvasApp {
     this.greeted = true;
     this.resting = null;
     this.away = false;
-    this.lastInputAt = Date.now();
+    this.lastInputAt = userNow();
   }
 
   /** In a host nobody says who moved the pointer: there it finds and proposes, and a key press changes the run. */
@@ -1475,7 +1492,7 @@ export class CanvasApp {
       // The graph beside it is in sight: a whole click on a step there goes to it (below). What was written is kept.
       card.blur();
     }
-    if (!this.scene || (this.mode.kind !== 'normal' && !this.docked()) || Date.now() - this.cardClosedAt < DOUBLE_CLICK_MS) return void this.gesture.abort();
+    if (!this.scene || (this.mode.kind !== 'normal' && !this.docked()) || userNow() - this.cardClosedAt < DOUBLE_CLICK_MS) return void this.gesture.abort();
     if (m.wheel) {
       this.gesture.cancel();
       this.touch();
@@ -1564,7 +1581,7 @@ export class CanvasApp {
 
   /** `as`: another key that it stands for. `seen`: a person pressed it, as far as can be told. `guarded`: a decision that it opens is. */
   private async onKey(k: Key, as: Key = k, seen = true, guarded = !seen): Promise<void> {
-    this.lastInputAt = Date.now();
+    this.lastInputAt = userNow();
     this.resting = null;
     this.gesture.cancel();
     const m = this.mode;
@@ -1924,7 +1941,7 @@ export class CanvasApp {
       ...commandLines(command, w),
       '',
       ...(fill ? [`${fill[0]!.toUpperCase()}${fill.slice(1)}.`, ''] : []),
-      `Iteration ${n.iter}, waiting ${duration(n, Date.now())}. ${until}`,
+      `Iteration ${n.iter}, waiting ${duration(n, this.runNow())}. ${until}`,
       '',
       'Sent again with the same --signal-id it changes nothing.',
       'Esc to close',
@@ -2034,7 +2051,7 @@ export class CanvasApp {
 
   private closeCard(): void {
     this.mode = { kind: 'normal' };
-    this.cardClosedAt = Date.now();
+    this.cardClosedAt = userNow();
   }
 
   private async decide(card: DecisionCard, params: IpcMethods['gate_decide']['params']): Promise<void> {
@@ -2062,7 +2079,7 @@ export class CanvasApp {
   async read(n: NodeView | null, item: ItemId | null, decision?: DecisionModel, alone?: string): Promise<Opened> {
     if (!n || !this.snap) return { status: 'failed', message: 'no step is selected' };
     this.facts.refresh(); // what is there now, not at the last frame
-    const { files, wanted } = this.inspect(n, Date.now(), decision).pickOf(item);
+    const { files, wanted } = this.inspect(n, this.runNow(), decision).pickOf(item);
     return this.pickFile(n.label, files, wanted, alone);
   }
 

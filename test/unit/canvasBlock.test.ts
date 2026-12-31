@@ -347,6 +347,73 @@ describe('the run it shows', () => {
     expect(t.link.calls.filter((c) => c.method === 'subscribe')).toHaveLength(2);
   });
 
+  it.each([false, true])('stands still from when the daemon was last heard, wherever it shows how long something takes (as a list: %s)', async (asList) => {
+    const wait: Partial<NodeView> = { id: 'ci', type: 'wait', label: 'CI', status: 'waiting', provider: null, started_at, wait: { signal: 'ci.done', deadline: '2026-12-28T11:00:00.000Z', command: 'rex-wf signal', data: [] } as never };
+    const nodes: Partial<NodeView>[] = [CODER, wait, { id: 'ok', type: 'gate', label: 'OK?', status: 'waiting on you', provider: null, started_at }];
+    const t = await canvas([working(nodes)]);
+    if (asList) await t.b.call('toggle_view');
+    /** With each step in use, as each has times of its own beside it. */
+    const all = async () => {
+      const seen = [];
+      for (const n of nodes) {
+        await t.b.call('focus_node', { node: n.id, any_state: true });
+        t.app().select(n.id);
+        t.app().mode = { kind: 'normal' };
+        t.app().message = null;
+        t.app().render();
+        seen.push(t.b.screen());
+      }
+      return seen;
+    };
+    const live = await all();
+    expect(live[0]).toContain('1m00s');
+    t.daemon.up = false;
+    t.daemon.conns.at(-1)!.drop();
+    await vi.waitFor(() => expect(t.feed.link).toBe('offline'));
+    expect(t.b.lines()[0]).toContain(`○ offline · ${new Date(t.feed.seenAt!).toTimeString().slice(0, 5)}   0/`);
+    const still = await all();
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    expect(await all()).toEqual(still);
+    const same = (s: string) => s.split('\n').slice(1).join('\n').replace(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/g, '●');
+    expect(still.map(same)).toEqual(live.map(same));
+    expect(still.join()).not.toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
+    // What the user is told goes away as ever.
+    t.app().flash('told');
+    expect(t.footer()).toContain('told');
+    vi.setSystemTime(Date.now() + 7000);
+    await vi.waitFor(() => expect(t.footer()).not.toContain('told'), 3000);
+    expect(t.app().nextFrame).toBeNull();
+
+    t.daemon.up = true;
+    await vi.waitFor(() => expect(t.b.lines()[0]).toContain('● live'));
+    const [coder] = await all();
+    expect(coder).toMatch(/ 11m\d\ds /);
+    expect(coder).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
+  });
+
+  it('is there again without showing as news what happened meanwhile', async () => {
+    const t = await canvas([working([{ ...CODER, status: 'quiet' }, { id: 'ok', type: 'gate', label: 'OK?', status: 'not reached', provider: null }])]);
+    t.daemon.up = false;
+    t.daemon.conns.at(-1)!.drop();
+    await vi.waitFor(() => expect(t.feed.link).toBe('offline'));
+    t.daemon.runs = [working([{ ...CODER, status: 'quiet' }, { id: 'ok', type: 'gate', label: 'OK?', status: 'waiting on you', provider: null, started_at }])];
+    t.daemon.up = true;
+    await vi.waitFor(() => expect(t.b.lines()[0]).toContain('● live'));
+    expect(t.b.screen()).toContain('⚠ you');
+    expect(t.app().nextFrame).toBeNull();
+    t.daemon.push(working([CODER]));
+    await settle();
+    expect(t.app().nextFrame).not.toBeNull();
+  });
+
+  it('on a narrow pane its header has no room for that time', async () => {
+    const t = await canvas([working([CODER], { run_id: 'r1' })], { size: [40, 20] });
+    t.daemon.up = false;
+    t.daemon.conns.at(-1)!.drop();
+    await vi.waitFor(() => expect(t.feed.link).toBe('offline'));
+    expect(t.b.lines()[0]).toMatch(/^ wf · r1.* ○ offline {3}0\/1 main path$/);
+  });
+
   it('can be deleted: then nothing in it can be decided', async () => {
     const t = await canvas([landing()]);
     await t.keys('d');
