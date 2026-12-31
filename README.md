@@ -1182,7 +1182,8 @@ that only the lists can do, such as `com.rexwf.toggle_filter`, does nothing in a
   does: `review` opens the card of a decision, `canvas` and `pane` go there. A row that leads nowhere now has none. A click on a
   key in the footer does the same as the key.
 - When something else comes under a pointer that stands still, the first click there opens nothing. That is another row, which
-  the click selects, or a row or a key of the footer that now leads somewhere else. The next click does what it says.
+  the click selects, or a row or a key of the footer that now leads somewhere else, also if that is only another pane or step.
+  The next click does what it says.
 - When the selected row leaves the list (it was decided, its run ended, the filter hides it), or another run has its id,
   nothing is selected until you select again: with a key that moves in the list, a click, or `select` from a script. That
   holds also when the row comes back. For as long as the daemon and `runs.json` have two different runs under one id, Home

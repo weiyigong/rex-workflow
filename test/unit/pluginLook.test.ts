@@ -808,6 +808,33 @@ describe('the first press on another entry than the one that the pointer came to
       expect((await did()).went).toHaveLength(1);
     });
 
+    it.each([['the footer', 3, 12], ['the selected row', 8, null], ['its button', 55, null]] as const)('when the same agent is in another pane by now: %s', async (_what, x, at) => {
+      const inPane = (block_id: string) => run('r1', [agent({ block_id })]);
+      const { t, b, press, did, hover, none } = await open('monitor', [inPane('block:1')], 'r1/coder', 12);
+      const y = at ?? b.line('coder');
+      const before = b.screen();
+      await hover(x, y);
+      t.daemon.push(inPane('block:2'));
+      await settle();
+      expect(b.screen()).toBe(before);
+      await press(x, y);
+      expect(await did()).toEqual(none('r1/coder'));
+      await press(x, y);
+      expect((await did()).went).toEqual([['open', 'r1/coder']]);
+    });
+
+    it('when the canvas of a run would show another step by now', async () => {
+      const at = (over: Partial<NodeView>) => run('r1', [agent({ status: 'done', finished_at: ago(1), ...over }), agent({ id: 'next', label: 'next', started_at: ago(3) })]);
+      const { t, b, press, did, hover, none } = await open('home', [at({ status: 'working', finished_at: null })], 'run:r1');
+      await hover(8, b.line('● wf · r1'));
+      t.daemon.push(at({}));
+      await settle();
+      await press(8, b.line('● wf · r1'));
+      expect(await did()).toEqual(none('run:r1'));
+      await press(8, b.line('● wf · r1'));
+      expect((await did()).went).toEqual([['canvas', 'run:r1']]);
+    });
+
     it('and what was pressed on the help is none of what is under it', async () => {
       const { b, press, did, hover, none } = await open('needs_you', three(), first);
       const y = b.line('solo-1');

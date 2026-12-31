@@ -111,7 +111,7 @@ interface Target {
   action: ActionName;
   /** Null for a hint that is for no entry. */
   entry: Entry | null;
-  /** Where `open_selected` leads, in the word that says it. It can change while the entry stays. */
+  /** Where that leads now: the word for it, and the very pane or step. It can change while the entry stays, and while the word does. */
   leads: string | null;
 }
 type Seen = Omit<Target, 'entry'> & { entry: Identity | null };
@@ -276,6 +276,16 @@ export abstract class StepListBlock implements PluginBlock {
   private opening(e: Entry): string | null {
     if (this.decidesOnOpen && e.step && isPendingGate(e.step.node)) return this.canDecide(e) ? 'review' : null;
     return this.reaches(e, 'open') && (e.ready?.() ?? true) ? e.verb : null;
+  }
+
+  private leads(action: ActionName, e: Entry | null): string | null {
+    const word = e && action === 'open_selected' ? this.opening(e) : action;
+    if (!e || word === null) return null;
+    // The canvas of a whole run shows one of its steps.
+    const run = !e.step && e.run && e.verb === 'canvas' ? this.feed.runs.get(e.run.run_id) : null;
+    const node = (e.step ?? (run && stepToShow(run)))?.node;
+    const pane = node && word === 'pane' ? openPaneOf(node) : null;
+    return JSON.stringify([word, pane ?? (node && [node.id, node.iter])]);
   }
 
   private pill(e: Entry): Pill | null {
@@ -659,12 +669,11 @@ export abstract class StepListBlock implements PluginBlock {
 
   /** What a press there would be for. A row counts as lit: it is as soon as the pointer moves. */
   private target(m: Mouse): Target | null {
-    const leads = (action: ActionName, e: Entry | null) => (e && action === 'open_selected' ? this.opening(e) : null);
     if (m.y === this.scr.rows - 1) {
       const action = this.hints.find((h) => m.x >= h.x && m.x < h.x + h.w)?.does?.action;
       if (!action || !isAction(action)) return null;
       const entry = OF_ENTRY.has(action) ? this.current() : null;
-      return { kind: 'hint', action, entry, leads: leads(action, entry) };
+      return { kind: 'hint', action, entry, leads: this.leads(action, entry) };
     }
     const r = this.listRect();
     const line = this.lineAt(m);
@@ -673,7 +682,7 @@ export abstract class StepListBlock implements PluginBlock {
     const pill = line.selectable ? this.pill(entry) : null;
     const button = pill && m.x >= r.x + r.w - pill.text.length;
     const action = button ? pill.action : 'open_selected';
-    return { kind: button ? 'button' : 'row', action, entry, leads: leads(action, entry) };
+    return { kind: button ? 'button' : 'row', action, entry, leads: this.leads(action, entry) };
   }
 
   private onMouse(m: Mouse): void {
