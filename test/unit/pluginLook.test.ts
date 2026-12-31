@@ -954,7 +954,7 @@ describe('a selection that is gone is gone until somebody selects', () => {
     t.daemon.push(one({ repo: '/other' }));
     await settle();
     expect(b.checkpoints()).toBe(count + 1);
-    expect(await snapshot()).toEqual({ selected: null, filter: false });
+    expect(await snapshot()).toEqual({ selected: null, filter: false, lost: true });
     for (const [what, runs, state, want] of [
       ['the same', [one()], saved, KEY], ['another start', [one({ started_at: ago(3) })], saved, null], ['gone', [other()], saved, null],
       ['of an earlier version', [one({ started_at: ago(3) })], { selected: KEY, filter: false }, KEY],
@@ -967,6 +967,45 @@ describe('a selection that is gone is gone until somebody selects', () => {
       u.daemon.push(one());
       await settle();
       await inert(u, back, what);
+    }
+  });
+
+  it('and that nothing is selected any more is saved too, chosen or only marked before: then the restart selects nothing', async () => {
+    const snapshot = async (t: Setup) => { await t.rex.request({ type: 'block.snapshot', block_id: 'b', dir: t.rex.dir }); return JSON.parse(fs.readFileSync(state(t), 'utf8')); };
+    for (const flavor of FLAVORS) for (const marked of [false, true]) {
+      const what = `${flavor} ${marked}`;
+      const t = await setupBlocks([one()], { now: () => NOW });
+      const b = await t.open('b', flavor, undefined, 80, 24);
+      // A block that nobody used is saved as that, and marks what comes first when it is back.
+      expect((await b.list()).selected, what).toBe(KEY);
+      expect(await snapshot(t), what).toEqual({ selected: null, filter: false });
+      if (!marked) await b.call('select', { key: KEY });
+      const count = b.checkpoints();
+      t.daemon.remove('solo-1');
+      await settle();
+      const saved = await snapshot(t);
+      expect(saved, what).toEqual({ selected: null, filter: false, lost: true });
+      expect(b.checkpoints(), what).toBe(count + 1);
+
+      const u = await setupBlocks([one({ started_at: ago(1) })], { now: () => NOW });
+      const back = await restore(u, flavor, saved);
+      expect((await back.list()).items.map((i: { key: string }) => i.key), what).toContain(KEY);
+      await inert(u, back, what);
+      expect(await back.call('open_selected')).toMatchObject({ status: 'stale', message: 'nothing is selected' });
+      // It still is after another restart, until somebody selects.
+      await u.rex.request({ type: 'block.snapshot', block_id: 'back', dir: u.rex.dir });
+      expect(JSON.parse(fs.readFileSync(state(u), 'utf8')), what).toEqual(saved);
+      await back.press('j', [{ method: 'select_next' }]);
+      expect((await back.list()).selected, what).toBe(KEY);
+      await u.rex.request({ type: 'block.snapshot', block_id: 'back', dir: u.rex.dir });
+      expect(JSON.parse(fs.readFileSync(state(u), 'utf8')), what).toMatchObject({ selected: KEY, filter: false });
+    }
+  });
+
+  it('what an earlier version saved without a selection marks the first entry, as in a new block', async () => {
+    for (const saved of [{ selected: null, filter: false }, { selected: null, filter: false, lost: 'yes' }, {}]) {
+      const t = await setupBlocks([one()], { now: () => NOW });
+      expect((await (await restore(t, 'needs_you', saved)).list()).selected).toBe(KEY);
     }
   });
 

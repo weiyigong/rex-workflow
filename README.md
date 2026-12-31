@@ -1227,7 +1227,7 @@ that only the lists can do, such as `com.rexwf.toggle_filter`, does nothing in a
   past runs, and the active ones as they were last known (`○`). Opening one starts its canvas, and that
   starts the daemon. `rex-wf` in a terminal does not start it by itself either.
 - A block keeps its filter and its selection, with the run that it is of, when Rex or the plugin restarts. A selection that is
-  gone, or whose run is another one by then, does not come back. A Canvas block also keeps its run, graph or list, all routes,
+  gone, or whose run is another one by then, does not come back, and nothing else is selected in its place. A Canvas block also keeps its run, graph or list, all routes,
   Inspector and which file viewer is its own, so the next file opens in that same viewer. Nothing else is saved.
 - The plugin keeps only a short list of environment variables, such as `PATH` and `HOME`. Tokens and
   passwords are not on it.

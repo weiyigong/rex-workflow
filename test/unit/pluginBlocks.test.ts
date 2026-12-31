@@ -375,7 +375,7 @@ describe('Needs You', () => {
     expect((await b.list()).selected).toBeNull();
     // The old choice is not what a restart may bring back.
     expect(b.checkpoints()).toBe(checkpoints + 1);
-    expect(b.block.save()).toEqual({ selected: null, filter: false });
+    expect(b.block.save()).toEqual({ selected: null, filter: false, lost: true });
     await b.type('j');
     expect((await b.list()).selected).toBe('r1/coder@1');
     await b.go('open_selected');

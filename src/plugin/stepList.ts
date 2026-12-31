@@ -86,6 +86,8 @@ export interface Preferences {
   filter: boolean;
   /** Which run `selected` is, or is of. Not in what an earlier version saved. */
   run?: RunStart;
+  /** What was selected is gone, and nobody has selected since. Without it and without `selected`, nobody ever did. */
+  lost?: true;
 }
 
 export interface BlockDeps {
@@ -152,6 +154,7 @@ export function readPreferences(saved: unknown): Preferences {
   return {
     selected: text(s.selected) ? s.selected : null, filter: s.filter === true,
     ...(text(s.selected) && text(r.run_id) && text(r.repo, MAX_PATH) ? { run: { run_id: r.run_id, repo: r.repo, started_at: text(r.started_at) ? r.started_at : null } } : {}),
+    ...(s.lost === true ? { lost: true } : {}),
   };
 }
 
@@ -206,7 +209,8 @@ export abstract class StepListBlock implements PluginBlock {
     this.feed = deps.feed;
     this.navigator = deps.navigator;
     this.now = deps.now ?? Date.now;
-    this.selection = prefs.selected === null ? null : { key: prefs.selected, run: prefs.run, chosen: true, state: 'awaited' };
+    if (prefs.lost) this.selection = { key: '', chosen: false, state: 'gone' }; // of what, is not saved: nobody can be told
+    else this.selection = prefs.selected === null ? null : { key: prefs.selected, run: prefs.run, chosen: true, state: 'awaited' };
     this.filter = prefs.filter;
     this.kept = JSON.stringify(this.save());
     this.panel = new CardPanel({
@@ -369,7 +373,8 @@ export abstract class StepListBlock implements PluginBlock {
   /** Never the card: what is written or half confirmed on it ends with this process. */
   save(): Preferences {
     const s = this.selection;
-    if (!s?.chosen || s.state === 'gone') return { selected: null, filter: this.filter };
+    if (s?.state === 'gone') return { selected: null, filter: this.filter, lost: true };
+    if (!s?.chosen) return { selected: null, filter: this.filter };
     return { selected: s.key, filter: this.filter, ...(s.run ? { run: { run_id: s.run.run_id, repo: s.run.repo, started_at: s.run.started_at ?? null } } : {}) };
   }
 
@@ -565,7 +570,7 @@ export abstract class StepListBlock implements PluginBlock {
   private nothing(): Outcome {
     const { selection: s } = this;
     const all = this.entries();
-    if (!s || !all.length) return { status: 'stale', message: 'nothing is selected' };
+    if (!s?.key || !all.length) return { status: 'stale', message: 'nothing is selected' };
     const again = all.some((e) => e.key === s.key); // or another one by that name
     return { status: 'stale', message: again ? `${s.key} is not the one that was selected any more; select it again` : `${s.key} is no longer in the list; choose another` };
   }

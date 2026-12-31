@@ -591,7 +591,7 @@ describe('what Home saves', () => {
     expect(await b.call('toggle_filter')).toEqual({ filter: 'runs' });
     expect(b.checkpoints()).toBe(before + 2);
     expect(await keys()).toEqual(['r1/gate@1', 'run:r1']);
-    expect(await saved()).toEqual({ selected: null, filter: true });
+    expect(await saved()).toEqual({ selected: null, filter: true, lost: true });
     await b.call('toggle_filter');
     expect(await b.list()).toMatchObject({ selected: null, filter: 'all' });
   });
