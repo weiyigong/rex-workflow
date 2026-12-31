@@ -8,7 +8,7 @@ import { type Palette, palette } from '../canvas/renderer.ts';
 import type { Key, Mouse, Term } from '../canvas/term.ts';
 import { ThemeProbe } from '../canvas/theme.ts';
 import type { Submit } from '../canvas/decisionDesk.ts';
-import { type BoxScroll, type HintSpot, type KeyHint, MIN_HAIRLINE_ROWS, type Rect, type Seg, boxScrollKey, boxScrollWheel, clampList, drawBox, drawHeader, drawKeys, drawList, hint, listHit, listKey, listWheel, newBoxScroll, newList } from '../canvas/widgets.ts';
+import { type BoxScroll, type HintSpot, type KeyHint, MIN_HAIRLINE_ROWS, type Rect, type Seg, boxScrollKey, boxScrollWheel, clampList, clockTime, drawBox, drawHeader, drawKeys, drawList, hint, linkSeg, listHit, listKey, listWheel, newBoxScroll, newList } from '../canvas/widgets.ts';
 import { type RunStart, attentionReason, sameRun } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { BoundInput, blockTerm, boundedSize } from './blockTerm.ts';
@@ -757,7 +757,7 @@ export abstract class StepListBlock implements PluginBlock {
     const lines = this.build();
     if (this.feed.link !== 'offline' || !lines.length) return lines;
     const why = this.whyOffline();
-    if (this.feed.seenAt !== null && this.showsRuns()) return [...this.prose([`Last known, ${this.seen()}. The daemon is offline.`, why].filter(Boolean).join(' '), this.p.muted), ...lines];
+    if (this.feed.seenAt !== null && this.showsRuns()) return [...this.prose([`Last known, ${clockTime(this.feed.seenAt)}. The daemon is offline.`, why].filter(Boolean).join(' '), this.p.muted), ...lines];
     return why ? [...this.prose(this.offline(), this.p.muted), ...lines] : lines;
   }
 
@@ -772,10 +772,6 @@ export abstract class StepListBlock implements PluginBlock {
   /** The colours for what the daemon tells: once it is gone, none of it is under way or urgent for certain. */
   protected inks(): Palette {
     return this.feed.link === 'offline' ? faded(this.p) : this.p;
-  }
-
-  private seen(): string {
-    return new Date(this.feed.seenAt!).toTimeString().slice(0, 5);
   }
 
   private whyOffline(): string {
@@ -825,11 +821,8 @@ export abstract class StepListBlock implements PluginBlock {
 
   private drawHead(): void {
     const { scr, p, feed } = this;
-    const offline = '○ offline';
-    let link = feed.link === 'live' ? '● live' : feed.link === 'connecting' ? '… connecting' : feed.seenAt === null ? offline : `${offline} · ${this.seen()}`;
-    if (feed.link === 'offline' && textWidth(this.name) + textWidth(link) + 4 > scr.cols) link = offline;
     const facts = this.summary().map((text): Seg => ({ text: ` · ${text}`, fg: p.muted }));
-    drawHeader(scr, p, [{ text: this.name, fg: p.fg, bold: true }, ...facts], [{ text: link, fg: feed.link === 'offline' ? p.needs : p.dim }], scr.rows >= MIN_HAIRLINE_ROWS);
+    drawHeader(scr, p, [{ text: this.name, fg: p.fg, bold: true }, ...facts], [linkSeg(p, feed.link, feed.seenAt, scr.cols - 4 - textWidth(this.name))], scr.rows >= MIN_HAIRLINE_ROWS);
   }
 
   /** What the keys do now, the most useful first: only what works for the selected entry, and nothing twice. */
