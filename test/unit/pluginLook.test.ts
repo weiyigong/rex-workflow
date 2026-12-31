@@ -122,6 +122,19 @@ describe('two targets never look the same, whichever is selected or under the po
     }
   });
 
+  it('steps whose labels differ only in how often a sign is repeated: these have their ids (Monitor, List of a canvas)', async () => {
+    const label = (zeros: number) => `build_${'0'.repeat(zeros)}1`;
+    const r = run('r1', [gate({ id: 'alpha', label: label(18) }), gate({ id: 'beta', label: label(19) }), gate({ id: 'other', label: 'Land it' })]);
+    const t = await setupBlocks([r], { now: () => NOW });
+    const b = await t.open('m', 'monitor', undefined, 58, 20);
+    await b.call('select', { key: 'r1/other@1' });
+    const named = (lines: string[]) => lines.filter((l) => /^[❯ ] ◇/.test(l)).map((l) => /◇ (.*?) {2}/.exec(l)![1]);
+    expect(named(b.lines())).toEqual(['alpha', 'beta', 'Land it']);
+    const scr = new Screen(58, 3);
+    drawRunList(scr, palette(true), { x: 0, y: 0, w: 58, h: 3 }, { cursor: 2, scroll: 0 }, r.nodes.map((n) => ({ ...n, selectable: true as const })), NOW, new Set());
+    expect(named(scr.dump().split('\n'))).toEqual(['alpha', 'beta', 'Land it']);
+  });
+
   it('nor does a name move or change as steps go on', async () => {
     const names = async (over: Partial<NodeView>) => {
       const t = await setupBlocks([run('r1', ['alpha', 'bravo'].map((x) => agent({ id: x, label: `integration_test_${x}_linux`, ...over })))], { now: () => NOW });

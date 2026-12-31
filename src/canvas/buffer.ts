@@ -191,12 +191,9 @@ function fragments(s: string, rest: readonly string[], width: number): string | 
   return show(kept);
 }
 
-/**
- * `s` within a display width, cut in the middle, or wherever else it cannot be read as one of `others`: two runs in a
- * list never look like one. Only where nothing in that width tells it from them, it is cut in the middle all the same.
- */
-export function fitApart(s: string, others: Iterable<string>, width: number): string {
-  if (width <= 0) return '';
+/** `s` within a display width, cut in the middle, or wherever else it cannot be read as one of `others`. Null: every cut can. */
+export function cutApart(s: string, others: Iterable<string>, width: number): string | null {
+  if (width <= 0) return null;
   if (textWidth(s) <= width) return s;
   const rest = [...new Set(others)].filter((o) => o !== s);
   const gs = graphemes(s);
@@ -207,14 +204,37 @@ export function fitApart(s: string, others: Iterable<string>, width: number): st
   const usual = middle(Math.floor(width / 3));
   if (isApart(usual, rest)) return usual;
   const key = [width, s, ...rest].join('\0');
-  const cut = CUTS.get(key) ?? apart(s, gs, rest, width, middle) ?? usual;
+  const known = CUTS.get(key);
+  if (known !== undefined) return known;
+  const cut = apart(s, gs, rest, width, middle);
   if (CUTS.size >= MAX_CUTS) CUTS.clear();
   CUTS.set(key, cut);
   return cut;
 }
 
+/**
+ * The same, and where every cut can be read as another one (`build_0001` and `build_00001`), its beginning and a mark made
+ * from the whole of it: two names in a list never look like one.
+ */
+export function fitApart(s: string, others: Iterable<string>, width: number): string {
+  const cut = cutApart(s, others, width);
+  if (cut !== null) return cut;
+  if (width < 1) return '';
+  const rest = [...others].filter((o) => o !== s);
+  let n = 3;
+  while (n < 8 && rest.some((o) => markOf(o, n) === markOf(s, n))) n++;
+  return `${fit(s, width - n - 1)}~${markOf(s, n)}`.slice(-width);
+}
+
+/** `n` letters and digits that stand for `s`. */
+function markOf(s: string, n: number): string {
+  let h = 0xcbf29ce484222325n; // FNV-1a
+  for (const c of s) h = BigInt.asUintN(64, (h ^ BigInt(c.codePointAt(0)!)) * 0x100000001b3n);
+  return h.toString(36).padStart(n, '0').slice(-n);
+}
+
 /** Cuts that took a search: a list is drawn again with each move of the pointer. */
-const CUTS = new Map<string, string>();
+const CUTS = new Map<string, string | null>();
 const MAX_CUTS = 2000;
 
 function apart(s: string, gs: string[], rest: readonly string[], width: number, middle: (head: number) => string): string | null {
@@ -232,6 +252,7 @@ const MIN_FIELD = 8;
 /**
  * The names in one row of a list in `room` columns together. Each first gets what tells it from the others in its column
  * (`rows`: all rows, this one too), and then what is left goes to them in `order`. So no two rows that differ look the same.
+ * Where that is too much, the longest give way first. An empty name takes no part, and none is emptied that could have a cell.
  */
 export function fitFields(row: readonly string[], rows: readonly (readonly string[])[], room: number, order: readonly number[] = [...row.keys()]): string[] {
   const full = row.map(textWidth);
@@ -240,12 +261,13 @@ export function fitFields(row: readonly string[], rows: readonly (readonly strin
   const peers = row.map((s, j) => [...new Set(rows.map((r) => r[j]!))].filter((o) => o !== s));
   const least = (from: number) => row.map((s, j) => {
     let w = Math.min(full[j]!, from);
-    while (w < full[j]! && !isApart(fitApart(s, peers[j]!, w), peers[j]!)) w++;
+    while (w < full[j]! && cutApart(s, peers[j]!, w) === null) w++;
     return w;
   });
   let widths = least(MIN_FIELD);
   if (sum(widths) > room) widths = least(1);
-  for (const j of order) widths[j] = Math.max(0, Math.min(full[j]!, widths[j]! + room - sum(widths)));
+  while (sum(widths) > Math.max(0, room)) widths[widths.indexOf(Math.max(...widths))]!--;
+  for (const j of order) widths[j] = Math.min(full[j]!, widths[j]! + Math.max(0, room - sum(widths)));
   return row.map((s, j) => fitApart(s, peers[j]!, widths[j]!));
 }
 

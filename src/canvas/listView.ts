@@ -3,7 +3,7 @@ import type { NodeView } from '../schema/ipc.ts';
 import { type Screen, type Style, fit, textWidth } from './buffer.ts';
 import { type CardState, type GraphBadge, duration, runBadge, signalFits, waitText } from './graphModel.ts';
 import { type Palette, badgeStyle, toneColor } from './renderer.ts';
-import { fitNameApart } from './shapes.ts';
+import { fitStep } from './shapes.ts';
 import { type ListRow, type ListState, type Rect, drawList } from './widgets.ts';
 
 export { duration };
@@ -80,7 +80,7 @@ export function drawRunRow(scr: Screen, p: Palette, r: Rect, cols: RunColumns, n
   put(state.x, badge.icon, state.mark);
   let x = state.x + cols.status + (cols.wide ? GAP : 1);
   const plumbing = PLUMBING.has(n.type);
-  put(x, fitNameApart(o.names?.get(n.id) ?? (n.label || n.id), o.names?.values() ?? [], cols.name), plumbing ? { fg: ink.dim } : { fg: ink.fg, bold: selected });
+  put(x, fitStep(o.names ?? stepNames([n]), n.id, cols.name), plumbing ? { fg: ink.dim } : { fg: ink.fg, bold: selected });
   x += cols.name + GAP;
   if (cols.provider) {
     const after = n.provider ? put(x, fit(n.provider, cols.provider - 2), { fg: ink.dim }) + 1 : x;

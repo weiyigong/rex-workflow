@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { fitApart, fitFields, isApart, textWidth } from '../../src/canvas/buffer.ts';
 import { Readable } from '../../src/canvas/homeData.ts';
-import { fitNameApart } from '../../src/canvas/shapes.ts';
+import { fitStep } from '../../src/canvas/shapes.ts';
 import { attentionKind, attentionLine, sameRun, stepNames } from '../../src/schema/attention.ts';
 import type { NodeView } from '../../src/schema/ipc.ts';
 
@@ -66,7 +66,36 @@ describe('fitApart', () => {
   });
 });
 
+describe('names that no cut tells apart', () => {
+  const zeros = (n: number) => `build_${'0'.repeat(n)}1`;
+  const all = [zeros(18), zeros(19), zeros(20)];
+  it('have a short mark of their own, the same each time', () => {
+    for (const w of [5, 8, 17]) {
+      const out = all.map((n) => fitApart(n, all, w));
+      expect(new Set(out).size, `${w}: ${out.join(' | ')}`).toBe(3);
+      for (const o of out) expect(textWidth(o)).toBeLessThanOrEqual(w);
+      expect([...all].reverse().map((n) => fitApart(n, all, w))).toEqual([...out].reverse());
+    }
+  });
+  it('get the room for a cut that does, where a row has it, before other names get more', () => {
+    const rows = all.map((n) => [n, 'a-repository-with-a-long-name', 'solo-1220-1100-ab12']);
+    const out = rows.map((x) => fitFields(x, rows, 50, [2, 1, 0])[0]!);
+    expect(new Set(out).size).toBe(3);
+    expect(out.join(' ')).not.toContain('~');
+  });
+});
+
 describe('fitFields', () => {
+  it('empties no field that has room for a cell, and fills none where there is no room', () => {
+    const two = [['land_gate', 'alpha-repository', 'solo-1220-1100-ab12'], ['land_gate', 'bravo-repository', 'solo-1220-1100-cd34']];
+    for (let room = 3; room < 30; room++) for (const x of two) {
+      const out = fitFields(x, two, room);
+      expect(out.every(Boolean), `${room}: ${JSON.stringify(out)}`).toBe(true);
+      expect(textWidth(out.join(''))).toBeLessThanOrEqual(room);
+    }
+    for (const room of [-9, 0]) expect(fitFields(two[0]!, two, room)).toEqual(['', '', '']);
+    expect(fitFields(['a-long-name-of-a-step', '', 'b'], [['a-long-name-of-a-step', '', 'b']], 9)[1]).toBe('');
+  });
   const rows = ['a', 'b'].flatMap((x) => ['a', 'b'].map((y) => ['land_gate', 'very-long-repository-name-shared', `nightly-prod-${x}-deployment-${y}-baseline`])).concat([['land_gate', 'other-repository-of-the-same-length', 'solo-1220-1100-ab12']]);
   it('gives each name what tells it from the others before any gets more', () => {
     for (const room of [30, 36, 44, 48, 60, 80]) {
@@ -80,12 +109,19 @@ describe('fitFields', () => {
 });
 
 describe('the name of a step', () => {
+  const cut = (nodes: { id: string; label: string }[], w: number) => nodes.map((n) => fitStep(stepNames(nodes), n.id, w));
   it('is cut as in the graph, and elsewhere where that says the same of another step', () => {
-    expect(fitNameApart('implementation_coder_1', ['implementation_coder_2'], 12)).toBe('implement…_1');
-    const two = ['integration_test_alpha_linux', 'integration_test_bravo_linux'];
-    const cut = two.map((n) => fitNameApart(n, two, 17));
-    expect(cut[0]).toMatch(/al/);
-    expect(cut[1]).toMatch(/br/);
+    expect(cut([{ id: 'a', label: 'implementation_coder_1' }, { id: 'b', label: 'implementation_coder_2' }], 12)[0]).toBe('implement…_1');
+    const [alpha, bravo] = cut([{ id: 'a', label: 'integration_test_alpha_linux' }, { id: 'b', label: 'integration_test_bravo_linux' }], 17);
+    expect(alpha).toMatch(/al/);
+    expect(bravo).toMatch(/br/);
+  });
+  it('is its id where no cut of the label tells it from another step, and has a mark where the id does not either', () => {
+    const label = (n: number) => `build_${'0'.repeat(n)}1`;
+    expect(cut([{ id: 'alpha', label: label(18) }, { id: 'beta', label: label(19) }, { id: 'other', label: 'Land it' }], 17)).toEqual(['alpha', 'beta', 'Land it']);
+    const alike = cut([{ id: label(18), label: '' }, { id: label(19), label: '' }], 17);
+    expect(new Set(alike).size).toBe(2);
+    for (const x of alike) expect(textWidth(x)).toBeLessThanOrEqual(17);
   });
   it('is its id where another step has the same label', () => {
     expect([...stepNames([{ id: 'a', label: 'Check' }, { id: 'b', label: 'Check' }, { id: 'c', label: 'Land' }, { id: 'd', label: '' }, { id: 'e', label: 'd' }]).values()]).toEqual(['a', 'b', 'Land', 'd', 'e']);
