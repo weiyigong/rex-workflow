@@ -10,7 +10,7 @@ import { type Style, fit, fitFields, textWidth } from '../canvas/buffer.ts';
 import { commandLines, durationHolds, elapsedMs } from '../canvas/graphModel.ts';
 import { MORE_TEMPLATES, START_TEMPLATES, TEMPLATE_HINTS, age, recentRuns, repairHint } from '../canvas/homeData.ts';
 import type { Palette } from '../canvas/renderer.ts';
-import { type RunStart, repoLabels, runName, sameRun } from '../schema/attention.ts';
+import { type RunStart, isRegistered, repoLabels, runName } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { Discovery, type DiscoveryOptions } from './discovery.ts';
 import { runSummary } from './monitor.ts';
@@ -104,7 +104,7 @@ export class HomeBlock extends StepListBlock {
   private told(): RunSnapshot[] {
     const all = [...this.feed.runs.values()].filter((r) => r.state !== 'ended');
     const { index } = this.found;
-    return this.feed.link === 'live' ? all : all.filter((r) => !index[r.run_id] || (index[r.run_id]!.status === 'active' && sameRun(index[r.run_id]!, r)));
+    return this.feed.link === 'live' ? all : all.filter((r) => !index[r.run_id] || (index[r.run_id]!.status === 'active' && isRegistered(index[r.run_id]!, r)));
   }
 
   /** Those, and without a daemon the ones that only the registry has. One list for the header and the section. */
@@ -142,7 +142,7 @@ export class HomeBlock extends StepListBlock {
 
   protected build(): Line[] {
     const { index, repos } = this.found;
-    this.torn = new Set([...this.feed.runs.values()].filter((r) => r.state !== 'ended' && index[r.run_id] && !sameRun(index[r.run_id]!, r)).map((r) => r.run_id));
+    this.torn = new Set([...this.feed.runs.values()].filter((r) => r.state !== 'ended' && index[r.run_id] && !isRegistered(index[r.run_id]!, r)).map((r) => r.run_id));
     this.names = repoLabels([
       ...(this.repo ? [this.repo] : []), ...activeRepos(this.told()),
       ...[...this.active(), ...repos, ...recentRuns(index, this.repo)].map((x) => x.repo),

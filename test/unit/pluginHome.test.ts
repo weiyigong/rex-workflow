@@ -256,6 +256,16 @@ describe('two runs of one id, of which the daemon tells one and the registry the
     }
   });
 
+  it('but a run whose log began moments after it was registered is one run, live and offline', async () => {
+    const h = await home({ options: {}, runs: [old({ started_at: '2026-01-01T00:00:01.300Z' })], index: [at()] });
+    for (const down of [false, true]) {
+      if (down) await offline(h);
+      await h.select('run:solo-1');
+      expect(h.b.screen()).toContain('Plan gate');
+      expect(h.b.screen()).not.toContain('state unknown');
+    }
+  });
+
   it('nor is a row that only the registry had the one that the daemon then tells of', async () => {
     const h = await home({ options: {}, down: true, runs: [old({ repo: other, started_at: T2 })], index: [at()], discovery: { pollMs: 10_000 } });
     await vi.waitFor(() => expect(h.t.feed.link).toBe('offline'));

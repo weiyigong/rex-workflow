@@ -35,6 +35,13 @@ export const runName = (r: Pick<RunSnapshot, 'run_id' | 'workflow'>): string =>
 /** Whether both are one run and not two with the same id: an id is free again once its run was deleted. */
 export const sameRun = (a: RunStart, b: RunStart): boolean =>
   a.run_id === b.run_id && a.repo === b.repo && (!a.started_at || !b.started_at || Date.parse(a.started_at) === Date.parse(b.started_at));
+/** How long after its entry in the registry a run's log could begin, before both were given one time. */
+const REGISTERED_MS = 5000;
+/** Whether `run`, as the daemon tells of it, is the one that the registry has as `entry`. */
+export const isRegistered = (entry: RunStart, run: RunStart): boolean => {
+  const after = Date.parse(run.started_at ?? '') - Date.parse(entry.started_at ?? '');
+  return sameRun(entry, after > 0 && after <= REGISTERED_MS ? { ...run, started_at: entry.started_at } : run);
+};
 export type RunStart = Pick<RunSnapshot, 'run_id' | 'repo'> & { started_at?: string | null };
 
 /** What to call each step of a run: its label, or its id where that label is the label or the id of another step. */

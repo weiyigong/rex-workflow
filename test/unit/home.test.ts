@@ -2110,6 +2110,14 @@ describe('a selected row that goes away', () => {
     });
   });
 
+  it('a run whose log began moments after it was registered is one run, and one that began before that or later is another', async () => {
+    for (const [started_at, same] of [['2026-12-20T11:00:01.300Z', true], ['2026-12-20T11:00:06Z', false], ['2026-12-20T10:59:59Z', false]] as const) {
+      const { a } = home({ index: [entry(A, repo, { started_at: '2026-12-20T11:00:00Z' })], snaps: [snap(A, repo, [], { started_at })], live: true });
+      expect(dump(a).some((l) => l.includes(`● running   ${A}`)), started_at).toBe(same);
+      expect(dump(a).some((l) => l.includes('another run with this id')), started_at).toBe(!same);
+    }
+  });
+
   it('a run without a start in the registry is the one that the daemon has, until that one has another start', async () => {
     const { a } = home({ index: [entry(A, repo, { started_at: '' })], live: true });
     await a.onKey(named('home'));

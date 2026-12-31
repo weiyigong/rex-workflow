@@ -10,7 +10,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ATTENTION, type AttentionKind, attentionKind, attentionReason, isStalled, repoLabels, runName, sameRun, stepNames, type RunStart } from '../schema/attention.ts';
+import { ATTENTION, type AttentionKind, attentionKind, attentionReason, isRegistered, isStalled, repoLabels, runName, sameRun, stepNames, type RunStart } from '../schema/attention.ts';
 import type { FocusTarget, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { recheckPane } from '../engine/panes.ts';
@@ -161,7 +161,6 @@ type Item = Omit<Row, 'kind' | 'selectable' | 'section'> & { selectable?: false 
 
 /** One run, by all that is known of it: when it began may be told in one place only. */
 const known = (a: RunStart, b?: RunStart | null): RunStart => (a.started_at || !b ? a : b);
-
 
 /** Templates whose parallel roles `--coders` sizes (the others take their coders through --role). */
 const SCALED = new Set<LaunchTemplate>(['panel', 'team', 'gated', 'race', 'lead']);
@@ -379,7 +378,7 @@ export class HomeApp {
       const live = new Map(this.active(null).map((e) => [e.run_id, e]));
       for (const [id, s] of [...this.snaps]) {
         const e = live.get(id);
-        if (!e || (s ? !this.ipc && !sameRun(e, s) : before[id] && !sameRun(before[id], e))) this.snaps.delete(id);
+        if (!e || (s ? !this.ipc && !isRegistered(e, s) : before[id] && !sameRun(before[id], e))) this.snaps.delete(id);
       }
     } catch (e) {
       this.registryError = firstLine((e as Error).message);
@@ -500,7 +499,7 @@ export class HomeApp {
    */
   private snapOf(e: RunIndexEntry): RunSnapshot | null {
     const s = this.snaps.get(e.run_id);
-    return s && sameRun(e, s) ? s : null;
+    return s && isRegistered(e, s) ? s : null;
   }
 
   private buildRows(): Row[] {
