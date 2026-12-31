@@ -2118,6 +2118,45 @@ describe('a selected row that goes away', () => {
     }
   });
 
+  describe('once the daemon said when a run began, another start is another run, however close', () => {
+    const [T, NEXT] = ['2026-12-20T11:00:00.000Z', '2026-12-20T11:00:01.300Z'];
+    const push = (a: any, started_at: string) => a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: snap(A, repo, [gate()], { started_at }) });
+    const start = () => home({ index: [entry(A, repo, { started_at: T })], snaps: [snap(A, repo, [gate()], { started_at: T })], live: true });
+
+    it('for a selected gate', async () => {
+      const { a, index } = start();
+      expect(dump(a).find((l) => l.startsWith('❯'))).toContain('◇ decision');
+      push(a, NEXT);
+      await lost(a, `land_gate of ${A}`);
+      expect(dump(a).join('\n')).toContain('the daemon has another run with this id');
+      // The registry has it now, too: it is there to be chosen, and still not selected.
+      index[A] = entry(A, repo, { started_at: NEXT });
+      a.refresh();
+      expect(dump(a).join('\n')).toContain('◇ decision');
+      a.message = null;
+      await lost(a, `land_gate of ${A}`);
+    });
+
+    it('for a selected run that the daemon removed in between', async () => {
+      const { a } = start();
+      await select(a, A);
+      a.onIpcEvent({ event: 'run_removed', run_id: A });
+      await lost(a, A);
+      push(a, NEXT);
+      a.message = null;
+      await lost(a, A);
+    });
+
+    it('also for one that was chosen again after it was removed', async () => {
+      const { a } = start();
+      dump(a);
+      a.onIpcEvent({ event: 'run_removed', run_id: A });
+      await select(a, A);
+      push(a, NEXT);
+      await lost(a, A);
+    });
+  });
+
   it('a run without a start in the registry is the one that the daemon has, until that one has another start', async () => {
     const { a } = home({ index: [entry(A, repo, { started_at: '' })], live: true });
     await a.onKey(named('home'));

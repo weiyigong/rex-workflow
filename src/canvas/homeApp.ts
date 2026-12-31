@@ -193,6 +193,11 @@ export class HomeApp {
   private index: Record<string, RunIndexEntry> = Object.create(null);
   /** What the daemon said of each run. Null: it has none with that id. */
   private snaps = new Map<string, RunSnapshot | null>();
+  /**
+   * Which run of the daemon each active one of the registry is, as first seen. Their starts can differ a little, but from
+   * then on the daemon has to go on telling the same one: another start is another run, however close.
+   */
+  private readonly paired = new Map<string, { entry: RunStart; run: RunStart }>();
   /** What was pushed during each `status` call under way. */
   private readonly inFlight = new Set<Map<string, RunSnapshot | null>>();
   private workflows: WorkflowEntry[] = [];
@@ -380,6 +385,7 @@ export class HomeApp {
         const e = live.get(id);
         if (!e || (s ? !this.ipc && !isRegistered(e, s) : before[id] && !sameRun(before[id], e))) this.snaps.delete(id);
       }
+      for (const id of [...this.paired.keys()]) if (!live.has(id)) this.paired.delete(id);
     } catch (e) {
       this.registryError = firstLine((e as Error).message);
     }
@@ -453,6 +459,8 @@ export class HomeApp {
   private onIpcEvent(e: IpcEvent): void {
     if (this.closed || (e.event !== 'run_update' && e.event !== 'run_removed')) return;
     const snap = e.event === 'run_update' ? e.snapshot : null;
+    // What was selected of it is gone, also where its row stays until the registry was read again. A run that ended has a row of its own.
+    if (!snap && this.sel?.of?.run_id === e.run_id && this.index[e.run_id]?.status === 'active') this.lose();
     for (const snaps of [this.snaps, ...this.inFlight]) snaps.set(e.run_id, snap);
     this.seenAt = this.now();
     this.render();
@@ -499,7 +507,12 @@ export class HomeApp {
    */
   private snapOf(e: RunIndexEntry): RunSnapshot | null {
     const s = this.snaps.get(e.run_id);
-    return s && isRegistered(e, s) ? s : null;
+    if (!s || !isRegistered(e, s)) return null;
+    const pair = this.paired.get(e.run_id);
+    const known = pair && sameRun(pair.entry, e) ? pair.run : null;
+    if (known && !sameRun(known, s)) return null;
+    if (!known?.started_at) this.paired.set(e.run_id, { entry: e, run: { run_id: s.run_id, repo: s.repo, started_at: s.started_at } });
+    return s;
   }
 
   private buildRows(): Row[] {
@@ -624,11 +637,16 @@ export class HomeApp {
     if (at >= 0) {
       this.list.cursor = at;
       if (this.sel!.of) this.sel!.of = known(this.sel!.of, rows[at]!.of);
-    } else if (this.sel) this.sel = { key: null, name: this.sel.name };
+    } else this.lose();
     if (this.wheeled) this.list.scroll = Math.max(0, Math.min(this.list.scroll, rows.length - h));
     else clampList(this.list, rows, h, true);
     if (!this.sel) this.selectCursor();
     return rows;
+  }
+
+  /** What was selected is gone, for good. */
+  private lose(): void {
+    if (this.sel) this.sel = { key: null, name: this.sel.name };
   }
 
   private selectCursor(): void {
