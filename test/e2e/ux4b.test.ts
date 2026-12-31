@@ -108,11 +108,11 @@ async function blockOn(run: string, flavor: string, key: string, options: object
   return { b, s };
 }
 const closeBlock = (s: string, b: string) => api('block.close', { session_id: s, block_id: b });
-/** Presses the mouse on `what`. */
+/** Presses the mouse on `what`, the last one in its line: the button of a row is at the end. */
 async function clickOn(block: string, what: string): Promise<void> {
   await apart(); // no double click, nor the first moment of a card
   const y = await lineOf(block, what);
-  await click(block, (await text(block)).split('\n')[y - 1]!.indexOf(what) + 2, y);
+  await click(block, (await text(block)).split('\n')[y - 1]!.lastIndexOf(what) + 2, y);
 }
 /** Every file below `dir` that has `what` in it. */
 const holding = (dir: string, what: string): string[] => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).flatMap((f) => {
@@ -121,6 +121,8 @@ const holding = (dir: string, what: string): string[] => fs.readdirSync(dir, { r
 });
 
 let e: Env;
+/** The key of a saved workflow in Home. */
+const wf = (name: string) => `wf:${path.join(fs.realpathSync(e.repo), '.rex-wf', 'workflows', `${name}.json`)}`;
 
 describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_000 }, () => {
   beforeAll(async () => {
@@ -364,7 +366,6 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
   });
 
   it('Home lists runs and workflows, and opens canvas, launch, editor and demo without making a call wait', async () => {
-    const wf = (name: string) => `wf:${path.join(fs.realpathSync(e.repo), '.rex-wf', 'workflows', `${name}.json`)}`;
     const n = await turn();
     const repo = fs.realpathSync(e.repo);
     const { b, s } = await blockOn('signing', 'home', 'run:signing', { repo: e.repo });
@@ -414,6 +415,8 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     try {
       const footer = async () => (await text(b)).split('\n').at(-1)!;
       await sleep(800); // nothing says that the app has the block
+      expect(await footer()).not.toMatch(/edit/); // a decision has nothing to edit
+      await call(b, 'select', { key: wf('review') });
       await configure('rex.bind("x", "com.rexwf.edit_selected")\nrex.unbind("e", "com.rexwf.edit_selected")\n');
       await waitFor('the new key', async () => /x edit/.test(await footer()));
       await configure();
@@ -421,6 +424,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     } finally {
       owned.kill();
     }
+    await call(b, 'select', { key: `signing/sign@${n}` });
     await press(b, s, ENTER);
     await shows(b, `Your decision · sign · iter ${n}`);
     await press(b, s, letter('y'));

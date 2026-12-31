@@ -191,8 +191,8 @@ describe.skipIf(!ok)('M5b acceptance (isolated Rex)', () => {
     });
     const screen = (what: string, re: RegExp, ms = 20_000) => waitFor(what, () => re.test(capture(home)) && capture(home), ms);
 
-    await screen('home', /❯ ✓ wf[\s\S]*More…/);
-    // Workflows: wf · Start: Solo, Discuss
+    await screen('home', /❯ ✗ wf[\s\S]*More…/);
+    // Workflows: wf (an empty file) · Start: Solo, Discuss
     press(home, 'down');
     await sleep(150);
     press(home, 'down');
