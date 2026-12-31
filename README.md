@@ -274,8 +274,8 @@ panes: press `d` when done, then choose who writes the synthesis. Each slot need
 run starts, each picked pane is checked again; if it has closed, the list opens again so you can
 pick another. The box from which you start such a run also says `Use empty prompts. These panes will
 receive tasks.`: rex-wf cannot see whether something is already typed in a pane, and never clears it.
-Start waits until that was on the screen. In a pane too small to show it at once, `Enter` first
-scrolls to it.
+Start waits until all of that was on the screen. In a pane too small to show it at once, `Enter` first
+scrolls through it, and begins again where another width of the pane broke its lines in other places.
 
 In the editor (`rex-wf canvas --edit`), `R` works the same way: the preview, a pane for each attach
 slot, the task, and a confirmation. The run then starts in a split below the editor. The split

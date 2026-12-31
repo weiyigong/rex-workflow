@@ -1595,6 +1595,25 @@ describe('Home navigation and actions', () => {
     expect(a.mode.kind).toBe('input');
   });
 
+  it('a wider pane that moves a word to a line that was read already does not skip it', async () => {
+    gitRepo();
+    const { a } = home({ opts: { detect: only('claude'), panes: fakePanes().rex } });
+    a.scr.resize(33, 5);
+    await discussBox(a);
+    await a.onKey(named('enter'));
+    expect(dump(a).join('\n')).toContain('Use empty prompts. These');
+    await a.onKey(named('home'));
+    a.scr.resize(38, 5);
+    expect(dump(a).join('\n')).not.toContain('Use empty');
+    await a.onKey(named('enter'));
+    expect(dump(a).join('\n')).toContain('Use empty prompts. These panes');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('launch');
+    expect(dump(a).join('\n')).toContain('will receive tasks.');
+    await a.onKey(named('enter'));
+    expect(a.mode.kind).toBe('input');
+  });
+
   it('a box without that starts at once in the smallest pane', async () => {
     gitRepo();
     const { a } = home({ opts: { detect: only('claude') } });

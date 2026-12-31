@@ -59,8 +59,8 @@ export class ConfirmBox {
   readonly scroll = newBoxScroll();
   /** Nothing is left to be shown before Start. */
   read = false;
-  /** While it is not `read`: how many rows of the notice were shown, of how many, and where the first of them is. */
-  private rows = { shown: 0, of: 0, at: 0 };
+  /** While it is not `read`: the notice as it was wrapped last, how many rows of that were shown, and where the first of them is. */
+  private rows = { text: '', shown: 0, of: 0, at: 0 };
 
   /** `keys` stay in view, under the notice. Where both do not fit, the notice alone does, as the last row of the screen has the keys too. */
   draw(scr: Screen, p: Palette, preview: LaunchPreview, lines: readonly string[], keys: string): ReturnType<typeof drawBox> {
@@ -74,13 +74,15 @@ export class ConfirmBox {
     // The box keeps its last line in view only with a row for the rest: four rows go to its border and around it.
     const b = wrap(both, w).length < scr.rows - 4 ? box(both) : box(keys, ATTACH_NOTICE);
     if (this.read) return b;
-    const of = b && w >= NOTICE_MIN_W ? wrap(ATTACH_NOTICE, w).length : 0;
+    const notice = b && w >= NOTICE_MIN_W ? wrap(ATTACH_NOTICE, w) : [];
+    const text = notice.join('\n');
+    const of = notice.length;
     const { top, page, max } = this.scroll;
     const at = page + max - of; // it ends the box
-    let shown = of === this.rows.of ? this.rows.shown : 0;
+    let shown = text === this.rows.text ? this.rows.shown : 0; // wrapped in another way, a row that was shown has other words
     if (b?.foot.h) shown = of;
     while (shown < of && at + shown >= top && at + shown < top + page) shown++;
-    this.rows = { shown, of, at };
+    this.rows = { text, shown, of, at };
     this.read = of > 0 && shown === of;
     return b;
   }
