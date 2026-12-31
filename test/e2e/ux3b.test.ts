@@ -1,7 +1,8 @@
 /**
  * Live motion on the isolated Rex server: real runs, a real canvas pane, and every byte that the canvas wrote
  * (`script` keeps them). A braille glyph is the spinner, '●' in those bytes a hand-off on its way: at rest a
- * badge may show one too, so what a test looks at starts after the canvas has drawn itself.
+ * badge may show one too, so what a test looks at starts after the canvas has drawn itself, or tells them apart by
+ * their cells (`handoffs`).
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -9,6 +10,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import type { RunSnapshot } from '../../src/schema/ipc.ts';
+import { handoffs } from '../handoffs.ts';
 import { BIN, type Env, SERVER, cli, daemonPid, ipc, isolatedServerOk, makeEnv, recorded, status, teardown, waitFor } from './harness.ts';
 
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -177,13 +179,14 @@ describe.skipIf(!isolatedServerOk())('Live motion (isolated Rex)', { timeout: 15
     }, 30_000);
     await sleep(6000); // the canvas looks every five seconds
     expect(deliveries(await status(r.e, 'again'))).toEqual(deliveries(before));
-    expect(p.since(from)).toMatch(SPINNER);
-    expect(p.since(from).replaceAll('● live', '')).not.toContain('●'); // the header says that it is connected again
+    const again = p.since(from);
+    expect(again).toMatch(/○ offline[^]*● live[^]*[⠁-⣿]/); // it was cut off, is connected again, and the card is at work again
+    expect(handoffs(again)).toEqual([]); // only the card, whose spinner stood still meanwhile, has a dot
     const mark = p.mark();
     r.go(2);
     await r.reaches('sign', 'waiting on you', 2);
     await settled();
-    expect(p.since(mark)).toContain('●'); // it listens to the new daemon
+    expect(handoffs(p.since(mark), p.since(from))).not.toEqual([]); // it listens to the new daemon
   });
 
   it('a land card names what led to it: after a retest the passed test, not the gate that asked for it', async () => {

@@ -17,6 +17,7 @@ import { Term } from '../../src/canvas/term.ts';
 import { contrast } from '../../src/canvas/theme.ts';
 import { connectDaemon } from '../../src/engine/ipcClient.ts';
 import type { DeliveryKind, EdgeDelivery, EdgeTransition, NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { handoffs } from '../handoffs.ts';
 import { type Raw, runOf } from './helpers/graph.ts';
 
 vi.mock('../../src/canvas/layout.ts', async (original) => {
@@ -666,6 +667,29 @@ describe('a canvas that runs', () => {
     m.a.quit();
     await done;
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('shows a card at work with its dot at rest while it is cut off, and what it wrote then and after has no hand-off in it', async () => {
+    const m = running(CODING);
+    const [one, two] = [m.ipc(), m.ipc()];
+    vi.mocked(connectDaemon).mockReset().mockResolvedValueOnce(one as never).mockRejectedValueOnce(new Error('none')).mockResolvedValueOnce(two as never);
+    const done = m.a.run();
+    await vi.advanceTimersByTimeAsync(5500);
+    m.written();
+    one.call.mockRejectedValue(new Error('gone'));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(m.shown()).toContain('● 5s');
+    await vi.advanceTimersByTimeAsync(5000);
+    const again = m.written();
+    expect(again).toMatch(/○ offline[^]*● live[^]*[⠁-⣿]/);
+    expect(again.replaceAll('● live', '')).toContain('●');
+    expect(handoffs(again)).toEqual([]);
+    // One that is on its way is told from that dot.
+    m.push(snap({ start: { status: 'done' }, code: { status: 'working', arrivals: [came('start.out->code')] }, lint: { status: 'working' } }, { sent: [['start.out->code'], ['start.out->lint']] }));
+    await vi.advanceTimersByTimeAsync(FRAME_MS * 3);
+    expect(handoffs(m.written(), again)).not.toEqual([]);
+    m.a.quit();
+    await done;
   });
 
   it('replays nothing after a lost connection', async () => {
