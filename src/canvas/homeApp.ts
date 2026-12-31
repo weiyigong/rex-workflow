@@ -47,8 +47,8 @@ export type HomeExit =
   /** `runId`: the id passed to `rex-wf run --run-id`, so `then: 'canvas'` knows which canvas to open. */
   | { kind: 'exec'; argv: string[]; cwd: string; then?: 'canvas'; runId?: string };
 
-/** `run`: preview and launch a saved workflow; `new`: name one and draw it; `template`: pick a template. */
-export type HomeStart = { kind: 'run'; file: string } | { kind: 'new' } | { kind: 'template' };
+/** `run`: preview and launch a saved workflow; `new`: name one and draw it; `template`: preview that one, or pick one. */
+export type HomeStart = { kind: 'run'; file: string } | { kind: 'new' } | { kind: 'template'; name?: TemplateName };
 
 export type HomeIpc = Pick<IpcClient, 'call' | 'onEvent' | 'close'>;
 
@@ -582,7 +582,7 @@ export class HomeApp {
     void this.act(() => {
       if (!this.o.repo) return this.flash('this needs a Git repository', true);
       if (start.kind === 'new') return this.newWorkflow();
-      if (start.kind === 'template') return this.templateMenu();
+      if (start.kind === 'template') return start.name ? this.openTemplate(start.name) : this.templateMenu();
       // The file itself first: another one may be a link to it.
       const file = path.resolve(start.file);
       const w = this.workflows.find((x) => path.resolve(x.file) === file) ?? this.workflows.find((x) => sameDir(x.file, file));
@@ -643,29 +643,36 @@ export class HomeApp {
     this.render();
   }
 
+  /** To the preview of a template. Discuss and Panel first ask which agents; `back`: where Esc goes from there. */
+  private openTemplate(t: TemplateName, back?: () => void): ActResult | Promise<ActResult> {
+    if (t === 'discuss') return this.discussMenu(back);
+    if (t === 'panel') return this.panelMenu(back);
+    return this.openLaunch({ kind: 'template', name: t, opts: {} }, t);
+  }
+
   private templateMenu(): void {
-    const items: MenuItem[] = TEMPLATE_NAMES.map((t) => ({ selectable: true, label: t, hint: TEMPLATE_HINTS[t], run: () => (t === 'discuss' ? this.discussMenu() : t === 'panel' ? this.panelMenu() : this.openLaunch({ kind: 'template', name: t, opts: {} }, t)) }));
+    const items: MenuItem[] = TEMPLATE_NAMES.map((t) => ({ selectable: true, label: t, hint: TEMPLATE_HINTS[t], run: () => this.openTemplate(t, () => this.templateMenu()) }));
     this.mode = { kind: 'menu', title: 'New workflow from a template', items, list: newList() };
     this.render();
   }
 
   /** Discuss: borrow two agents already open in Rex panes (attach slots), or start two new ones. */
-  private discussMenu(): void {
+  private discussMenu(back?: () => void): void {
     const items: MenuItem[] = [
       { selectable: true, label: 'Use open agents', hint: 'pick two agent panes already running in Rex', run: () => this.openLaunch({ kind: 'template', name: 'discuss', opts: { attach: true } }, 'discuss') },
       { selectable: true, label: 'Start new agents', hint: 'rex-wf starts both agents in new panes', run: () => this.openLaunch({ kind: 'template', name: 'discuss', opts: {} }, 'discuss') },
     ];
-    this.mode = { kind: 'menu', title: 'Discuss: which agents?', items, list: newList(), back: () => this.templateMenu() };
+    this.mode = { kind: 'menu', title: 'Discuss: which agents?', items, list: newList(), ...(back ? { back } : {}) };
     this.render();
   }
 
   /** Panel: ask agents already open in Rex panes (one numbered slot each), or start new ones. */
-  private panelMenu(): void {
+  private panelMenu(back?: () => void): void {
     const items: MenuItem[] = [
       { selectable: true, label: 'Ask open agents', hint: 'pick the agent panes already running in Rex', run: () => this.askOpenAgents() },
       { selectable: true, label: 'Start new agents', hint: 'rex-wf starts every panelist in a new pane', run: () => this.openLaunch({ kind: 'template', name: 'panel', opts: {} }, 'panel') },
     ];
-    this.mode = { kind: 'menu', title: 'Panel: which agents?', items, list: newList(), back: () => this.templateMenu() };
+    this.mode = { kind: 'menu', title: 'Panel: which agents?', items, list: newList(), ...(back ? { back } : {}) };
     this.render();
   }
 

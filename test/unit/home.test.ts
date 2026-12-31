@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { previewLines, testParamOf } from '../../src/canvas/launchBox.ts';
 import { type HomeExit, HomeApp, type HomeIpc, type HomeOptions, type HomeSteps, defaultHomeSteps, runHome } from '../../src/canvas/homeApp.ts';
 import type { Key, Mouse, Term } from '../../src/canvas/term.ts';
-import { generateWorkflow } from '../../src/cli/new.ts';
+import { TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
 import type { ReplyRex } from '../../src/engine/replies.ts';
 import type { ProviderProbe } from '../../src/engine/providers/detect.ts';
 import type { ProgramRecord } from '../../src/engine/rexClient.ts';
@@ -1778,6 +1778,41 @@ describe('Home that begins with something (rex-wf home --run, --new, --template)
   it('asks for a name, or lists the templates', async () => {
     expect((await begin({ kind: 'new' })).a.mode).toMatchObject({ kind: 'input', title: 'New workflow name' });
     expect((await begin({ kind: 'template' })).a.mode).toMatchObject({ kind: 'menu', title: 'New workflow from a template' });
+  });
+
+  it.each(TEMPLATE_NAMES)('opens the template %s by its name as the menu does, and starts nothing', async (name) => {
+    gitRepo();
+    const before = repoState();
+    const { a } = await begin({ kind: 'template', name });
+    if (name === 'discuss' || name === 'panel') {
+      expect(a.mode).toMatchObject({ kind: 'menu', title: `${name === 'discuss' ? 'Discuss' : 'Panel'}: which agents?` });
+      await a.onKey(ch('2')); // new ones
+    }
+    await vi.waitFor(() => expect(a.mode.kind).toBe('launch'));
+    expect(dump(a).join('\n')).toContain(`Run ${name} (template ${name})`);
+    expect([a.closed, repoState()]).toEqual([false, before]);
+    await a.onKey(named('esc'));
+    expect([a.closed, a.mode.kind]).toEqual([false, 'normal']);
+  });
+
+  it('Esc at the question which agents goes back to the list when no menu asked it', async () => {
+    const { a } = await begin({ kind: 'template', name: 'discuss' });
+    await a.onKey(named('esc'));
+    expect(a.mode.kind).toBe('normal');
+  });
+
+  const cli = (...args: string[]) => {
+    const r = spawnSync(process.execPath, ['--no-warnings', path.resolve(import.meta.dirname, '../../src/cli/index.ts'), 'home', ...args], { encoding: 'utf8', cwd: tmp, timeout: 20_000, stdio: ['ignore', 'pipe', 'pipe'] });
+    return [r.status, r.stderr.trim()];
+  };
+  it('rex-wf home --template takes a name that exists, or none', () => {
+    const unknown = [2, `rex-wf: unknown template "sola" (choose from ${TEMPLATE_NAMES.join(', ')})`];
+    expect(cli('--template', 'sola')).toEqual(unknown);
+    expect(cli('--template=sola')).toEqual(unknown);
+    expect(cli('solo')).toEqual([2, 'rex-wf: rex-wf home does not take "solo"']);
+    expect(cli('--template', 'solo', 'pair')).toEqual([2, 'rex-wf: rex-wf home does not take "pair"']);
+    // Nothing wrong with these but that there is no terminal here.
+    for (const ok of [['--template'], ['--template', 'solo'], ['--template=solo']]) expect(cli(...ok)).toEqual([2, 'rex-wf: rex-wf home needs a terminal']);
   });
 
   it('takes the file itself, not a link to it that sorts first', async () => {

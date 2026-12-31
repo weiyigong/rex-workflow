@@ -23,7 +23,7 @@ import { findRunRepo, readRunsIndex, runPathsOf } from '../engine/runsIndex.ts';
 import { runControl, runRecover } from './controls.ts';
 import { DoneError, runDone } from './done.ts';
 import { runHooks } from './hooks.ts';
-import { PANEL_SLOT, runNew } from './new.ts';
+import { PANEL_SLOT, TEMPLATE_NAMES, runNew } from './new.ts';
 import { runInitLua } from './initLua.ts';
 import { runSignal } from './signal.ts';
 import { signalHelp } from '../schema/signal.ts';
@@ -46,8 +46,8 @@ function exactTarget(node: string | undefined, iter: string | undefined, pending
 const USAGE = `rex-wf — visual multi-agent workflows in Rex
 
   rex-wf                     Home: what needs you, runs, workflows, templates (in a terminal)
-  rex-wf home [--run <workflow> | --new | --template]   (Home, also while one run is active; or begin a launch,
-                             a new workflow, or a template)
+  rex-wf home [--run <workflow> | --new | --template [name]]   (Home, also while one run is active; or begin a launch,
+                             a new workflow, or a template: the preview of that one, or the list)
   rex-wf demo [--fast]       Practice recovery and approval with no agents or repo edits
   rex-wf doctor [--json] [--config <path>]   Check the environment without making changes
   rex-wf preview <workflow|template> [template flags] [--param k=v]... [--bind slot=block]... [--json] | preview --last
@@ -230,11 +230,17 @@ async function main(argv: string[]): Promise<number> {
       return runNew(rest);
 
     case 'home': {
-      const { values } = parseArgs({ args: rest, options: { run: { type: 'string' }, new: { type: 'boolean' }, template: { type: 'boolean' } } });
+      // parseArgs has no option whose value may be left out: the name is a positional, also as --template=<name>.
+      const args = rest.flatMap((a) => (a.startsWith('--template=') ? ['--template', a.slice('--template='.length)] : [a]));
+      const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { run: { type: 'string' }, new: { type: 'boolean' }, template: { type: 'boolean' } } });
+      const [name] = positionals;
+      if (positionals.length > (values.template ? 1 : 0)) throw new CliError(`rex-wf home does not take "${positionals.at(-1)}"`, 2);
+      const template = TEMPLATE_NAMES.find((t) => t === name);
+      if (name !== undefined && !template) throw new CliError(`unknown template "${name}" (choose from ${TEMPLATE_NAMES.join(', ')})`, 2);
       if (!isTty()) throw new CliError('rex-wf home needs a terminal', 2);
       if ([values.run, values.new, values.template].filter((v) => v !== undefined).length > 1) throw new CliError('use one of --run, --new and --template', 2);
       if (values.new) return openHome({ kind: 'new' });
-      if (values.template) return openHome({ kind: 'template' });
+      if (values.template) return openHome({ kind: 'template', ...(template ? { name: template } : {}) });
       if (values.run === undefined) return openHome();
       return openHome({ kind: 'run', file: resolveWorkflowFile(await repoRoot(process.cwd()), values.run) });
     }
