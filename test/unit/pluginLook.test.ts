@@ -817,6 +817,18 @@ describe('Home', () => {
     }
   });
 
+  it.each(WIDTHS)('says for each what comes first there: a preview, or a question (%i columns)', async (cols) => {
+    const { b } = await home({ cols });
+    const said: string[] = [];
+    for (const { key, name } of (await b.list()).items) {
+      await b.call('select', { key });
+      const button = / {2}(\S.*?)$/.exec(b.lines()[b.line('❯') - 1]!.slice(14))?.[1];
+      expect(footer(b)).toMatch(new RegExp(`^enter ${button} · f runs`));
+      said.push(`${name}: ${button}`);
+    }
+    expect(said).toEqual(['Solo: preview', 'Discuss: choose agents', 'Panel: choose agents', 'More…: choose', 'New…: name', 'Attach…: open', 'Try demo: try']);
+  });
+
   it('offers only open agents and the demo where no workflow can run', async () => {
     const plain = path.join(tmp, 'notes');
     fs.mkdirSync(plain);

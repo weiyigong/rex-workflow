@@ -226,7 +226,7 @@ export class HomeBlock extends StepListBlock {
     const folder = startIn ?? this.repo ?? os.homedir();
     const items = [
       ...(startIn ? [
-        ...START_TEMPLATES.map((t) => item(`${t}:${startIn}`, `${t[0]!.toUpperCase()}${t.slice(1)}`, TEMPLATE_HINTS[t], 'preview', ['home', '--template', t], startIn)),
+        ...START_TEMPLATES.map((t) => item(`${t}:${startIn}`, `${t[0]!.toUpperCase()}${t.slice(1)}`, TEMPLATE_HINTS[t], t === 'solo' ? 'preview' : 'choose agents', ['home', '--template', t], startIn)),
         item(`template:${startIn}`, 'More…', MORE_TEMPLATES.join(', '), 'choose', ['home', '--template'], startIn),
         item(`new:${startIn}`, 'New…', 'name a workflow, then draw it', 'name', ['home', '--new'], startIn),
       ] : []),

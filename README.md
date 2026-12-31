@@ -1139,7 +1139,7 @@ After `rex config reload` Rex has four more block types:
 
 | Block | What it shows |
 |---|---|
-| **Workflow: Home** (`com.rexwf.home`) | What needs you, active runs, saved workflows with what they consist of, what you can start (a template, a new workflow, open agents, the demo), and recent runs. A part with nothing in it is left out. `{"repo":"<folder>"}` limits all but what needs you to one repository. Without it, you see the active and recent runs of all, and the workflows of those used last. |
+| **Workflow: Home** (`com.rexwf.home`) | What needs you, active runs, saved workflows with what they consist of, what you can start (Solo, Discuss, Panel, `More…` for the list of all templates, a new workflow, open agents, the demo), and recent runs. A part with nothing in it is left out. `{"repo":"<folder>"}` limits all but what needs you to one repository. Without it, you see the active and recent runs of all, and the workflows of those used last. |
 | **Workflow: Needs You** (`com.rexwf.needs_you`) | Decisions, blocked or quiet agents, holds and stalled runs, in all repositories: which step of which run, for how long a decision or a hold has waited, and on the line below what it is about. With entries from several repositories, it says which one each is in. |
 | **Workflow: Monitor** (`com.rexwf.monitor`) | The live steps of one run (`{"run":"<id>"}`), or of all active runs: state, name, provider, and time or what each waits for, in the same columns as the list of the canvas. |
 | **Workflow: Canvas** (`com.rexwf.canvas`) | The canvas of one run (`{"run":"<id>"}`), or of the active run when you name none. |
@@ -1160,7 +1160,7 @@ In Home, Needs You and Monitor:
 
 | Key | Action |
 |---|---|
-| `Enter`, `o` | Go to the agent's pane, or to the decision in the run's canvas. In Home: open the decision card, the canvas of a run, the launch of a workflow, or the summary of a run that ended |
+| `Enter`, `o` | Go to the agent's pane, or to the decision in the run's canvas. In Home: open the decision card, the canvas of a run, the launch of a workflow, or the summary of a run that ended, if it left one |
 | `d` | Open the decision card in the block |
 | `c` | Show the step, or the run, in the canvas |
 | `e` | Home: edit the selected workflow |
@@ -1174,11 +1174,17 @@ The Canvas block has the keys of the canvas. Six of them can be bound to other k
 something else. `q` does nothing: close the pane instead. `?` lists the keys that you have now. A key that you bind to something
 that only the lists can do, such as `com.rexwf.toggle_filter`, does nothing in a canvas.
 
-- Click to select. Click again, or on the button of the selected row, to open. The button says where it goes: `review`
-  opens the card of a decision, `canvas` and `pane` go there. A click on a key in the footer does the same as the key.
-- A click is only for the row that you saw. When the list moves and another row comes under the pointer, the click selects that
-  row and opens nothing.
-- The footer has only the keys that do something for the selected row now.
+- Click to select. Click again, or on the button of a row, to open. The selected row has a button, and so has the one under the
+  pointer where the terminal tells of it: a click on that one selects the row and opens it at once. The button says what it
+  does: `review` opens the card of a decision, `canvas` and `pane` go there. A row that leads nowhere now has none. A click on a
+  key in the footer does the same as the key.
+- When the list moves under a pointer that stands still, and another row comes there, the first click only selects that row,
+  also if it was selected already. The next one opens it.
+- When the selected row leaves the list (it was decided, its run ended, the filter hides it), or another run has its id,
+  nothing is selected until you select again: with a key that moves in the list, a click, or `select` from a script. That
+  holds also when the row comes back.
+- The footer has only the keys that do something for the selected row now, as many as fit. `?` lists them all.
+- `pane` and `↗` are for an agent whose pane is not known to be gone. After a hold that says it is, the row leads to the canvas.
 - **You decide on the card, or in the Inspector of a Canvas block, and nowhere else.** It is the card of the canvas, with the same steps: a landing
   shows its commit and asks again, untested code has to be accepted for that commit, and a card whose turn is
   over says `STALE`. While it is open, all keys are for the card, also those that you bound to something else.
@@ -1213,12 +1219,13 @@ that only the lists can do, such as `com.rexwf.toggle_filter`, does nothing in a
   then in `last` of `list`, and in the block's `opened` event. On a decision in Home, `open_selected` opens the
   card and answers `shown` or `refused` instead.
 - The blocks never start the daemon. Without one they say `○ offline` and connect by themselves when it is there again. Until then
-  the last list stays, under `Last known, 14:05. The daemon is offline.`: its times stand still, and only what works without the
-  daemon has a key or a button. A block that never had a list does not say that nothing waits or runs, as it cannot know. Home
-  still lists workflows, past runs, and the active ones as they were last known (`○`). Opening one starts its canvas,
-  and that starts the daemon. `rex-wf` in a terminal does not start it by itself either.
-- A block keeps its selection and filter when Rex or the plugin restarts. A Canvas block also keeps its run, graph or list,
-  all routes, Inspector and which file viewer is its own, so the next file opens in that same viewer. Nothing else is saved.
+  the runs that it told of stay, if there were any, under `Last known, 14:05. The daemon is offline.`: their times stand still, and
+  only what works without the daemon has a key or a button. The header has that time, too, unless the title is too long for
+  both. A block that never had a list does not say that nothing waits or runs, as it cannot know. Home still lists workflows,
+  past runs, and the active ones as they were last known (`○`). Opening one starts its canvas, and that starts the daemon. `rex-wf` in a terminal does not start it by itself either.
+- A block keeps its filter and its selection, with the run that it is of, when Rex or the plugin restarts. A selection that is
+  gone, or whose run is another one by then, does not come back. A Canvas block also keeps its run, graph or list, all routes,
+  Inspector and which file viewer is its own, so the next file opens in that same viewer. Nothing else is saved.
 - The plugin keeps only a short list of environment variables, such as `PATH` and `HOME`. Tokens and
   passwords are not on it.
 - `--server` and `--state-dir` (or `$REX_WF_STATE_DIR` in the shell that runs `init-lua --plugin`) are
