@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateWorkflow } from '../../src/cli/new.ts';
 import { RunPaths } from '../../src/engine/paths.ts';
 import type { RunIndexEntry } from '../../src/engine/runsIndex.ts';
+import { Discovery } from '../../src/plugin/discovery.ts';
 import { Navigator } from '../../src/plugin/navigator.ts';
 import { stepToShow } from '../../src/plugin/navigator.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
@@ -338,7 +339,7 @@ describe('files that are not as they should be', () => {
   });
 
   it('entries of the registry that make no sense are left out', async () => {
-    const { b, keys } = await home({ discovery: { readIndex: () => ({ bad: null, worse: { run_id: 5 }, old: entry('old') }) as never } });
+    const { b, keys } = await home({ discovery: { readIndex: () => ({ bad: null, worse: { run_id: 5 }, nowhere: { ...entry('nowhere'), artifacts_dir: 5 }, old: entry('old') }) as never } });
     expect((await keys()).filter((k) => k.startsWith('recent:'))).toEqual(['recent:old']);
     expect(b.screen()).not.toContain('⚠');
   });
@@ -501,6 +502,58 @@ describe('what Home opens', () => {
     expect(footer()).toBe('enter read · f runs · r refresh · ? help');
     fs.rmSync(late);
     expect(await b.go('open_selected')).toMatchObject({ status: 'failed', message: 'bare left no summary' });
+  });
+
+  it('its key follows what it left, also when nothing else changes on the screen', async () => {
+    const { summaryFile } = new RunPaths(repo, 'old');
+    fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
+    const { t, b, select } = await home({ index: [entry('old'), entry('bare', { started_at: '2025-01-01T00:00:00.000Z' })] });
+    const footer = () => b.lines().at(-1)!.trim();
+    const drawn = () => b.stream.text().length;
+    const polls = () => new Promise((r) => setTimeout(r, 100));
+    await select('recent:old');
+    for (let i = 0; i < 2; i++) {
+      expect(footer()).toBe('f runs · r refresh · ? help');
+      fs.writeFileSync(summaryFile, 'It went well.\n');
+      await vi.waitFor(() => expect(footer()).toBe('enter read · f runs · r refresh · ? help'));
+      const now = drawn();
+      await polls();
+      expect(drawn()).toBe(now); // nothing changed since, so nothing was drawn
+      fs.rmSync(summaryFile);
+      await vi.waitFor(() => expect(footer()).toBe('f runs · r refresh · ? help'));
+    }
+    expect(t.started).toEqual([]);
+  });
+
+  it('what a look at the files finds out is said by `read`, only of the runs that somebody asked about, and only while they are listed', () => {
+    const index: Record<string, RunIndexEntry> = { old: entry('old'), bare: entry('bare') };
+    const d = new Discovery(repo, () => {}, { readIndex: () => ({ ...index }), pollMs: 10_000 });
+    const summary = (id: string) => {
+      const { summaryFile } = new RunPaths(repo, id);
+      fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
+      fs.writeFileSync(summaryFile, 'It went well.\n');
+      return summaryFile;
+    };
+    expect(d.read()).toBe(false);
+    expect(d.readable.has(index.old!)).toBe(false);
+    summary('bare'); // nobody asked
+    expect(d.read()).toBe(false);
+    const file = summary('old');
+    expect(d.read()).toBe(true);
+    const looks = vi.spyOn(fs, 'readdirSync');
+    expect(d.readable.has(index.old!)).toBe(true);
+    expect(looks).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+    expect(d.read()).toBe(false);
+    // What opening it finds is known from then on.
+    fs.rmSync(file);
+    expect(d.readable.files(index.old!).files).toEqual([]);
+    expect([d.readable.has(index.old!), d.read()]).toEqual([false, false]);
+    // Another run of that id was not asked about.
+    index.old = entry('old', { started_at: '2026-03-01T00:00:00.000Z' });
+    summary('old');
+    expect([d.read(), d.read()]).toEqual([true, false]);
+    d.stop();
   });
 
   it('the summary of a run that ended, in the block itself where there is no pane', async () => {

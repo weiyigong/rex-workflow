@@ -39,11 +39,11 @@ function inGit(dir: string): boolean {
   }
 }
 
-/** Only the entries that have what is shown of them. */
+/** Only the entries that have what is shown of them, and whose files can be looked up. */
 function sound(index: Record<string, RunIndexEntry>): Record<string, RunIndexEntry> {
   const out: Record<string, RunIndexEntry> = Object.create(null);
   for (const [id, e] of Object.entries(index)) {
-    if (e && [e.run_id, e.repo, e.workflow, e.started_at].every((v) => typeof v === 'string')) out[id] = e;
+    if (e && [e.run_id, e.repo, e.workflow, e.started_at].every((v) => typeof v === 'string') && [e.artifacts_dir, e.worktrees_root].every((v) => v == null || typeof v === 'string')) out[id] = e;
   }
   return out;
 }
@@ -82,7 +82,6 @@ export class Discovery {
   read(): boolean {
     this.missing = !!this.fixed && !isFolder(this.fixed);
     this.warning = null;
-    this.readable.forget();
     try {
       this.index = sound(this.o.readIndex());
     } catch (e) {
@@ -96,7 +95,7 @@ export class Discovery {
     const first = this.repos[0]?.repo;
     this.startIn = first && inGit(first) ? first : null;
     const now = JSON.stringify([this.index, this.repos, this.missing, this.startIn, this.warning]);
-    const changed = now !== this.seen;
+    const changed = this.readable.again(this.index) || now !== this.seen;
     this.seen = now;
     return changed;
   }

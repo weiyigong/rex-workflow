@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { type Style, fit, fitFields, textWidth } from '../canvas/buffer.ts';
 import { commandLines, durationHolds, elapsedMs } from '../canvas/graphModel.ts';
-import { MORE_TEMPLATES, START_TEMPLATES, TEMPLATE_HINTS, age, recentRuns, repairHint, runFiles } from '../canvas/homeData.ts';
+import { MORE_TEMPLATES, START_TEMPLATES, TEMPLATE_HINTS, age, recentRuns, repairHint } from '../canvas/homeData.ts';
 import type { Palette } from '../canvas/renderer.ts';
 import { type RunStart, repoLabels, runName, sameRun } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
@@ -261,7 +261,7 @@ export class HomeBlock extends StepListBlock {
         key: `recent:${e.run_id}`, run: e, name: e.run_id, verb: 'read', ready: () => this.found.readable.has(e),
         ways: {
           open: async () => {
-            const { files, root } = runFiles(e);
+            const { files, root } = this.found.readable.files(e);
             return files.length ? this.showFiles(`the summary of ${e.run_id}`, files, root) : { status: 'failed', message: `${e.run_id} left no summary` };
           },
         },
