@@ -1634,7 +1634,7 @@ describe('a selected row that goes away', () => {
     expect(a.result).toEqual({ ...onB, runId: A });
   });
 
-  it('the wheel scrolls and selects nothing, and no update takes the list back', async () => {
+  it('the wheel scrolls and selects nothing, no update takes the list back, and a key first shows the row it is for', async () => {
     const { a } = twoGates();
     a.scr.resize(100, 8);
     dump(a);
@@ -1643,6 +1643,13 @@ describe('a selected row that goes away', () => {
     expect(seen.join('\n')).not.toContain('land_gate');
     a.refresh();
     expect(dump(a)).toEqual(seen);
+    for (const k of [named('enter'), ch('r'), ch('e')]) {
+      a.onMouse({ ...click(5, 4), wheel: 1 });
+      a.onMouse({ ...click(5, 4), wheel: 1 });
+      expect(dump(a).join('\n')).not.toContain('land_gate');
+      await a.onKey(k);
+      expect([a.closed, dump(a).some((l) => l.startsWith('❯') && l.includes('land_gate'))]).toEqual([false, true]);
+    }
     await a.onKey(named('enter'));
     expect(a.result).toEqual({ ...onB, runId: A });
   });

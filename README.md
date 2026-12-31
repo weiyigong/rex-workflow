@@ -245,7 +245,8 @@ The right end of the first line says how current the list is: `● live`, `… c
 Home connects to the daemon only while a run is active. When the daemon goes away, Home keeps what it
 said last, without its colours, and says from when that is. If the selected row goes away, for example
 because somebody decided that gate elsewhere, nothing is selected and `Enter` opens nothing until you
-choose another row. The mouse wheel only scrolls.
+choose another row. The mouse wheel only scrolls: where the selected row is out of sight, the first key
+for it shows it, and the next one acts.
 
 Running a workflow or a template from Home first shows the [preview](#preview-and-running-a-template-without-saving-it)
 in a box: the summary, each role's agent, the tests and any problems. Nothing is written until you

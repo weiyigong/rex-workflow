@@ -598,7 +598,15 @@ export class HomeApp {
 
   private open(way: 'enter' | 'run' | 'edit'): Promise<void> | void {
     const row = this.selected();
-    if (row) return this.act(row[way]);
+    if (row) {
+      // Scrolled away: shown first, so that nothing opens that nobody sees.
+      const { cursor, scroll } = this.list;
+      if (this.wheeled && (cursor < scroll || cursor >= scroll + this.listRect().h)) {
+        this.wheeled = false;
+        return this.render();
+      }
+      return this.act(row[way]);
+    }
     const why = ' is no longer in the list: choose another';
     if (this.sel) this.flash(fit(this.sel.name, Math.max(8, this.scr.cols - 2 - why.length)) + why, true);
   }
