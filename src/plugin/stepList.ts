@@ -709,7 +709,7 @@ export abstract class StepListBlock implements PluginBlock {
         const pill = line.selectable && line.entry && (look.selected || look.hover) ? this.pill(line.entry) : null;
         // The last column is for the marks of what is above and below, which may go over the space that ends a button.
         line.draw({ ...r, w: r.w - 1 - (pill?.text.length ?? 0) }, y, look);
-        if (pill) scr.text(r.x + r.w - pill.text.length, y, pill.text, hover?.kind === 'button' && look.hover ? { fg: p.onTone, bg: p.accent.replace(/^38;/, '48;') } : { fg: p.accent, bg: p.pillBg });
+        if (pill) scr.text(r.x + r.w - pill.text.length, y, pill.text, { fg: p.accent, bg: p.pillBg, ...(hover?.kind === 'button' && look.hover ? { bold: true, underline: true } : {}) });
       }, { focused: selected !== undefined, bg: (line) => (line.entry && line.entry.key === selected ? p.selBg : undefined) });
       if (!this.lines.length) wrap(this.blank(), Math.max(10, r.w - 4)).slice(0, r.h).forEach((l, i) => scr.text(2, r.y + i, l, { fg: p.dim }));
     }

@@ -410,7 +410,7 @@ describe('the Monitor', () => {
     const t = await setupBlocks([run('r1', [waiting()])], { now: () => NOW });
     const b = await t.open('m', 'monitor', { run: 'r1' }, 60, 20);
     const y = b.line('CI checks');
-    const lit = (cols: number) => bgAt(b.block.scr, cols - 3, y - 1) === b.block.p.accent.replace(/^38;/, '48;');
+    const lit = (cols: number) => sgrAt(b.block.scr, cols - 3, y - 1).includes('4'); // underlined
     await b.type(`\x1b[<35;58;${y}M`);
     expect(lit(60)).toBe(true);
     b.block.resize({ cols: 59, rows: 20 });
