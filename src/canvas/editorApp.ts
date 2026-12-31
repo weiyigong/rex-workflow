@@ -27,7 +27,7 @@ import type { ProviderProbe } from '../engine/providers/detect.ts';
 import { launcherArgv, runEnv } from '../cli/launch.ts';
 import { type LaunchPreview, buildPreview, previewArgs } from '../cli/preview.ts';
 import { Screen, fit, fitTail, textWidth, wrap } from './buffer.ts';
-import { blockingErrors, diagnosticLine, firstError, previewLines, slotsToPick } from './launchBox.ts';
+import { blockingErrors, confirmKeys, diagnosticLine, firstError, previewLines, slotsToPick } from './launchBox.ts';
 import { type BoxScroll, type HintSpot, type KeyHint, type Seg, boxScrollKey, boxScrollWheel, ctrlKey, drawBox, drawFrame, drawHeader, drawKeys, drawPrompt, hint, keysWidth, note, newBoxScroll } from './widgets.ts';
 import { type RawNode, WorkflowDoc } from './editor.ts';
 import { type FormEvent, FormView } from './formView.ts';
@@ -597,7 +597,7 @@ export class EditorApp {
     if (this.mode.kind === 'busy') over = drawBox(scr, p, [this.mode.text, '', this.mode.locked ? '' : 'Esc cancel'], { wrap: true })?.box ?? null;
     if (this.mode.kind === 'launch') {
       const l = this.mode.l;
-      const lines = [`Run ${this.doc.json.name}?`, '', ...previewLines(l.preview, l.labels), `Task: ${l.task || '(empty)'}`, '', LAUNCH_KEYS];
+      const lines = [`Run ${this.doc.json.name}?`, '', ...previewLines(l.preview, l.labels), `Task: ${l.task || '(empty)'}`, '', confirmKeys(l.preview, LAUNCH_KEYS)];
       // It shows the user's task, pane labels and commands: only the key hints it draws are keys.
       const b = drawBox(scr, p, lines, { wrap: true, keepLast: true, scroll: this.mode.scroll });
       over = b?.box ?? null;

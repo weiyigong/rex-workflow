@@ -1167,6 +1167,27 @@ describe('Home navigation and actions', () => {
     expect(a.mode.kind).toBe('launch');
   };
 
+  it('says to leave the prompts of open panes empty, wherever a box that does not fit is scrolled to', async () => {
+    gitRepo();
+    const notice = 'Use empty prompts. These panes will receive tasks.';
+    const { a } = home({ opts: { detect: only('claude'), panes: fakePanes().rex } });
+    a.scr.resize(80, 24);
+    await discussBox(a);
+    for (const [key, more] of [['end', '↑ more'], ['home', '↓ more']] as const) {
+      await a.onKey(named(key));
+      const lines = dump(a);
+      expect(lines.join('\n')).toContain(more);
+      const at = lines.findIndex((l) => l.includes(notice));
+      expect(at).toBeGreaterThan(0);
+      expect(lines[at + 1]).toContain('[S/Enter] Start');
+    }
+    // Not where rex-wf starts the agents itself.
+    await a.onKey(named('esc'));
+    await a.act(() => a.openLaunch({ kind: 'template', name: 'discuss', opts: {} }, 'discuss'));
+    expect(a.mode.kind).toBe('launch');
+    expect(dump(a).join('\n')).not.toContain('Use empty prompts');
+  });
+
   it('Esc while Start re-checks the panes (twice, out of the box too) starts nothing', async () => {
     gitRepo();
     const { rex, live } = fakePanes();

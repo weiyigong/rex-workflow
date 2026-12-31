@@ -27,7 +27,7 @@ import { type LaunchFiles, type LaunchPreview, type PreviewSource, buildPreview,
 import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId } from '../cli/workflowFiles.ts';
 import { Screen, fit, fitTail, textWidth } from './buffer.ts';
 import { TEMPLATE_HINTS, type WorkflowCheck, type WorkflowEntry, WorkflowScan, age, firstLine, progress, recentRuns, repairHint, runFiles } from './homeData.ts';
-import { blockingErrors, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
+import { blockingErrors, confirmKeys, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
 import { type AgentEntry, agentEntries, installedAgents, projectAgents, saveProjectAgent } from './agentLibrary.ts';
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
 import { AgentPicker, type AgentPick } from './agentPicker.ts';
@@ -1247,7 +1247,7 @@ export class HomeApp {
     const kind = l.source.kind === 'template' ? `template ${l.source.name}` : 'workflow';
     const lines = [`Run ${l.title} (${kind})`, '', ...previewLines(l.preview, l.labels)];
     if (l.task !== null) lines.push(`Task: ${l.task}`);
-    lines.push('', launchKeys(l));
+    lines.push('', confirmKeys(l.preview, launchKeys(l)));
     drawBox(this.scr, this.p, lines, { wrap: true, keepLast: true, scroll });
   }
 

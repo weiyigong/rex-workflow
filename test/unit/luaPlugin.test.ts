@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ATTACH_NOTICE } from '../../src/canvas/launchBox.ts';
 import { runInitLua } from '../../src/cli/initLua.ts';
 import { launcherArgv } from '../../src/cli/launch.ts';
 
@@ -48,6 +49,10 @@ describe.skipIf(!hasRex)('rex_workflow Lua module (offline, via rex config check
     const lua = fs.readFileSync(MODULE, 'utf8');
     expect(lua).toContain(`local LAUNCH_SCRIPT = [[${script}]]`);
     expect(fs.readFileSync(HARNESS, 'utf8')).toContain(`local LAUNCHER = '${script}'`);
+  });
+
+  it('says about open panes what Home and the editor say', () => {
+    expect(fs.readFileSync(MODULE, 'utf8')).toContain(`local ATTACH_NOTICE = "${ATTACH_NOTICE}"`);
   });
 
   it('runs rex-wf on the configured node exactly as bin/rex-wf runs its entry point', () => {

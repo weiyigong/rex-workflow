@@ -465,6 +465,14 @@ describe('header and last row', () => {
     expect(box).toContain('Run discuss?');
     expect(box).toContain('Task: split the API?');
     expect(splits).toEqual([]);
+    // Said above the keys, wherever a box that does not fit is scrolled to, and the keys can be clicked as ever.
+    a.scr.resize(80, 24);
+    expect(h.dump()).toContain('↓ more');
+    for (const [end, more] of [['end', '↑ more'], ['home', '↓ more']] as const) {
+      h.key({ kind: 'key', name: end, shift: false });
+      await until(() => h.dump().includes(more));
+      expect(h.dump()).toContain('Use empty prompts. These panes will receive tasks.');
+    }
     const sha = a.mode.l.preview.plan_sha;
     const L = a.layout();
     h.click(hotspot(h, (k, hs) => isKey(k, 'enter') && hs.y !== L.barRow));

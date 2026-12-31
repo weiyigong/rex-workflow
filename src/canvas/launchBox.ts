@@ -40,6 +40,12 @@ export function diagnosticLine(d: Diagnostic): string {
   return `${d.level === 'error' ? '✗' : '!'} ${d.at ? `${d.at}: ` : ''}${d.message}`;
 }
 
+/** That an agent waits does not say that nothing is typed in its pane, and nobody here reads or clears that. */
+export const ATTACH_NOTICE = 'Use empty prompts. These panes will receive tasks.';
+
+/** The last line of a confirmation box, which the box shows wherever it is scrolled to: `keys`, under the notice where a task goes to an open pane. */
+export const confirmKeys = (p: LaunchPreview, keys: string): string => (p.attach.length ? `${ATTACH_NOTICE}\n${keys}` : keys);
+
 /** The first error, for a refused Start. */
 export function firstError(p: LaunchPreview): string {
   const d = p.diagnostics.find((x) => x.level === 'error');

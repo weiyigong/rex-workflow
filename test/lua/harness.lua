@@ -1098,7 +1098,7 @@ do -- a pane gone by Start is re-picked (never the pane bound to the other slot)
   check("gone: re-pick excludes the other slot's pane", again ~= nil and #again.items == 1 and again.items[1].title == "fake agent")
   -- Review finding: after the re-pick the run started at once, pinned to a plan nobody confirmed.
   local reconfirm = fake.picks[7]
-  check("gone: the new plan is confirmed again", reconfirm ~= nil and ids(reconfirm.items):find("^start,") ~= nil and reconfirm.items[2].title:find("fake agent", 1, true) ~= nil, reconfirm and ids(reconfirm.items))
+  check("gone: the new plan is confirmed again", reconfirm ~= nil and ids(reconfirm.items):find("^start,") ~= nil and reconfirm.items[3].title:find("fake agent", 1, true) ~= nil, reconfirm and ids(reconfirm.items))
   check("gone: run binds the new pane", argv_str(res.args or {}) == "template:discuss --attach --bind=agent_a=block:p3 --bind=agent_b=block:p2", argv_str(res.args or {}))
   check("gone: one window", #fake.windows == 1)
   local gcmd = #fake.windows == 1 and fake.windows[1].layout.block.options.command or {}
@@ -1147,7 +1147,7 @@ end
 do -- Pick other panes: offered for open agents; picks both slots again and re-previews
   local res, fake = run_with({ picks = { "discuss", "open", "1", "1", "repick", "2", "1", "start" }, inputs = { "t" }, panes = PANES })
   local confirm = fake.picks[5]
-  check("repick: offered", confirm ~= nil and ids(confirm.items) == "start,role:agent_a,role:agent_b,repick,save,cancel", confirm and ids(confirm.items))
+  check("repick: offered", confirm ~= nil and ids(confirm.items) == "start,notice,role:agent_a,role:agent_b,repick,save,cancel", confirm and ids(confirm.items))
   check("repick: picks again from every pane", #fake.picks[6].items == 3 and fake.picks[6].title:find("agent_a", 1, true) ~= nil, fake.picks[6] and fake.picks[6].title)
   check("repick: re-previewed with the new panes", argv_str(cli_execs(fake, "preview")[3].argv) == BIN .. " preview template:discuss --attach --bind=agent_a=block:p2 --bind=agent_b=block:p1 --json", argv_str(cli_execs(fake, "preview")[3] and cli_execs(fake, "preview")[3].argv or {}))
   check("repick: started with the new panes", argv_str(res.args or {}) == "template:discuss --attach --bind=agent_a=block:p2 --bind=agent_b=block:p1", argv_str(res.args or {}))
@@ -1165,6 +1165,17 @@ do -- Pick other panes: offered for open agents; picks both slots again and re-p
   res, fake = run_with({ picks = { "discuss", "open", "1", "1" }, inputs = { "t" }, panes = PANES, mutate = wrong })
   local c = fake.picks[5]
   check("repick: an attach error points at Pick other panes", c ~= nil and c.items[1].subtitle == "fix it with Pick other panes, or Cancel", c and c.items[1].subtitle)
+end
+
+do -- Open panes get the task: said right under Start, and picking that starts nothing
+  local res, fake = run_with({ picks = { "discuss", "open", "1", "1", "notice" }, inputs = { "t" }, panes = PANES })
+  local c = fake.picks[5]
+  check("notice: under Start", c ~= nil and c.items[2].id == "notice" and c.items[2].title == "Use empty prompts. These panes will receive tasks." and c.items[2].subtitle == nil, c and c.items[2].title)
+  check("notice: picking it asks again", #fake.picks == 6 and ids(fake.picks[6].items) == ids(c.items), #fake.picks)
+  check("notice: picking it starts nothing", res.cancelled == true and started_nothing(fake))
+  _, fake = run_with({ picks = { "discuss", "new", "claude" }, inputs = { "t" }, panes = PANES })
+  c = fake.picks[#fake.picks]
+  check("notice: not for new agents", c ~= nil and c.items[1].id == "start" and not ids(c.items):find("notice", 1, true), c and ids(c.items))
 end
 
 do -- scripted arguments that are refused say failed = true (a script can tell them from success)
@@ -1278,7 +1289,7 @@ do -- outside a git repository: open agents only, and nothing can be saved there
   local res, fake = run_with({ not_repo = true, picks = { "panel", "1", "1", "done", "panel_1", "start" }, inputs = { "t" }, panes = PANES }, nil, CTX, out)
   check("non-git: offered", ids(fake.picks[1].items) == "panel,discuss,sample", ids(fake.picks[1].items))
   check("non-git: no new synthesizer", ids(fake.picks[5].items) == "panel_1,panel_2", ids(fake.picks[5].items))
-  check("non-git: confirmation says where, offers no save", ids(fake.picks[6].items) == "start,where,role:panel_1,role:panel_2,repick,cancel" and fake.picks[6].items[2].title == "Runs in mac · ~/Projects · non-Git directory", ids(fake.picks[6].items))
+  check("non-git: confirmation says where, offers no save", ids(fake.picks[6].items) == "start,notice,where,role:panel_1,role:panel_2,repick,cancel" and fake.picks[6].items[3].title == "Runs in mac · ~/Projects · non-Git directory", ids(fake.picks[6].items))
   check("non-git: runs in the real folder", res.repo == "/real/Projects" and fake.windows[1].layout.block.options.cwd == "/real/Projects", res.repo)
   check("non-git: started", argv_str(res.args or {}) == "template:panel --coders=claude,codex --attach --synthesizer=panel_1 --bind=panel_1=block:p1 --bind=panel_2=block:p2", argv_str(res.args or {}))
 
@@ -1389,8 +1400,8 @@ do -- the confirmation shows each role's agent and, for open agents, the pane pi
   }
   local res, fake = run_with({ picks = { "discuss", "open", "1", "1", "role:agent_a", "cancel" }, inputs = { "t" }, panes = codex2 })
   local c = fake.picks[5]
-  check("roles: one row per role", c ~= nil and ids(c.items) == "start,role:agent_a,role:agent_b,repick,save,cancel", c and ids(c.items))
-  local ra, rb = c and c.items[2] or {}, c and c.items[3] or {}
+  check("roles: one row per role", c ~= nil and ids(c.items) == "start,notice,role:agent_a,role:agent_b,repick,save,cancel", c and ids(c.items))
+  local ra, rb = c and c.items[3] or {}, c and c.items[4] or {}
   check("roles: agent_a row", ra.title == 'agent_a → Codex · pane "codex 1"' and ra.subtitle == "session work", tostring(ra.title) .. " | " .. tostring(ra.subtitle))
   check("roles: agent_b row", rb.title == 'agent_b → Codex · pane "codex 2"' and rb.subtitle == "session review", tostring(rb.title))
   check("roles: picking a role row shows the confirmation again", #fake.picks == 6 and fake.picks[6].title == c.title and res.cancelled == true, #fake.picks)
@@ -1398,7 +1409,7 @@ do -- the confirmation shows each role's agent and, for open agents, the pane pi
   -- Scripted binds (no picker): the row names the block id.
   res, fake = run_with({ panes = codex2, picks = { "cancel" } }, nil, CTX, { cwd = REPO, preset = "discuss", attach = "open", bind_a = "block:c1", bind_b = "block:c2", input = "x" })
   local s = fake.picks[1]
-  check("roles: scripted bind names the block", s ~= nil and s.items[2] ~= nil and s.items[2].title == 'agent_a → Codex · pane "block:c1"', s and s.items[2] and s.items[2].title)
+  check("roles: scripted bind names the block", s ~= nil and s.items[3] ~= nil and s.items[3].title == 'agent_a → Codex · pane "block:c1"', s and s.items[3] and s.items[3].title)
 
   -- Save as workflow keeps the agents inferred from the picked panes (never the panes themselves).
   res, fake = run_with({ picks = { "discuss", "open", "1", "1", "save" }, inputs = { "t", "talk" }, panes = codex2 })

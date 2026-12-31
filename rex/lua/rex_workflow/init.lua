@@ -1434,14 +1434,20 @@ local function hook_items(p)
   return items
 end
 
+-- The same sentence as in Home and the editor (src/canvas/launchBox.ts).
+local ATTACH_NOTICE = "Use empty prompts. These panes will receive tasks."
+
 -- The confirmation pick, titled with the preview's summary: Start (only when ready, with the
--- tests line), errors and warnings, one row per role, one per test step (when there are several),
+-- tests line), under it the notice when open panes get tasks, errors and warnings, one row per role, one per test step (when there are several),
 -- one per script file and per notification hook,
--- Edit settings, Save as workflow (templates), Cancel. Role, test and diagnostic rows do nothing
--- when picked.
+-- Edit settings, Save as workflow (templates), Cancel. The notice and the role, test and diagnostic
+-- rows do nothing when picked.
 local function confirm_items(L, p)
   local items = {}
-  if p.ok == true then items[1] = { id = "start", title = "Start", subtitle = tests_line(p) } end
+  if p.ok == true then
+    items[1] = { id = "start", title = "Start", subtitle = tests_line(p) }
+    if #attach_slots(p) > 0 then items[2] = { id = "notice", title = ATTACH_NOTICE } end
+  end
   if str(p.location) ~= nil then items[#items + 1] = { id = "where", title = "Runs in " .. p.location } end
   for i, d in ipairs(p.diagnostics or {}) do
     if type(d) == "table" and d.code ~= "tests_skipped" then
@@ -1821,7 +1827,7 @@ local function start_run(ctx, args)
         if p == nil then return inform(perr) end
       end
     end
-    -- A role, error or warning row: show the confirmation again.
+    -- The notice, a role, error or warning row: show the confirmation again.
   end
   return { cancelled = true }
 end
