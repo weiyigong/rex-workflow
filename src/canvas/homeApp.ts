@@ -10,7 +10,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { attentionReason, isStalled, needsAttention, runName } from '../schema/attention.ts';
+import { ATTENTION, type AttentionKind, attentionKind, attentionReason, isStalled, repoLabels, runName } from '../schema/attention.ts';
 import type { FocusTarget, IpcEvent, NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { type IpcClient, connectDaemon } from '../engine/ipcClient.ts';
 import { recheckPane } from '../engine/panes.ts';
@@ -25,18 +25,18 @@ import { type AgentDefinitionInput, PROVIDERS } from '../schema/agents.ts';
 import { type LaunchTemplate, MAX_CODERS, TEMPLATE_NAMES, TEMPLATE_ROLES, type TemplateName } from '../cli/new.ts';
 import { type LaunchFiles, type LaunchPreview, type PreviewSource, buildPreview, previewArgs } from '../cli/preview.ts';
 import { WORKFLOW_NAME_RE, activeRuns, loadRepoAgents, newRunId } from '../cli/workflowFiles.ts';
-import { Screen, fit, fitTail, textWidth } from './buffer.ts';
-import { TEMPLATE_HINTS, type WorkflowCheck, type WorkflowEntry, WorkflowScan, age, firstLine, progress, recentRuns, repairHint, runFiles } from './homeData.ts';
+import { Screen, fit, fitApart, fitTail, textWidth, wrap } from './buffer.ts';
+import { MORE_TEMPLATES, START_TEMPLATES, TEMPLATE_HINTS, type WorkflowCheck, type WorkflowEntry, WorkflowScan, age, firstLine, progress, recentRuns, repairHint, runFiles } from './homeData.ts';
 import { blockingErrors, confirmKeys, firstError, previewLines, slotsToPick, testParamOf } from './launchBox.ts';
 import { type AgentEntry, agentEntries, installedAgents, projectAgents, saveProjectAgent } from './agentLibrary.ts';
 import { AgentForm, type AgentFormResult } from './agentForm.ts';
 import { AgentPicker, type AgentPick } from './agentPicker.ts';
 import { PanePicker, type PickResult } from './panePicker.ts';
-import { type Palette, inkOnSelected, palette, statusStyle } from './renderer.ts';
+import { type Palette, inkOnSelected, palette } from './renderer.ts';
 import { ReplyReview } from './replyReview.ts';
 import { type Key, type Mouse, Term, cleanPaste } from './term.ts';
 import { type Theme, ThemeProbe } from './theme.ts';
-import { type BoxScroll, type ListRow, type ListState, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, inputKey, listClick, listHit, listKey, listWheel, newBoxScroll, newList } from './widgets.ts';
+import { type BoxScroll, type ListRow, type ListState, MIN_HAIRLINE_ROWS, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawHeader, drawKeys, drawList, inputKey, listClick, listHit, listKey, listWheel, newBoxScroll, newList, note } from './widgets.ts';
 
 
 export type HomeExit =
@@ -50,7 +50,7 @@ export type HomeExit =
 /** `run`: preview and launch a saved workflow; `new`: name one and draw it; `template`: preview that one, or pick one. */
 export type HomeStart = { kind: 'run'; file: string } | { kind: 'new' } | { kind: 'template'; name?: TemplateName };
 
-export type HomeIpc = Pick<IpcClient, 'call' | 'onEvent' | 'close'>;
+export type HomeIpc = Pick<IpcClient, 'call' | 'onEvent' | 'close'> & Partial<Pick<IpcClient, 'onClose'>>;
 
 export interface HomeOptions {
   /** Git root of the cwd, or null outside a repo (Home then lists runs of every repo). */
@@ -79,27 +79,34 @@ export interface HomeOptions {
   panes?: ReplyRex;
 }
 
-type Section = 'needs' | 'running' | 'workflows' | 'create' | 'recent';
+type Section = 'needs' | 'active' | 'workflows' | 'start' | 'recent';
 
 type ActResult = HomeExit | void;
 type Act = () => ActResult | Promise<ActResult>;
 
 interface Row extends ListRow {
-  kind: 'header' | 'blank' | 'info' | 'item';
+  /** `notice`: a line above all sections. */
+  kind: 'header' | 'blank' | 'info' | 'notice' | 'item';
   /** Stable identity, so the selection survives a refresh that reorders or inserts rows. */
   key: string;
   section?: Section;
+  /** The name, for an item. */
   text: string;
   /** What to call it when it is gone, where its text alone does not say which one it was. */
   name?: string;
-  count?: number;
-  badge?: { text: string; color: string };
+  /** How it is: a glyph, its colour, and (but for a workflow and a way to start) a word. */
+  mark?: { glyph: string; color: string; word?: string };
+  /** Where a step is that needs somebody: this tells it from the same step of another run. */
+  place?: { repo: string; run: string; iter: string };
+  /** Facts about it. */
   sub?: string;
-  note?: string;
-  noteColor?: string;
+  /** What Enter does now, in the words of the footer. Null where it opens nothing. */
+  does?: () => string | null;
   enter?: Act;
   run?: Act;
   edit?: Act;
+  /** The editor cannot open it: `edit` only says why. */
+  uneditable?: boolean;
 }
 
 type MenuItem = ListRow & { label: string; hint: string; run: Act };
@@ -121,7 +128,7 @@ type Mode =
   | { kind: 'launch'; l: Launch; scroll: BoxScroll };
 
 /**
- * One Run / From template in progress. Nothing is written until Start (which execs `rex-wf run`
+ * One launch of a workflow or a template in progress. Nothing is written until Start (which execs `rex-wf run`
  * with these flags) or Save as workflow (which writes `preview.workflow_json`).
  */
 interface Launch {
@@ -140,24 +147,21 @@ interface Launch {
 }
 
 const CLOSED = Symbol('home closed');
-/** Keep the leading repo name and the trailing run suffix / #iter visible in narrow inbox rows. */
-function fitDestination(sub: string, width: number): string {
-  if (textWidth(sub) <= width) return sub;
-  const sep = sub.indexOf(' · ');
-  if (sep > 0 && width >= 8) {
-    const head = sub.slice(0, sep);
-    const tail = sub.slice(sep + 3);
-    const left = fit(head, Math.min(textWidth(head), Math.max(4, Math.floor((width - 3) * 0.4))));
-    const rightBudget = width - textWidth(left) - 3;
-    if (rightBudget >= 4) return `${left} · ${fitTail(tail, rightBudget)}`;
-  }
-  return fitTail(sub, width);
-}
+/** Columns: the marker of the selected row, the glyph, a name with nothing between, a name after the word of a state. */
+const GLYPH_X = 2;
+const NAME_X = 4;
+const STATE_NAME_X = 14;
+/** From a name to what is said about it, where the names are short. */
+const HINT_GAP = 10;
+/** A reason that has less than this says nothing. */
+const MIN_REASON = 10;
+
+const clock = (ms: number): string => new Date(ms).toTimeString().slice(0, 5);
+
 /** Templates whose parallel roles `--coders` sizes (the others take their coders through --role). */
 const SCALED = new Set<LaunchTemplate>(['panel', 'team', 'gated', 'race', 'lead']);
 const CODER_NODE = /^(panel|coder|helper)_\d+$/;
 const CANCELLED = 'cancelled: nothing was started or written';
-const COMBINE = { text: 'Combine replies…', sub: 'one agent combines what open agents already answered' };
 
 export class HomeApp {
   private readonly o: HomeOptions;
@@ -184,7 +188,12 @@ export class HomeApp {
   private workflows: WorkflowEntry[] = [];
   private ipc: HomeIpc | null = null;
   private connecting = false;
+  /** Why there is no connection. Null as well before the first attempt has ended. */
   private daemonError: string | null = null;
+  /** When the daemon last said how the runs are. */
+  private seenAt: number | null = null;
+  /** Why runs.json could not be read just now. What was read before stays. */
+  private registryError: string | null = null;
   private menuRect: Rect | null = null;
   private closed = true;
   private restored = false;
@@ -226,6 +235,7 @@ export class HomeApp {
     this.fatal = null;
     this.result = { kind: 'quit' };
     this.mode = { kind: 'normal' };
+    this.daemonError = null; // it is asked anew
     this.closedP = new Promise<void>((r) => (this.resolveClosed = r));
     // Also while the terminal settles for another app: nothing opens then.
     const onExit = () => {
@@ -256,8 +266,8 @@ export class HomeApp {
       term.on('resize', onResize);
       term.on('hangup', onExit);
       this.refresh();
-      this.render();
       this.maybeConnect();
+      this.render();
       this.begin();
       timers.push(setInterval(() => void this.tick().catch((e: Error) => this.flash(e.message, true)), this.o.pollMs ?? 2000));
       timers.push(
@@ -349,7 +359,12 @@ export class HomeApp {
 
   /** Re-read runs.json and the workflows folder (validation is cached per file version). */
   private refresh(): void {
-    this.index = this.readIndex();
+    try {
+      this.index = this.readIndex();
+      this.registryError = null;
+    } catch (e) {
+      this.registryError = firstLine((e as Error).message);
+    }
     const live = new Set(this.active(null).map((e) => e.run_id));
     for (const id of [...this.snaps.keys()]) if (!live.has(id)) this.snaps.delete(id);
     this.workflows = this.scan?.read() ?? [];
@@ -370,6 +385,8 @@ export class HomeApp {
         this.ipc = c;
         this.daemonError = null;
         this.setSnaps(st.runs);
+        const now = c;
+        c.onClose?.(() => this.guard(() => this.lost(now, 'daemon connection closed')));
       } catch (e) {
         if (e === CLOSED) {
           if (c) c.close();
@@ -386,13 +403,23 @@ export class HomeApp {
     })();
   }
 
+  /** A connection that ended says nothing any more, and nothing asks it again while no run is active. */
+  private lost(c: HomeIpc, why: string): void {
+    if (this.closed || this.ipc !== c) return;
+    this.ipc = null;
+    this.daemonError = firstLine(why);
+    c.close();
+    this.render();
+  }
+
   private setSnaps(runs: RunSnapshot[]): void {
     for (const s of runs) this.snaps.set(s.run_id, s);
+    this.seenAt = this.now();
   }
 
   private onIpcEvent(e: IpcEvent): void {
     if (this.closed || e.event !== 'run_update') return;
-    this.snaps.set(e.run_id, e.snapshot);
+    this.setSnaps([e.snapshot]);
     this.render();
   }
 
@@ -403,124 +430,133 @@ export class HomeApp {
     if (self && !(await this.rex.blockExists(self).catch(() => true))) return this.quit();
     if (this.closed) return;
     this.refresh();
-    if (this.ipc && this.active(null).length) {
+    const c = this.ipc;
+    if (c && this.active(null).length) {
       try {
-        this.setSnaps((await this.ipc.call('status', {}, 3000)).runs);
+        this.setSnaps((await c.call('status', {}, 3000)).runs);
       } catch (e) {
-        this.ipc.close();
-        this.ipc = null;
-        this.daemonError = firstLine((e as Error).message);
+        this.lost(c, (e as Error).message);
       }
     }
-    this.maybeConnect();
+    // Drawn first: an attempt that fails at once, as every one does without a daemon, is not worth a flicker.
     this.render();
+    this.maybeConnect();
   }
 
   // ---------------------------------------------------------------------------
   // Rows
   // ---------------------------------------------------------------------------
 
+  private link(): 'live' | 'connecting' | 'offline' {
+    if (this.ipc) return 'live';
+    return this.connecting || (this.daemonError === null && this.active(null).length) ? 'connecting' : 'offline';
+  }
+
+  /** What the daemon said is shown, and it is not there any more. */
+  private stale(): boolean {
+    return !this.ipc && this.daemonError !== null;
+  }
+
   private buildRows(): Row[] {
     const rows: Row[] = [];
     const p = this.p;
-    const header = (section: Section, text: string, count?: number) => {
-      if (rows.length) rows.push({ kind: 'blank', key: `blank:${section}`, text: '', selectable: false });
-      rows.push({ kind: 'header', key: `header:${section}`, section, text, count, selectable: false });
+    const { repo } = this.o;
+    const plain = (kind: Exclude<Row['kind'], 'item'>, key: string, text: string, section?: Section) => rows.push({ kind, key, text, section, selectable: false });
+    /** A section without rows is not there at all. */
+    const section = (id: Section, title: string, items: Omit<Row, 'kind' | 'selectable' | 'section'>[], info: string[] = []) => {
+      if (!items.length && !info.length) return;
+      if (rows.length) plain('blank', `blank:${id}`, '');
+      plain('header', `header:${id}`, title, id);
+      for (const r of items) rows.push({ kind: 'item', selectable: true, section: id, ...r });
+      info.forEach((text, i) => plain('info', `info:${id}:${i}`, text, id));
     };
-    const info = (section: Section, text: string) => rows.push({ kind: 'info', key: `info:${section}:${text}`, section, text, selectable: false });
-    const item = (r: Omit<Row, 'kind' | 'selectable'>) => rows.push({ kind: 'item', selectable: true, ...r });
-    const active = this.active();
-    const repoName = (r: string) => path.basename(r);
-
-    // 1. Needs you
-    const needs: Omit<Row, 'kind' | 'selectable'>[] = [];
+    const lines = (text: string, x: number) => wrap(text, Math.max(10, this.scr.cols - 1 - x));
     const inbox = this.active(null);
+    const active = this.active();
+    const recent = recentRuns(this.index, repo);
+    const labels = repoLabels([...inbox, ...recent].map((e) => e.repo).concat(repo ?? []));
+    const labelOf = (r: string) => labels.get(r) ?? path.basename(r);
+    const stale = this.stale();
+    const tone = (color: string) => (stale ? p.dim : color);
+
+    const needs: Omit<Row, 'kind' | 'selectable' | 'section'>[] = [];
     for (const e of inbox) {
       const s = this.snaps.get(e.run_id);
       if (!s || s.state === 'ended') continue;
-      const where = `${repoName(s.repo)} · ${runName(s)}`;
-      const open = () => ({ kind: 'canvas', runId: s.run_id }) as HomeExit;
+      const mark = (kind: AttentionKind) => ({ ...ATTENTION[kind], color: tone(kind === 'hold' ? p.error : p.needs) });
+      const place = { repo: labelOf(e.repo), run: runName(s) };
+      const does = () => 'canvas';
       if (isStalled(s)) {
-        needs.push({ key: `needs:${s.run_id}:stalled`, section: 'needs', text: 'run stalled', name: s.run_id, badge: { text: '⚠ stalled', color: p.needs }, sub: where, note: 'open canvas to recover', noteColor: p.needs, enter: open });
+        needs.push({
+          key: `needs:${s.run_id}:stalled`, text: s.workflow, name: s.run_id, mark: mark('stalled'), place: { ...place, iter: '' },
+          sub: 'open the canvas to recover', does, enter: () => ({ kind: 'canvas', runId: s.run_id }),
+        });
       }
       for (const n of s.nodes) {
-        if (!needsAttention(n)) continue;
-        const st = n.holds?.length && n.status !== 'needs you' ? { badge: '⚠ held', color: p.error } : statusStyle(n, p);
+        const kind = attentionKind(n);
+        if (!kind) continue;
         const focus = { node_id: n.id, iter: n.iter, ...(n.type === 'gate' && n.status === 'waiting on you' ? { pending_gate: true } : {}) };
+        const why = attentionReason(n);
         needs.push({
-          key: `needs:${s.run_id}:${n.id}:${n.iter}`, section: 'needs', text: n.label, name: `${n.label} of ${s.run_id}`,
-          badge: { text: st.badge, color: st.color }, sub: `${where} #${n.iter}`,
-          note: attentionReason(n), noteColor: st.color,
-          enter: () => ({ kind: 'canvas', runId: s.run_id, focus }),
+          key: `needs:${s.run_id}:${n.id}:${n.iter}`, text: n.label, name: `${n.label} of ${s.run_id}`, mark: mark(kind), place: { ...place, iter: ` #${n.iter}` },
+          ...(why === n.status ? {} : { sub: why }), does, enter: () => ({ kind: 'canvas', runId: s.run_id, focus }),
         });
       }
     }
-    header('needs', 'Needs you', needs.length);
-    for (const r of needs) item(r);
-    if (!needs.length) {
-      if (!inbox.length) info('needs', 'Nothing needs you.');
-      else if (this.daemonError && !this.ipc && !this.snaps.size) info('needs', `daemon not reachable (${this.daemonError}); retrying…`);
-      else if (!this.snaps.size) info('needs', 'checking the active runs…');
-      else info('needs', 'Nothing needs you right now.');
-    }
+    const unknown = inbox.some((e) => !this.snaps.has(e.run_id));
+    const unreached = this.daemonError !== null && !this.ipc;
 
-    // 2. Running
-    header('running', 'Running', active.length);
-    for (const e of active) {
+    if (this.registryError !== null) lines(`⚠ The registry of runs cannot be read, so runs may be missing or old: ${this.registryError}`, GLYPH_X).forEach((text, i) => plain('notice', `notice:registry:${i}`, text));
+    if (stale && this.seenAt !== null && (needs.length || active.some((e) => this.snaps.has(e.run_id)))) plain('notice', 'notice:stale', `Last known, ${clock(this.seenAt)}. The daemon is offline.`);
+
+    section('needs', 'Needs you', needs, !unknown ? [] : lines(unreached ? `daemon not reachable (${this.daemonError}); retrying…` : 'checking the active runs…', NAME_X));
+
+    section('active', 'Active runs', active.map((e) => {
       const s = this.snaps.get(e.run_id);
-      const color = !s ? p.dim : s.state === 'paused' ? (s.detail === 'you paused' ? p.quiet : p.needs) : s.state === 'ended' ? p.ok : p.working;
-      const sub = [e.run_id, repoName(e.repo), s ? progress(s) : null].filter(Boolean).join(' · ');
-      const note = s?.detail ? s.detail : undefined;
-      item({ key: `run:${e.run_id}`, section: 'running', text: e.workflow, name: e.run_id, badge: { text: `● ${s?.state ?? 'active'}`, color }, sub, note, noteColor: color, enter: () => ({ kind: 'canvas', runId: e.run_id }) });
-    }
-    if (!active.length) info('running', this.o.repo ? 'No active runs. Pick a workflow below and press Enter to run it.' : 'No active runs.');
+      const mark = !s ? { glyph: '○', word: 'active', color: p.dim }
+        : s.state === 'paused' ? { glyph: '‖', word: 'paused', color: tone(p.needs) }
+        : s.state === 'ended' ? { glyph: '■', word: 'ended', color: p.dim } : { glyph: '●', word: s.state, color: tone(p.working) };
+      const sub = [...(repo ? [] : [labelOf(e.repo)]), ...(s ? [progress(s)] : []), ...(s?.detail ? [s.detail] : [])].join(' · ');
+      return { key: `run:${e.run_id}`, text: runName(s ?? e), mark, sub, does: () => 'canvas', enter: () => ({ kind: 'canvas', runId: e.run_id }) };
+    }));
 
-    // 3. Workflows
-    const repo = this.o.repo;
-    header('workflows', 'Workflows', repo ? this.workflows.length : undefined);
-    if (!repo) info('workflows', 'Not in a git repo: cd into one and run rex-wf to see and run its workflows.');
-    else {
-      for (const w of this.workflows) {
-        item({
-          key: `wf:${w.file}`,
-          section: 'workflows',
-          text: w.base,
-          badge: w.ok ? { text: '✓', color: p.ok } : { text: '✗', color: p.error },
-          sub: w.ok ? undefined : 'invalid',
-          note: w.ok ? undefined : w.error,
-          noteColor: p.error,
-          enter: () => this.runFlow(w),
-          run: () => this.runFlow(w),
-          edit: () => (w.editable ? { kind: 'edit', file: w.file } : this.flash(repairHint(w), true)),
-        });
-      }
-      if (!this.workflows.length) info('workflows', 'No workflows yet. Create one below, or press Enter on From template…');
-    }
+    section('workflows', 'Workflows', this.workflows.map((w) => ({
+      key: `wf:${w.file}`,
+      text: w.base,
+      mark: w.ok ? { glyph: '✓', color: p.ok } : { glyph: '✗', color: p.error },
+      sub: w.ok ? w.shape : ['invalid', ...(w.error ? [w.error] : [])].join(' · '),
+      does: () => (w.ok ? 'preview' : null),
+      enter: () => this.runFlow(w),
+      run: () => this.runFlow(w),
+      edit: () => (w.editable ? { kind: 'edit', file: w.file } : this.flash(repairHint(w), true)),
+      uneditable: !w.editable,
+    })));
 
-    // 4. Create
-    header('create', 'Create');
-    if (repo) {
-      item({ key: 'create:new', section: 'create', text: '+ New workflow', sub: 'name it, then draw it on the canvas editor', enter: () => this.newWorkflow() });
-      item({ key: 'create:template', section: 'create', text: 'From template…', sub: TEMPLATE_NAMES.join(', '), enter: () => this.templateMenu() });
-      item({ key: 'create:replies', section: 'create', ...COMBINE, enter: () => this.combineReplies() });
-    } else {
-      info('create', 'Creating workflows needs a git repo: cd into one first.');
-      if (this.o.workdir) {
-        item({ key: 'create:ask', section: 'create', text: 'Ask open agents…', sub: 'agents open in Rex answer; one of them writes the report', enter: () => this.askOpenAgents() });
-        item({ key: 'create:discuss', section: 'create', text: 'Discuss between open agents…', sub: 'two agents open in Rex trade rounds → report', enter: () => this.openLaunch({ kind: 'template', name: 'discuss', opts: { attach: true } }, 'discuss') });
-        item({ key: 'create:replies', section: 'create', ...COMBINE, enter: () => this.combineReplies() });
-      }
+    if (!repo) {
+      if (rows.length) plain('blank', 'blank:git', '');
+      lines('Not in a Git repository: cd into one to see and run its workflows.', GLYPH_X).forEach((text, i) => plain('notice', `notice:git:${i}`, text));
     }
-    item({ key: 'create:demo', section: 'create', text: 'Try demo', sub: 'a sample run with fake agents', enter: () => ({ kind: 'exec', argv: [this.o.bin, 'demo'], cwd: repo ?? process.cwd() }) });
+    const way = (id: string, text: string, sub: string, does: string, enter: Act) => ({ key: `start:${id}`, text, sub, mark: { glyph: '+', color: p.dim }, does: () => does, enter });
+    const combine = way('replies', 'Combine replies…', 'one agent combines what open agents already answered', 'choose a tab', () => this.combineReplies());
+    section('start', 'Start', [
+      ...(repo ? [
+        ...START_TEMPLATES.map((t) => way(t, `${t[0]!.toUpperCase()}${t.slice(1)}`, TEMPLATE_HINTS[t], t === 'solo' ? 'preview' : 'choose agents', () => this.openTemplate(t))),
+        way('more', 'More…', MORE_TEMPLATES.join(', '), 'list templates', () => this.templateMenu()),
+        way('new', 'New…', 'name a workflow, then draw it', 'name it', () => this.newWorkflow()),
+        combine,
+      ] : this.o.workdir ? [
+        way('ask', 'Ask open agents…', 'agents open in Rex answer; one of them writes the report', 'pick agents', () => this.askOpenAgents()),
+        way('attach', 'Discuss between open agents…', 'two agents open in Rex trade rounds → report', 'pick agents', () => this.openLaunch({ kind: 'template', name: 'discuss', opts: { attach: true } }, 'discuss')),
+        combine,
+      ] : []),
+      way('demo', 'Try demo', 'a sample run with fake agents', 'start the demo', () => ({ kind: 'exec', argv: [this.o.bin, 'demo'], cwd: repo ?? process.cwd() })),
+    ]);
 
-    // 5. Recent
-    const recent = recentRuns(this.index, repo);
-    header('recent', 'Recent', recent.length);
-    for (const e of recent) {
-      const sub = [e.run_id, repo ? null : repoName(e.repo), age(this.now() - Date.parse(e.started_at))].filter(Boolean).join(' · ');
-      item({ key: `recent:${e.run_id}`, section: 'recent', text: e.workflow, name: e.run_id, badge: { text: '■ ended', color: p.dim }, sub, enter: () => this.viewRecent(e) });
-    }
-    if (!recent.length) info('recent', 'No finished runs yet.');
+    section('recent', 'Recent', recent.map((e) => ({
+      key: `recent:${e.run_id}`, text: runName(e), mark: { glyph: '■', word: 'ended', color: p.dim },
+      sub: [...(repo ? [] : [labelOf(e.repo)]), age(this.now() - Date.parse(e.started_at))].filter(Boolean).join(' · '),
+      does: () => (runFiles(e).files.length ? 'summary' : null), enter: () => this.viewRecent(e),
+    })));
     return rows;
   }
 
@@ -546,8 +582,13 @@ export class HomeApp {
     this.wheeled = false;
   }
 
+  private hairline(): boolean {
+    return this.scr.rows >= MIN_HAIRLINE_ROWS;
+  }
+
   private listRect(): Rect {
-    return { x: 0, y: 2, w: this.scr.cols, h: Math.max(1, this.scr.rows - 3) };
+    const y = this.hairline() ? 2 : 1;
+    return { x: 0, y, w: this.scr.cols, h: Math.max(1, this.scr.rows - y - 1) };
   }
 
   /** The selected row, if it is still listed. Never another one in its place. */
@@ -1139,13 +1180,14 @@ export class HomeApp {
     const p = this.p;
     scr.clear();
     const rows = this.layout();
-    const repo = this.o.repo;
-    const head = repo ? `rex-wf · ${path.basename(repo)}${this.o.branch ? ` (${this.o.branch})` : ''}` : 'rex-wf · not in a git repo';
-    scr.text(1, 0, fit(head, scr.cols - 2), { bold: true, fg: p.accent });
-    if (this.ipc) {
-      const live = '● live';
-      scr.text(Math.max(0, scr.cols - textWidth(live) - 1), 0, live, { fg: p.ok });
-    }
+    const { repo, branch } = this.o;
+    const link = this.link();
+    const right = link === 'live' ? { text: '● live', fg: p.dim } : link === 'connecting' ? { text: '… connecting', fg: p.dim }
+      : { text: ['○ offline', ...(this.seenAt === null ? [] : [clock(this.seenAt)])].join(' · '), fg: p.needs };
+    drawHeader(scr, p, [
+      { text: 'Home', fg: p.fg, bold: true },
+      { text: ` · ${repo ? `${path.basename(repo)}${branch ? ` (${branch})` : ''}` : 'not in a Git repository'}`, fg: p.muted },
+    ], [right], this.hairline());
     const r = this.listRect();
     drawList(scr, p, r, this.list, rows, (row, y, sel) => this.drawRow(row, y, sel, r), { focused: this.selected() !== null && (this.mode.kind === 'normal' || this.mode.kind === 'input') });
     this.drawBar();
@@ -1163,75 +1205,76 @@ export class HomeApp {
 
   private drawRow(row: Row, y: number, sel: boolean, r: Rect): void {
     const scr = this.scr;
+    if (row.kind === 'header') return void scr.text(GLYPH_X, y, fit(row.text, r.w - GLYPH_X), { fg: this.p.dim });
+    if (row.kind === 'notice') return void scr.text(GLYPH_X, y, row.text, { fg: row.text.startsWith('⚠') ? this.p.needs : this.p.muted });
+    if (row.kind === 'info') return void scr.text(NAME_X, y, row.text, { fg: this.p.muted });
+    if (row.kind !== 'item' || !row.mark) return;
     const p = sel ? this.p.sel : this.p;
-    const ink = (c: string) => (sel ? inkOnSelected(this.p, c) : c);
-    const bg = sel ? { bg: p.selBg } : {};
+    const bg = sel ? p.selBg : null;
     const end = r.x + r.w - 1; // the last column holds the scroll marks
-    if (row.kind === 'header') {
-      const x = scr.text(r.x + 1, y, row.text, { bold: true, fg: p.accent });
-      if (row.count !== undefined) scr.text(x + 1, y, `(${row.count})`, { fg: p.dim });
-      return;
+    const { glyph, word, color } = row.mark;
+    const ink = { bg, fg: sel ? inkOnSelected(this.p, color) : color };
+    if (sel) scr.text(0, y, '❯', { bg, fg: p.fg, bold: true });
+    scr.text(GLYPH_X, y, glyph, ink);
+    if (word) scr.text(NAME_X, y, fit(word, STATE_NAME_X - NAME_X - 1), ink);
+    const x = word ? STATE_NAME_X : NAME_X;
+    const room = Math.max(1, end - x);
+    const same = this.rows.filter((o) => o.kind === 'item' && o.section === row.section);
+    const names = same.map((o) => o.text);
+    const nameW = Math.max(...names.map(textWidth));
+    const cell = (at: number, text: string, fg: string) => scr.text(at, y, text, { bg, fg });
+    const name = (w: number) => scr.text(x, y, fitApart(row.text, names, w), { bg, fg: p.fg, bold: sel });
+    const more = (at: number, fg: string) => {
+      if (row.sub && end - at >= Math.min(MIN_REASON, textWidth(row.sub))) cell(at, fit(row.sub, end - at), fg);
+    };
+    if (!row.place) {
+      // The facts of a section stand in one column, as far as the names let them.
+      const column = x + (row.section === 'start' ? HINT_GAP - 2 : Math.min(Math.floor(room / 2), Math.max(HINT_GAP - 2, nameW)));
+      return more(Math.max(name(room), column) + 2, p.dim);
     }
-    if (row.kind === 'info') {
-      scr.text(r.x + 3, y, fit(row.text, end - r.x - 3), { fg: p.dim });
-      return;
+    const places = same.flatMap((o) => o.place ?? []);
+    const placeW = Math.max(...places.map(placeWidth));
+    if (nameW + placeW + 4 + MIN_REASON <= room) {
+      name(nameW);
+      cell(x + nameW + 2, placeText(row.place), p.dim);
+      return more(x + nameW + 2 + placeW + 2, p.muted);
     }
-    if (row.kind !== 'item') return;
-    let x = r.x + 3;
-    if (row.badge) {
-      scr.text(x, y, fit(row.badge.text, 15), { ...bg, fg: ink(row.badge.color), bold: sel });
-      x += row.section === 'workflows' ? 2 : 16;
-    }
-    x = scr.text(x, y, fit(row.text, Math.max(1, end - x)), { ...bg, fg: p.fg, bold: true });
-    const subWidth = row.section === 'needs' && row.note ? Math.floor((end - x - 2) * 0.6) : end - x - 2;
-    if (row.sub && subWidth > 0) {
-      const sub = row.section === 'needs' ? fitDestination(row.sub, subWidth) : fit(row.sub, subWidth);
-      x = scr.text(x + 2, y, sub, { ...bg, fg: p.dim });
-    }
-    if (row.note && x + 2 < end) scr.text(x + 2, y, fit(row.note, end - x - 2), { ...bg, fg: row.noteColor ? ink(row.noteColor) : p.dim });
+    // No room for columns: the reason goes first, then the middle of the names, as far as each still differs from the others.
+    const at = name(Math.max(Math.floor(room * 0.4), room - 2 - placeWidth(row.place)));
+    more(cell(at + 2, fitPlace(row.place, places, end - at - 2), p.dim) + 2, p.muted);
   }
 
   private drawBar(): void {
     const scr = this.scr;
     const p = this.p;
     const y = scr.rows - 1;
-    const bar = { bg: p.barBg };
-    scr.fill(0, y, scr.cols, 1, ' ', bar);
     const m = this.mode;
     const width = scr.cols - 2;
-    let text: string;
-    let style: { bg: string; fg: string | null; bold?: boolean } = { ...bar, fg: p.dim };
+    const strong = { fg: p.accent, bold: true };
     if (m.kind === 'input') {
       const head = `${m.title}: `;
       const tail = '█   [Enter] ok  [Esc] cancel';
-      text = head + fitTail(m.buf, width - textWidth(head) - textWidth(tail)) + tail;
-      style = { ...bar, fg: p.accent, bold: true };
+      scr.text(1, y, fit(head + fitTail(m.buf, width - textWidth(head) - textWidth(tail)) + tail, width), strong);
       // The prompt owns the bar: an error about the typed text goes on the row above it.
-      if (this.message) scr.text(1, y - 1, fit(this.message.text, width), { fg: this.message.error ? p.error : p.fg, bold: true });
-    } else if (this.message) {
-      text = this.message.text;
-      style = { ...bar, fg: this.message.error ? p.error : p.fg, bold: true };
-    } else if (m.kind === 'menu') {
-      text = '↑↓ select  ·  Enter pick  ·  Esc cancel';
-    } else if (m.kind === 'busy') {
-      text = `${m.text}  ·  Esc cancel`;
-    } else if (m.kind === 'panes' || m.kind === 'agents') {
-      text = m.picker.title;
-      style = { ...bar, fg: p.accent, bold: true };
-    } else if (m.kind === 'launch') {
-      text = launchKeys(m.l);
-      style = { ...bar, fg: p.accent, bold: true };
-    } else {
+      if (!this.message) return;
+      scr.fill(0, y - 1, scr.cols, 1);
+      scr.text(1, y - 1, fit(this.message.text, width), { fg: this.message.error ? p.error : p.fg, bold: true });
+    } else if (this.message) scr.text(1, y, fit(this.message.text, width), { fg: this.message.error ? p.error : p.fg, bold: true });
+    else if (m.kind === 'menu') scr.text(1, y, fit('↑↓ select  ·  Enter pick  ·  Esc cancel', width), { fg: p.dim });
+    else if (m.kind === 'busy') scr.text(1, y, fit(`${m.text}  ·  Esc cancel`, width), { fg: p.dim });
+    else if (m.kind === 'panes' || m.kind === 'agents') scr.text(1, y, fit(m.picker.title, width), strong);
+    else if (m.kind === 'launch') scr.text(1, y, fit(launchKeys(m.l), width), strong);
+    else {
       const row = this.selected();
-      const hints = ['↑↓ select'];
-      if (row?.section === 'workflows') hints.push('Enter/r run', 'e edit');
-      else if (row?.section === 'needs' || row?.section === 'running') hints.push('Enter open canvas');
-      else if (row?.section === 'recent') hints.push('Enter view summary');
-      else if (row) hints.push('Enter choose');
-      hints.push('? help', 'q quit');
-      text = hints.join('  ·  ');
+      const does = row?.does?.();
+      drawKeys(scr, p, y, [
+        ...(row ? [] : [note('↑↓', 'select')]),
+        ...(does ? [note('enter', does)] : []),
+        ...(row?.edit && !row.uneditable ? [note('e', 'edit')] : []),
+        note('q', 'quit'),
+        note('?', 'help'),
+      ]);
     }
-    scr.text(1, y, fit(text, width), style);
   }
 
   private drawMenu(m: Extract<Mode, { kind: 'menu' }>): void {
@@ -1398,18 +1441,32 @@ export class HomeApp {
   }
 }
 
+type Place = NonNullable<Row['place']>;
+const placeText = (o: Place): string => `${o.repo} · ${o.run}${o.iter}`;
+const placeWidth = (o: Place): number => textWidth(placeText(o));
+
+/** A repository and a run in `width` columns, each still told from those of the other rows. The iteration stays whole. */
+function fitPlace(place: Place, all: Place[], width: number): string {
+  if (placeWidth(place) <= width) return placeText(place);
+  const room = Math.max(2, width - 3 - textWidth(place.iter));
+  const run = textWidth(place.run);
+  const repoW = Math.min(textWidth(place.repo), Math.max(Math.floor(room * 0.35), room - run));
+  return `${fitApart(place.repo, all.map((o) => o.repo), repoW)} · ${fitApart(place.run, all.map((o) => o.run), room - repoW)}${place.iter}`;
+}
+
 const HELP = [
   'rex-wf Home',
   '',
-  '↑↓ / jk / PgUp PgDn / Home End   move (wheel scrolls)',
-  'Enter / click a selected row       open it:',
-  '   Needs you, Running              the run\'s canvas',
-  '   Workflows                       preview, then Start (asks for the task); e edits it',
-  '   Create                          new workflow · from a template (preview, then',
-  '                                   Start, Edit settings or Save as workflow) ·',
-  '                                   combine replies agents already gave · demo',
-  '   Recent                          the run\'s summary in $PAGER',
-  'q / Esc                            quit (runs keep going)',
+  '↑↓ jk PgUp PgDn Home End   select (the wheel only scrolls)',
+  'Enter, or a click on the selected row, opens it:',
+  "  Needs you, Active runs   the run's canvas",
+  '  Workflows                preview, then Start (asks for the task)',
+  '  Start                    a template (preview, then Start, Edit',
+  '                           settings or Save as workflow) · a new workflow',
+  '                           · combine replies agents already gave · demo',
+  "  Recent                   the run's summary in $PAGER",
+  'e                          edit the selected workflow',
+  'q / Esc                    quit (runs keep going)',
   '',
   'press any key',
 ];

@@ -6,7 +6,9 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { previewLines, testParamOf } from '../../src/canvas/launchBox.ts';
 import { type HomeExit, HomeApp, type HomeIpc, type HomeOptions, type HomeSteps, defaultHomeSteps, runHome } from '../../src/canvas/homeApp.ts';
+import { palette } from '../../src/canvas/renderer.ts';
 import type { Key, Mouse, Term } from '../../src/canvas/term.ts';
+import { TOKENS, contrast, hexRgb } from '../../src/canvas/theme.ts';
 import { TEMPLATE_NAMES, generateWorkflow } from '../../src/cli/new.ts';
 import type { ReplyRex } from '../../src/engine/replies.ts';
 import type { ProviderProbe } from '../../src/engine/providers/detect.ts';
@@ -15,6 +17,7 @@ import { PROVIDERS, type Provider } from '../../src/schema/agents.ts';
 import { decideCanvasTarget, decideNoArgs } from '../../src/cli/workflowFiles.ts';
 import type { RunIndexEntry } from '../../src/engine/runsIndex.ts';
 import type { IpcEvent, NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { snapped } from './helpers/rexTheme.ts';
 
 const NOW = Date.parse('2026-12-20T12:00:00Z');
 const ch = (c: string): Key => ({ kind: 'char', ch: c, ctrl: false, alt: false });
@@ -155,8 +158,8 @@ const type = async (a: any, text: string) => {
 
 type Ctx = { a: any; term: FakeTerm; index: Record<string, RunIndexEntry>; calls: { method: string; params: unknown }[]; events: ((e: IpcEvent) => void)[]; connects: number };
 
-/** A HomeApp drawn without run(): `a.closed = false` so render() draws; data is loaded with refresh(). */
-function home(o: { index?: RunIndexEntry[]; snaps?: RunSnapshot[]; repo?: string | null; opts?: Partial<HomeOptions> } = {}): Ctx {
+/** A HomeApp drawn without run(): `a.closed = false` so render() draws; data is loaded with refresh(). `live`: the daemon is there. */
+function home(o: { index?: RunIndexEntry[]; snaps?: RunSnapshot[]; live?: boolean; repo?: string | null; opts?: Partial<HomeOptions> } = {}): Ctx {
   const term = new FakeTerm();
   const index: Record<string, RunIndexEntry> = Object.create(null);
   for (const e of o.index ?? []) index[e.run_id] = e;
@@ -192,7 +195,8 @@ function home(o: { index?: RunIndexEntry[]; snaps?: RunSnapshot[]; repo?: string
   a.closed = false;
   a.scr.resize(100, 30);
   a.refresh();
-  for (const s of o.snaps ?? []) a.snaps.set(s.run_id, s);
+  if (o.snaps) a.setSnaps(o.snaps);
+  if (o.live) a.ipc = ipc;
   return ctx;
 }
 
@@ -211,42 +215,34 @@ async function select(a: any, t: string): Promise<void> {
 }
 
 describe('Home rendering', () => {
-  it('0 runs, no workflows: every section shows its empty state with guidance', () => {
+  const RULE = '─'.repeat(100);
+  const START = [
+    '  Start',
+    '  + Solo      one agent in a worktree → checks → land gate',
+    '  + Discuss   two agents trade rounds → synthesis report',
+    '  + Panel     several agents in parallel → synthesized report',
+    '  + More…     pair, team, race, lead, gated',
+    '  + New…      name a workflow, then draw it',
+    '  + Combine replies…  one agent combines what open agents already answered',
+    '  + Try demo  a sample run with fake agents',
+  ];
+  const right = (left: string, link: string, cols = 100) => left.padEnd(cols - 1 - link.length) + link;
+
+  it('0 runs, no workflows: the ways to start, and no section that is empty', () => {
     const { a } = home();
-    expect(dump(a).slice(0, 26)).toEqual([
-      ' rex-wf · my-app (main)',
-      '',
-      ' Needs you (0)',
-      '   Nothing needs you.',
-      '',
-      ' Running (0)',
-      '   No active runs. Pick a workflow below and press Enter to run it.',
-      '',
-      ' Workflows (0)',
-      '   No workflows yet. Create one below, or press Enter on From template…',
-      '',
-      ' Create',
-      '   + New workflow  name it, then draw it on the canvas editor',
-      '   From template…  solo, pair, discuss, panel, team, race, lead, gated',
-      '   Combine replies…  one agent combines what open agents already answered',
-      '   Try demo  a sample run with fake agents',
-      '',
-      ' Recent (0)',
-      '   No finished runs yet.',
-      '',
-      '',
-      '',
-      '',
-      '',
-      '',
-      '',
+    expect(dump(a)).toEqual([
+      right(' Home · my-app (main)', '○ offline'),
+      RULE,
+      START[0],
+      START[1]!.replace(' ', '❯'),
+      ...START.slice(2),
+      ...Array(19).fill(''),
+      ' enter preview · q quit · ? help',
     ]);
-    expect(dump(a).at(-1)).toBe(' ↑↓ select  ·  Enter choose  ·  ? help  ·  q quit');
-    // The first selectable row is selected: + New workflow.
-    expect(selectedText(a)).toBe('+ New workflow');
+    expect(selectedText(a)).toBe('Solo');
   });
 
-  it('1 active run: needs you, running with progress, workflows with ✓/✗, recent', () => {
+  it('1 active run: needs you, running with progress, workflows with ✓/✗ and what they consist of, recent', () => {
     writeWorkflow('solo', generateWorkflow('solo'));
     writeWorkflow('broken', '{ not json');
     const runs = [entry('solo-1220-1100-ab12', repo), entry('pair-1219-0900-cd34', repo, { status: 'ended', started_at: '2026-12-19T09:00:00Z' })];
@@ -258,51 +254,48 @@ describe('Home rendering', () => {
         { id: 'land_gate', type: 'gate', status: 'waiting on you', label: 'Land?' },
       ]),
     ];
-    const { a } = home({ index: runs, snaps });
+    const { a } = home({ index: runs, snaps, live: true });
     const lines = dump(a);
-    expect(lines.slice(0, 22)).toEqual([
-      ' rex-wf · my-app (main)',
+    expect(lines.slice(0, 26)).toEqual([
+      right(' Home · my-app (main)', '● live'),
+      RULE,
+      '  Needs you',
+      '❯ ⚠ hold      check  my-app · solo-1220-1100-ab12 #1  dead agent: pane closed',
+      '  ◇ decision  Land?  my-app · solo-1220-1100-ab12 #1  your decision',
       '',
-      ' Needs you (2)',
-      '   ⚠ held          check  my-app · solo-1220-1100-ab12 #1  dead agent: pane closed',
-      '   ◆ your call     Land?  my-app · solo-1220-1100-ab12 #1  your decision',
+      '  Active runs',
+      '  ● running   solo-1220-1100-ab12  1/3 done',
       '',
-      ' Running (1)',
-      '   ● running       solo  solo-1220-1100-ab12 · my-app · 1/3 done',
+      '  Workflows',
+      expect.stringMatching(/^ {2}✗ broken {4}invalid · \S/),
+      '  ✓ solo      1 agent step · 1 decision',
       '',
-      ' Workflows (2)',
-      expect.stringMatching(/^ {3}✗ broken {2}invalid {2}\S/),
-      '   ✓ solo',
+      ...START,
       '',
-      ' Create',
-      '   + New workflow  name it, then draw it on the canvas editor',
-      '   From template…  solo, pair, discuss, panel, team, race, lead, gated',
-      '   Combine replies…  one agent combines what open agents already answered',
-      '   Try demo  a sample run with fake agents',
+      '  Recent',
+      '  ■ ended     pair-1219-0900-cd34  1d ago',
       '',
-      ' Recent (1)',
-      '   ■ ended         pair  pair-1219-0900-cd34 · 1d ago',
       '',
     ]);
     expect(selectedText(a)).toBe('check');
-    expect(lines.at(-1)).toBe(' ↑↓ select  ·  Enter open canvas  ·  ? help  ·  q quit');
+    expect(lines.at(-1)).toBe(' enter canvas · q quit · ? help');
   });
 
   it('N active runs of this repo (other repos filtered out); stalled runs need you', () => {
     const other = path.join(tmp, 'other');
     const runs = [entry('a-1220-1000-aaaa', repo, { started_at: '2026-12-20T10:00:00Z' }), entry('b-1220-1100-bbbb', repo), entry('c-1220-1100-cccc', other)];
     const snaps = [snap('a-1220-1000-aaaa', repo, [{ id: 'w', status: 'ok' }], { state: 'paused', detail: 'stalled' }), snap('b-1220-1100-bbbb', repo, [{ id: 'w' }], { state: 'paused', detail: 'you paused' })];
-    const { a } = home({ index: runs, snaps });
+    const { a } = home({ index: runs, snaps, live: true });
     const lines = dump(a);
     expect(lines.slice(2, 10)).toEqual([
-      ' Needs you (1)',
-      '   ⚠ stalled       run stalled  my-app · a-1220-1000-aaaa  open canvas to recover',
+      '  Needs you',
+      '❯ ⊘ stalled   a  my-app · a-1220-1000-aaaa  open the canvas to recover',
+      '    checking the active runs…', // the daemon has said nothing of the one elsewhere
       '',
-      ' Running (2)',
-      '   ● paused        b  b-1220-1100-bbbb · my-app · 0/1 done  you paused',
-      '   ● paused        a  a-1220-1000-aaaa · my-app · 1/1 done  stalled',
+      '  Active runs',
+      '  ‖ paused    b-1220-1100-bbbb  0/1 done · you paused',
+      '  ‖ paused    a-1220-1000-aaaa  1/1 done · stalled',
       '',
-      ' Workflows (0)',
     ]);
     expect(lines.join('\n')).not.toContain('c-1220');
   });
@@ -315,12 +308,8 @@ describe('Home rendering', () => {
     });
     a.scr.resize(80, 24);
     const rows = dump(a).slice(3, 5);
-    expect(rows).toEqual([
-      expect.stringContaining('my-app · '),
-      expect.stringContaining('my-app · '),
-    ]);
-    expect(rows[0]).toContain('ab12 #1  your decision');
-    expect(rows[1]).toContain('cd34 #2  your decision');
+    expect(rows[0]).toMatch(/my-app · solo-\S*ab12 #1$/);
+    expect(rows[1]).toMatch(/my-app · solo-\S*cd34 #2$/);
 
     const api = path.join(tmp, 'api');
     const web = path.join(tmp, 'web');
@@ -339,37 +328,47 @@ describe('Home rendering', () => {
     expect(crossRows[1]).toContain('release-2026 #1');
   });
 
-  it('active runs before the daemon answers: "checking", then live', () => {
+  it('active runs before the daemon answers: "checking", then why it does not', () => {
     const { a } = home({ index: [entry('a-1220-1000-aaaa', repo)] });
-    expect(dump(a).slice(2, 8)).toEqual([' Needs you (0)', '   checking the active runs…', '', ' Running (1)', '   ● active        a  a-1220-1000-aaaa · my-app', '']);
+    expect(dump(a)[0]).toBe(right(' Home · my-app (main)', '… connecting'));
+    expect(dump(a).slice(2, 7)).toEqual(['  Needs you', '    checking the active runs…', '', '  Active runs', '❯ ○ active    a-1220-1000-aaaa']);
     a.daemonError = 'connect ENOENT';
-    expect(dump(a)[3]).toBe('   daemon not reachable (connect ENOENT); retrying…');
+    expect(dump(a)[0]).toBe(right(' Home · my-app (main)', '○ offline'));
+    expect(dump(a)[3]).toBe('    daemon not reachable (connect ENOENT); retrying…');
   });
 
-  it('outside a git repo: runs of every repo, guidance for workflows and create', () => {
+  it('says that nothing is known of a run elsewhere, also when no run is active here', () => {
+    const { a } = home({ index: [entry('a-1220-1000-aaaa', path.join(tmp, 'other'))] });
+    a.daemonError = 'connect ENOENT';
+    expect(dump(a).slice(2, 6)).toEqual(['  Needs you', '    daemon not reachable (connect ENOENT); retrying…', '', '  Start']);
+  });
+
+  it.each([58, 132])('outside a git repo: runs of every repo, one line about Git, and only what works there (%i columns)', (cols) => {
     const r2 = path.join(tmp, 'web');
     const runs = [entry('a-1220-1000-aaaa', repo, { started_at: '2026-12-20T10:00:00Z' }), entry('b-1220-1100-bbbb', r2), entry('z-1218-1100-zzzz', r2, { status: 'ended', started_at: '2026-12-18T11:00:00Z' })];
-    const { a } = home({ index: runs, repo: null, snaps: [snap('a-1220-1000-aaaa', repo, [{ id: 'w' }]), snap('b-1220-1100-bbbb', r2, [{ id: 'w', status: 'needs you', detail: 'asks a question' }])] });
-    const lines = dump(a);
-    expect(lines.slice(0, 20)).toEqual([
-      ' rex-wf · not in a git repo',
+    const { a } = home({ index: runs, repo: null, live: true, opts: { workdir: tmp }, snaps: [snap('a-1220-1000-aaaa', repo, [{ id: 'w' }]), snap('b-1220-1100-bbbb', r2, [{ id: 'w', status: 'needs you', detail: 'asks a question' }])] });
+    a.scr.resize(cols, 30);
+    const wide = cols > 100;
+    expect(dump(a).slice(0, wide ? 21 : 22)).toEqual([
+      right(' Home · not in a Git repository', '● live', cols),
+      '─'.repeat(cols),
+      '  Needs you',
+      `❯ ◉ blocked   w  web · b-1220-1100-bbbb #1  ${wide ? 'asks a question' : 'asks a quest…'}`,
       '',
-      ' Needs you (1)',
-      '   ⚠ needs you     w  web · b-1220-1100-bbbb #1  asks a question',
+      '  Active runs',
+      '  ● running   b-1220-1100-bbbb  web · 0/1 done',
+      '  ● running   a-1220-1000-aaaa  my-app · 0/1 done',
       '',
-      ' Running (2)',
-      '   ● running       b  b-1220-1100-bbbb · web · 0/1 done',
-      '   ● running       a  a-1220-1000-aaaa · my-app · 0/1 done',
+      ...(wide ? ['  Not in a Git repository: cd into one to see and run its workflows.'] : ['  Not in a Git repository: cd into one to see and run its', '  workflows.']),
       '',
-      ' Workflows',
-      '   Not in a git repo: cd into one and run rex-wf to see and run its workflows.',
+      '  Start',
+      wide ? '  + Ask open agents…  agents open in Rex answer; one of them writes the report' : '  + Ask open agents…  agents open in Rex answer; one of …',
+      wide ? '  + Discuss between open agents…  two agents open in Rex trade rounds → report' : '  + Discuss between open agents…  two agents open in Rex…',
+      wide ? '  + Combine replies…  one agent combines what open agents already answered' : '  + Combine replies…  one agent combines what open agent…',
+      '  + Try demo  a sample run with fake agents',
       '',
-      ' Create',
-      '   Creating workflows needs a git repo: cd into one first.',
-      '   Try demo  a sample run with fake agents',
-      '',
-      ' Recent (1)',
-      '   ■ ended         z  z-1218-1100-zzzz · web · 2d ago',
+      '  Recent',
+      '  ■ ended     z-1218-1100-zzzz  web · 2d ago',
       '',
       '',
     ]);
@@ -379,10 +378,225 @@ describe('Home rendering', () => {
     const runs = Array.from({ length: 12 }, (_, i) => entry(`r-1201-10${String(i).padStart(2, '0')}-aaaa`, repo, { status: 'ended', started_at: `2026-12-01T10:${String(i).padStart(2, '0')}:00Z` }));
     const { a } = home({ index: runs });
     const text = dump(a).join('\n');
-    expect(text).toContain('Recent (10)');
+    expect(text.match(/■ ended/g)).toHaveLength(10);
     expect(text).toContain('r-1201-1011-aaaa');
     expect(text).not.toContain('r-1201-1001-aaaa');
     expect(text.indexOf('r-1201-1011')).toBeLessThan(text.indexOf('r-1201-1010'));
+  });
+});
+
+describe('what Home says about how current it is', () => {
+  const A = 'solo-1220-1100-ab12';
+  const gate: Partial<NodeView> = { id: 'land_gate', type: 'gate', status: 'waiting on you' };
+  const at = (ms: number) => new Date(ms).toTimeString().slice(0, 5);
+  const claims = /Nothing needs you|No active|No run|\(0\)|\b0 (waiting|active)|idle/;
+
+  it.each([58, 132])('without a daemon and before any news it says so, and claims nothing (%i columns)', (cols) => {
+    writeWorkflow('ship', generateWorkflow('pair'));
+    const { a } = home({ index: [entry(A, repo)] });
+    a.daemonError = 'it is not running; opening a run starts it';
+    a.scr.resize(cols, 30);
+    const lines = dump(a);
+    expect(lines[0]).toMatch(/^ Home · my-app \(main\) +○ offline$/);
+    expect(lines.join(' ').replace(/ +/g, ' ')).toContain('daemon not reachable (it is not running; opening a run starts it); retrying…');
+    expect(lines).toContain('❯ ○ active    solo-1220-1100-ab12');
+    expect(lines).toContain('  ✓ ship      2 agent steps · 1 decision');
+    expect(lines.join('\n')).not.toMatch(claims);
+  });
+
+  it('a workflow without a known shape has only its name', () => {
+    writeWorkflow('ship', generateWorkflow('pair'));
+    const { a } = home({ opts: { validate: () => ({ ok: true }) } });
+    expect(dump(a).slice(2, 5)).toEqual(['  Workflows', '❯ ✓ ship', '']);
+  });
+
+  it.each([58, 132])('after the daemon went away the last known rows stay, marked as such and without their accents (%i columns)', (cols) => {
+    let now = NOW;
+    const { a } = home({ index: [entry(A, repo)], snaps: [snap(A, repo, [gate])], live: true, opts: { now: () => now } });
+    a.scr.resize(cols, 30);
+    const color = (y: number) => a.scr.back[y * cols + 2].sgr as string;
+    const rowOf = (word: string) => dump(a).findIndex((l) => l.includes(word));
+    expect(color(rowOf('● running'))).toBe(a.p.working);
+    now += 25 * 60_000;
+    a.lost(a.ipc, 'daemon connection closed');
+    const lines = dump(a);
+    expect(lines[0]).toMatch(new RegExp(`○ offline · ${at(NOW)}$`)); // when it last said something, not now
+    expect(lines[2]).toBe(`  Last known, ${at(NOW)}. The daemon is offline.`);
+    expect(lines[5]).toContain('◇ decision  land_gate');
+    expect(color(rowOf('● running'))).toBe(a.p.dim);
+    // Of a run that began since, nothing is known.
+    a.index['new-1220-1220-cccc'] = entry('new-1220-1220-cccc', repo);
+    expect(dump(a).join(' ').replace(/ +/g, ' ')).toContain('daemon not reachable (daemon connection closed); retrying…');
+    // Once no run is active any more, nothing on the screen is from the daemon.
+    for (const e of Object.values(a.index) as RunIndexEntry[]) e.status = 'ended';
+    a.refresh();
+    expect(dump(a).join('\n')).not.toMatch(/Last known|daemon/);
+    expect(dump(a).join('\n')).not.toMatch(claims);
+  });
+
+  it('notices that the connection ended also while no run is active', async () => {
+    let end = () => {};
+    const ctx = home({ index: [entry(A, repo)] });
+    const ipc: HomeIpc = { call: (async () => ({ runs: [] })) as unknown as HomeIpc['call'], onEvent() {}, close() {}, onClose: (fn) => void (end = fn) };
+    ctx.a.connect = async () => ipc;
+    ctx.a.maybeConnect();
+    await vi.waitFor(() => expect(dump(ctx.a)[0]).toContain('● live'));
+    ctx.index[A]!.status = 'ended';
+    ctx.a.refresh();
+    end();
+    expect(dump(ctx.a)[0]).toContain(`○ offline · ${at(NOW)}`);
+  });
+
+  it.each([58, 132])('a registry that cannot be read is said, what was known stays, and it is read again (%i columns)', async (cols) => {
+    let broken = true;
+    const index = { [A]: entry(A, repo), old: entry('old', repo, { status: 'ended' }) };
+    const { a } = home({ opts: { readIndex: () => { if (broken) throw new Error('Unexpected end of JSON input\nmore'); return index; } } });
+    a.scr.resize(cols, 30);
+    const text = () => dump(a).join(' ').replace(/ +/g, ' ');
+    const said = '⚠ The registry of runs cannot be read, so runs may be missing or old: Unexpected end of JSON input';
+    expect(text()).toContain(said);
+    expect(text()).not.toMatch(claims);
+    expect(text()).toContain('+ Solo');
+    broken = false;
+    await a.tick();
+    expect(text()).not.toContain('registry');
+    expect(text()).toContain(`${A} `);
+    broken = true;
+    await a.tick();
+    expect(a.closed).toBe(false);
+    expect(text()).toContain(said);
+    expect(text()).toContain(`${A} `);
+  });
+
+  it('starts with a registry that cannot be read', async () => {
+    const { a, term } = home();
+    a.closed = true;
+    a.readIndex = () => { throw new Error('EACCES'); };
+    const p = a.run();
+    await vi.waitFor(() => expect(term.listenerCount('key')).toBe(1));
+    expect(dump(a)[2]).toContain('⚠ The registry of runs cannot be read');
+    term.emit('key', ch('q'));
+    await expect(p).resolves.toEqual({ kind: 'quit' });
+  });
+});
+
+describe('the rows of Home', () => {
+  const nodes: Partial<NodeView>[] = [
+    { id: 'land_gate', type: 'gate', status: 'waiting on you' },
+    { id: 'coder', status: 'needs you', detail: 'asks which parser to use' },
+    { id: 'reviewer', status: 'quiet' },
+    { id: 'check', holds: [{ id: 'h', reason: 'dead_agent', detail: 'pane closed' }] },
+  ];
+  const busy = () => {
+    writeWorkflow('ship', generateWorkflow('pair'));
+    writeWorkflow('empty', { nodes: [], edges: [] });
+    writeWorkflow('torn', '{');
+    const id = 'solo-1220-1100-ab12';
+    return home({ index: [entry(id, repo), entry('late-1220-1000-ffff', repo, { started_at: '2026-12-20T10:00:00Z' }), entry('pair-1219-0900-cd34', repo, { status: 'ended' })], snaps: [snap(id, repo, nodes, { state: 'paused', detail: 'stalled' })], live: true });
+  };
+
+  it.each([58, 80])('two different ones never read the same at %i columns', (cols) => {
+    const long = 'fix-the-login-redirect-on-expired-sessions';
+    const ids = [`${long}-1220-1100-ab12`, `${long}-1220-1100-cd34`, `${long}-1220-1101-ab12`, `${long}-1219-1100-ab12`, 'solo-1220-1100-ab12'];
+    const repos = [repo, path.join(tmp, 'clients/north/storefront-web'), path.join(tmp, 'clients/south/storefront-web'), repo, path.join(tmp, 'clients/south/storefront-api')];
+    const gates = ['review_of_the_frontend_components', 'review_of_the_backend_components'].map((id): Partial<NodeView> => ({ id, type: 'gate', status: 'waiting on you' }));
+    const { a } = home({ index: ids.map((id, i) => entry(id, repos[i]!)), snaps: ids.map((id, i) => snap(id, repos[i]!, gates, { state: 'paused', detail: 'stalled' })), live: true });
+    a.scr.resize(cols, 40);
+    const rows = dump(a).map((l) => l.slice(2)).filter((l) => /^[◇⊘●‖] /.test(l));
+    expect(rows).toHaveLength(ids.length * 3 + 2);
+    expect(new Set(rows).size).toBe(rows.length);
+    for (const l of rows) expect(l.length).toBeLessThanOrEqual(cols - 2);
+  });
+
+  it('the footer names what the keys do for each of them, and nothing that does not work', async () => {
+    const { a } = busy();
+    const said: Record<string, string> = {};
+    for (;;) {
+      const name = selectedText(a);
+      if (name in said) break;
+      said[name] = dump(a).at(-1)!.trim();
+      await a.onKey(named('down'));
+    }
+    expect(said).toEqual({
+      solo: 'enter canvas · q quit · ? help',
+      land_gate: 'enter canvas · q quit · ? help',
+      coder: 'enter canvas · q quit · ? help',
+      reviewer: 'enter canvas · q quit · ? help',
+      check: 'enter canvas · q quit · ? help',
+      'solo-1220-1100-ab12': 'enter canvas · q quit · ? help',
+      'late-1220-1000-ffff': 'enter canvas · q quit · ? help',
+      empty: 'e edit · q quit · ? help',
+      ship: 'enter preview · e edit · q quit · ? help',
+      torn: 'q quit · ? help',
+      Solo: 'enter preview · q quit · ? help',
+      Discuss: 'enter choose agents · q quit · ? help',
+      Panel: 'enter choose agents · q quit · ? help',
+      'More…': 'enter list templates · q quit · ? help',
+      'New…': 'enter name it · q quit · ? help',
+      'Combine replies…': 'enter choose a tab · q quit · ? help',
+      'Try demo': 'enter start the demo · q quit · ? help',
+      'pair-1219-0900-cd34': 'q quit · ? help',
+    });
+  });
+
+  it('with the selection gone the footer has only the keys that select', async () => {
+    const { a } = busy();
+    await select(a, 'ship');
+    fs.rmSync(path.join(repo, '.rex-wf', 'workflows', 'ship.json'));
+    a.refresh();
+    const lines = dump(a);
+    expect(lines.at(-1)).toBe(' ↑↓ select · q quit · ? help');
+    expect(lines.filter((l) => l.startsWith('❯'))).toEqual([]);
+  });
+
+  it('without colour the selected row and every state can be told', () => {
+    const { a } = busy();
+    a.scr.resize(100, 40);
+    const lines = dump(a);
+    expect(lines.filter((l) => l.startsWith('❯'))).toHaveLength(1);
+    const marks = lines.map((l) => l.slice(2, 14).trimEnd()).filter((l) => /^[^\w\s─+] [a-z]/.test(l));
+    expect(marks).toEqual(['⊘ stalled', '◇ decision', '◉ blocked', '◉ quiet', '⚠ hold', '‖ paused', '○ active', '✗ empty', '✓ ship', '✗ torn', '■ ended']);
+    expect(lines.filter((l) => l.startsWith('  ✗')).every((l) => l.includes('invalid'))).toBe(true);
+  });
+
+  it('under 10 rows there is no rule, and the list begins under the header', () => {
+    const { a } = home();
+    a.scr.resize(58, 9);
+    expect(dump(a)[1]).toBe('  Start');
+    a.scr.resize(58, 10);
+    expect(dump(a).slice(1, 3)).toEqual(['─'.repeat(58), '  Start']);
+  });
+
+  it.each(['dark', 'light'] as const)('all text can be read in the %s theme, as sent and as Rex may draw it', async (theme) => {
+    const { a } = busy();
+    a.p = palette(theme === 'dark');
+    a.scr.resize(100, 40);
+    const hex = (sgr: string, layer: 38 | 48) => {
+      const m = new RegExp(`${layer};2;(\\d+);(\\d+);(\\d+)`).exec(sgr);
+      return m && `#${m.slice(1).map((v) => Number(v).toString(16).padStart(2, '0')).join('')}`;
+    };
+    const check = () => {
+      a.render();
+      let filled = 0;
+      (a.scr.back as { ch: string; sgr: string }[]).forEach((c, i) => {
+        const bg = hex(c.sgr, 48) ?? TOKENS[theme].canvas;
+        if (hex(c.sgr, 48)) filled++;
+        // The rule under the header and the dots between the keys say nothing.
+        if (!c.ch.trim() || c.ch === '─' || (c.ch === '·' && i >= 39 * 100)) return;
+        const fg = hex(c.sgr, 38)!;
+        for (const ink of [fg, snapped(theme, fg)]) expect(contrast(hexRgb(ink), hexRgb(bg)), `${c.ch} ${ink} on ${bg}`).toBeGreaterThanOrEqual(4.5);
+      });
+      expect(filled).toBe(100); // the selected row, from edge to edge, and nothing else
+    };
+    for (let i = 0; i < 18; i++) {
+      check();
+      await a.onKey(named('down'));
+    }
+    a.flash('something went wrong', true);
+    check();
+    a.message = null;
+    a.lost(a.ipc, 'gone');
+    check();
   });
 });
 
@@ -392,15 +606,15 @@ describe('Home navigation and actions', () => {
     const { a, index } = home({ index: [entry('pair-1219-0900-cd34', repo, { status: 'ended' })] });
     expect(selectedText(a)).toBe('solo');
     await a.onKey(named('down'));
-    expect(selectedText(a)).toBe('+ New workflow');
-    for (let i = 0; i < 4; i++) await a.onKey(ch('j'));
-    expect(selectedText(a)).toBe('pair');
+    expect(selectedText(a)).toBe('Solo');
+    for (let i = 0; i < 7; i++) await a.onKey(ch('j'));
+    expect(selectedText(a)).toBe('pair-1219-0900-cd34');
     await a.onKey(ch('j'));
-    expect(selectedText(a)).toBe('pair');
+    expect(selectedText(a)).toBe('pair-1219-0900-cd34');
     await a.onKey(named('home'));
     expect(selectedText(a)).toBe('solo');
     await a.onKey(named('end'));
-    expect(selectedText(a)).toBe('pair');
+    expect(selectedText(a)).toBe('pair-1219-0900-cd34');
     await a.onKey(named('up'));
     expect(selectedText(a)).toBe('Try demo');
     // A new run appears above: the cursor stays on Try demo.
@@ -417,7 +631,7 @@ describe('Home navigation and actions', () => {
     expect(a.result).toEqual({ kind: 'canvas', runId: 'solo-1220-1100-ab12', focus: { node_id: 'g', iter: 1, pending_gate: true } });
     expect(a.closed).toBe(true);
     const b = home({ index: runs }).a;
-    expect(selectedText(b)).toBe('solo');
+    expect(selectedText(b)).toBe('solo-1220-1100-ab12');
     await b.onKey(named('enter'));
     expect(b.result).toEqual({ kind: 'canvas', runId: 'solo-1220-1100-ab12' });
   });
@@ -432,7 +646,7 @@ describe('Home navigation and actions', () => {
       ])],
     });
     expect(dump(a).join('\n')).toMatch(/other-repo · other-run #7/);
-    expect(dump(a)).toContain(' Running (0)');
+    expect(dump(a)).not.toContain('  Active runs');
     await a.onKey(named('down'));
     await a.onKey(named('enter'));
     expect(a.result).toEqual({ kind: 'canvas', runId: 'other-run', focus: { node_id: 'second', iter: 7, pending_gate: true } });
@@ -679,10 +893,10 @@ describe('Home navigation and actions', () => {
     expect(a.result).toEqual({ kind: 'edit', file: solo });
   });
 
-  it('+ New workflow: a name opens the editor on a new file; a taken or bad name keeps the prompt', async () => {
+  it('New…: a name opens the editor on a new file; a taken or bad name keeps the prompt', async () => {
     writeWorkflow('taken', generateWorkflow('solo'));
     const { a } = home();
-    await select(a, '+ New workflow');
+    await select(a, 'New…');
     await a.onKey(named('enter'));
     for (const c of 'taken') await a.onKey(ch(c));
     await a.onKey(named('enter'));
@@ -699,10 +913,10 @@ describe('Home navigation and actions', () => {
     expect(fs.existsSync(path.join(repo, '.rex-wf', 'workflows', 'mine.json'))).toBe(false); // the editor creates it
   });
 
-  it('From template…: pick a template, preview it, Save as workflow writes exactly the preview and opens it; never overwritten', async () => {
+  it('More…: pick a template, preview it, Save as workflow writes exactly the preview and opens it; never overwritten', async () => {
     gitRepo();
     const { a } = home({ opts: { detect: only('claude', 'agy', 'codex') } });
-    await select(a, 'From template…');
+    await select(a, 'More…');
     await a.onKey(named('enter'));
     expect(a.mode.kind).toBe('menu');
     const box = dump(a).join('\n');
@@ -726,7 +940,7 @@ describe('Home navigation and actions', () => {
     // Again with the same name: refused, the file is untouched; Esc goes back to the box.
     fs.writeFileSync(file, 'mine');
     const b = home({ opts: { detect: only('claude', 'agy', 'codex') } }).a;
-    await select(b, 'From template…');
+    await select(b, 'More…');
     await b.onKey(named('enter'));
     await b.onKey(ch('2')); // digits pick too
     expect(b.mode.kind).toBe('launch');
@@ -744,7 +958,7 @@ describe('Home navigation and actions', () => {
 
   it('the template menu works with the mouse and Esc; Discuss asks which agents first', async () => {
     const { a } = home();
-    await select(a, 'From template…');
+    await select(a, 'More…');
     await a.onKey(named('enter'));
     a.render();
     const r = a.menuRect;
@@ -760,11 +974,11 @@ describe('Home navigation and actions', () => {
     expect(a.mode.kind).toBe('normal');
   });
 
-  it('From template → Solo: Start execs rex-wf run with the template flags (nothing saved)', async () => {
+  it('More… → Solo: Start execs rex-wf run with the template flags (nothing saved)', async () => {
     gitRepo();
     const before = repoState();
     const { a } = home({ opts: { detect: only('codex') } });
-    await select(a, 'From template…');
+    await select(a, 'More…');
     await a.onKey(named('enter'));
     await a.onKey(ch('1'));
     expect(a.mode.kind).toBe('launch');
@@ -783,7 +997,7 @@ describe('Home navigation and actions', () => {
   it('Edit settings changes the agent and the test command, re-previews, and Start / Save carry them', async () => {
     gitRepo();
     const { a } = home({ opts: { detect: only('claude', 'codex') } });
-    await select(a, 'From template…');
+    await select(a, 'More…');
     await a.onKey(named('enter'));
     await a.onKey(ch('1')); // solo
     expect(a.mode.l.preview.summary).toMatch(/^Claude · /);
@@ -830,7 +1044,7 @@ describe('Home navigation and actions', () => {
     fs.mkdirSync(path.join(repo, '.rex-wf', 'agents'), { recursive: true });
     fs.writeFileSync(path.join(repo, '.rex-wf', 'agents', 'strict.json'), JSON.stringify({ provider: 'codex' }));
     const { a } = home({ opts: { detect: only('claude', 'codex') } });
-    await select(a, 'From template…');
+    await select(a, 'More…');
     await a.onKey(named('enter'));
     await a.onKey(ch('1')); // solo
     const pick = async (name: string) => {
@@ -862,7 +1076,7 @@ describe('Home navigation and actions', () => {
   it('Edit settings → Start passes --role and --param to rex-wf run', async () => {
     gitRepo();
     const { a } = home({ opts: { detect: only('claude', 'codex') } });
-    await select(a, 'From template…');
+    await select(a, 'More…');
     await a.onKey(named('enter'));
     await a.onKey(ch('1'));
     await a.onKey(ch('e'));
@@ -885,7 +1099,7 @@ describe('Home navigation and actions', () => {
     const { rex, live } = fakePanes();
     const before = repoState();
     const { a } = home({ opts: { detect: only('claude'), panes: rex } });
-    await select(a, 'From template…');
+    await select(a, 'More…');
     await a.onKey(named('enter'));
     await a.onKey(ch('3')); // discuss
     await a.onKey(ch('1')); // Use open agents
@@ -943,7 +1157,7 @@ describe('Home navigation and actions', () => {
     live.set('b-ag', { block: 'b-ag', session: 's1', label: 'Agy', fg: 'agy', state: 'idle', pid: 7 });
     const before = repoState();
     const { a } = home({ opts: { detect: only('claude'), panes: rex } });
-    await select(a, 'From template…');
+    await select(a, 'More…');
     await a.onKey(named('enter'));
     await a.onKey(ch('4')); // panel
     await a.onKey(ch('1')); // Ask open agents
@@ -983,7 +1197,7 @@ describe('Home navigation and actions', () => {
     const { rex } = fakePanes();
     const { a } = home({ repo: null, opts: { detect: only('claude'), panes: rex, workdir: repo } });
     a.render();
-    expect(a.rows.filter((r: any) => r.section === 'create' && r.selectable).map((r: any) => r.text)).toEqual(['Ask open agents…', 'Discuss between open agents…', 'Combine replies…', 'Try demo']);
+    expect(a.rows.filter((r: any) => r.section === 'start' && r.selectable).map((r: any) => r.text)).toEqual(['Ask open agents…', 'Discuss between open agents…', 'Combine replies…', 'Try demo']);
     await select(a, 'Ask open agents…');
     await a.onKey(named('enter'));
     await pickPanes(a, 2);
@@ -1156,7 +1370,7 @@ describe('Home navigation and actions', () => {
   });
 
   const discussBox = async (a: any) => {
-    await select(a, 'From template…');
+    await select(a, 'More…');
     await a.onKey(named('enter'));
     await a.onKey(ch('3')); // discuss
     await a.onKey(ch('1')); // Use open agents
@@ -1246,7 +1460,7 @@ describe('Home navigation and actions', () => {
     const before = repoState();
     const { a } = home({ opts: { detect: only('claude'), panes: rex } });
     const toDiscuss = async () => {
-      await select(a, 'From template…');
+      await select(a, 'More…');
       await a.onKey(named('enter'));
       await a.onKey(ch('3'));
       await a.onKey(ch('1'));
@@ -1303,7 +1517,8 @@ describe('Home navigation and actions', () => {
       fs.writeFileSync(path.join(run, 'nodes', 'report', `iter-${i}`, 'report.md'), `r${i}`);
     }
     const { a } = home({ index: runs });
-    await select(a, 'solo');
+    await select(a, 'solo-1218-0900-ef56');
+    expect(dump(a).at(-1)).toBe(' q quit · ? help'); // it left nothing to read
     await a.onKey(named('enter'));
     expect(a.message.text).toMatch(/solo-1218-0900-ef56: no summary yet/);
     await a.onKey(named('up'));
@@ -1315,8 +1530,8 @@ describe('Home navigation and actions', () => {
     const { a } = home();
     const lines = dump(a);
     const y = lines.findIndex((l) => l.includes('Try demo'));
-    a.onMouse(click(5, lines.findIndex((l) => l.startsWith(' Create'))));
-    expect(selectedText(a)).toBe('+ New workflow');
+    a.onMouse(click(5, lines.findIndex((l) => l === '  Start')));
+    expect(selectedText(a)).toBe('Solo');
     a.onMouse(click(5, y));
     expect(selectedText(a)).toBe('Try demo');
     expect(a.message).toBeNull();
@@ -1482,7 +1697,7 @@ describe('HomeApp.run()', () => {
     expect(ctx.calls.map((c) => c.method)).toEqual(['status', 'subscribe']);
     expect(ctx.calls[0]!.params).toEqual({});
     ctx.events[0]!({ event: 'run_update', run_id: id, snapshot: snap(id, repo, [{ id: 'g', type: 'gate', status: 'waiting on you' }]) });
-    expect(dump(a)[3]).toContain('◆ your call');
+    expect(dump(a)[3]).toContain('◇ decision');
     expect(dump(a)[0]).toContain('● live');
     term.emit('key', ch('q'));
     await expect(p).resolves.toEqual({ kind: 'quit' });

@@ -96,16 +96,14 @@ describe.skipIf(!ok)('M5a acceptance (isolated Rex)', () => {
     const home0 = openPane(e, [], 'home0');
     const s0 = await waitFor('home with no runs', () => {
       const s = capture(home0.block);
-      return s.includes('Recent (0)') && s;
+      return s.includes('Try demo') && s;
     });
-    expect(s0).toMatch(/rex-wf · repo \(main\)/);
-    expect(s0).toContain('Nothing needs you.');
-    expect(s0).toContain('Running (0)');
-    expect(s0).toContain('Workflows (1)');
-    expect(s0).toMatch(/✓ wf/);
-    expect(s0).toContain('From template…');
+    expect(s0).toMatch(/Home · repo \(main\) +○ offline/);
+    expect(s0).not.toMatch(/Needs you|Active runs|Recent|\(0\)/); // nothing is said of what is not there
+    expect(s0).toMatch(/Workflows\s+❯ ✓ wf/);
+    expect(s0).toMatch(/\+ Solo .*\n.*\+ Discuss .*\n.*\+ Panel .*\n.*\+ More… /);
     const canvas0 = openPane(e, ['canvas'], 'canvas0');
-    await waitFor('canvas falls back to Home with no runs', () => capture(canvas0.block).includes('Running (0)'));
+    await waitFor('canvas falls back to Home with no runs', () => /Home · repo[\s\S]*Try demo/.test(capture(canvas0.block)));
     // q quits Home and the pane's program ends cleanly.
     press(home0.block, 'q');
     await waitFor('home quits (its pane closes)', () => {
@@ -122,21 +120,21 @@ describe.skipIf(!ok)('M5a acceptance (isolated Rex)', () => {
     const home1 = openPane(e, [], 'home1');
     await waitFor('home with one run', () => {
       const s = capture(home1.block);
-      return s.includes('Running (1)') && s.includes('m5a-one');
+      return s.includes('Active runs') && s.includes('m5a-one');
     });
     const canvas1 = openPane(e, ['canvas'], 'canvas1');
     await waitFor('canvas opens the single run', () => {
       const s = capture(canvas1.block);
-      return s.includes('worker') && !s.includes('Running (1)');
+      return s.includes('worker') && !s.includes('Active runs');
     });
 
     // N runs: Home lists both; `canvas` falls back to Home.
     await startHangingRun(e, 'm5a-two');
-    await waitFor('home picks up the second run', () => capture(home1.block).includes('Running (2)'), 15_000);
+    await waitFor('home picks up the second run', () => capture(home1.block).includes('m5a-two'), 15_000);
     const canvasN = openPane(e, ['canvas'], 'canvasN');
     await waitFor('canvas falls back to Home with several runs', () => {
       const s = capture(canvasN.block);
-      return s.includes('Running (2)') && s.includes('m5a-one') && s.includes('m5a-two');
+      return s.includes('Active runs') && s.includes('m5a-one') && s.includes('m5a-two');
     });
   }, 180_000);
 });

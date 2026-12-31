@@ -1,5 +1,5 @@
 /**
- * What the launch confirmation (Home's Run / From template, the editor's R) shows for a preview,
+ * What the launch confirmation (Home's, the editor's R) shows for a preview,
  * plus the small rules both share: which errors stop a launch before any pane is picked and which
  * attach slots still need a pane. The run flags come from previewArgs (src/cli/preview.ts).
  */

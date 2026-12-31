@@ -191,18 +191,12 @@ describe.skipIf(!ok)('M5b acceptance (isolated Rex)', () => {
     });
     const screen = (what: string, re: RegExp, ms = 20_000) => waitFor(what, () => re.test(capture(home)) && capture(home), ms);
 
-    await screen('home', /From template…/);
-    // Workflows: wf · Create: + New workflow, From template…
+    await screen('home', /❯ ✓ wf[\s\S]*More…/);
+    // Workflows: wf · Start: Solo, Discuss
     press(home, 'down');
     await sleep(150);
     press(home, 'down');
-    await sleep(150);
-    press(home, 'enter');
-    await screen('template menu', /New workflow from a template/);
-    press(home, 'down');
-    await sleep(150);
-    press(home, 'down'); // solo, pair, discuss
-    await sleep(150);
+    await screen('Discuss selected', /❯ \+ Discuss/);
     press(home, 'enter');
     await screen('discuss menu', /Discuss: which agents\?/);
     press(home, 'enter'); // Use open agents
@@ -211,7 +205,7 @@ describe.skipIf(!ok)('M5b acceptance (isolated Rex)', () => {
     await clickRow(created.session_id, home, 'fake-a');
     await screen('picker for agent_b', /slot "agent_b"/);
     await clickRow(created.session_id, home, 'fake-b');
-    await screen('confirmation', /\[S\/Enter\] Start/);
+    await screen('confirmation', /Use empty prompts\. These panes will receive tasks\.[\s\S]*\[S\/Enter\] Start/);
     press(home, 's');
     await screen('task prompt', /Task for/);
     typeText(home, 'is a monorepo right for us?');
