@@ -218,7 +218,7 @@ export abstract class StepListBlock implements PluginBlock {
   private pill(e: Entry): Pill | null {
     if (this.canDecide(e)) return { action: 'decide_selected', text: ' review ' };
     const verb = this.opening(e);
-    return verb && { action: 'open_selected', text: ` ${verb} ` } || null;
+    return verb === null ? null : { action: 'open_selected', text: ` ${verb} ` };
   }
 
   /** To the canvas of a whole run. */

@@ -1438,8 +1438,8 @@ end
 local ATTACH_NOTICE = "Use empty prompts. These panes will receive tasks."
 
 -- The confirmation pick, titled with the preview's summary: Start (only when ready, with the
--- tests line), under it the notice when open panes get tasks, errors and warnings, one row per role, one per test step (when there are several),
--- one per script file and per notification hook,
+-- tests line), under it the notice when open panes get tasks, errors and warnings, one row per role,
+-- one per test step (when there are several), one per script file and per notification hook,
 -- Edit settings, Save as workflow (templates), Cancel. The notice and the role, test and diagnostic
 -- rows do nothing when picked.
 local function confirm_items(L, p)
