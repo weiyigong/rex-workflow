@@ -10,13 +10,13 @@ import { type Style, fit, textWidth } from '../canvas/buffer.ts';
 import { durationHolds, elapsedMs } from '../canvas/graphModel.ts';
 import { TEMPLATE_HINTS, age, recentRuns, repairHint, runFiles } from '../canvas/homeData.ts';
 import type { Palette } from '../canvas/renderer.ts';
-import { runName } from '../schema/attention.ts';
+import { repoLabels, runName } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { Discovery, type DiscoveryOptions } from './discovery.ts';
 import type { ActionName } from './keymap.ts';
 import { runSummary } from './monitor.ts';
 import type { Program } from './navigator.ts';
-import { activeRepos, needLines, repoLabels, waiting } from './needsYou.ts';
+import { activeRepos, needLines, waiting } from './needsYou.ts';
 import type { BlockContext } from './rexProtocol.ts';
 import { type BlockDeps, type Entry, type Go, type Line, StepListBlock } from './stepList.ts';
 

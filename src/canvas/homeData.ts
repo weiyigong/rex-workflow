@@ -16,6 +16,8 @@ export interface WorkflowCheck {
   name?: string;
   /** First error, for a ✗ row. */
   error?: string;
+  /** What it consists of, as "2 agent steps · 1 decision": nothing about how a run of it would go. */
+  shape?: string;
 }
 
 /** Why the editor cannot even open a workflow file, or null. */
@@ -50,13 +52,26 @@ export const TEMPLATE_HINTS: Record<TemplateName, string> = {
   gated: 'team with plan, escalation and land gates',
 };
 
+/** The templates that Home offers by name. The others are in the menu behind "More…". */
+export const START_TEMPLATES = ['solo', 'discuss', 'panel'] as const satisfies TemplateName[];
+export const MORE_TEMPLATES = (Object.keys(TEMPLATE_HINTS) as TemplateName[]).filter((t) => !(START_TEMPLATES as readonly string[]).includes(t));
+
+/** The agent steps and the decisions of a workflow, counted. Undefined where it has neither. */
+function shapeOf(nodes: readonly { type: string }[]): string | undefined {
+  const count = (type: string, one: string) => {
+    const n = nodes.filter((x) => x.type === type).length;
+    return n ? [`${n} ${one}${n === 1 ? '' : 's'}`] : [];
+  };
+  return [...count('agent', 'agent step'), ...count('gate', 'decision')].join(' · ') || undefined;
+}
+
 export const firstLine = (s: string | null | undefined) => (s ?? '').split('\n')[0]!.trim();
 
 /** `native: false` starts no agent program to ask which agents it has: a native agent's name is then taken as it is. */
 export function checkWorkflow(repo: string, file: string, o: { native?: boolean } = {}): WorkflowCheck {
   const r = validateFile(repo, file, o);
   const err = r.diagnostics.find((d) => d.level === 'error');
-  return { ok: r.ok, name: r.workflow?.name, error: err ? `${err.at ? `${err.at}: ` : ''}${err.message}` : undefined };
+  return { ok: r.ok, name: r.workflow?.name, shape: r.workflow && shapeOf(r.workflow.nodes), error: err ? `${err.at ? `${err.at}: ` : ''}${err.message}` : undefined };
 }
 
 const listDir = (dir: string): string[] => {

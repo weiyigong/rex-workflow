@@ -7,10 +7,7 @@ import { DRAWER_MIN_COLS, type EditorLayout, FOOTER_ROWS, HEAD_ROWS, type Hotspo
 import type { Key } from './term.ts';
 import { type Preset, type PresetId, toolboxRows } from './presets.ts';
 import type { Palette } from './renderer.ts';
-import { drawFrame } from './widgets.ts';
-
-/** Below this many screen rows the header has no hairline, and the graph no blank row over it. */
-const MIN_HAIRLINE_ROWS = 10;
+import { MIN_HAIRLINE_ROWS, drawFrame } from './widgets.ts';
 
 /** A data field's name, its types and its `✕` take one line of a form this wide. */
 const DRAWER_MAX_W = 90;

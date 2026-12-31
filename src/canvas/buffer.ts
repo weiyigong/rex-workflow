@@ -146,6 +146,25 @@ export function fitTail(s: string, width: number): string {
   return '…' + out;
 }
 
+/**
+ * `s` within a display width, cut in the middle, or wherever else it still differs from each of `others` cut the same
+ * way: two runs in a list never look like one.
+ */
+export function fitApart(s: string, others: Iterable<string>, width: number): string {
+  if (width <= 0) return '';
+  if (textWidth(s) <= width) return s;
+  const rest = [...new Set(others)].filter((o) => o !== s);
+  const middle = (head: number) => (t: string) => {
+    if (textWidth(t) <= width) return t;
+    const start = head ? fit(t, head + 1).slice(0, -1) : '';
+    return start + fitTail(t, width - textWidth(start));
+  };
+  const from = (i: number) => (t: string) => fit(`…${graphemes(t).slice(i).join('')}`, width);
+  const cuts = [middle(Math.floor(width / 3)), ...Array.from({ length: width }, (_, i) => middle(i)), ...graphemes(s).map((_, i) => from(i + 1))];
+  const cut = cuts.find((c) => rest.every((o) => c(o) !== c(s))) ?? cuts[0]!;
+  return cut(s);
+}
+
 /** Word-wrap to a display width; '\n' starts a new line, over-long words are broken. */
 export function wrap(s: string, width: number): string[] {
   if (width <= 0) return [];

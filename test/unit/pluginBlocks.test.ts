@@ -4,9 +4,9 @@ import { DaemonFeed } from '../../src/plugin/daemonFeed.ts';
 import { pluginDef } from '../../src/plugin/index.ts';
 import { runSummary } from '../../src/plugin/monitor.ts';
 import { Navigator, type Outcome, type Step, focusTargetOf } from '../../src/plugin/navigator.ts';
-import { repoLabels } from '../../src/plugin/needsYou.ts';
 import { readPreferences } from '../../src/plugin/stepList.ts';
 import type { PluginDef } from '../../src/plugin/rexProtocol.ts';
+import { repoLabels } from '../../src/schema/attention.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
 import { run, settle, setupBlocks } from './helpers/plugin.ts';
 

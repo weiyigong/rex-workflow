@@ -269,6 +269,9 @@ export interface Seg {
 
 const segsWidth = (segs: readonly Seg[]) => segs.reduce((n, s) => n + textWidth(s.text), 0);
 
+/** Below this many rows a screen has no hairline under its header: they are for what it shows. */
+export const MIN_HAIRLINE_ROWS = 10;
+
 /** One line over a hairline: what this is on the left, how it is doing on the right, which is never cut. Returns where the right part starts. */
 export function drawHeader(scr: Screen, p: Palette, left: readonly Seg[], right: readonly Seg[], rule = true): number {
   scr.fill(0, 0, scr.cols, 1, ' ', {});

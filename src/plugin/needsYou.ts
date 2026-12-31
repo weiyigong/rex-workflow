@@ -2,7 +2,7 @@
 import { type Screen, fit, textWidth } from '../canvas/buffer.ts';
 import { elapsedMs, waitAge, waitAgeHolds } from '../canvas/graphModel.ts';
 import type { Palette } from '../canvas/renderer.ts';
-import { attentionReason, isStalled, needsAttention, runName } from '../schema/attention.ts';
+import { attentionReason, isStalled, needsAttention, repoLabels, runName } from '../schema/attention.ts';
 import type { NodeView, RunSnapshot } from '../schema/ipc.ts';
 import { isPendingGate } from './navigator.ts';
 import { type Entry, type Go, type Line, StepListBlock, stepEntry } from './stepList.ts';
@@ -33,22 +33,6 @@ export function waiting(runs: Iterable<RunSnapshot>, decisionsOnly = false): Wai
 export function waitsSince(n: NodeView): string | null {
   if (n.holds?.length) return n.holds.flatMap((h) => h.at ?? []).sort()[0] ?? null;
   return isPendingGate(n) ? (n.started_at ?? null) : null;
-}
-
-/**
- * What to call each of these repositories: its folder, with as many of those above it as tell it from the others. Two
- * spellings of a path have one name. By the paths alone, as it is asked with every change.
- */
-export function repoLabels(repos: Iterable<string>): Map<string, string> {
-  const paths = new Map([...repos].map((repo) => [repo, repo.split('/').filter(Boolean)]));
-  const end = (folders: string[], n: number) => folders.slice(-n).join('/');
-  const name = (repo: string, folders: string[]): string => {
-    if (!folders.length) return repo ? '/' : 'unknown repository';
-    let n = 1;
-    while (n < folders.length && [...paths.values()].some((o) => end(o, n) === end(folders, n) && end(o, Infinity) !== end(folders, Infinity))) n++;
-    return end(folders, n);
-  };
-  return new Map([...paths].map(([repo, folders]) => [repo, name(repo, folders)]));
 }
 
 /** The repositories that a list of what waits is about: of all the runs, also of those where nothing does. */
