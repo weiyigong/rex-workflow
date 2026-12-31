@@ -37,9 +37,9 @@ export const sameRun = (a: RunStart, b: RunStart): boolean =>
   a.run_id === b.run_id && a.repo === b.repo && (!a.started_at || !b.started_at || Date.parse(a.started_at) === Date.parse(b.started_at));
 export type RunStart = Pick<RunSnapshot, 'run_id' | 'repo'> & { started_at?: string | null };
 
-/** What to call each step of a run: its label, or its id where another step has the same label. */
+/** What to call each step of a run: its label, or its id where that label is the label or the id of another step. */
 export function stepNames(nodes: readonly Pick<NodeView, 'id' | 'label'>[]): Map<string, string> {
-  return new Map(nodes.map((n) => [n.id, n.label && !nodes.some((o) => o.id !== n.id && (o.label || o.id) === n.label) ? n.label : n.id]));
+  return new Map(nodes.map((n) => [n.id, n.label && !nodes.some((o) => o.id !== n.id && (o.label === n.label || o.id === n.label)) ? n.label : n.id]));
 }
 
 /**

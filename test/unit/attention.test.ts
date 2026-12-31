@@ -89,6 +89,7 @@ describe('the name of a step', () => {
   });
   it('is its id where another step has the same label', () => {
     expect([...stepNames([{ id: 'a', label: 'Check' }, { id: 'b', label: 'Check' }, { id: 'c', label: 'Land' }, { id: 'd', label: '' }, { id: 'e', label: 'd' }]).values()]).toEqual(['a', 'b', 'Land', 'd', 'e']);
+    expect([...stepNames([{ id: 'a', label: 'Check' }, { id: 'b', label: 'Check' }, { id: 'c', label: 'a' }]).values()]).toEqual(['a', 'b', 'c']);
   });
 });
 
