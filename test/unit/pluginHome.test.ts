@@ -277,16 +277,20 @@ describe('two runs of one id, of which the daemon tells one and the registry the
     await inert(h, 'daemon');
   });
 
-  it('and one that ended under that id has no summary to read while the other one is there', async () => {
+  it.each([T2, '2026-01-01T00:00:01.300Z'])('and one that ended under that id has no summary to read while the other one is there (%s)', async (started_at) => {
     const h = await home({ options: {}, index: [at({ status: 'ended' })] });
     const { summaryFile } = new RunPaths(repo, 'solo-1');
     fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
     fs.writeFileSync(summaryFile, 'It went well.\n');
     await h.select('recent:solo-1');
-    h.t.daemon.push(old({ started_at: T2 }));
+    h.t.daemon.push(old({ started_at }));
     await settle();
     expect(h.b.screen()).not.toContain('■');
-    await inert(h, 'recent');
+    if (started_at === T2) return inert(h, 'recent');
+    // That close to it the active one can be chosen, and what was selected is gone all the same.
+    expect((await h.b.list()).selected).toBeNull();
+    await h.b.press('\r', [{ method: 'open_selected' }]);
+    expect([h.t.went, h.t.started, h.t.viewed]).toEqual([[], [], []]);
   });
 });
 

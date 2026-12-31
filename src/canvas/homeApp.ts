@@ -383,6 +383,7 @@ export class HomeApp {
       const live = new Map(this.active(null).map((e) => [e.run_id, e]));
       for (const [id, s] of [...this.snaps]) {
         const e = live.get(id);
+        if (!e && s && this.index[id] && this.reused(this.index[id])) continue;
         if (!e || (s ? !this.ipc && !isRegistered(e, s) : before[id] && !sameRun(before[id], e))) this.snaps.delete(id);
       }
       for (const id of [...this.paired.keys()]) if (!live.has(id)) this.paired.delete(id);
@@ -473,6 +474,7 @@ export class HomeApp {
     if (self && !(await this.rex.blockExists(self).catch(() => true))) return this.quit();
     if (this.closed) return;
     this.refresh();
+    this.render(); // the daemon may take its time, and a click is for what is on the screen
     const c = this.ipc;
     if (c && this.active(null).length) {
       try {
@@ -513,6 +515,12 @@ export class HomeApp {
     if (known && !sameRun(known, s)) return null;
     if (!known?.started_at) this.paired.set(e.run_id, { entry: e, run: { run_id: s.run_id, repo: s.repo, started_at: s.started_at } });
     return s;
+  }
+
+  /** The daemon has another run now with the id of `e`, which ended: what there is to read under that id is of the other one. */
+  private reused(e: RunIndexEntry): boolean {
+    const s = this.snaps.get(e.run_id);
+    return !!this.ipc && !!s && s.state !== 'ended' && !sameRun(e, s);
   }
 
   private buildRows(): Row[] {
@@ -621,7 +629,7 @@ export class HomeApp {
       way('demo', 'Try demo', 'a sample run with fake agents', 'start the demo', () => ({ kind: 'exec', argv: [this.o.bin, 'demo'], cwd: repo ?? process.cwd() })),
     ]);
 
-    section('recent', 'Recent', recent.map((e) => ({
+    section('recent', 'Recent', recent.filter((e) => !this.reused(e)).map((e) => ({
       key: `recent:${e.run_id}`, of: e, text: runName(e), mark: { glyph: '■', word: 'ended', color: p.dim },
       sub: [...(repo ? [] : [labelOf(e.repo)]), age(this.now() - Date.parse(e.started_at))].filter(Boolean).join(' · '),
       does: () => (this.readable.has(e) ? 'summary' : null), enter: () => this.viewRecent(e),
@@ -1453,6 +1461,7 @@ export class HomeApp {
       return this.render();
     }
     if (m.release || m.drag || m.button !== 0 || m.y >= this.scr.rows - 1) return; // the last row has the keys, however low the pane is
+    this.render(); // as for a key
     const i = listHit(this.list, this.rows, r, m);
     const row = i === null ? undefined : this.rows[i];
     if (!row?.selectable) return;

@@ -10,7 +10,7 @@ import { type Style, fit, fitFields, textWidth } from '../canvas/buffer.ts';
 import { commandLines, durationHolds, elapsedMs } from '../canvas/graphModel.ts';
 import { MORE_TEMPLATES, START_TEMPLATES, TEMPLATE_HINTS, age, recentRuns, repairHint } from '../canvas/homeData.ts';
 import type { Palette } from '../canvas/renderer.ts';
-import { type RunStart, isRegistered, repoLabels, runName } from '../schema/attention.ts';
+import { type RunStart, isRegistered, repoLabels, runName, sameRun } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { Discovery, type DiscoveryOptions } from './discovery.ts';
 import { runSummary } from './monitor.ts';
@@ -255,8 +255,9 @@ export class HomeBlock extends StepListBlock {
   }
 
   private recent(): Line[] {
-    const outdated = (e: RunStart) => this.feed.link === 'live' && this.torn.has(e.run_id);
-    return this.section('Recent', this.rows(recentRuns(this.found.index, this.repo).filter((e) => !outdated(e)).map((e): Item => ({
+    // What there is to read under its id is of the run that has it now.
+    const reused = (e: RunStart) => this.feed.link === 'live' && this.told().some((r) => r.run_id === e.run_id && !sameRun(e, r));
+    return this.section('Recent', this.rows(recentRuns(this.found.index, this.repo).filter((e) => !reused(e)).map((e): Item => ({
       entry: {
         key: `recent:${e.run_id}`, run: e, name: e.run_id, verb: 'read', ready: () => this.found.readable.has(e),
         ways: {

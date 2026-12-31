@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RunPaths } from '../../src/engine/paths.ts';
 import { previewLines, testParamOf } from '../../src/canvas/launchBox.ts';
 import { type HomeExit, HomeApp, type HomeIpc, type HomeOptions, type HomeSteps, defaultHomeSteps, runHome } from '../../src/canvas/homeApp.ts';
 import { palette } from '../../src/canvas/renderer.ts';
@@ -2155,6 +2156,43 @@ describe('a selected row that goes away', () => {
       push(a, NEXT);
       await lost(a, A);
     });
+  });
+
+  it('a click while the daemon is asked for its runs is for what the registry says by then', async () => {
+    const T = '2026-12-20T11:00:00Z';
+    const { a, index } = home({ index: [entry(A, repo, { started_at: T })], snaps: [snap(A, repo, [gate()], { started_at: T })], live: true });
+    const y = dump(a).findIndex((l) => l.startsWith('❯'));
+    index[A] = entry(A, repo, { started_at: '2026-12-20T11:01:30Z' });
+    let answer!: (r: { runs: RunSnapshot[] }) => void;
+    a.ipc.call = () => new Promise((r) => (answer = r));
+    const ticked = a.tick();
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    expect(a.scr.dump()).not.toContain('◇ decision'); // on the screen, without anything else that draws it
+    for (let i = 0; i < 2; i++) a.onMouse(click(10, y));
+    await Promise.resolve();
+    expect(a.closed).toBe(false);
+    answer({ runs: [snap(A, repo, [gate()], { started_at: '2026-12-20T11:01:30Z' })] });
+    await ticked;
+    await lost(a, `land_gate of ${A}`);
+  });
+
+  it.each(['2026-12-20T11:00:01.300Z', '2026-12-20T11:45:00Z'])('a run that ended is not to be read while the daemon has another one with its id (%s)', async (started_at) => {
+    const T = '2026-12-20T11:00:00Z';
+    const { a, index } = home({ index: [entry(A, repo, { status: 'ended', started_at: T }), entry(B, repo)], live: true });
+    const { summaryFile } = new RunPaths(repo, A);
+    fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
+    fs.writeFileSync(summaryFile, 'Of the other one.\n');
+    await select(a, A);
+    a.onIpcEvent({ event: 'run_update', run_id: A, snapshot: snap(A, repo, [], { started_at }) });
+    for (let i = 0; i < 2; i++) {
+      expect(dump(a).join('\n')).not.toContain('■');
+      a.message = null;
+      await lost(a, A);
+      a.refresh(); // the registry is still behind
+    }
+    index[A] = entry(A, repo, { started_at });
+    a.refresh();
+    expect(dump(a).join('\n')).toContain(`● running   ${A}`);
   });
 
   it('a run without a start in the registry is the one that the daemon has, until that one has another start', async () => {
