@@ -1304,6 +1304,7 @@ describe('Home navigation and actions', () => {
     expect(a.result).toMatchObject({ kind: 'exec', argv: ['/abs/bin/rex-wf', 'demo'] });
     const other = home().a;
     other.scr.resize(100, 8);
+    dump(other);
     other.onMouse({ ...click(5, 3), wheel: 1 });
     expect(other.list.scroll).toBeGreaterThan(0);
   });

@@ -36,7 +36,7 @@ import { type Palette, inkOnSelected, palette, statusStyle } from './renderer.ts
 import { ReplyReview } from './replyReview.ts';
 import { type Key, type Mouse, Term, cleanPaste } from './term.ts';
 import { type Theme, ThemeProbe } from './theme.ts';
-import { type BoxScroll, type ListRow, type ListState, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, inputKey, listClick, listKey, listWheel, newBoxScroll, newList } from './widgets.ts';
+import { type BoxScroll, type ListRow, type ListState, type Rect, boxScrollKey, boxScrollWheel, clampList, drawBox, drawList, inputKey, listClick, listHit, listKey, listWheel, newBoxScroll, newList } from './widgets.ts';
 
 
 export type HomeExit =
@@ -90,6 +90,8 @@ interface Row extends ListRow {
   key: string;
   section?: Section;
   text: string;
+  /** What to call it when it is gone, where its text alone does not say which one it was. */
+  name?: string;
   count?: number;
   badge?: { text: string; color: string };
   sub?: string;
@@ -170,8 +172,12 @@ export class HomeApp {
   private readonly themes = new ThemeProbe();
   private mode: Mode = { kind: 'normal' };
   private message: { text: string; error: boolean; at: number } | null = null;
+  /** The place in the list: of the selected row while there is one, and else of where it was. */
   private list: ListState = newList();
-  private selKey: string | null = null;
+  /** What the user is on. A row that is gone stays selected, so that no key opens what moved into its place. */
+  private sel: { key: string; name: string } | null = null;
+  /** The wheel has the list, until something is selected again. */
+  private wheeled = false;
   private rows: Row[] = [];
   private index: Record<string, RunIndexEntry> = Object.create(null);
   private snaps = new Map<string, RunSnapshot>();
@@ -435,14 +441,14 @@ export class HomeApp {
       const where = `${repoName(s.repo)} · ${runName(s)}`;
       const open = () => ({ kind: 'canvas', runId: s.run_id }) as HomeExit;
       if (isStalled(s)) {
-        needs.push({ key: `needs:${s.run_id}:stalled`, section: 'needs', text: 'run stalled', badge: { text: '⚠ stalled', color: p.needs }, sub: where, note: 'open canvas to recover', noteColor: p.needs, enter: open });
+        needs.push({ key: `needs:${s.run_id}:stalled`, section: 'needs', text: 'run stalled', name: s.run_id, badge: { text: '⚠ stalled', color: p.needs }, sub: where, note: 'open canvas to recover', noteColor: p.needs, enter: open });
       }
       for (const n of s.nodes) {
         if (!needsAttention(n)) continue;
         const st = n.holds?.length && n.status !== 'needs you' ? { badge: '⚠ held', color: p.error } : statusStyle(n, p);
         const focus = { node_id: n.id, iter: n.iter, ...(n.type === 'gate' && n.status === 'waiting on you' ? { pending_gate: true } : {}) };
         needs.push({
-          key: `needs:${s.run_id}:${n.id}:${n.iter}`, section: 'needs', text: n.label,
+          key: `needs:${s.run_id}:${n.id}:${n.iter}`, section: 'needs', text: n.label, name: `${n.label} of ${s.run_id}`,
           badge: { text: st.badge, color: st.color }, sub: `${where} #${n.iter}`,
           note: attentionReason(n), noteColor: st.color,
           enter: () => ({ kind: 'canvas', runId: s.run_id, focus }),
@@ -465,7 +471,7 @@ export class HomeApp {
       const color = !s ? p.dim : s.state === 'paused' ? (s.detail === 'you paused' ? p.quiet : p.needs) : s.state === 'ended' ? p.ok : p.working;
       const sub = [e.run_id, repoName(e.repo), s ? progress(s) : null].filter(Boolean).join(' · ');
       const note = s?.detail ? s.detail : undefined;
-      item({ key: `run:${e.run_id}`, section: 'running', text: e.workflow, badge: { text: `● ${s?.state ?? 'active'}`, color }, sub, note, noteColor: color, enter: () => ({ kind: 'canvas', runId: e.run_id }) });
+      item({ key: `run:${e.run_id}`, section: 'running', text: e.workflow, name: e.run_id, badge: { text: `● ${s?.state ?? 'active'}`, color }, sub, note, noteColor: color, enter: () => ({ kind: 'canvas', runId: e.run_id }) });
     }
     if (!active.length) info('running', this.o.repo ? 'No active runs. Pick a workflow below and press Enter to run it.' : 'No active runs.');
 
@@ -512,35 +518,57 @@ export class HomeApp {
     header('recent', 'Recent', recent.length);
     for (const e of recent) {
       const sub = [e.run_id, repo ? null : repoName(e.repo), age(this.now() - Date.parse(e.started_at))].filter(Boolean).join(' · ');
-      item({ key: `recent:${e.run_id}`, section: 'recent', text: e.workflow, badge: { text: '■ ended', color: p.dim }, sub, enter: () => this.viewRecent(e) });
+      item({ key: `recent:${e.run_id}`, section: 'recent', text: e.workflow, name: e.run_id, badge: { text: '■ ended', color: p.dim }, sub, enter: () => this.viewRecent(e) });
     }
     if (!recent.length) info('recent', 'No finished runs yet.');
     return rows;
   }
 
-  /** Rebuild the rows, keeping the selection on the same item when it still exists. */
+  /** Rebuild the rows. The selection is a key, never a place; only a first look selects by itself. */
   private layout(): Row[] {
-    const rows = this.buildRows();
-    const i = this.selKey ? rows.findIndex((r) => r.selectable && r.key === this.selKey) : -1;
-    if (i >= 0) this.list.cursor = i;
-    clampList(this.list, rows, this.listRect().h);
-    this.rows = rows;
-    this.remember();
+    const rows = (this.rows = this.buildRows());
+    const { h } = this.listRect();
+    const at = this.sel ? rows.findIndex((r) => r.selectable && r.key === this.sel!.key) : -1;
+    if (at >= 0) this.list.cursor = at;
+    if (this.wheeled) this.list.scroll = Math.max(0, Math.min(this.list.scroll, rows.length - h));
+    else clampList(this.list, rows, h);
+    if (!this.sel) this.selectCursor();
     return rows;
   }
 
-  private remember(): void {
+  private selectCursor(): void {
     const r = this.rows[this.list.cursor];
-    this.selKey = r?.selectable ? r.key : null;
+    if (r?.selectable) this.select(r);
+  }
+
+  private select(r: Row): void {
+    this.sel = { key: r.key, name: r.name ?? r.text };
+    this.wheeled = false;
   }
 
   private listRect(): Rect {
     return { x: 0, y: 2, w: this.scr.cols, h: Math.max(1, this.scr.rows - 3) };
   }
 
+  /** The selected row, if it is still listed. Never another one in its place. */
   private selected(): Row | null {
-    const r = this.rows[this.list.cursor];
-    return r?.selectable ? r : null;
+    return this.rows.find((r) => r.selectable && r.key === this.sel?.key) ?? null;
+  }
+
+  private open(way: 'enter' | 'run' | 'edit'): Promise<void> | void {
+    const row = this.selected();
+    if (row) return this.act(row[way]);
+    const why = ' is no longer in the list: choose another';
+    if (this.sel) this.flash(fit(this.sel.name, Math.max(8, this.scr.cols - 2 - why.length)) + why, true);
+  }
+
+  /** Whether `k` moves the selection. Without one, the first step only selects what is nearest to where it was. */
+  private move(k: Key): boolean {
+    const step = (k.kind === 'key' && (k.name === 'up' || k.name === 'down')) || (k.kind === 'char' && !k.ctrl && !k.alt && (k.ch === 'j' || k.ch === 'k'));
+    if (step && !this.selected()) clampList(this.list, this.rows, this.listRect().h);
+    else if (listKey(this.list, this.rows, k, this.listRect().h) !== 'moved') return false;
+    this.selectCursor();
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -559,7 +587,7 @@ export class HomeApp {
       const file = path.resolve(start.file);
       const w = this.workflows.find((x) => path.resolve(x.file) === file) ?? this.workflows.find((x) => sameDir(x.file, file));
       if (!w) return this.flash(`${start.file} is not one of this repository's workflows`, true);
-      this.selKey = `wf:${w.file}`;
+      this.sel = { key: `wf:${w.file}`, name: w.base };
       return this.runFlow(w);
     }).catch((e: Error) => this.flash(e.message, true));
   }
@@ -1112,7 +1140,7 @@ export class HomeApp {
       scr.text(Math.max(0, scr.cols - textWidth(live) - 1), 0, live, { fg: p.ok });
     }
     const r = this.listRect();
-    drawList(scr, p, r, this.list, rows, (row, y, sel) => this.drawRow(row, y, sel, r), { focused: this.mode.kind === 'normal' || this.mode.kind === 'input' });
+    drawList(scr, p, r, this.list, rows, (row, y, sel) => this.drawRow(row, y, sel, r), { focused: this.selected() !== null && (this.mode.kind === 'normal' || this.mode.kind === 'input') });
     this.drawBar();
     this.menuRect = null;
     if (this.mode.kind === 'help') drawBox(scr, p, HELP, { keepLast: true });
@@ -1275,14 +1303,17 @@ export class HomeApp {
     if (mode.kind !== 'normal') return;
     const r = this.listRect();
     if (m.wheel) {
-      listWheel(this.list, this.rows, r.h, m.wheel);
-      this.remember();
+      const max = Math.max(0, this.rows.length - r.h);
+      this.list.scroll = Math.max(0, Math.min(max, this.list.scroll + m.wheel * 3));
+      this.wheeled = true;
       return this.render();
     }
-    const hit = listClick(this.list, this.rows, r, m);
-    if (!hit) return;
-    this.remember();
-    if (hit === 'activate') return void this.act(this.selected()?.enter).catch((e: Error) => this.flash(e.message, true));
+    if (m.release || m.drag || m.button !== 0) return;
+    const i = listHit(this.list, this.rows, r, m);
+    const row = i === null ? undefined : this.rows[i];
+    if (!row?.selectable) return;
+    if (row.key === this.sel?.key) return void this.act(row.enter).catch((e: Error) => this.flash(e.message, true));
+    this.select(row);
     this.render();
   }
 
@@ -1342,21 +1373,21 @@ export class HomeApp {
       return this.render();
     }
     // normal
-    const rows = this.layout();
-    const r = listKey(this.list, rows, k, this.listRect().h);
-    this.remember();
-    if (r === 'esc') return this.quit();
-    if (r === 'enter') return this.act(this.selected()?.enter);
-    if (r === 'moved') return this.render();
-    if (k.kind !== 'char' || k.ctrl || k.alt) return;
+    this.layout();
+    if (this.move(k)) return this.render();
+    if (k.kind === 'key') {
+      if (k.name === 'esc') return this.quit();
+      if (k.name === 'enter') return this.open('enter');
+      return;
+    }
+    if (k.ctrl || k.alt) return;
     if (k.ch === 'q') return this.quit();
     if (k.ch === '?') {
       this.mode = { kind: 'help' };
       return this.render();
     }
-    const row = this.selected();
-    if (k.ch === 'r' && row?.run) return this.act(row.run);
-    if (k.ch === 'e' && row?.edit) return this.act(row.edit);
+    if (k.ch === 'r') return this.open('run');
+    if (k.ch === 'e') return this.open('edit');
   }
 }
 
