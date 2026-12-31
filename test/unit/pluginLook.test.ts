@@ -77,6 +77,88 @@ describe('two entries never read the same', () => {
   });
 });
 
+describe('two targets never look the same, whichever is selected or under the pointer (58 columns)', () => {
+  /** The rows of the entries as they are drawn, also the button, but not which one is in use or lit: only what tells them apart. */
+  const rows = (b: Block, mark: RegExp) => b.lines().filter((l) => mark.test(l)).map((l) => l.slice(1).replace(/ +(review|canvas|pane|preview|read)$/, '').replace(/[↑↓]$/, '').trimEnd());
+  async function apart(b: Block, mark: RegExp, count: number, keep: (key: string) => boolean = () => true): Promise<string[]> {
+    const keys = (await b.list()).items.map((i: { key: string }) => i.key).filter(keep);
+    const calm = rows(b, mark);
+    expect(calm).toHaveLength(count);
+    for (const key of [null, ...keys]) {
+      if (key !== null) await b.call('select', { key });
+      const ys = b.lines().flatMap((l, y) => (mark.test(l) ? [y] : []));
+      for (const y of [null, ...ys]) {
+        await b.type(y === null ? '\x1b[O' : `\x1b[<35;8;${y + 1}M`);
+        const now = rows(b, mark);
+        expect(new Set(now).size, `${key} ${y}\n${b.screen()}`).toBe(count);
+        expect(b.lines().every((l) => textWidth(l) <= 58)).toBe(true);
+      }
+    }
+    return calm;
+  }
+  const NIGHTLY = ['a', 'b'].flatMap((x) => ['a', 'b'].map((y) => `nightly-prod-${x}-deployment-${y}-baseline`));
+
+  it('four runs whose ids differ in two places, in a repository of a long name (Needs You, Home)', async () => {
+    const runs = [...NIGHTLY.map((id, i) => run(id, [gate()], { workflow: 'nightly', repo: '/x/very-long-repository-name-shared', started_at: ago(40 - i) })), run('else', [agent()], { repo: '/x/web', started_at: ago(2) })];
+    const t = await setupBlocks(runs, { now: () => NOW });
+    for (const flavor of ['needs_you', 'home']) await apart(await t.open(flavor, flavor, undefined, 58, 40), /^[❯ ] ◇/, 4, (key) => key.includes('/land_gate'));
+  });
+
+  it('steps whose names differ only in the middle, and steps of one name (Monitor, List of a canvas)', async () => {
+    const steps = [
+      agent({ id: 'integration_test_alpha_linux', label: 'integration_test_alpha_linux', block_id: 'block:a' }), agent({ id: 'integration_test_bravo_linux', label: 'integration_test_bravo_linux', block_id: 'block:b' }),
+      agent({ id: 'review_1', label: 'Review' }), agent({ id: 'review_2', label: 'Review' }),
+    ];
+    const r = run('r1', steps, { started_at: ago(12) });
+    const t = await setupBlocks([r], { now: () => NOW });
+    for (const options of [undefined, { run: 'r1' }]) {
+      const calm = await apart(await t.open(`m${!options}`, 'monitor', options, 58, 20), /^[❯ ] ●/, 4);
+      expect(calm.map((l) => /●\s+(\S+)/.exec(l)![1])).toEqual([expect.stringContaining('alpha'), expect.stringContaining('bravo'), 'review_1', 'review_2']);
+    }
+    for (const w of [58, 132]) for (let cursor = -1; cursor < 4; cursor++) {
+      const scr = new Screen(w, 4);
+      drawRunList(scr, palette(true), { x: 0, y: 0, w, h: 4 }, { cursor, scroll: 0 }, r.nodes.map((n) => ({ ...n, selectable: true as const })), NOW, new Set());
+      expect(new Set(scr.dump().split('\n').map((l) => l.slice(1))).size, scr.dump()).toBe(4);
+    }
+  });
+
+  it('nor does a name move or change as steps go on', async () => {
+    const names = async (over: Partial<NodeView>) => {
+      const t = await setupBlocks([run('r1', ['alpha', 'bravo'].map((x) => agent({ id: x, label: `integration_test_${x}_linux`, ...over })))], { now: () => NOW });
+      const b = await t.open('b', 'monitor', { run: 'r1' }, 58, 20);
+      await b.call('toggle_filter');
+      return b.lines().filter((l) => /_linux/.test(l)).map((l) => /\S*_linux/.exec(l)).map((m) => [m!.index, m![0]]);
+    };
+    const working = await names({});
+    expect(working).toHaveLength(2);
+    for (const over of [{ status: 'done', finished_at: ago(1) }, { status: 'needs you', detail: 'May I?' }, { status: 'not reached', iter: 0, started_at: null }]) expect(await names(over)).toEqual(working);
+  });
+
+  describe('in a Home of no repository', () => {
+    let tmp: string;
+    beforeEach(() => { tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-alike-'))); });
+    afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    it.each([['alpha', 'bravo'], ['a-repository-with-a-very-long-name-alpha-of-mine', 'a-repository-with-a-very-long-name-bravo-of-mine']])('workflows and runs of one long name in two repositories: %s, %s', async (...folders) => {
+      const base = 'release-candidate-verification-with-every-platform-abc'.slice(0, 53);
+      const repos = folders.map((f) => path.join(tmp, f));
+      for (const repo of repos) {
+        fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+        fs.mkdirSync(path.join(repo, '.rex-wf', 'workflows'), { recursive: true });
+        fs.writeFileSync(path.join(repo, '.rex-wf', 'workflows', `${base}.json`), JSON.stringify(generateWorkflow('solo')));
+      }
+      const index = Object.fromEntries(repos.map((repo, i) => [`old-${i}`, { run_id: `${base}-${i}`, repo, workflow: base, status: 'ended', started_at: ago(99) } as RunIndexEntry]));
+      const t = await setupBlocks([], { now: () => NOW, discovery: { readIndex: () => index } });
+      const b = await t.open('b', 'home', undefined, 58, 30);
+      for (const [mark, keys] of [[/^[❯ ] ✓/, /^(wf|create:demo)/], [/^[❯ ] ■/, /^(recent|create:demo)/]] as const) {
+        const where = (await apart(b, mark, 2, (key) => keys.test(key))).map((l) => l.split(/ {2,}/).at(-1)!.split(' · ')[0]!);
+        if (folders[0] === 'alpha') expect(where).toEqual(folders);
+        else expect(where).toEqual([expect.stringMatching(/-a/), expect.stringMatching(/-b/)]); // where it is, and not only what it is
+      }
+    });
+  });
+});
+
 describe('what an entry of Needs You gives up', () => {
   it('the provider first, then the iteration, then the age, and then the names give way', async () => {
     const t = await setupBlocks([run('solo-20260101-1939', [gate({ iter: 2, provider: 'codex' })], { workflow: 'solo' })], { now: () => NOW });

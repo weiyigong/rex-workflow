@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { type Style, fit, fitApart, textWidth } from '../canvas/buffer.ts';
+import { type Style, fit, fitFields, textWidth } from '../canvas/buffer.ts';
 import { commandLines, durationHolds, elapsedMs } from '../canvas/graphModel.ts';
 import { MORE_TEMPLATES, START_TEMPLATES, TEMPLATE_HINTS, age, recentRuns, repairHint, runFiles } from '../canvas/homeData.ts';
 import type { Palette } from '../canvas/renderer.ts';
@@ -23,7 +23,9 @@ interface Row {
   mark: string;
   tone: keyof Pick<Palette, 'ok' | 'error' | 'dim' | 'working'>;
   name: string;
-  /** In `w` columns. */
+  /** Where it is, if that is to be said. */
+  place?: string | undefined;
+  /** What else is said about it, in `w` columns. */
   more: (w: number) => string;
 }
 
@@ -178,14 +180,13 @@ export class HomeBlock extends StepListBlock {
       const { run_id, workflow, repo, run } = a;
       // Without a daemon the canvas starts it, and only when it is asked for.
       const go = live && run ? this.toRun(run) : this.start('rex-wf canvas', ['canvas', '--run', run_id], repo);
-      const place = [...this.place(repo), ''].join(' · ');
       const how = (w: number) => (live && run ? runSummary(run, this.now(), w) : run ? `was ${run.state}` : 'state unknown');
       return {
         entry: {
           key: `run:${run_id}`, run: a, name: run_id, verb: 'canvas', ways: { open: go, canvas: go },
           data: { kind: 'run', run_id, workflow, repo, state: run?.state ?? null, detail: run?.detail ?? null, current: live },
         },
-        row: { mark: live ? '●' : '○', tone: live ? 'working' : 'dim', name: runName(a), more: (w) => place + how(w - textWidth(place)) },
+        row: { mark: live ? '●' : '○', tone: live ? 'working' : 'dim', name: runName(a), place: this.place(repo), more: how },
         refreshIn: () => {
           const ms = live ? elapsedMs(run?.started_at, this.now()) : null;
           return ms === null ? null : durationHolds(ms);
@@ -207,8 +208,8 @@ export class HomeBlock extends StepListBlock {
           data: { kind: 'workflow', name: w.base, file: w.file, repo, valid: w.ok, editable: w.editable, error: w.error ?? null },
         },
         row: {
-          mark: w.ok ? '✓' : '✗', tone: w.ok ? 'ok' : 'error', name: w.base,
-          more: () => [...this.place(repo), ...(w.ok ? (w.shape ? [w.shape] : []) : [w.error ?? 'not valid'])].join(' · '),
+          mark: w.ok ? '✓' : '✗', tone: w.ok ? 'ok' : 'error', name: w.base, place: this.place(repo),
+          more: () => (w.ok ? (w.shape ?? '') : (w.error ?? 'not valid')),
         },
       };
     }))));
@@ -249,26 +250,29 @@ export class HomeBlock extends StepListBlock {
         },
         data: { kind: 'recent', run_id: e.run_id, workflow: e.workflow, repo: e.repo, started_at: e.started_at },
       },
-      row: { mark: '■', tone: 'dim', name: runName(e), more: () => [...this.place(e.repo), age(this.now() - Date.parse(e.started_at))].join(' · ') },
+      row: { mark: '■', tone: 'dim', name: runName(e), place: this.place(e.repo), more: () => age(this.now() - Date.parse(e.started_at)) },
     }))));
   }
 
   // --- their lines ----------------------------------------------------------------------------------
 
   /** Where something is. A Home for one repository says so in its header, and nowhere else. */
-  private place(repo: string): string[] {
-    return this.repo ? [] : [this.names.get(repo)!];
+  private place(repo: string): string | undefined {
+    return this.repo ? undefined : this.names.get(repo);
   }
 
   private section(title: string, lines: Line[]): Line[] {
     return lines.length ? [{ selectable: false, entry: null, draw: (r, y) => void this.scr.text(r.x + 2, y, title, { bold: true, fg: this.p.muted }) }, ...lines] : [];
   }
 
-  /** What is said about each stands in one column, `at` columns after the names begin. A longer name moves only its own. */
+  /**
+   * What is said about each stands in one column, `at` columns after the names begin. A longer name moves only its own,
+   * and so does a place that needs the room: the two together tell a row from every other one.
+   */
   private rows(items: Item[], at = Math.min(Math.floor(this.scr.cols * 0.4), Math.max(0, ...items.map((i) => textWidth(i.row.name))) + 2)): Line[] {
     const { scr } = this;
-    const names = items.map((i) => i.row.name);
-    return items.map(({ entry, row: { mark, tone, name, more }, refreshIn }) => ({
+    const fields = items.map(({ row }) => [row.name, row.place ?? '']);
+    return items.map(({ entry, row: { mark, tone, more }, refreshIn }, nth) => ({
       selectable: true,
       entry,
       refreshIn,
@@ -278,8 +282,12 @@ export class HomeBlock extends StepListBlock {
         if (selected) scr.text(r.x, y, '❯', { ...on, fg: p.accent });
         scr.text(r.x + 2, y, mark, { ...on, fg: p[tone] });
         const [from, end] = [r.x + 4, r.x + r.w];
-        const x = Math.max(from + at, scr.text(from, y, fitApart(name, names, end - from), { ...on, fg: p.fg, bold: selected }) + 2);
-        if (x < end) scr.text(x, y, fit(more(end - x), end - x), { ...on, fg: p.dim });
+        const [name, place] = fitFields(fields[nth]!, fields, end - from - (fields[nth]![1] ? 2 : 0)) as [string, string];
+        const then = scr.text(from, y, name, { ...on, fg: p.fg, bold: selected }) + 2;
+        const x = Math.max(then, Math.min(from + at, place ? end - textWidth(place) : Infinity));
+        const facts = place ? scr.text(x, y, place, { ...on, fg: p.dim }) + 3 : x;
+        const about = facts < end ? fit(more(end - facts), end - facts) : '';
+        if (about) scr.text(facts - (place ? 3 : 0), y, place ? ` · ${about}` : about, { ...on, fg: p.dim });
       },
     }));
   }

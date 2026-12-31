@@ -1,9 +1,9 @@
-import { ATTENTION, attentionKind, attentionLine, attentionReason } from '../schema/attention.ts';
+import { ATTENTION, attentionKind, attentionLine, attentionReason, stepNames } from '../schema/attention.ts';
 import type { NodeView } from '../schema/ipc.ts';
 import { type Screen, type Style, fit, textWidth } from './buffer.ts';
 import { type CardState, type GraphBadge, duration, runBadge, signalFits, waitText } from './graphModel.ts';
 import { type Palette, badgeStyle, toneColor } from './renderer.ts';
-import { fitName } from './shapes.ts';
+import { fitNameApart } from './shapes.ts';
 import { type ListRow, type ListState, type Rect, drawList } from './widgets.ts';
 
 export { duration };
@@ -26,12 +26,15 @@ export interface RunColumns {
   provider: number;
 }
 
-/** For steps in a list of `w` columns. Nothing here depends on how a step is doing: no column moves while a run goes on. */
-export function runColumns(nodes: readonly Pick<NodeView, 'id' | 'label' | 'provider'>[], w: number): RunColumns {
-  const widest = (of: (n: (typeof nodes)[number]) => string) => nodes.reduce((max, n) => Math.max(max, textWidth(of(n))), 0);
+/**
+ * For steps in a list of `w` columns, and what they are called there. Nothing here depends on how a step is doing: no
+ * column moves while a run goes on.
+ */
+export function runColumns(nodes: readonly Pick<NodeView, 'id' | 'label' | 'provider'>[], w: number, names: Iterable<string> = stepNames(nodes).values()): RunColumns {
+  const widest = (of: Iterable<string>) => [...of].reduce((max, s) => Math.max(max, textWidth(s)), 0);
   const wide = w >= WIDE_W;
-  const provider = wide ? Math.min(14, widest((n) => n.provider ?? '')) : 0;
-  return { wide, status: wide ? 13 : 1, name: Math.min(widest((n) => n.label || n.id), Math.max(8, Math.min(32, Math.floor(w * 0.3)))), provider: provider && provider + 2 };
+  const provider = wide ? Math.min(14, widest(nodes.map((n) => n.provider ?? ''))) : 0;
+  return { wide, status: wide ? 13 : 1, name: Math.min(widest(names), Math.max(8, Math.min(32, Math.floor(w * 0.3)))), provider: provider && provider + 2 };
 }
 
 /** The steps that only hold a run together. */
@@ -54,6 +57,8 @@ export function rowBadge(n: RunRow, r: Rect, cols: RunColumns, p: Palette, selec
 }
 
 export interface RunRowOptions {
+  /** What the steps of the run are called (`stepNames`): none is cut so that it reads as another. */
+  names?: ReadonlyMap<string, string>;
   openPanes?: ReadonlySet<string>;
   /** The keyboard is somewhere else: the row in use has its mark, and no fill. */
   aside?: boolean;
@@ -75,7 +80,7 @@ export function drawRunRow(scr: Screen, p: Palette, r: Rect, cols: RunColumns, n
   put(state.x, badge.icon, state.mark);
   let x = state.x + cols.status + (cols.wide ? GAP : 1);
   const plumbing = PLUMBING.has(n.type);
-  put(x, fitName(n.label || n.id, cols.name), plumbing ? { fg: ink.dim } : { fg: ink.fg, bold: selected });
+  put(x, fitNameApart(o.names?.get(n.id) ?? (n.label || n.id), o.names?.values() ?? [], cols.name), plumbing ? { fg: ink.dim } : { fg: ink.fg, bold: selected });
   x += cols.name + GAP;
   if (cols.provider) {
     const after = n.provider ? put(x, fit(n.provider, cols.provider - 2), { fg: ink.dim }) + 1 : x;
@@ -97,7 +102,8 @@ export function drawRunRow(scr: Screen, p: Palette, r: Rect, cols: RunColumns, n
 }
 
 export function drawRunList(scr: Screen, p: Palette, r: Rect, st: ListState, nodes: readonly (RunRow & ListRow)[], now: number, openPanes?: ReadonlySet<string>, aside = false): void {
-  const cols = runColumns(nodes, r.w);
+  const names = stepNames(nodes);
+  const cols = runColumns(nodes, r.w, names.values());
   const row = { ...r, w: r.w - 1 }; // the last column is for the marks of what is above and below
-  drawList(scr, p, r, st, nodes, (n, y, _raised, i) => drawRunRow(scr, p, row, cols, n, y, i === st.cursor, now, { openPanes, aside }), { focused: !aside });
+  drawList(scr, p, r, st, nodes, (n, y, _raised, i) => drawRunRow(scr, p, row, cols, n, y, i === st.cursor, now, { names, openPanes, aside }), { focused: !aside });
 }

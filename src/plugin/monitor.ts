@@ -2,7 +2,7 @@
 import { fitApart, textWidth, wrap } from '../canvas/buffer.ts';
 import { commandLines, duration, statesOf } from '../canvas/graphModel.ts';
 import { drawRunRow, runColumns } from '../canvas/listView.ts';
-import { needsAttention, repoLabels, runName } from '../schema/attention.ts';
+import { needsAttention, repoLabels, runName, stepNames } from '../schema/attention.ts';
 import type { RunSnapshot } from '../schema/ipc.ts';
 import { signalHelp } from '../schema/signal.ts';
 import { type Step, isLive, isPendingGate, paneOf } from './navigator.ts';
@@ -95,7 +95,8 @@ export class MonitorBlock extends StepListBlock {
   protected build(): Line[] {
     const p = this.inks();
     const runs = this.shown();
-    const cols = runColumns(runs.flatMap((r) => r.nodes), this.scr.cols);
+    const called = new Map(runs.map((r) => [r, stepNames(r.nodes)]));
+    const cols = runColumns(runs.flatMap((r) => r.nodes), this.scr.cols, [...called.values()].flatMap((names) => [...names.values()]));
     const repos = repoLabels(runs.map((r) => r.repo));
     const nameOf = (run: RunSnapshot) => `${repos.get(run.repo)} · ${runName(run)}`;
     const names = runs.map(nameOf);
@@ -108,7 +109,7 @@ export class MonitorBlock extends StepListBlock {
         const help = step.node.wait && signalHelp(step.node.wait);
         const how = help ? [...commandLines(help.command, this.scr.cols - 6), ...(help.fill ? wrap(help.fill, this.scr.cols - 6) : [])] : [];
         return [
-          { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, p, r, cols, { ...step.node, state: states.get(step.node.id) }, y, selected, this.clock(), { openPanes }) },
+          { selectable: true, entry, draw: (r, y, { selected }) => drawRunRow(this.scr, p, r, cols, { ...step.node, state: states.get(step.node.id) }, y, selected, this.clock(), { names: called.get(run), openPanes }) },
           ...how.map((text, i): Line => ({ selectable: false, entry, draw: (r, y, { selected }) => void this.scr.text(/[^ ]\\$/.test(how[i - 1] ?? '') ? r.x : r.x + 4, y, text, selected ? { fg: p.sel.pillFg, bg: p.selBg } : { fg: p.dim }) })), // a word that goes on starts at the edge: a space before it would break the command
         ];
       });

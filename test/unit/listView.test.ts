@@ -31,7 +31,7 @@ describe('run List view', () => {
 
   it('shows an unselected node’s live blocked reason and timer in a narrow pane', () => {
     const rows = [
-      { ...node, label: 'Review', detail: null, type: 'gate', status: 'waiting on you', provider: null, selectable: true },
+      { ...node, id: 'review', label: 'Review', detail: null, type: 'gate', status: 'waiting on you', provider: null, selectable: true },
       { ...node, selectable: true },
     ];
     const s = new Screen(36, 6);
