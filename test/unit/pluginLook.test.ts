@@ -970,6 +970,52 @@ describe('what is drawn can be read', () => {
     });
   });
 
+  it.each([true, false].flatMap((dark) => WIDTHS.map((w) => [dark ? 'dark' : 'light', w] as const)))('a hold has the ink of what failed, and a decision that of what wants somebody, on every surface (%s, %i columns)', async (theme, cols) => {
+    const t = await setupBlocks([run('r1', states)], { now: () => NOW });
+    const p = palette(theme === 'dark');
+    const nodes = run('r1', states).nodes.map((n) => ({ ...n, selectable: true as const }));
+    const inkAt = (scr: Screen, glyph: string) => {
+      const y = scr.dump().split('\n').findIndex((l) => l[2] === glyph);
+      return [(scr as unknown as { back: { sgr: string }[] }).back[y * cols + 2]!.sgr, scr.dump().split('\n')[y]!] as const;
+    };
+    for (const selected of [false, true]) {
+      const ink = selected ? p.sel : p;
+      for (const f of FLAVORS) {
+        const b = await t.open(`${f}${selected}`, f, undefined, cols, 40);
+        b.block.p = p;
+        b.block.update();
+        const { items } = await b.list();
+        for (const what of ['held', 'land_gate']) {
+          await b.call('select', { key: items.find((i: { key: string }) => i.key.includes(selected ? what : 'silent')).key });
+          const [sgr, row] = inkAt(b.block.scr, what === 'held' ? '⚠' : '◇');
+          expect(sgr, `${f} ${what}`).toContain(what === 'held' ? ink.error : ink.needs);
+          expect(row.startsWith('❯')).toBe(selected);
+          if (cols >= 76) expect(row).toContain(what === 'held' ? '⚠ hold' : '◇ decision');
+        }
+      }
+      for (const what of ['held', 'land_gate']) {
+        const scr = new Screen(cols, nodes.length);
+        drawRunList(scr, p, { x: 0, y: 0, w: cols, h: nodes.length }, { cursor: selected ? nodes.findIndex((n) => n.id === what) : -1, scroll: 0 }, nodes, NOW);
+        const [sgr, row] = inkAt(scr, what === 'held' ? '⚠' : '◇');
+        expect(sgr, `list ${what}`).toContain(what === 'held' ? ink.error : ink.needs);
+        const why = row.lastIndexOf(what === 'held' ? 'loop exhausted' : 'Approve'); // the reason has the same one
+        const y = scr.dump().split('\n').indexOf(row);
+        expect((scr as unknown as { back: { sgr: string }[] }).back[y * cols + why]!.sgr).toContain(what === 'held' ? ink.error : ink.needs);
+      }
+    }
+  });
+
+  it('the headings of Home are quiet: only its name and what is in use are bold', async () => {
+    const t = await setupBlocks(all(), { now: () => NOW });
+    const b = await t.open('h', 'home', undefined, 58, 40);
+    for (const title of ['Needs you', 'Active runs', 'Start']) {
+      const y = b.line(`  ${title}`) - 1;
+      expect(b.block.scr.back[y * 58 + 2].sgr.split(';')).not.toContain('1');
+      expect(b.block.scr.back[y * 58 + 2].sgr).toContain(b.block.p.muted);
+    }
+    expect(b.block.scr.back[1].sgr.split(';')).toContain('1');
+  });
+
   it.each(WIDTHS)('and without any colour: which row is in use, and how each step is doing (%i columns)', async (cols) => {
     const t = await setupBlocks(all(), { now: () => NOW });
     const n = await t.open('n', 'needs_you', undefined, cols, 40);

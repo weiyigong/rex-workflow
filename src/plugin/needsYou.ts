@@ -82,7 +82,7 @@ export function needLines(all: readonly Waiting[], { scr, p: plain, toRun, now }
       data: { kind: 'stalled', run_id: run.run_id, workflow: run.workflow, repo: run.repo },
     };
     const kind: AttentionKind = (node && attentionKind(node)) ?? 'stalled';
-    const { glyph, word } = ATTENTION[kind];
+    const { glyph, word, tone } = ATTENTION[kind];
     const waited = () => elapsedMs(node && waitsSince(node), now());
     const words: Words = { names: names[nth]!, iter: node && node.iter > 1 ? `iter ${node.iter}` : null, provider: node?.provider || null };
     const stalled = `Nothing in the run can go on${typeof toRun(run) === 'string' ? '' : '. Open its canvas to recover it'}`;
@@ -99,7 +99,7 @@ export function needLines(all: readonly Waiting[], { scr, p: plain, toRun, now }
           const p = selected ? plain.sel : plain;
           const bg = selected ? p.selBg : null;
           if (selected) scr.text(r.x, y, '❯', { fg: p.accent, bg });
-          scr.text(r.x + 2, y, wide ? `${glyph} ${word}` : glyph, { fg: p.needs, bold: true, bg });
+          scr.text(r.x + 2, y, wide ? `${glyph} ${word}` : glyph, { fg: p[tone], bold: true, bg });
           const ms = waited();
           const { parts: [name, ...place], age } = arrange(words, ms === null ? '' : waitAge(ms), r.w - indent, names);
           const end = r.x + r.w;

@@ -43,7 +43,7 @@ const PLUMBING: ReadonlySet<string> = new Set(['start', 'join', 'end']);
 /** How a list marks a step: what it wants of somebody, or else how it is doing. */
 function listBadge(n: RunRow): GraphBadge {
   const kind = attentionKind(n);
-  if (kind) return { icon: ATTENTION[kind].glyph, text: ATTENTION[kind].word, tone: 'needs', calls: true };
+  if (kind) return { icon: ATTENTION[kind].glyph, text: ATTENTION[kind].word, tone: ATTENTION[kind].tone, calls: true };
   const b = runBadge(n, n.state);
   return PLUMBING.has(n.type) && b.tone !== 'error' ? { ...b, tone: 'dim' } : b;
 }

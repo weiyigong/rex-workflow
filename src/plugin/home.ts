@@ -262,7 +262,7 @@ export class HomeBlock extends StepListBlock {
   }
 
   private section(title: string, lines: Line[]): Line[] {
-    return lines.length ? [{ selectable: false, entry: null, draw: (r, y) => void this.scr.text(r.x + 2, y, title, { bold: true, fg: this.p.muted }) }, ...lines] : [];
+    return lines.length ? [{ selectable: false, entry: null, draw: (r, y) => void this.scr.text(r.x + 2, y, title, { fg: this.p.muted }) }, ...lines] : [];
   }
 
   /**
