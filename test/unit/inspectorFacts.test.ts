@@ -382,7 +382,7 @@ describe('how often it reads', () => {
       openBlocks: async () => new Set(), offers: async () => how.includes('viewer'),
       newFileViewer: async () => { if (how === 'a new viewer') late(); return 'block:v'; },
       viewerOpen: async (_: string, items: { path: string }[], i: number) => {
-        if (how === 'a viewer that is open' && items[i]!.path === diff) late();
+        if (how === 'a viewer that is open') late();
         opened.push([items[i]!.path, ...items.map((x) => x.path)]);
         return { status: 'ok' };
       },
@@ -403,7 +403,8 @@ describe('how often it reads', () => {
     t.update(r);
     late = withhold;
     expect(await t.a.openFile(md)).toMatchObject({ status: 'shown' });
-    if (how !== 'a viewer that is open') expect(JSON.stringify(opened)).not.toContain('integration.diff');
+    expect(opened).toHaveLength(how === 'a viewer that is open' ? 2 : how === 'the canvas' ? 0 : 1);
+    expect(JSON.stringify(opened.slice(-1))).not.toContain('integration.diff');
     if (how === 'the canvas') expect(t.screen().join('\n')).not.toContain('▸ integration.diff');
   });
 

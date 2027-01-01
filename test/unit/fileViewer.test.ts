@@ -461,6 +461,42 @@ describe('when things cross', () => {
       expect([v.refused, v.block, r.open.size]).toEqual([{ asked: { step: 'a', file: 'a.log' }, why: OUTSIDE, stays: null }, null, 0]);
     });
 
+    describe('does not stay in the list beside the picked one, if that was swapped right when Rex opened them', () => {
+      const setup = (answer?: (opens: number) => ViewerAnswer) => {
+        let opens = 0;
+        const r = rex({ answer: () => answer?.(opens) ?? { status: 'ok' } });
+        const bad = new Set<string>();
+        const x = viewer(r, { check: (f) => (bad.has(f) ? OUT : { status: 'ok', real: f }) });
+        const open = r.viewerOpen;
+        r.viewerOpen = async (...a) => { if (++opens === 1) bad.add('/run/a/b.md'); return open(...a); };
+        return { ...x, bad };
+      };
+
+      it('the same viewer gets the list without it', async () => {
+        const { r, v, blocks } = setup();
+        expect(await v.pick({ ...pick('a', 'b.md', 'a.md', 'c.md'), index: 1 })).toEqual({ status: 'shown' });
+        expect(r.calls).toEqual(['new block:me', 'open block:v1 b.md,a.md,c.md #1', 'open block:v1 a.md,c.md #0']);
+        expect([v.file, v.refused, v.block, blocks]).toEqual(['/run/a/a.md', null, 'block:v1', ['block:v1']]);
+      });
+
+      it('or is closed, if Rex does not take that list', async () => {
+        const { r, v } = setup((opens) => (opens === 1 ? { status: 'ok' } : { status: 'refused', why: 'permission denied' }));
+        expect(await v.pick(pick('a', 'a.md', 'b.md'))).toEqual({ status: 'refused' });
+        expect([v.file, v.block, r.open.size]).toEqual([null, null, 0]);
+      });
+
+      it('or goes on to what was picked meanwhile', async () => {
+        const { r, v } = setup();
+        const open = r.viewerOpen;
+        let next: Promise<unknown> | null = null;
+        r.viewerOpen = async (...a) => { next ??= v.pick(pick('c', 'c.md')); return open(...a); };
+        expect(await v.pick(pick('a', 'a.md', 'b.md'))).toEqual({ status: 'merged' });
+        expect(await next).toEqual({ status: 'shown' });
+        expect(r.calls).toEqual(['new block:me', 'open block:v1 a.md,b.md #0', 'open block:v1 c.md #0']);
+        expect([v.file, r.open.size]).toEqual(['/run/c/c.md', 1]);
+      });
+    });
+
     it('takes back what it said while the step was at work, also when the file is back only after it', async () => {
       let live = true;
       const bad = new Map<string, FileCheck>();

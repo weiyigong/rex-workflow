@@ -232,6 +232,12 @@ export class FileViewerCoordinator {
         await this.tidy();
         return this.wanted ? merged : this.no(asked, swapped.why, turn);
       }
+      // Nor may any of the others be there to go on to: the same again without them. Until then it shows nothing that counts.
+      if (r.status === 'ok' && pick.items.some((i) => (asked.check ?? this.o.check)?.(i.path).status === 'denied')) {
+        this.unused = id;
+        this.shown = null;
+        continue;
+      }
       if (r.status === 'ok') {
         this.shown = { pick, stamp, behind: false, refused: null, denied: null };
         // What was refused after this pick is still news.
