@@ -30,7 +30,12 @@ export function namesOf(files: readonly OwnedFile[]): string[] {
     const of = shown(owner ?? '');
     return alone(bases, bases[i]!) || !seen(of) ? bases[i]! : `${of}${iter > 1 ? ` · i${iter}` : ''} · ${bases[i]}`;
   });
-  return whose.map((name, i) => (alone(whose, name) ? name : `${shown(files[i]!.folder)} · ${bases[i]}`));
+  // A folder may be what another step is called: that one goes by its folder too then.
+  for (let names = whose; ; ) {
+    const next = names.map((name, i) => (alone(names, name) ? name : `${shown(files[i]!.folder)} · ${bases[i]}`));
+    if (next.every((name, i) => name === names[i])) return names;
+    names = next;
+  }
 }
 
 const WORDS = new Map([['output.md', 'output'], ['diff.patch', 'diff'], ['shell.log', 'log'], ['report.md', 'report'], ['feedback.md', 'feedback']]);

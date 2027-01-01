@@ -7,6 +7,7 @@ import { DecisionDesk } from '../../src/canvas/decisionDesk.ts';
 import { FactReader, MAX_FIRST_LINE } from '../../src/canvas/inspectorFacts.ts';
 import { StepInspectorModel } from '../../src/canvas/inspectorModel.ts';
 import { DecisionModel } from '../../src/canvas/decisionModel.ts';
+import { namesOf, stepFile } from '../../src/schema/fileNames.ts';
 import { NO_FILE, OUTSIDE, checkFile, runRoot } from '../../src/engine/runFiles.ts';
 import { statesOf } from '../../src/canvas/graphModel.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
@@ -328,5 +329,21 @@ describe('how often it reads', () => {
     vi.setSystemTime(Date.now() + 60_000);
     expect(t.a.lookAgain()).toBe(false);
     expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('goes by the folder also where that is what another step is called', () => {
+    const three = [['left', 'Coder'], ['right', '\x1b[1mCoder\x1b[0m'], ['third', 'left/iter-1']] as const;
+    expect(namesOf(three.map(([id, label]) => stepFile(id, label, 1, 'diff.patch')))).toEqual(['left/iter-1 · diff.patch', 'right/iter-1 · diff.patch', 'third/iter-1 · diff.patch']);
+    // One that only looks like the name of a step that needs no folder keeps its own.
+    expect(namesOf(([['left', 'Coder'], ['right', 'right/iter-1']] as const).map(([id, label]) => stepFile(id, label, 1, 'diff.patch')))).toEqual(['Coder · diff.patch', 'right/iter-1 · diff.patch']);
+
+    const r = gatedRun();
+    for (const [id, label] of [['coder_1', 'Coder'], ['coder_2', '\x1b[1mCoder\x1b[0m'], ['reviewer', 'coder_1/iter-1']] as const) r.node(id).label = label;
+    const files = ['coder_1/iter-1', 'coder_2/iter-1', 'reviewer/iter-1'].map((f) => put(`nodes/${f}/diff.patch`, PATCH));
+    Object.assign(r.node('review_gate'), { artifact: put('nodes/review_gate/iter-1/gate.md', ''), artifacts: files });
+    const model = page(r, 'review_gate');
+    const names = ['coder_1', 'coder_2', 'reviewer'].map((id) => `${id}/iter-1 · diff.patch`);
+    expect(model.files.map((f) => f.name).slice(1, 4)).toEqual(names);
+    expect(model.pickOf(null).files.map((f) => f.name).slice(1, 4)).toEqual(names);
   });
 });
