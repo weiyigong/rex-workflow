@@ -2160,10 +2160,20 @@ export class RunHost {
     try {
       return saveDiff(this.paths.integrationDiff, await diffRange(this.paths.repo, base_sha, head_sha), base_sha, head_sha);
     } catch (e) {
-      makeRoom(this.paths.integrationDiff);
-      fs.rmSync(this.paths.integrationDiff, { force: true });
+      this.dropDiff();
       return { status: 'failed', base_sha, head_sha, error: (e as Error).message.trim().split('\n').slice(0, 3).join(' ') };
     }
+  }
+
+  /** What is at its place goes: a report names whatever is there (`run.integration_diff`). */
+  private dropDiff(): void {
+    makeRoom(this.paths.integrationDiff);
+    fs.rmSync(this.paths.integrationDiff, { force: true });
+  }
+
+  /** Is the integration diff among what this gate shows, asked for or not? */
+  private showsDiff(node: GateNode): boolean {
+    return this.gateShowFiles(node).some((f) => f.file === this.paths.integrationDiff);
   }
 
   /** The commit that is integrated so far. Null: there is none. Throws where Git cannot say. */
@@ -2178,12 +2188,13 @@ export class RunHost {
     let unknown = false;
     const sha = await this.integrated().catch(() => ((unknown = true), null));
     const base = this.baseSha();
-    const landing = this.core.graph.landingChoices(node).length > 0;
     let diff: DiffStatus | null = null;
     let count: number | null = null;
-    if (sha && (landing || node.show.includes('integration_diff'))) {
-      diff = await this.makeDiff(base, sha);
-      count = await commitCount(this.paths.repo, base, sha).catch(() => null);
+    if (this.showsDiff(node)) {
+      if (sha) {
+        diff = await this.makeDiff(base, sha);
+        count = await commitCount(this.paths.repo, base, sha).catch(() => null);
+      } else if (!unknown) this.dropDiff(); // of a commit that is not there any more. Where Git cannot say, it may be there still.
     }
     const was = this.reviewOf(node.id, iter);
     // Where Git cannot say what the commit is, it is the one from before, now without a diff: nobody lands on a guess.
@@ -2333,14 +2344,22 @@ export class RunHost {
     const first = terms(null);
     const confirms = landing || !!c.confirm;
     const pinsHead = confirms || first.overriding;
-    let head: string | null = null;
-    try {
-      if (pinsHead) head = await this.integrated();
-    } catch (e) {
-      // Not the same as no commit: what was reviewed may be there still, but nobody can tell.
-      if (landing) await this.prepareGate(def, iter, n.arrivals);
-      throw new Error(`Git could not say what the integration commit is, so nothing was decided: try again (${(e as Error).message.trim().split('\n')[0]})`);
-    }
+    /** What the gate shows of the integration is not of the commit that is there now, if any: it is made again, or withheld. */
+    const refresh = async () => {
+      assertPending();
+      if (this.showsDiff(def)) await this.prepareGate(def, iter, n.arrivals);
+    };
+    /** Every look at the commit that this choice is about. Where Git cannot say, that is not the same as no commit: nobody can tell whether what was reviewed is there still. */
+    const lookUp = async (): Promise<string | null> => {
+      if (!pinsHead) return null;
+      try {
+        return await this.integrated();
+      } catch (e) {
+        await refresh();
+        throw new Error(`Git could not say what the integration commit is, so nothing was decided: try again (${(e as Error).message.trim().split('\n')[0]})`);
+      }
+    };
+    const head = await lookUp();
     let overrideSha: string | null = null;
     if (first.overriding) {
       const shas = new Set(failed.map((a) => this.testShaOf.get(`${a.from}:${a.iter}`) ?? null));
@@ -2350,6 +2369,11 @@ export class RunHost {
       overrideSha = pinned;
     }
     if (landing) await this.landingPrecheck(def, iter, choice, head, overrideSha, first.landsNow);
+    else if (confirms) {
+      // It lands nothing, so it is not refused for this. But what it is confirmed with is what is there now.
+      const was = this.reviewOf(nodeId, iter);
+      if (was && (was.sha !== head || (head && !was.diff))) await refresh();
+    }
     const count = confirms && head ? await commitCount(this.paths.repo, this.baseSha(), head).catch(() => null) : null;
     /** The page to confirm, as everything is at this moment: nothing in it is waited for. */
     const page = () => this.auditOf(def, iter, c, note, { head, count, landing, hasTests, untested: terms(head).untested });
@@ -2361,8 +2385,9 @@ export class RunHost {
     }
     // Commit point: re-validate against the state as it is now (the gate may have been cancelled or the
     // run stopped, and the integration may have moved while git ran), then log without awaiting.
-    const now = pinsHead ? await this.integrated() : null;
+    const now = await lookUp();
     assertPending();
+    if (now !== head) await refresh();
     if (now !== head) throw new Error(`the integration branch moved while deciding (now ${now?.slice(0, 10) ?? 'none'}): review it, then decide again`);
     if (confirms) {
       const needs_confirm = page();

@@ -667,4 +667,102 @@ Tests at this SHA: ${tests}
     expect(await host.gateDecide('land_gate', 1, 'approved', null)).toMatchObject({ ok: false, needs_confirm: { diff_status: { status: 'ok' } } });
     host.dispose();
   }, 60_000);
+
+  /** A gate that shows the integration diff, with a choice that lands, one that only is confirmed, and a report after each of those that land nothing. */
+  async function shows(id: string) {
+    const { repo, host } = await agentRun(path.join(tmp, id), id, {
+      version: 1, name: 'shows',
+      nodes: [
+        { id: 'start', type: 'start' }, { id: 'integrate', type: 'shell', cwd: 'integration', cmd: 'echo v1 > f.txt && git add f.txt && git commit -qm feature' },
+        { id: 'look', type: 'gate', show: ['integration_diff'], choices: [{ id: 'approved', label: 'Approve' }, { id: 'keep', label: 'Keep it', confirm: true }, { id: 'rejected', label: 'Reject' }] },
+        { id: 'land', type: 'shell', role: 'land', cmd: 'git merge -q --ff-only "$WF_APPROVED_SHA"' }, { id: 'kept', type: 'report', template: 'Diff: {{run.integration_diff}}' }, { id: 'dropped', type: 'report', template: 'Diff: {{run.integration_diff}}' }, { id: 'done', type: 'end' },
+      ],
+      edges: [{ from: 'start.out', to: 'integrate' }, { from: 'integrate.ok', to: 'look' }, { from: 'look.approved', to: 'land' }, { from: 'land.ok', to: 'done' }, { from: 'look.keep', to: 'kept' }, { from: 'look.rejected', to: 'dropped' }, { from: 'kept.out', to: 'done' }, { from: 'dropped.out', to: 'done' }],
+    }, new FakePanes());
+    await until(host, 'the gate', () => pending(host, 'look') && fs.existsSync(path.join(host.paths.iterDir('look', 1), '.gate-review.json')));
+    const report = async (step: string) => {
+      const file = path.join(host.paths.iterDir(step, 1), 'report.md');
+      await until(host, 'the report', () => fs.existsSync(file));
+      return fs.readFileSync(file, 'utf8');
+    };
+    return { repo, host, diff: host.paths.integrationDiff, report };
+  }
+  /** The files that gate.md, the Inspector and the viewer lead to, but for the log of the step before. */
+  const offered = (host: RunHost, open?: DecisionModel) => {
+    const { listed, inspector, viewer } = surfaces(host, 'look', open);
+    return [listed, inspector, viewer].map((files) => files.flatMap(([, f]) => (f && !f.endsWith('shell.log') ? [f] : [])));
+  };
+
+  /** A Git that says what the integration commit is only so many times more. */
+  function failing(host: RunHost, dir: string) {
+    const real = process.env.PATH!;
+    const git = real.split(':').map((d) => path.join(d, 'git')).find((f) => fs.existsSync(f))!;
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh
+case "$*" in "rev-parse --verify --quiet ${host.paths.integrationBranch}^{commit}")
+  echo x >> '${dir}/asked'
+  [ "$(wc -l < '${dir}/asked')" -le "$(cat '${dir}/answers')" ] || { echo 'fatal: cannot say' >&2; exit 128; } ;;
+esac
+exec '${git}' "$@"
+`, { mode: 0o755 });
+    return {
+      after: (answers: number) => {
+        fs.rmSync(path.join(dir, 'asked'), { force: true });
+        fs.writeFileSync(path.join(dir, 'answers'), String(answers));
+        vi.stubEnv('PATH', `${dir}:${real}`);
+      },
+      mend: () => void vi.stubEnv('PATH', real),
+    };
+  }
+
+  it.each([['approved', 0], ['approved', 1], ['keep', 0], ['keep', 1]] as const)('a choice "%s" for which Git answers %i times withholds the diff, and decides nothing', async (choice, answers) => {
+    const id = `fail-${choice}-${answers}`;
+    const { host, diff } = await shows(id);
+    const text = fs.readFileSync(diff, 'utf8');
+    const open = new DecisionModel(host.snapshot(), { node_id: 'look', iter: 1 });
+    expect(offered(host, open)).toEqual([[diff], [diff], [diff]]);
+    const page = asked(await host.gateDecide('look', 1, choice, null));
+    const g = failing(host, path.join(tmp, `${id}-git`));
+    try {
+      g.after(answers);
+      await expect(host.gateDecide('look', 1, choice, null, yes(page))).rejects.toThrow(/^Git could not say what the integration commit is, so nothing was decided: try again \(.*cannot say/);
+    } finally {
+      g.mend();
+    }
+    expect(pending(host, 'look')).toBe(true);
+    expect(read(host, 'look', 1)).toContain('\nIntegration diff: unavailable (Git lookup failed)\n');
+    for (const model of [open, undefined]) expect(offered(host, model)).toEqual([[], [], []]);
+    expect(fs.readFileSync(diff, 'utf8')).toBe(text);
+
+    // Git answers again: the diff is there to be read, and the page from before confirms nothing by itself.
+    if (choice === 'approved') await expect(host.gateDecide('look', 1, choice, null, yes(page))).rejects.toThrow('is there now: review it, then decide again');
+    const again = asked(await host.gateDecide('look', 1, choice, null));
+    expect(again.diff_status).toMatchObject({ status: 'ok' });
+    for (const model of [open, undefined]) expect(offered(host, model)).toEqual([[diff], [diff], [diff]]);
+    expect(await host.gateDecide('look', 1, choice, null, yes(again))).toEqual({ ok: true });
+    host.dispose();
+  }, 60_000);
+
+  it('a commit that is gone leaves no diff for a report after the gate, whoever noticed it', async () => {
+    const gone = async (id: string) => {
+      const t = await shows(id);
+      git(t.repo, 'update-ref', '-d', `refs/heads/${t.host.paths.integrationBranch}`);
+      return t;
+    };
+    const a = await gone('stale-reject');
+    await expect(a.host.gateDecide('look', 1, 'approved', null)).rejects.toThrow('moved since this gate opened (now none)');
+    expect(fs.existsSync(a.diff)).toBe(false);
+    expect(offered(a.host)).toEqual([[], [], []]);
+    expect(await a.host.gateDecide('look', 1, 'rejected', null)).toEqual({ ok: true });
+    expect(await a.report('dropped')).not.toContain(a.diff);
+    a.host.dispose();
+
+    const b = await gone('stale-keep');
+    const page = asked(await b.host.gateDecide('look', 1, 'keep', null));
+    expect([page.integration_sha, page.diff_status]).toEqual([null, null]);
+    expect(read(b.host, 'look', 1)).toContain('unavailable (no integration commit)');
+    expect(await b.host.gateDecide('look', 1, 'keep', null, yes(page))).toEqual({ ok: true });
+    expect(await b.report('kept')).not.toContain(b.diff);
+    b.host.dispose();
+  }, 60_000);
 });
