@@ -693,7 +693,7 @@ Tests at this SHA: ${tests}
     return [listed, inspector, viewer].map((files) => files.flatMap(([, f]) => (f && !f.endsWith('shell.log') ? [f] : [])));
   };
 
-  /** A Git that says what the integration commit is only so many times more. */
+  /** A Git that says what the integration commit is only so many times more. `then`: what happens before each later look, if not that it fails. */
   function failing(host: RunHost, dir: string) {
     const real = process.env.PATH!;
     const git = real.split(':').map((d) => path.join(d, 'git')).find((f) => fs.existsSync(f))!;
@@ -701,12 +701,13 @@ Tests at this SHA: ${tests}
     fs.writeFileSync(path.join(dir, 'git'), `#!/bin/sh
 case "$*" in "rev-parse --verify --quiet ${host.paths.integrationBranch}^{commit}")
   echo x >> '${dir}/asked'
-  [ "$(wc -l < '${dir}/asked')" -le "$(cat '${dir}/answers')" ] || { echo 'fatal: cannot say' >&2; exit 128; } ;;
+  [ "$(wc -l < '${dir}/asked')" -le "$(cat '${dir}/answers')" ] || . '${dir}/then' ;;
 esac
 exec '${git}' "$@"
 `, { mode: 0o755 });
     return {
-      after: (answers: number) => {
+      after: (answers: number, then = "echo 'fatal: cannot say' >&2; exit 128") => {
+        fs.writeFileSync(path.join(dir, 'then'), then.replace(/^git /, `'${git}' `));
         fs.rmSync(path.join(dir, 'asked'), { force: true });
         fs.writeFileSync(path.join(dir, 'answers'), String(answers));
         vi.stubEnv('PATH', `${dir}:${real}`);
@@ -740,6 +741,42 @@ exec '${git}' "$@"
     expect(again.diff_status).toMatchObject({ status: 'ok' });
     for (const model of [open, undefined]) expect(offered(host, model)).toEqual([[diff], [diff], [diff]]);
     expect(await host.gateDecide('look', 1, choice, null, yes(again))).toEqual({ ok: true });
+    host.dispose();
+  }, 60_000);
+
+  it('a page to confirm is about one commit, also when the integration moves while it is made', async () => {
+    const { repo, host, diff } = await shows('two');
+    const branch = `refs/heads/${host.paths.integrationBranch}`;
+    const later = (on: string) => git(repo, 'commit-tree', `${on}^{tree}`, '-p', on, '-m', 'later');
+    const second = later(git(repo, 'rev-parse', branch));
+    const third = later(second);
+    const g = failing(host, path.join(tmp, 'two-git'));
+    const keep = () => host.gateDecide('look', 1, 'keep', null);
+    try {
+      git(repo, 'update-ref', branch, second); // so that the gate is written again
+      g.after(1, `git update-ref ${branch} ${third}`); // and by then it is another one
+      await expect(keep()).rejects.toThrow(`moved while deciding (now ${third.slice(0, 10)})`);
+      expect(read(host, 'look', 1)).toContain(`Integration: ${third}`);
+      g.mend();
+      const page = asked(await keep());
+      expect([page.integration_sha, page.diff_status?.head_sha]).toEqual([third, third]);
+
+      // Nor is there a page where Git knew the commit at first, and not when the diff was to be made.
+      git(repo, 'update-ref', branch, second);
+      g.after(1);
+      await expect(keep()).rejects.toThrow('Git could not say');
+      expect(offered(host)).toEqual([[], [], []]);
+      git(repo, 'update-ref', branch, third);
+      g.after(1); // the commit of the review that is there, whose diff is withheld
+      await expect(keep()).rejects.toThrow('Git could not say');
+      g.mend();
+      const again = asked(await keep());
+      expect([again.integration_sha, again.diff_status?.head_sha]).toEqual([third, third]);
+      expect(offered(host)).toEqual([[diff], [diff], [diff]]);
+      expect(await host.gateDecide('look', 1, 'keep', null, yes(again))).toEqual({ ok: true });
+    } finally {
+      g.mend();
+    }
     host.dispose();
   }, 60_000);
 

@@ -2375,8 +2375,14 @@ export class RunHost {
       if (was && (was.sha !== head || (head && !was.diff))) await refresh();
     }
     const count = confirms && head ? await commitCount(this.paths.repo, this.baseSha(), head).catch(() => null) : null;
-    /** The page to confirm, as everything is at this moment: nothing in it is waited for. */
-    const page = () => this.auditOf(def, iter, c, note, { head, count, landing, hasTests, untested: terms(head).untested });
+    /** The page to confirm, as everything is at this moment: nothing in it is waited for. It is about one commit, that of the diff which the gate shows: each of the two was looked up by itself. */
+    const page = () => {
+      const seen = this.showsDiff(def) ? this.reviewOf(nodeId, iter) : null;
+      // A commit without even a failed diff is one from before, which Git could not look up when the gate was written again.
+      if (seen?.sha && !seen.diff && !landing) throw new Error('Git could not say what the integration commit is, so nothing was decided: try again');
+      if (seen && seen.sha !== head) throw new Error(`the integration branch moved while deciding (now ${seen.sha?.slice(0, 10) ?? 'none'}): review it, then decide again`);
+      return this.auditOf(def, iter, c, note, { head, count, landing, hasTests, untested: terms(head).untested });
+    };
     if (confirms) {
       const needs_confirm = page();
       const why = staleConsent(consent, needs_confirm);
