@@ -5,7 +5,7 @@
  * (node, iter) it was opened on, of the one run: another run may get the same id once the first is deleted.
  */
 import { attentionNode } from '../schema/attention.ts';
-import { wordOf } from '../schema/fileNames.ts';
+import { isWithheld, wordOf } from '../schema/fileNames.ts';
 import { roundLimit } from '../schema/rounds.ts';
 import { type AuditRoute, type ConfirmInfo, type DiffStatus, type EdgeDelivery, type FocusTarget, type IpcMethods, type NodeView, type RunSnapshot, orderedArtifacts } from '../schema/ipc.ts';
 
@@ -247,6 +247,11 @@ export class DecisionModel {
 
   get evidence(): Evidence[] {
     return this.seen.files.map(({ file }) => ({ label: this.nameOf(file), file }));
+  }
+
+  /** Is it an evidence of this gate that is not to be read now, whatever is on the disk? */
+  withholds(file: string): boolean {
+    return isWithheld(this.gate, file);
   }
 
   /** Every file that the gate was about in this iteration, in its place, also if it is not there any more. */

@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { textWidth } from '../../src/canvas/buffer.ts';
 import { DecisionModel } from '../../src/canvas/decisionModel.ts';
 import { statesOf } from '../../src/canvas/graphModel.ts';
@@ -287,9 +287,33 @@ describe('the text for the person who decides', () => {
     const card = new DecisionModel({ run_id: 'r1', repo: '/r', started_at: null, state: 'running', edges: [], nodes: [] } as never, { node_id: 'gate', iter: 1 });
     card.review = md;
     expect(card.summary.slice(0, 2)).toEqual(['Integration:', `  ${long.slice(0, 10)}`]);
-    // One word that is longer than all there is room for has no end to be cut at.
-    t.put('coder_1/iter-1/output.md', `see ${'x'.repeat(3000)}`);
-    expect(t.text({ arrivals: [t.from('coder_1')] })).toContain(`\n  ${'x'.repeat(1996)}\n  … truncated`);
+  });
+
+  it('has the arrivals in sight under an override with many short lines, and no part of a word that is too long', () => {
+    const t = staged();
+    t.core.state.overrides.push({ kind: 'test_override', node: 'unit', sha: SHA, note: Array(64).fill('review complete').join('\n'), at: AT } as never);
+    const md = t.text({ sha: SHA, diff: t.diff, count: 1, arrivals: [t.from('coder_1')] });
+    narrow(md);
+    const lines = md.split('\n');
+    expect(lines.indexOf('## Arrivals') + 1).toBeLessThan(22);
+    expect(lines.filter((l) => l === '  review complete')).toHaveLength(6);
+    expect(lines[lines.lastIndexOf('  review complete') + 1]).toBe('  … truncated, all of it is under Files');
+    expect(section(md, 'Files').slice(-2)).toEqual(['- events.jsonl:', `  ${t.paths.eventsFile}`]);
+
+    const url = `https://example.org/${'x'.repeat(2500)}`;
+    const output = (text: string) => {
+      t.put('coder_1/iter-1/output.md', text);
+      return t.text({ arrivals: [t.from('coder_1')] });
+    };
+    for (const [text, kept] of [[url, []], [`See ${url} for it`, ['  See']]] as const) {
+      const cut = output(text);
+      expect(cut).not.toContain('https:');
+      expect(cut).not.toContain('xxx');
+      expect(section(cut, 'Arrivals').slice(1)).toEqual([...kept, '  … truncated, all of it is under Files']);
+      expect(section(cut, 'Files')[0]).toBe('- coder_1 (iter 1) output:');
+    }
+    // Prose that has no spaces is no such word.
+    expect(output('\u8bfb'.repeat(1000))).toMatch(/\n {2}\u8bfb+\n {2}… truncated/);
   });
 
   it('says of every choice that is asked about twice that it is', () => {
@@ -319,11 +343,12 @@ describe('the text for the person who decides', () => {
 });
 
 /** The files of a waiting gate as gate.md, the Inspector and the viewer name them. */
-function surfaces(host: RunHost, id: string) {
+function surfaces(host: RunHost, id: string, open?: DecisionModel) {
   const snap = host.snapshot();
+  open?.observe(snap);
   const node = snap.nodes.find((x) => x.id === id)!;
   const md = fs.readFileSync(path.join(host.paths.iterDir(id, node.iter), 'gate.md'), 'utf8');
-  const model = new StepInspectorModel({ snap, node, state: statesOf(snap, Date.now()).get(id), now: Date.now(), decision: new DecisionModel(snap, { node_id: id, iter: node.iter }), facts: new FactReader().of(snap) });
+  const model = new StepInspectorModel({ snap, node, state: statesOf(snap, Date.now()).get(id), now: Date.now(), decision: open ?? new DecisionModel(snap, { node_id: id, iter: node.iter }), facts: new FactReader().of(snap) });
   const named = (files: { name: string; path: string | null }[]) => files.filter((f) => f.name !== 'gate.md').map((f) => [f.name, f.path]);
   const lines = section(md, 'Files');
   const listed = lines.flatMap((l, i) => (l.startsWith('- ') && l.endsWith(':') ? [[l.slice(2, -1), lines[i + 1]!.trim()]] : []));
@@ -331,13 +356,16 @@ function surfaces(host: RunHost, id: string) {
 }
 
 describe('the files of a gate are the same ones, under the same names, in gate.md, the Inspector and the viewer', () => {
-  /** Two steps that are joined before a gate, which waits. */
-  async function joined(id: string, left: object, right: object, show: object[] = []) {
-    const { host } = await agentRun(path.join(tmp, id), id, {
+  const hosts: RunHost[] = [];
+  afterEach(() => hosts.splice(0).forEach((h) => h.dispose()));
+  /** Two steps that are joined before a gate, which waits. `lands`: what it approves is landed, so that it shows the integration diff unasked. */
+  async function joined(id: string, left: object, right: object, show: object[] = [], lands = false) {
+    const { repo, host } = await agentRun(path.join(tmp, id), id, {
       version: 1, name: 'two',
-      nodes: [{ id: 'start', type: 'start' }, { id: 'left', ...left }, { id: 'right', ...right }, { id: 'both', type: 'join' }, { id: 'look', type: 'gate', show }, { id: 'done', type: 'end' }],
-      edges: [...['left', 'right'].map((to) => ({ from: 'start.out', to })), ...[['left', left], ['right', right]].map(([from, n]) => ({ from: `${from}.${(n as { type: string }).type === 'report' ? 'out' : 'done'}`, to: 'both' })), { from: 'both.out', to: 'look' }, { from: 'look.approved', to: 'done' }, { from: 'look.rejected', to: 'done' }],
+      nodes: [{ id: 'start', type: 'start' }, { id: 'left', ...left }, { id: 'right', ...right }, { id: 'both', type: 'join' }, { id: 'look', type: 'gate', show }, { id: 'done', type: 'end' }, ...(lands ? [{ id: 'integrate', type: 'shell', cwd: 'integration', cmd: 'git commit -q --allow-empty -m all' }, { id: 'land', type: 'shell', role: 'land', cmd: 'git merge -q --ff-only "$WF_APPROVED_SHA"' }] : [])],
+      edges: [...(lands ? [{ from: 'start.out', to: 'integrate' }, { from: 'land.ok', to: 'done' }] : []), ...['left', 'right'].map((to) => ({ from: lands ? 'integrate.ok' : 'start.out', to })), ...[['left', left], ['right', right]].map(([from, n]) => ({ from: `${from}.${(n as { type: string }).type === 'report' ? 'out' : 'done'}`, to: 'both' })), { from: 'both.out', to: 'look' }, { from: 'look.approved', to: lands ? 'land' : 'done' }, { from: 'look.rejected', to: 'done' }],
     }, new FakePanes());
+    hosts.push(host);
     for (const [step, n] of [['left', left], ['right', right]] as const) {
       if ((n as { type: string }).type !== 'agent') continue;
       await until(host, `${step} to work`, () => pending(host, step) && fs.existsSync(path.join(host.paths.iterDir(step, 1), 'input.json')));
@@ -347,9 +375,7 @@ describe('the files of a gate are the same ones, under the same names, in gate.m
     }
     await until(host, 'the gate', () => pending(host, 'look') && fs.existsSync(path.join(host.paths.iterDir('look', 1), 'gate.md')));
     const at = (step: string, base: string) => path.join(host.paths.iterDir(step, 1), base);
-    const all = surfaces(host, 'look');
-    host.dispose();
-    return { ...all, at };
+    return { ...surfaces(host, 'look'), at, repo, host };
   }
   const { id: _id, ...agent } = coder('x');
 
@@ -382,6 +408,44 @@ describe('the files of a gate are the same ones, under the same names, in gate.m
     for (const named of [t.listed, t.viewer, t.inspector]) expect(named).toEqual(files);
     for (const [name] of files) expect(t.rows).toContain(name);
     expect(JSON.stringify([t.listed, t.viewer, t.inspector, t.rows, t.md])).not.toMatch(/\\u001b|\x1b/);
+  }, 30_000);
+
+  /** The same files, also for somebody who has the Inspector open since before. */
+  const agree = (host: RunHost, open: DecisionModel) => {
+    const [fresh, kept] = [surfaces(host, 'look'), surfaces(host, 'look', open)];
+    expect(kept.inspector).toEqual(fresh.inspector);
+    expect(kept.viewer).toEqual(fresh.viewer);
+    const there = fresh.inspector.filter(([, file]) => file !== null);
+    expect(there.map(([, file]) => file)).toEqual(fresh.listed.map(([, file]) => file));
+    expect(fresh.viewer.filter(([, file]) => file !== null)).toEqual(there);
+    return fresh;
+  };
+
+  it('also while somebody has it open and the commit to land goes away', async () => {
+    const t = await joined('away', agent, agent, [], true);
+    const open = new DecisionModel(t.host.snapshot(), { node_id: 'look', iter: 1 });
+    const outputs = ['left', 'right'].map((s) => t.at(s, 'output.md'));
+    const diff = t.host.paths.integrationDiff;
+    expect(agree(t.host, open).listed.map(([, file]) => file)).toEqual([diff, ...outputs]);
+    git(t.repo, 'update-ref', '-d', `refs/heads/${t.host.paths.integrationBranch}`);
+    await expect(t.host.gateDecide('look', 1, 'approved', null)).rejects.toThrow('moved since this gate opened (now none)');
+    const gone = agree(t.host, open);
+    expect(gone.listed.map(([, file]) => file)).toEqual(outputs);
+    expect(gone.inspector).toContainEqual(['integration.diff', null]);
+    expect(section(gone.md, 'Files')[0]).toBe('- integration diff: unavailable');
+  }, 30_000);
+
+  it('also while somebody has it open and a file that it shows is deleted', async () => {
+    const t = await joined('deleted', agent, agent, [{ node: 'left', artifact: 'diff' }], true);
+    const open = new DecisionModel(t.host.snapshot(), { node_id: 'look', iter: 1 });
+    agree(t.host, open);
+    fs.rmSync(t.at('left', 'diff.patch'));
+    git(t.repo, 'update-ref', '-d', `refs/heads/${t.host.paths.integrationBranch}`);
+    await expect(t.host.gateDecide('look', 1, 'approved', null)).rejects.toThrow('moved');
+    const gone = agree(t.host, open);
+    expect(section(gone.md, 'Files').slice(0, 2)).toEqual(['- integration diff: unavailable', '- left (iter 1) diff: none']);
+    expect(gone.inspector).toEqual([['integration.diff', null], ['diff.patch', null], ...['left', 'right'].map((s) => [`${s} · output.md`, t.at(s, 'output.md')])]);
+    expect(gone.md).not.toContain(t.at('right', 'diff.patch'));
   }, 30_000);
 });
 
@@ -571,7 +635,36 @@ Tests at this SHA: ${tests}
     expect(section(md, 'Files')[0]).toBe('- integration diff: unavailable');
     expect(md).not.toContain(diff);
     expect(viewer.map(([, f]) => f)).not.toContain(diff);
-    expect(fs.existsSync(diff)).toBe(false);
+    host.dispose();
+  }, 60_000);
+
+  it('a Git that cannot answer takes no diff away, and nothing is decided until it can', async () => {
+    const { host } = await run('mute');
+    await round(host, 1, 'pass');
+    await until(host, 'the land gate', () => pending(host, 'land_gate') && fs.existsSync(path.join(host.paths.iterDir('land_gate', 1), 'gate.md')));
+    const diff = host.paths.integrationDiff;
+    const [was, text] = [read(host, 'land_gate', 1), fs.readFileSync(diff, 'utf8')];
+    const PATH = process.env.PATH!;
+    try {
+      vi.stubEnv('PATH', path.join(tmp, 'nothing'));
+      for (const _ of [1, 2]) {
+        await expect(host.gateDecide('land_gate', 1, 'approved', null)).rejects.toThrow(/^Git could not say what the integration commit is, so nothing was decided: try again \(.*ENOENT/);
+        const { md, viewer, inspector } = surfaces(host, 'land_gate');
+        expect(md).toContain('\n\nReview refreshed — recheck current diff.\nIntegration diff: unavailable (Git lookup failed)\n\n');
+        expect(md).not.toContain('no integration commit');
+        expect(section(md, 'Files')[0]).toBe('- integration diff: unavailable');
+        for (const files of [viewer, inspector]) expect(files.map(([, f]) => f)).not.toContain(diff);
+        expect(fs.readFileSync(diff, 'utf8')).toBe(text);
+      }
+    } finally {
+      vi.stubEnv('PATH', PATH);
+    }
+    expect(pending(host, 'land_gate')).toBe(true);
+    // Now it can: the diff is there to be read before anybody is asked to confirm it.
+    await expect(host.gateDecide('land_gate', 1, 'approved', null)).rejects.toThrow('is there now: review it, then decide again');
+    expect(read(host, 'land_gate', 1)).toBe(was.replace('(iter 1)\n\n', '(iter 1)\n\nReview refreshed — recheck current diff.\n'));
+    expect(surfaces(host, 'land_gate').viewer.map(([, f]) => f)).toContain(diff);
+    expect(await host.gateDecide('land_gate', 1, 'approved', null)).toMatchObject({ ok: false, needs_confirm: { diff_status: { status: 'ok' } } });
     host.dispose();
   }, 60_000);
 });

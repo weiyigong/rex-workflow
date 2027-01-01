@@ -6,7 +6,7 @@ import path from 'node:path';
 import { graphemes, plainText, textWidth } from '../canvas/buffer.ts';
 import { stepNames } from '../canvas/shapes.ts';
 import type { Arrival } from '../schema/events.ts';
-import { type OwnedFile, folderOf, namesOf, stepFile, wordOf } from '../schema/fileNames.ts';
+import { type OwnedFile, WITHHELD, folderOf, namesOf, stepFile, wordOf } from '../schema/fileNames.ts';
 import type { DiffStatus } from '../schema/ipc.ts';
 import { NONE } from '../schema/template.ts';
 import { type GateNode, agentWorkspace, gateChoices } from '../schema/workflow.ts';
@@ -24,6 +24,8 @@ export interface GateTextInput {
   iter: number;
   arrivals: Arrival[];
   sha: string | null;
+  /** Git could not say what `sha` is: nobody knows whether there is a commit. */
+  unknown?: boolean;
   /** Null: there is no integration to review at this gate. */
   diff: DiffStatus | null;
   /** How many commits `sha` is over the base branch, where that can be told. */
@@ -38,8 +40,8 @@ export interface GateTextInput {
 const WIDTH = 53;
 /** Of one text, as agents get it. */
 const MAX_BYTES = 2000;
-/** Of the note of an override: some six lines, as what the steps said comes after it. */
-const MAX_NOTE = 300;
+/** Of the note of an override, as what the steps said comes after it. */
+const MAX_NOTE = { bytes: 300, rows: 6 };
 /** A line of somebody else's that starts further in does so only by this much. */
 const MAX_INDENT = 16;
 
@@ -48,6 +50,9 @@ export const diffRefusal = (d: DiffStatus | null | undefined): string =>
   `So nobody can review what would land, and nothing lands. Choose to land once more to generate it again${d ? ` (or look for yourself: git diff ${d.base_sha.slice(0, 10)}...${d.head_sha.slice(0, 10)})` : ''}, or decide something else`;
 
 const one = (text: string): string => plainText(text).replace(/\s+/g, ' ').trim();
+
+/** Prose without spaces, which can be cut anywhere, and not a path, a commit or a URL. */
+const isProse = (word: string): boolean => /[^\x00-\x7f]/.test(word) && !word.includes('/');
 
 /**
  * `text` in lines, the first after `first` and the others after `rest`. A word is never cut, however long it is: it may
@@ -58,7 +63,7 @@ function fill(text: string, first: string, rest = ' '.repeat(textWidth(first))):
   let line = first;
   let begun = false;
   for (const [, gap, word] of text.matchAll(/(\s*)(\S+)/g)) {
-    const prose = textWidth(rest + word) > WIDTH && /[^\x00-\x7f]/.test(word!) && !word!.includes('/');
+    const prose = textWidth(rest + word) > WIDTH && isProse(word!);
     (prose ? graphemes(word!) : [word!]).forEach((part, i) => {
       const more = (begun && !i ? gap! : '') + part;
       if (begun && textWidth(line + more) > WIDTH) {
@@ -96,18 +101,21 @@ export function gateText(core: RunCore, paths: RunPaths, o: GateTextInput): stri
 
   /** Where there is more to read than what is shown. */
   const cut: GateFile[] = [];
-  const brief = (text: string, all: GateFile, max = MAX_BYTES) => {
+  /** `text` as `quoted` has it, as far as there is room for it, and where `all` of it is. */
+  const brief = (text: string, all: GateFile, pad = '  ', max = { bytes: MAX_BYTES, rows: Infinity }): string[] => {
     const plain = plainText(text);
-    const short = cutTo(plain, max);
-    if (short === plain) return plain;
+    const short = cutTo(plain, max.bytes);
+    // No part of a word that does not fit: it may be a path, a commit or a URL.
+    const [begun] = /\S*$/.exec(short)!;
+    const word = begun + /^\S*/.exec(plain.slice(short.length))![0];
+    const lines = quoted(word === begun || isProse(word) ? short : short.slice(0, short.length - begun.length), pad);
+    if (short === plain && lines.length <= max.rows) return lines;
     cut.push(all);
-    // Between two words, unless the last one is most of it.
-    const end = /\s/.test(plain[short.length]!) ? short.length : short.search(/\s\S*$/);
-    return `${end < short.length / 2 ? short : short.slice(0, end).trimEnd()}\n… truncated, all of it is under Files`;
+    return [...lines.slice(0, max.rows), `${pad}… truncated, all of it is under Files`];
   };
 
   const integration = (): string[] => {
-    if (!sha || !diff) return o.show.some((f) => f.file === paths.integrationDiff) ? ['Integration diff: unavailable (no integration commit)'] : [];
+    if (!sha || !diff) return o.show.some((f) => f.file === paths.integrationDiff) ? [`Integration diff: unavailable (${o.unknown ? 'Git lookup failed' : 'no integration commit'})`] : [];
     const tests = core.state.tests.get(sha) ?? 'not run';
     return [
       ...fill(`Integration: ${sha}`, '', '  '),
@@ -121,7 +129,7 @@ export function gateText(core: RunCore, paths: RunPaths, o: GateTextInput): stri
     ...(o.revision > 1 ? ['Review refreshed — recheck current diff.'] : []),
     ...integration(),
     // Also where there is no commit: one that is about none counts at every gate.
-    ...core.state.overrides.filter((x) => !x.sha || x.sha === sha).flatMap((x) => [...fill(`Override: ${x.kind} ${x.node}${x.sha ? ` @ ${x.sha.slice(0, 10)}` : ''}`, '', '  '), ...quoted(brief(x.note ?? '', log, MAX_NOTE), '  ')]),
+    ...core.state.overrides.filter((x) => !x.sha || x.sha === sha).flatMap((x) => [...fill(`Override: ${x.kind} ${x.node}${x.sha ? ` @ ${x.sha.slice(0, 10)}` : ''}`, '', '  '), ...brief(x.note ?? '', log, '  ', MAX_NOTE)]),
   ];
 
   const discussion = (): string[] => {
@@ -131,13 +139,13 @@ export function gateText(core: RunCore, paths: RunPaths, o: GateTextInput): stri
 
   /** Why nobody can open it; null: they can. What is on the disk may be the diff of an earlier commit. */
   const refused = (f: GateFile): string | null => {
-    if (f.file === paths.integrationDiff && diff?.status !== 'ok') return 'unavailable';
+    if (f.file === paths.integrationDiff && diff?.status !== 'ok') return WITHHELD;
     const is = f.file === null ? { status: 'gone' as const } : checkFile(f.file, root);
     return is.status === 'ok' ? null : is.status === 'denied' ? is.why : GONE;
   };
   const files: GateFile[] = [...o.show];
-  /** As in `DecisionModel.seen`: what the agents before the gate changed is only part of it where the gate shows nothing of its own. */
-  const picked = o.show.some((f) => ![GONE, 'unavailable'].includes(refused(f) ?? ''));
+  /** As in `DecisionModel.seen`: what the agents before the gate changed is only part of it where the gate shows nothing of its own, and what it is to show is its own also while that is not there. */
+  const picked = o.show.some((f) => f.file !== null);
   const arrival = (a: Arrival): string[] => {
     const def = core.def(a.from);
     const its = (base: string) => of(a.from, a.iter, base);
@@ -147,23 +155,23 @@ export function gateText(core: RunCore, paths: RunPaths, o: GateTextInput): stri
       files.push(output, ...(!picked && agentWorkspace(def) === 'worktree' ? [its(ITER_FILES.diff)] : []));
       const handoff = handoffOf(output.file, paths.runDir, Infinity);
       const said = core.node(a.from).history.find((h) => h.iter === a.iter)?.summary;
-      if (handoff || said) out.push(...quoted(handoff ? brief(handoff, output) : brief(said!, log), '  '));
+      if (handoff || said) out.push(...(handoff ? brief(handoff, output) : brief(said!, log)));
     } else if (def.type === 'shell') {
       files.push(its(ITER_FILES.shellLog));
       const summary = shellSummary(core, a);
-      if (summary) out.push(...quoted(brief(summary, log), '  '));
+      if (summary) out.push(...brief(summary, log));
     } else if (def.type === 'report') {
       files.push(its(ITER_FILES.report));
     } else if (def.type === 'wait') {
       out.push(...fill(`Signal: ${def.signal}`, '  '));
       const summary = signalSummary(core, a);
-      if (summary) out.push(...quoted(brief(summary, log), '  '));
+      if (summary) out.push(...brief(summary, log));
     } else if (def.type === 'gate') {
       const said = gateFeedback(core, paths, def, a.iter);
       const feedback = its(ITER_FILES.feedback);
       if (said && 'file' in said) files.push(feedback);
       const note = noteOf(core.state.gateDecisions.findLast((x) => x.node === a.from && x.iter === a.iter));
-      if (note) out.push(...quoted(brief(note, said && 'file' in said ? feedback : log), '  > '));
+      if (note) out.push(...brief(note, said && 'file' in said ? feedback : log, '  > '));
     }
     return out;
   };
@@ -173,7 +181,7 @@ export function gateText(core: RunCore, paths: RunPaths, o: GateTextInput): stri
     return [...last.values()].sort((a, b) => b.iter - a.iter).flatMap((d) => {
       const note = noteOf(d);
       const choice = gateChoices(node).find((c) => c.id === d.choice)?.label ?? d.choice;
-      return [...fill(`iter ${d.iter} · ${one(choice)} (${new Date(d.at).toISOString().slice(0, 16).replace('T', ' ')} UTC)`, '- '), ...(note ? quoted(brief(note, log), '  > ') : ['  (no note)'])];
+      return [...fill(`iter ${d.iter} · ${one(choice)} (${new Date(d.at).toISOString().slice(0, 16).replace('T', ' ')} UTC)`, '- '), ...(note ? brief(note, log, '  > ') : ['  (no note)'])];
     });
   };
 

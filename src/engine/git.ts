@@ -39,7 +39,8 @@ export function git(cwd: string, args: string[], opts: GitOpts = {}): Promise<{ 
       (err, stdout, stderr) => {
         const code = err ? ((err as NodeJS.ErrnoException & { code?: unknown }).code as unknown as number) ?? 1 : 0;
         const numeric = typeof code === 'number' ? code : 1;
-        if (err && !opts.allowFail) return reject(new GitError(args, numeric, stderr));
+        // `null`: it did not run to its end, or not at all, so nothing is known.
+        if (err && !opts.allowFail) return reject(typeof err.code === 'number' ? new GitError(args, err.code, stderr) : new GitError(args, null, stderr || err.message));
         resolve({ stdout: opts.raw ? stdout : stdout.replace(/\n$/, ''), stderr, code: err ? numeric : 0 });
       },
     );
@@ -77,6 +78,16 @@ export async function currentBranch(repo: string): Promise<string | null> {
 export async function revParse(repo: string, rev: string): Promise<string | null> {
   const r = await git(repo, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`], { allowFail: true });
   return r.code === 0 ? r.stdout : null;
+}
+
+/** The same, but null only where Git says that there is no such commit. Throws where it cannot say. */
+export async function findCommit(repo: string, rev: string): Promise<string | null> {
+  try {
+    return await gitOut(repo, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`]);
+  } catch (e) {
+    if (e instanceof GitError && e.code === 1 && !e.stderr.trim()) return null;
+    throw e;
+  }
 }
 
 export async function headSha(dir: string): Promise<string> {

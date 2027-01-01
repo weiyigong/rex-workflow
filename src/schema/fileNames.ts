@@ -1,4 +1,5 @@
 /** How the files of a run are called, in the file viewer, the Step Inspector and gate.md alike: one name for one file, wherever somebody reads it. */
+import type { NodeView } from './ipc.ts';
 import { plainText } from './text.ts';
 
 /** `owner`: the label of the step that it is of. `folder`: what tells it from the rest when its owner does not. */
@@ -41,3 +42,7 @@ export function namesOf(files: readonly OwnedFile[]): string[] {
 const WORDS = new Map([['output.md', 'output'], ['diff.patch', 'diff'], ['shell.log', 'log'], ['report.md', 'report'], ['feedback.md', 'feedback']]);
 /** What a file is, in a word: `coder_1 output`. */
 export const wordOf = (base: string): string => WORDS.get(base) ?? base;
+
+/** Why the daemon names the integration diff of a gate as refused: what is on the disk, if anything, is not of the commit that is to be reviewed. */
+export const WITHHELD = 'unavailable';
+export const isWithheld = (n: Pick<NodeView, 'refused_artifacts'> | undefined, file: string): boolean => !!n?.refused_artifacts?.some((r) => r.file === file && r.why === WITHHELD);

@@ -3,11 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Screen } from '../../src/canvas/buffer.ts';
+import { palette } from '../../src/canvas/renderer.ts';
 import { DecisionDesk } from '../../src/canvas/decisionDesk.ts';
 import { FactReader, MAX_FIRST_LINE } from '../../src/canvas/inspectorFacts.ts';
 import { StepInspectorModel } from '../../src/canvas/inspectorModel.ts';
 import { DecisionModel } from '../../src/canvas/decisionModel.ts';
 import { namesOf, stepFile } from '../../src/schema/fileNames.ts';
+import { CardPanel, type PanelHost } from '../../src/plugin/cardPanel.ts';
 import { NO_FILE, OUTSIDE, checkFile, runRoot } from '../../src/engine/runFiles.ts';
 import { statesOf } from '../../src/canvas/graphModel.ts';
 import { WorkflowSchema } from '../../src/schema/workflow.ts';
@@ -329,6 +332,31 @@ describe('how often it reads', () => {
     vi.setSystemTime(Date.now() + 60_000);
     expect(t.a.lookAgain()).toBe(false);
     expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('opens no integration diff that the daemon withholds, though there is one on the disk', async () => {
+    const r = gatedRun();
+    const diff = put('integration.diff', PATCH);
+    Object.assign(r.node('review_gate'), { artifact: put('nodes/review_gate/iter-1/gate.md', 'x'), artifacts: [], refused_artifacts: [{ file: diff, why: 'unavailable', at: 1 }] });
+    expect(page(r, 'review_gate').files.find((f) => f.name === 'integration.diff')).toEqual({ name: 'integration.diff', note: 'unavailable', path: null });
+    const t = open(r);
+    t.a.select('review_gate');
+    expect(await t.a.openFile(diff)).toMatchObject({ status: 'refused', message: expect.stringContaining('unavailable') });
+
+    // Nor does the card of a block, where it is all there is to read.
+    Object.assign(r.node('review_gate'), { artifact: null });
+    r.snap.edges = [];
+    const snap = at(r);
+    const view = vi.fn(async () => {});
+    const panel = new CardPanel({ feed: { pin: () => () => {} }, submit: vi.fn(), view, now: () => Date.now(), changed() {}, say() {} } as unknown as PanelHost);
+    panel.show({ key: 'k', run: snap, node: snap.nodes.find((x) => x.id === 'review_gate')! } as never, false);
+    const scr = new Screen(100, 30);
+    panel.draw(scr, palette(true));
+    vi.setSystemTime(Date.now() + 5000); // it takes no key that was meant for what was there before
+    panel.onKey({ kind: 'char', ch: 'v', ctrl: false, alt: false });
+    panel.draw(scr, palette(true));
+    expect(scr.dump()).toContain('integration.diff is unavailable');
+    expect(view).not.toHaveBeenCalled();
   });
 
   it('goes by the folder also where that is what another step is called', () => {

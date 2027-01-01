@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { type AgentDefinition, resolveAgent } from '../schema/agents.ts';
 import type { Arrival, HoldReason, NewEvent, OverrideRecord, RunEvent, TestStatus, Usage, WorkspaceKind } from '../schema/events.ts';
-import { shownBase } from '../schema/fileNames.ts';
+import { WITHHELD, shownBase } from '../schema/fileNames.ts';
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, checkSignalData, formatTicket } from '../schema/io.ts';
 import { type ConfirmInfo, type DiffStatus, type GateAnswer, type IpcMethods, type NodeView, type RunSnapshot, WHOLE_DECISIONS } from '../schema/ipc.ts';
@@ -28,7 +28,7 @@ import { exists, nowIso, readJson, sha256, syncDir, writeFileAtomic, writeJsonAt
 import { type GateFile, diffRefusal, gateText } from './gateText.ts';
 import { type GateReview, diffProblem, loadReview, makeRoom, saveDiff, saveReview } from './gateReview.ts';
 import { HookRunner, createDeliveryFile } from './hooks.ts';
-import { commitCount, currentBranch, diffRange, git, gitOut, headSha, revParse, snapshot, workingTree } from './git.ts';
+import { commitCount, currentBranch, diffRange, findCommit, git, gitOut, headSha, revParse, snapshot, workingTree } from './git.ts';
 import { binPath, daemonEnv } from './ipcClient.ts';
 import { ITER_FILES, RunPaths, nonGitRunDir } from './paths.ts';
 import { type ProcRow, descendants, isShellName, psSnapshot, toolSubprocesses } from './procs.ts';
@@ -40,7 +40,7 @@ import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
 import { approvedTestStatus, landingText, feedbackText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
-import { checkFile, placeInside, readText, readTextChecked, realDir } from './runFiles.ts';
+import { type FileCheck, GONE, checkFile, placeInside, readText, readTextChecked, realDir } from './runFiles.ts';
 import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
 import { type RunIndexEntry, entryPaths, readRunsIndex, reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { type HostCheck, checkHost } from './sameHost.ts';
@@ -2160,33 +2160,35 @@ export class RunHost {
     try {
       return saveDiff(this.paths.integrationDiff, await diffRange(this.paths.repo, base_sha, head_sha), base_sha, head_sha);
     } catch (e) {
-      this.dropDiff();
+      makeRoom(this.paths.integrationDiff);
+      fs.rmSync(this.paths.integrationDiff, { force: true });
       return { status: 'failed', base_sha, head_sha, error: (e as Error).message.trim().split('\n').slice(0, 3).join(' ') };
     }
   }
 
-  private dropDiff(): void {
-    makeRoom(this.paths.integrationDiff);
-    fs.rmSync(this.paths.integrationDiff, { force: true });
+  /** The commit that is integrated so far. Null: there is none. Throws where Git cannot say. */
+  private async integrated(): Promise<string | null> {
+    return this.meta().workspace_kind === 'non-git' ? null : findCommit(this.paths.repo, this.paths.integrationBranch);
   }
 
   /** Write gate.md (and the pinned integration diff) for a pending gate. */
   private async prepareGate(node: GateNode, iter: number, arrivals: Arrival[]): Promise<void> {
     const iterDir = this.paths.iterDir(node.id, iter);
     fs.mkdirSync(iterDir, { recursive: true });
-    const sha = await revParse(this.paths.repo, this.paths.integrationBranch).catch(() => null);
+    let unknown = false;
+    const sha = await this.integrated().catch(() => ((unknown = true), null));
     const base = this.baseSha();
     const landing = this.core.graph.landingChoices(node).length > 0;
     let diff: DiffStatus | null = null;
     let count: number | null = null;
-    if (landing || node.show.includes('integration_diff')) {
-      if (sha) {
-        diff = await this.makeDiff(base, sha);
-        count = await commitCount(this.paths.repo, base, sha).catch(() => null);
-      } else this.dropDiff(); // of a commit that is not there any more
+    if (sha && (landing || node.show.includes('integration_diff'))) {
+      diff = await this.makeDiff(base, sha);
+      count = await commitCount(this.paths.repo, base, sha).catch(() => null);
     }
-    const review: GateReview = { sha, base_sha: base, revision: (this.reviewOf(node.id, iter)?.revision ?? 0) + 1, diff };
-    writeFileAtomic(path.join(iterDir, 'gate.md'), gateText(this.core, this.paths, { node, iter, arrivals, sha, diff, count, revision: review.revision, show: this.gateShowFiles(node) }));
+    const was = this.reviewOf(node.id, iter);
+    // Where Git cannot say what the commit is, it is the one from before, now without a diff: nobody lands on a guess.
+    const review: GateReview = { sha: unknown ? (was?.sha ?? null) : sha, base_sha: base, revision: (was?.revision ?? 0) + 1, diff };
+    writeFileAtomic(path.join(iterDir, 'gate.md'), gateText(this.core, this.paths, { node, iter, arrivals, sha, unknown, diff, count, revision: review.revision, show: this.gateShowFiles(node) }));
     saveReview(iterDir, review);
     this.reviews.set(`${node.id}:${iter}`, review);
   }
@@ -2331,7 +2333,14 @@ export class RunHost {
     const first = terms(null);
     const confirms = landing || !!c.confirm;
     const pinsHead = confirms || first.overriding;
-    const head = pinsHead ? ((await revParse(this.paths.repo, this.paths.integrationBranch)) ?? null) : null;
+    let head: string | null = null;
+    try {
+      if (pinsHead) head = await this.integrated();
+    } catch (e) {
+      // Not the same as no commit: what was reviewed may be there still, but nobody can tell.
+      if (landing) await this.prepareGate(def, iter, n.arrivals);
+      throw new Error(`Git could not say what the integration commit is, so nothing was decided: try again (${(e as Error).message.trim().split('\n')[0]})`);
+    }
     let overrideSha: string | null = null;
     if (first.overriding) {
       const shas = new Set(failed.map((a) => this.testShaOf.get(`${a.from}:${a.iter}`) ?? null));
@@ -2352,7 +2361,7 @@ export class RunHost {
     }
     // Commit point: re-validate against the state as it is now (the gate may have been cancelled or the
     // run stopped, and the integration may have moved while git ran), then log without awaiting.
-    const now = pinsHead ? ((await revParse(this.paths.repo, this.paths.integrationBranch)) ?? null) : null;
+    const now = pinsHead ? await this.integrated() : null;
     assertPending();
     if (now !== head) throw new Error(`the integration branch moved while deciding (now ${now?.slice(0, 10) ?? 'none'}): review it, then decide again`);
     if (confirms) {
@@ -3324,13 +3333,19 @@ export class RunHost {
       def.type === 'shell' ? ITER_FILES.shellLog : def.type === 'report' ? ITER_FILES.report : def.type === 'gate' ? (n.phase === 'active' ? 'gate.md' : ITER_FILES.feedback) : def.type === 'agent' ? ITER_FILES.output : null;
     const root = this.root();
     const artifact = main ? path.join(dir, main) : null;
+    const shown = def.type === 'gate' ? this.gateShowFiles(def).flatMap((x) => x.file ?? []) : [];
     const extra = [
       ...(isJsonShell(def) ? [ITER_FILES.shellResult] : []), ITER_FILES.diff, ITER_FILES.prompt, 'gate.md',
-    ].map((f) => path.join(dir, f)).concat(def.type === 'gate' ? this.gateShowFiles(def).flatMap((x) => x.file ?? []) : []);
-    // Whatever a step left there: only a file of the run is named as one to open. What is refused keeps its place.
-    const all = [...new Set(artifact ? [artifact, ...extra] : extra)].map((file) => ({ file, is: checkFile(file, root) })).filter((x) => x.is.status !== 'gone');
+    ].map((f) => path.join(dir, f)).concat(shown);
+    const review = def.type === 'gate' ? this.reviewOf(id, n.iter) : null;
+    /** The diff on the disk may be of an earlier commit, or of another gate. Not known of a gate from before protocol 5. */
+    const withheld = review && review.base_sha !== null && review.diff?.status !== 'ok' ? this.paths.integrationDiff : null;
+    const check = (file: string): FileCheck => (file === withheld ? { status: 'denied', why: WITHHELD } : checkFile(file, root));
+    // Whatever a step left there: only a file of the run is named as one to open. What is refused keeps its place,
+    // and so does what a gate is to show that is not there, once it was prepared: it is still about that.
+    const all = [...new Set(artifact ? [artifact, ...extra] : extra)].map((file) => ({ file, is: check(file) })).filter((x) => x.is.status !== 'gone' || (review && shown.includes(x.file)));
     const ok = new Set(all.filter((x) => x.is.status === 'ok').map((x) => x.file));
-    const refused = all.flatMap(({ file, is }, at) => (is.status === 'denied' ? [{ file, why: is.why, at }] : []));
+    const refused = all.flatMap(({ file, is }, at) => (is.status === 'ok' ? [] : [{ file, why: is.status === 'gone' ? GONE : is.why, at }]));
     return {
       artifact: artifact && ok.has(artifact) ? artifact : null,
       artifacts: [...new Set(extra)].filter((f) => ok.has(f)),

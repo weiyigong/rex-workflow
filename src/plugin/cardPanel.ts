@@ -13,6 +13,7 @@ import { DOUBLE_CLICK_MS } from '../canvas/interaction.ts';
 import type { Palette } from '../canvas/renderer.ts';
 import type { Key, Mouse } from '../canvas/term.ts';
 import { checkFile, runRoot } from '../engine/runFiles.ts';
+import { WITHHELD } from '../schema/fileNames.ts';
 import type { DaemonFeed } from './daemonFeed.ts';
 import type { Step } from './navigator.ts';
 
@@ -144,6 +145,10 @@ export class CardPanel {
     const root = () => runRoot({ repo: card.model.repo, run_id: card.model.runId });
     /** True: it was refused, and the card says why. */
     const refused = (): boolean => {
+      if (card.model.withholds(file)) {
+        card.model.notice = { text: `${path.basename(file)} is ${WITHHELD}`, error: true };
+        return true;
+      }
       const at = checkFile(file, root());
       if (at.status === 'denied') card.model.notice = { text: `${path.basename(file)} is ${at.why}`, error: true };
       if (at.status === 'gone') card.model.notice = { text: 'Nothing to read yet', error: false };

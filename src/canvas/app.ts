@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { type FocusTarget, type IpcMethods, type NodeView, PROTOCOL_VERSION, type RunSnapshot, type SeenHold, type RunTarget, seenHolds, targetOf } from '../schema/ipc.ts';
+import { WITHHELD, isWithheld } from '../schema/fileNames.ts';
 import { signalHelp } from '../schema/signal.ts';
 import { attentionNode, isQuiet } from '../schema/attention.ts';
 import { DaemonVersionError, type IpcClient, binPath, connectDaemon } from '../engine/ipcClient.ts';
@@ -559,6 +560,7 @@ export class CanvasApp {
   /** The user, or somebody for them, picked one of the files of the step in use. */
   openFile(file: string): Promise<Opened> {
     const n = this.selected();
+    if (n && isWithheld(n, file)) return Promise.resolve(this.refuse(n.label, file, WITHHELD));
     return n ? this.pickFile(n.label, this.inspect(n).pickOf(null).files, file) : Promise.resolve(this.fail('pick a step first'));
   }
 
@@ -2100,6 +2102,7 @@ export class CanvasApp {
     if (!n || !this.snap) return { status: 'failed', message: 'no step is selected' };
     this.facts.refresh(); // what is there now, not at the last frame
     const { files, wanted } = this.inspect(n, this.runNow(), decision).pickOf(item);
+    if (wanted && isWithheld(n, wanted)) return this.refuse(n.label, wanted, WITHHELD);
     return this.pickFile(n.label, files, wanted, alone);
   }
 

@@ -4,7 +4,7 @@
  * screen, no files and no Rex in here, so every host shows the same.
  */
 import { attentionReason, isQuiet } from '../schema/attention.ts';
-import { type OwnedFile, folderOf, namesOf as fileNames, shownBase, stepFile } from '../schema/fileNames.ts';
+import { type OwnedFile, WITHHELD, folderOf, isWithheld, namesOf as fileNames, shownBase, stepFile } from '../schema/fileNames.ts';
 import { type DeliveryKind, type EdgeDelivery, type NodeView, type RunSnapshot, orderedArtifacts } from '../schema/ipc.ts';
 import { displayCommand } from '../schema/shell.ts';
 import { signalHelp } from '../schema/signal.ts';
@@ -235,6 +235,7 @@ export class StepInspectorModel {
     const owner = snap.nodes.find((n) => (id ? n.id === id : n.artifact === file));
     const fact = this.facts.file(file);
     const found = { base: name, owner: owner?.label ?? id ?? null, iter: Number(iter ?? 1), folder: folderOf(file) };
+    if (isWithheld(this.node, file)) return { ...found, note: WITHHELD, path: null };
     if (!fact && this.facts !== NO_FACTS) return { ...found, note: 'not there any more', path: null };
     if (fact?.denied) return { ...found, note: fact.denied, path: null };
     // First of all, as also a file that is still written may be behind in the viewer: Rex refused to read it again.
