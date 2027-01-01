@@ -17,7 +17,7 @@ import { OUTSIDE } from '../../src/engine/runFiles.ts';
 import type { Arrival } from '../../src/schema/events.ts';
 import { type GateNode, WorkflowSchema } from '../../src/schema/workflow.ts';
 import { FakePanes, agentRun, finish } from './helpers/agents.ts';
-import { asked, events, git, pending, until, yes } from './helpers/engine.ts';
+import { asked, events, git, pending, recover, until, yes } from './helpers/engine.ts';
 
 let tmp = '';
 beforeAll(() => {
@@ -63,7 +63,7 @@ function staged(labels: Record<string, string> = {}) {
 const section = (md: string, title: string): string[] => md.trimEnd().split('\n\n').find((p) => p.startsWith(`## ${title}`))?.split('\n').slice(1) ?? [];
 /** No line is wider than the split has room for, but for what would not be the same in two parts. */
 function narrow(md: string): void {
-  for (const line of md.split('\n')) if (!/^ *\S+$/.test(line) && !line.startsWith('# Gate')) expect(textWidth(line), line).toBeLessThanOrEqual(53);
+  for (const line of md.split('\n')) if (!/^ *\S+$/.test(line)) expect(textWidth(line), line).toBeLessThanOrEqual(53);
 }
 
 describe('what agents are told of the arrivals', () => {
@@ -191,15 +191,15 @@ describe('the text for the person who decides', () => {
     const t = staged();
     const words = 'word '.repeat(600).trim();
     const output = t.put('coder_1/iter-1/output.md', words);
-    const result = t.put('bench/iter-1/shell-result.json', '{}');
+    t.put('bench/iter-1/shell-result.json', '{}'); // not what the log says
     t.ran('bench', 1, 'pass', words);
-    t.ran('bench', 2, 'pass', words); // whose result is not there any more
+    t.ran('bench', 2, 'pass', words);
     const md = t.text({ arrivals: [t.from('coder_1'), t.from('bench', 1, 'pass'), t.from('bench', 2, 'pass')] });
     expect(section(md, 'Arrivals').filter((l) => l === '  … truncated, all of it is under Files')).toHaveLength(3);
     expect(section(md, 'Arrivals').slice(1).join(' ').split('…')[0]!.match(/word/g)).toHaveLength(400);
     expect(md.slice(0, md.indexOf('## Files'))).not.toContain(tmp);
     expect(section(md, 'Files')).toEqual([
-      '- coder_1 (iter 1) output:', `  ${output}`, '- bench (iter 1) shell-result.json:', `  ${result}`, '- events.jsonl:', `  ${t.paths.eventsFile}`,
+      '- coder_1 (iter 1) output:', `  ${output}`, '- events.jsonl:', `  ${t.paths.eventsFile}`,
     ]);
   });
 
@@ -238,10 +238,10 @@ describe('the text for the person who decides', () => {
       'Tests at this SHA: skipped', '  no test command ran at this commit',
       'Override: test_override unit @ 1a2b3c4d5e', '  flaky CI, verified by hand on two machines at the', '  office', '  Tests at this SHA: passed', 'Override: manual_complete unit',
     ]);
-    // A gate without an integration to review says nothing of one.
-    expect(t.text({ sha: SHA, revision: 2 })).toMatch(/^# Gate gate \(iter 1\)\n\n## Arrivals\n/);
+    // A gate without an integration to review says nothing of one, but what was overridden for the whole run counts there too.
+    expect(t.text().split('\n\n').slice(0, 3)).toEqual(['# Gate gate (iter 1)', 'Override: manual_complete unit', '## Arrivals\n(none)']);
     expect(section(t.text({ sha: SHA, diff: t.diff }), 'Choices')).toEqual(['1. Approve (`approved`) — confirms commit 1a2b3c4d5e', '2. Reject (`rejected`), note optional']);
-    expect(section(t.text(), 'Choices')[0]).toBe('1. Approve (`approved`)');
+    expect(section(t.text(), 'Choices')).toEqual(['1. Approve (`approved`) — requires confirmation', '2. Reject (`rejected`), note optional']);
   });
 
   it('ends with every file once: the path as it is, or why there is none, under the name that tells it apart', () => {
@@ -250,20 +250,139 @@ describe('the text for the person who decides', () => {
     const secret = path.join(tmp, 'secret');
     fs.writeFileSync(secret, 'SECRET');
     fs.writeFileSync(t.paths.integrationDiff, 'x');
-    const [one, two, log] = [t.put('coder_1/iter-1/diff.patch', 'x'), t.put('coder_2/iter-2/diff.patch', 'x'), t.put('unit/iter-1/shell.log', 'x')];
+    const [one, , log] = [t.put('coder_1/iter-1/diff.patch', 'x'), t.put('coder_2/iter-2/diff.patch', 'x'), t.put('unit/iter-1/shell.log', 'x')];
     for (const f of ['coder_1/iter-1', 'coder_2/iter-2']) fs.symlinkSync(secret, t.file(`${f}/output.md`));
     t.core.node('sum').iter = 2;
     const integration = { node: null, iter: 1, base: 'integration.diff', file: t.paths.integrationDiff };
     const md = t.text({
+      sha: SHA, diff: t.diff,
       show: [integration, show('coder_1', 'diff.patch'), show('ask', 'feedback.md', false), show('sum', 'report.md'), integration],
       arrivals: [t.from('coder_1'), t.from('coder_2', 2), t.from('unit', 1, 'ok'), t.from('reader')],
     });
     expect(section(md, 'Files')).toEqual([
-      '- integration diff:', `  ${t.paths.integrationDiff}`, '- coder_1 · diff.patch:', `  ${one}`, '- ask feedback: not run yet', '- sum (iter 2) report: none',
-      `- coder_1 · output.md: ${OUTSIDE}`, '- Second coder · i2 · output.md: outside the run: not', '  opened', '- Second coder · i2 · diff.patch:', `  ${two}`, '- unit (iter 1) log:', `  ${log}`,
+      '- integration diff:', `  ${t.paths.integrationDiff}`, '- coder_1 (iter 1) diff:', `  ${one}`, '- ask feedback: not run yet', '- sum (iter 2) report: none',
+      `- coder_1 · output.md: ${OUTSIDE}`, '- Second coder · i2 · output.md: outside the run: not', '  opened', '- unit (iter 1) log:', `  ${log}`,
     ]);
     expect(md).not.toContain('SECRET');
+    // Without a commit, the diff on the disk is one of an earlier commit.
+    expect(section(t.text({ show: [integration] }), 'Files')).toEqual(['- integration diff: unavailable']);
   });
+
+  it('has room in the split for a long title, a commit of 64 digits and a note of an override, and cuts no word in two', () => {
+    const t = staged({ gate: 'Look at the parser once more before it goes on to the integration with all the others' });
+    const long = 'ab12'.repeat(16);
+    t.put('coder_1/iter-1/output.md', `${'word '.repeat(395)}${SHA} the rest`); // the commit is over byte 2000
+    t.core.state.overrides.push({ kind: 'test_override', node: 'unit', sha: long, note: 'seen by hand '.repeat(80), at: AT } as never);
+    const md = t.text({ sha: long, diff: t.diff, count: 1, arrivals: [t.from('coder_1')] });
+    narrow(md);
+    expect(md.split('\n\n')[0]!.split('\n')).toEqual(['# Gate Look at the parser once more before it goes on', '  to the integration with all the others (iter 1)']);
+    expect(md).toContain(`\n\nIntegration:\n  ${long}\n  1 commit over main\n`);
+    expect(md).toContain('word\n  … truncated, all of it is under Files\n');
+    expect(md).not.toContain(SHA.slice(0, 10));
+    const [, review] = md.split('\n\n');
+    expect(review!.split('\n').slice(-2)).toEqual([expect.stringMatching(/ (seen|by|hand)$/), '  … truncated, all of it is under Files']);
+    expect(review!.split('\n').length).toBeLessThanOrEqual(14);
+    expect(section(md, 'Files').slice(-2)).toEqual(['- events.jsonl:', `  ${t.paths.eventsFile}`]);
+    // The card takes nothing of the title for what the gate is about.
+    const card = new DecisionModel({ run_id: 'r1', repo: '/r', started_at: null, state: 'running', edges: [], nodes: [] } as never, { node_id: 'gate', iter: 1 });
+    card.review = md;
+    expect(card.summary.slice(0, 2)).toEqual(['Integration:', `  ${long.slice(0, 10)}`]);
+    // One word that is longer than all there is room for has no end to be cut at.
+    t.put('coder_1/iter-1/output.md', `see ${'x'.repeat(3000)}`);
+    expect(t.text({ arrivals: [t.from('coder_1')] })).toContain(`\n  ${'x'.repeat(1996)}\n  … truncated`);
+  });
+
+  it('says of every choice that is asked about twice that it is', () => {
+    const t = staged();
+    const node = { ...t.core.def('gate'), choices: [{ id: 'approved', label: 'Approve', note: 'none' }, { id: 'accept', label: 'Accept anyway', note: 'required', confirm: true }, { id: 'stop', label: 'Stop', note: 'none' }] } as GateNode;
+    expect(section(t.text({ node }), 'Choices')).toEqual(['1. Approve (`approved`) — requires confirmation', '2. Accept anyway (`accept`) — requires confirmation,', '   note required', '3. Stop (`stop`)']);
+    expect(section(t.text({ node, sha: SHA, diff: t.diff }), 'Choices').slice(0, 2)).toEqual(['1. Approve (`approved`) — confirms commit 1a2b3c4d5e', '2. Accept anyway (`accept`) — requires confirmation,']);
+  });
+
+  it('tells every result once, and every step by a name that no other one has', () => {
+    const t = staged({ coder_1: 'Shared', coder_2: 'Shared', reader: 'coder_1' });
+    for (const id of ['coder_1', 'coder_2', 'reader']) t.ran(id, 1, 'done', 'The same words.');
+    const twice = t.from('coder_2');
+    const md = t.text({ arrivals: [t.from('coder_1'), twice, { ...twice, edge: 'another' }, t.from('reader'), t.from('coder_2', 1, 'done', { exhausted: true })] });
+    expect(section(md, 'Arrivals').filter((l) => l.startsWith('- '))).toEqual(['- coder_1 (iter 1) -> done', '- coder_2 (iter 1) -> done', '- reader (iter 1) -> done', '- coder_2 (iter 1) -> done (loop limit reached)']);
+
+    // An id that is the label of another step is no name for it either.
+    const agents = Object.entries({ alpha: 'Shared', beta: 'Shared', gamma: 'alpha' }).map(([id, label]) => coder(id, { label }));
+    const core = new RunCore(WorkflowSchema.parse({
+      version: 1, name: 't', nodes: [{ id: 'start', type: 'start' }, ...agents, { id: 'both', type: 'join' }, { id: 'gate', type: 'gate' }, { id: 'done', type: 'end' }],
+      edges: [...agents.flatMap(({ id }) => [{ from: 'start.out', to: id }, { from: `${id}.done`, to: 'both' }]), { from: 'both.out', to: 'gate' }, { from: 'gate.approved', to: 'done' }, { from: 'gate.rejected', to: 'done' }],
+    }));
+    for (const { id } of agents) core.node(id).history.push({ iter: 1, status: 'ok', verdicts: ['done'], summary: 'The same words.' } as never);
+    const all = gateText(core, t.paths, { node: core.def('gate') as GateNode, iter: 1, arrivals: [{ ...t.from('both', 1, 'out'), via: agents.map(({ id }) => t.from(id)) }], sha: null, diff: null, count: null, revision: 1, show: [] });
+    expect(section(all, 'Arrivals')).toEqual(['alpha', 'beta', 'gamma'].flatMap((x) => [`- ${x} (iter 1) -> done`, '  The same words.']));
+  });
+});
+
+/** The files of a waiting gate as gate.md, the Inspector and the viewer name them. */
+function surfaces(host: RunHost, id: string) {
+  const snap = host.snapshot();
+  const node = snap.nodes.find((x) => x.id === id)!;
+  const md = fs.readFileSync(path.join(host.paths.iterDir(id, node.iter), 'gate.md'), 'utf8');
+  const model = new StepInspectorModel({ snap, node, state: statesOf(snap, Date.now()).get(id), now: Date.now(), decision: new DecisionModel(snap, { node_id: id, iter: node.iter }), facts: new FactReader().of(snap) });
+  const named = (files: { name: string; path: string | null }[]) => files.filter((f) => f.name !== 'gate.md').map((f) => [f.name, f.path]);
+  const lines = section(md, 'Files');
+  const listed = lines.flatMap((l, i) => (l.startsWith('- ') && l.endsWith(':') ? [[l.slice(2, -1), lines[i + 1]!.trim()]] : []));
+  return { md, listed, inspector: named(model.files), viewer: named(model.pickOf(null).files), rows: model.rows(58).map((r) => r.l.map((p) => p.text).join('').trim()) };
+}
+
+describe('the files of a gate are the same ones, under the same names, in gate.md, the Inspector and the viewer', () => {
+  /** Two steps that are joined before a gate, which waits. */
+  async function joined(id: string, left: object, right: object, show: object[] = []) {
+    const { host } = await agentRun(path.join(tmp, id), id, {
+      version: 1, name: 'two',
+      nodes: [{ id: 'start', type: 'start' }, { id: 'left', ...left }, { id: 'right', ...right }, { id: 'both', type: 'join' }, { id: 'look', type: 'gate', show }, { id: 'done', type: 'end' }],
+      edges: [...['left', 'right'].map((to) => ({ from: 'start.out', to })), ...[['left', left], ['right', right]].map(([from, n]) => ({ from: `${from}.${(n as { type: string }).type === 'report' ? 'out' : 'done'}`, to: 'both' })), { from: 'both.out', to: 'look' }, { from: 'look.approved', to: 'done' }, { from: 'look.rejected', to: 'done' }],
+    }, new FakePanes());
+    for (const [step, n] of [['left', left], ['right', right]] as const) {
+      if ((n as { type: string }).type !== 'agent') continue;
+      await until(host, `${step} to work`, () => pending(host, step) && fs.existsSync(path.join(host.paths.iterDir(step, 1), 'input.json')));
+      fs.writeFileSync(path.join(host.paths.checkoutDir(step), `${step}.txt`), 'x\n');
+      fs.writeFileSync(path.join(host.paths.iterDir(step, 1), 'output.md'), `${step} is done.\n`);
+      finish(host, step, 1);
+    }
+    await until(host, 'the gate', () => pending(host, 'look') && fs.existsSync(path.join(host.paths.iterDir('look', 1), 'gate.md')));
+    const at = (step: string, base: string) => path.join(host.paths.iterDir(step, 1), base);
+    const all = surfaces(host, 'look');
+    host.dispose();
+    return { ...all, at };
+  }
+  const { id: _id, ...agent } = coder('x');
+
+  it('where it shows nothing of its own: the changes of both', async () => {
+    const t = await joined('none', agent, agent);
+    const files = ['left', 'right'].flatMap((s) => ['output.md', 'diff.patch'].map((b) => [`${s} · ${b}`, t.at(s, b)]));
+    expect(t.listed).toEqual(files);
+    expect(t.viewer).toEqual(files);
+    expect(t.inspector).toEqual(files);
+  }, 30_000);
+
+  it('where it shows the changes of one: not those of the other', async () => {
+    const t = await joined('one', agent, agent, [{ node: 'left', artifact: 'diff' }]);
+    const outputs = ['left', 'right'].map((s) => [`${s} · output.md`, t.at(s, 'output.md')]);
+    expect(t.listed).toEqual([['left (iter 1) diff', t.at('left', 'diff.patch')], ...outputs]);
+    expect(t.viewer).toEqual([['diff.patch', t.at('left', 'diff.patch')], ...outputs]);
+    expect(t.inspector).toEqual(t.viewer);
+  }, 30_000);
+
+  it('of two reports', async () => {
+    const t = await joined('reports', { type: 'report', template: 'l' }, { type: 'report', template: 'r' });
+    const files = ['left', 'right'].map((s) => [`${s} · report.md`, t.at(s, 'report.md')]);
+    expect(section(t.md, 'Arrivals')).toEqual(['- left (iter 1) -> out', '- right (iter 1) -> out']);
+    for (const named of [t.listed, t.viewer, t.inspector]) expect(named).toEqual(files);
+  }, 30_000);
+
+  it.each([['colours', 'Coder\x1b[0m', '\x1b[1mCoder\x1b[0m'], ['what has no width', 'Coder', 'Co\u200bder']])('by their folders where two labels differ only in %s', async (what, a, b) => {
+    const t = await joined(what.split(' ')[0]!, { ...agent, label: a }, { ...agent, label: b });
+    const files = ['left', 'right'].flatMap((s) => ['output.md', 'diff.patch'].map((x) => [`${s}/iter-1 · ${x}`, t.at(s, x)]));
+    for (const named of [t.listed, t.viewer, t.inspector]) expect(named).toEqual(files);
+    for (const [name] of files) expect(t.rows).toContain(name);
+    expect(JSON.stringify([t.listed, t.viewer, t.inspector, t.rows, t.md])).not.toMatch(/\\u001b|\x1b/);
+  }, 30_000);
 });
 
 describe('at the gates of a run', () => {
@@ -420,6 +539,39 @@ Tests at this SHA: ${tests}
     await expect(host.gateDecide('land_gate', 2, 'approved', null)).rejects.toThrow('moved since this gate opened');
     const moved = git(repo, 'rev-parse', host.paths.integrationBranch);
     expect(read(host, 'land_gate', 2)).toBe(text(moved, commits + 1, 'not run', 'Review refreshed — recheck current diff.\n'));
+    host.dispose();
+  }, 60_000);
+
+  it('says that a step before it was completed by hand, also where there is nothing to land', async () => {
+    const { host } = await agentRun(path.join(tmp, 'hand'), 'hand', {
+      version: 1, name: 'hand',
+      nodes: [{ id: 'start', type: 'start' }, coder('planner', { workspace: 'scratch' }), { id: 'plan_gate', type: 'gate' }, { id: 'done', type: 'end' }],
+      edges: [{ from: 'start.out', to: 'planner' }, { from: 'planner.done', to: 'plan_gate' }, { from: 'plan_gate.approved', to: 'done' }, { from: 'plan_gate.rejected', to: 'done' }],
+    }, new FakePanes());
+    await until(host, 'the planner', () => pending(host, 'planner') && fs.existsSync(path.join(host.paths.iterDir('planner', 1), 'input.json')));
+    fs.writeFileSync(path.join(host.paths.iterDir('planner', 1), 'output.md'), 'A draft.\n');
+    await recover(host, 'planner', 'complete', { port: 'done' });
+    await until(host, 'the gate', () => pending(host, 'plan_gate') && fs.existsSync(path.join(host.paths.iterDir('plan_gate', 1), 'gate.md')));
+    expect(read(host, 'plan_gate', 1)).toMatch(/^# Gate plan_gate \(iter 1\)\n\nOverride: manual_complete planner\n  completed manually via port done\n\n## Arrivals\n- planner /);
+    host.dispose();
+  }, 30_000);
+
+  it('a landing whose commit is gone says so, and nobody is led to the diff of it', async () => {
+    const { repo, host } = await run('gone');
+    await round(host, 1, 'pass');
+    await until(host, 'the land gate', () => pending(host, 'land_gate') && fs.existsSync(path.join(host.paths.iterDir('land_gate', 1), 'gate.md')));
+    const diff = host.paths.integrationDiff;
+    expect(read(host, 'land_gate', 1)).toContain(diff);
+    expect(surfaces(host, 'land_gate').viewer.map(([, f]) => f)).toContain(diff);
+    git(repo, 'update-ref', '-d', `refs/heads/${host.paths.integrationBranch}`);
+    await expect(host.gateDecide('land_gate', 1, 'approved', null)).rejects.toThrow('moved since this gate opened (now none)');
+    const { md, viewer } = surfaces(host, 'land_gate');
+    expect(md).toMatch(/^# Gate land_gate \(iter 1\)\n\nReview refreshed — recheck current diff\.\nIntegration diff: unavailable \(no integration commit\)\n\n## Arrivals\n/);
+    expect(md).toContain('\n1. Approve (`approved`) — requires confirmation\n');
+    expect(section(md, 'Files')[0]).toBe('- integration diff: unavailable');
+    expect(md).not.toContain(diff);
+    expect(viewer.map(([, f]) => f)).not.toContain(diff);
+    expect(fs.existsSync(diff)).toBe(false);
     host.dispose();
   }, 60_000);
 });

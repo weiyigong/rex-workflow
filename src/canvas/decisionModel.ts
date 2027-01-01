@@ -467,10 +467,12 @@ export function diffWord(d: DiffStatus | null): string | null {
 function excerpt(review: string): string[] {
   const out: string[] = [];
   let skip = false;
+  let title = false; // a long one goes on in the next line
   for (const line of review.split('\n')) {
+    title = line.startsWith('# ') || (title && !!line.trim());
     if (line.startsWith('## ')) skip = /^## (Review|Choices|Previous decision|Files)\b/.test(line);
-    if (skip || /^#{1,2} /.test(line) || /^ +- (output|diff|log|human note): \//.test(line) || line.trim() === 'handoff:') continue;
-    const text = line.replace(/\*\*|`/g, '').replace(/\b([0-9a-f]{10})[0-9a-f]{30}\b/g, '$1').replace(/^ {4}/, '  ').trimEnd();
+    if (skip || title || line.startsWith('## ') || /^ +- (output|diff|log|human note): \//.test(line) || line.trim() === 'handoff:') continue;
+    const text = line.replace(/\*\*|`/g, '').replace(/\b([0-9a-f]{10})(?:[0-9a-f]{30}|[0-9a-f]{54})\b/g, '$1').replace(/^ {4}/, '  ').trimEnd();
     if (text) out.push(text);
   }
   return out;

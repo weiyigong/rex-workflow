@@ -2160,10 +2160,14 @@ export class RunHost {
     try {
       return saveDiff(this.paths.integrationDiff, await diffRange(this.paths.repo, base_sha, head_sha), base_sha, head_sha);
     } catch (e) {
-      makeRoom(this.paths.integrationDiff);
-      fs.rmSync(this.paths.integrationDiff, { force: true });
+      this.dropDiff();
       return { status: 'failed', base_sha, head_sha, error: (e as Error).message.trim().split('\n').slice(0, 3).join(' ') };
     }
+  }
+
+  private dropDiff(): void {
+    makeRoom(this.paths.integrationDiff);
+    fs.rmSync(this.paths.integrationDiff, { force: true });
   }
 
   /** Write gate.md (and the pinned integration diff) for a pending gate. */
@@ -2175,9 +2179,11 @@ export class RunHost {
     const landing = this.core.graph.landingChoices(node).length > 0;
     let diff: DiffStatus | null = null;
     let count: number | null = null;
-    if (sha && (landing || node.show.includes('integration_diff'))) {
-      diff = await this.makeDiff(base, sha);
-      count = await commitCount(this.paths.repo, base, sha).catch(() => null);
+    if (landing || node.show.includes('integration_diff')) {
+      if (sha) {
+        diff = await this.makeDiff(base, sha);
+        count = await commitCount(this.paths.repo, base, sha).catch(() => null);
+      } else this.dropDiff(); // of a commit that is not there any more
     }
     const review: GateReview = { sha, base_sha: base, revision: (this.reviewOf(node.id, iter)?.revision ?? 0) + 1, diff };
     writeFileAtomic(path.join(iterDir, 'gate.md'), gateText(this.core, this.paths, { node, iter, arrivals, sha, diff, count, revision: review.revision, show: this.gateShowFiles(node) }));

@@ -195,8 +195,11 @@ describe.skipIf(!ok)('M2b acceptance (isolated Rex server)', () => {
     expect((acts('review_gate')[0] as { arrivals: { exhausted?: boolean }[] }).arrivals[0]!.exhausted).toBe(true);
     // accept has confirm: true → engine asks first.
     expect(decide(e, runId, 'review_gate', 'accept').ok).toBe(false);
+    const gateMd = (gate: string) => fs.readFileSync(path.join(runDir(e, runId), 'nodes', gate, 'iter-1', 'gate.md'), 'utf8').replace(/\s+/g, ' ');
+    expect(gateMd('review_gate')).toContain(' 2. Accept diffs & integrate anyway (`accept`) — requires confirmation, note optional 3. ');
     decideLanding(e, runId, 'review_gate', 'accept');
     await pending(e, runId, 'test_gate');
+    expect(gateMd('test_gate')).toContain(' 3. Override & proceed to land gate (`override`) — requires confirmation, note required 4. ');
     const ov1 = decideLanding(e, runId, 'test_gate', 'override', 'flaky CI, verified by hand');
     await pending(e, runId, 'land_gate');
     expect(events(e, runId).find((x) => x.t === 'gate_decided' && x.node === 'test_gate')).toMatchObject({ overrides: [{ kind: 'test_override', node: 'test_gate', sha: ov1.sha, note: 'flaky CI, verified by hand' }] });
