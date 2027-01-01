@@ -1,4 +1,5 @@
 /** How the files of a run are called, in the file viewer, the Step Inspector and gate.md alike: one name for one file, wherever somebody reads it. */
+import { plainText } from './text.ts';
 
 /** `owner`: the label of the step that it is of. `folder`: what tells it from the rest when its owner does not. */
 export interface OwnedFile {
@@ -20,13 +21,16 @@ export const shownBase = (type: string | undefined, artifact: 'output' | 'diff' 
 
 /** Names that tell `files` apart. Where two have one name, it says first whose they are: Rex cuts a long one at its end. */
 export function namesOf(files: readonly OwnedFile[]): string[] {
-  const alone = (names: readonly string[], name: string) => names.filter((x) => x === name).length === 1;
-  const bases = files.map((f) => f.base);
-  const whose = files.map(({ base, owner, iter }) => {
-    const of = owner?.replace(/\s+/g, ' ').trim();
-    return alone(bases, base) || !of ? base : `${of}${iter > 1 ? ` · i${iter}` : ''} · ${base}`;
+  const shown = (text: string) => plainText(text).replace(/\s+/g, ' ').trim();
+  // Two names that look the same are one name here, whatever else is in them.
+  const seen = (name: string) => name.replace(/\p{Default_Ignorable_Code_Point}/gu, '').normalize('NFC');
+  const alone = (names: readonly string[], name: string) => names.filter((x) => seen(x) === seen(name)).length === 1;
+  const bases = files.map((f) => shown(f.base));
+  const whose = files.map(({ owner, iter }, i) => {
+    const of = shown(owner ?? '');
+    return alone(bases, bases[i]!) || !seen(of) ? bases[i]! : `${of}${iter > 1 ? ` · i${iter}` : ''} · ${bases[i]}`;
   });
-  return whose.map((name, i) => (alone(whose, name) ? name : `${files[i]!.folder} · ${files[i]!.base}`));
+  return whose.map((name, i) => (alone(whose, name) ? name : `${shown(files[i]!.folder)} · ${bases[i]}`));
 }
 
 const WORDS = new Map([['output.md', 'output'], ['diff.patch', 'diff'], ['shell.log', 'log'], ['report.md', 'report'], ['feedback.md', 'feedback']]);

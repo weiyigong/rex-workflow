@@ -3,6 +3,10 @@
  * (CSI ? 2026). Never emits CSI 2J (M0-4: it deletes all Kitty images); a full repaint rewrites
  * every cell instead.
  */
+import { plainText } from '../schema/text.ts';
+
+export { plainText };
+
 export interface Style {
   fg?: string | null; // SGR color fragment, e.g. "38;2;r;g;b" or "33"
   bg?: string | null;
@@ -94,13 +98,6 @@ const ASCII = /^[\x20-\x7e]*$/;
 export function graphemes(s: string): string[] {
   if (ASCII.test(s)) return s.split('');
   return Array.from(SEG.segment(s), (x) => x.segment);
-}
-
-const ESCAPES = /(?:\x1b[\]P^_X]|[\x9d\x90\x9e\x9f\x98])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?|\x1b[ -/]*[0-~]?/g;
-
-/** Text from a program without its colours and other escape sequences: what is left has the width it will be drawn with. */
-export function plainText(s: string): string {
-  return /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(s) ? s.replace(ESCAPES, '').replace(/\r\n?/g, '\n').replace(/\t/g, ' ').replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '') : s;
 }
 
 /** Replace C0/C1 control characters (incl. ESC, CR, LF, DEL) so they never reach the terminal raw. */

@@ -125,7 +125,7 @@ describe('the workflow that a run froze', () => {
     freeze({ nodes: [{ id: 'review_gate', type: 'gate', show: [{ node: 'planner', artifact: 'diff' }] }] });
     const r = run();
     const long = 'The coder who writes the whole of the';
-    for (const [id, label] of [['coder_1', 'Coder'], ['coder_2', ' Coder\n'], ['planner', `${long} front`], ['reviewer', `${long} back`]] as const) r.node(id).label = label;
+    for (const [id, label] of [['coder_1', 'Coder'], ['coder_2', '\x1b[1m Coder\x1b[0m\n'], ['planner', `${long} front`], ['reviewer', `${long} back`]] as const) r.node(id).label = label;
     const files = ['coder_1/iter-4', 'coder_2/iter-4', 'reviewer/iter-4'].map((f) => put(`nodes/${f}/diff.patch`, PATCH));
     Object.assign(r.node('review_gate'), { artifact: put('nodes/review_gate/iter-1/gate.md', ''), artifacts: files });
     const model = page(r, 'review_gate');
