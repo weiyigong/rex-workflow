@@ -4,6 +4,7 @@
  * screen, no files and no Rex in here, so every host shows the same.
  */
 import { attentionReason, isQuiet } from '../schema/attention.ts';
+import { type OwnedFile, folderOf, namesOf as fileNames, shownBase, stepFile } from '../schema/fileNames.ts';
 import { type DeliveryKind, type EdgeDelivery, type NodeView, type RunSnapshot, orderedArtifacts } from '../schema/ipc.ts';
 import { displayCommand } from '../schema/shell.ts';
 import { signalHelp } from '../schema/signal.ts';
@@ -62,6 +63,8 @@ export interface ViewerNote {
 type Edge = RunSnapshot['edges'][number];
 /** An edge into a join, and the step that it comes from. */
 interface Feed { e: Edge; from: NodeView }
+/** A file before it has its name. `whose`: say whose it is beside the name, where that does not. `size`: said where there is nothing else to say. */
+interface Found extends OwnedFile { path: string | null; note: string; whose?: boolean; size?: string }
 
 const TYPE_WORDS: Record<string, string> = { gate: 'decision', shell: 'script', wait: 'wait' };
 const base = (file: string) => file.slice(file.lastIndexOf('/') + 1);
@@ -97,36 +100,29 @@ export class StepInspectorModel {
   private readonly o: InspectorInput;
   private readonly facts: RunFacts;
   readonly node: NodeView;
+  /** All of its files, also those that nobody can open, under names that tell them apart. */
   readonly files: StepFile[];
 
   constructor(o: InspectorInput) {
     this.o = o;
     this.node = o.node;
     this.facts = o.facts ?? NO_FACTS;
-    this.files = this.filesOf();
+    const found = this.filesOf();
+    const names = fileNames(found);
+    this.files = found.map((f, i) => {
+      const owner = f.whose && names[i] === f.base ? f.owner : null;
+      return { name: names[i]!, note: [owner, f.note || (owner ? '' : f.size)].filter(Boolean).join('  '), path: f.path };
+    });
   }
 
   /**
-   * All that there is to read of the step, under names that tell them apart, and which of it `item` is (without one, the
-   * first; for a decision that is the first that it is about). -1: `wanted` is not there any more, and nothing else is to
-   * take its place.
+   * All that there is to read of the step, and which of it `item` is (without one, the first; for a decision that is the
+   * first that it is about). -1: `wanted` is not there any more, and nothing else is to take its place.
    */
   pickOf(item: string | null): { files: StepFile[]; index: number; wanted: string | null } {
-    const files = this.named();
+    const files = this.files.filter((f) => f.path !== null);
     const wanted = (item ? fileOf(item) : this.o.decision?.evidence[0]?.file) ?? files[0]?.path ?? null;
     return { files, index: files.findIndex((f) => f.path === wanted), wanted };
-  }
-
-  /** The files that can be opened. Where two have one name, it says first whose they are: Rex cuts a long one at its end. */
-  private named(): StepFile[] {
-    const files = this.files.filter((f) => f.path !== null);
-    const alone = (all: StepFile[], f: StepFile) => all.filter((x) => x.name === f.name).length === 1;
-    const whose = files.map((f) => {
-      const [, id, iter] = IN_STEP.exec(f.path!) ?? [];
-      const of = this.o.snap.nodes.find((n) => (id ? n.id === id : n.artifact === f.path))?.label ?? id;
-      return alone(files, f) || !of ? f : { ...f, name: `${of}${iter && iter !== '1' ? ` · i${iter}` : ''} · ${f.name}` };
-    });
-    return whose.map((f) => (alone(whose, f) ? f : { ...f, name: `${f.path!.split('/').slice(-3, -1).join('/')} · ${f.name}` }));
   }
 
   rows(w: number, o: { textRows?: number; active?: boolean; using?: ControlId | null } = {}): Row<ItemId>[] {
@@ -214,7 +210,7 @@ export class StepInspectorModel {
 
   // --- files -------------------------------------------------------------------
 
-  private filesOf(): StepFile[] {
+  private filesOf(): Found[] {
     const { decision, snap } = this.o;
     const n = this.node;
     if (decision) {
@@ -226,43 +222,42 @@ export class StepInspectorModel {
     own.sort((a, b) => Number(base(a) === 'prompt.md') - Number(base(b) === 'prompt.md'));
     const out = own.filter((f) => this.facts === NO_FACTS || this.facts.file(f)).map((f) => this.told(f, false));
     const main = MAIN[n.type];
-    if (main && !n.artifact && !n.refused_artifacts?.some((r) => base(r.file) === main)) out.unshift({ name: main, note: n.iter && !n.finished_at ? 'not written yet' : n.started_at && n.finished_at ? 'none' : 'not run yet', path: null });
-    if (snap.state === 'ended' && this.facts.summary && (n.type === 'report' || n.type === 'end')) out.push({ name: base(this.facts.summary), note: 'of the run', path: this.facts.summary });
+    if (main && !n.artifact && !n.refused_artifacts?.some((r) => base(r.file) === main)) out.unshift(unwritten(main, n, n.iter && !n.finished_at ? 'not written yet' : n.started_at && n.finished_at ? 'none' : 'not run yet'));
+    if (snap.state === 'ended' && this.facts.summary && (n.type === 'report' || n.type === 'end')) out.push({ ...unwritten(base(this.facts.summary), null, 'of the run'), path: this.facts.summary });
     return out;
   }
 
   /** `whose`: also say which step it is of. */
-  private told(file: string, whose: boolean): StepFile {
+  private told(file: string, whose: boolean): Found {
     const { snap, viewer } = this.o;
     const name = base(file);
-    const id = IN_STEP.exec(file)?.[1];
-    const owner = snap.nodes.find((n) => (id ? n.id === id : n.artifact === file && n.id !== this.node.id));
+    const [, id, iter] = IN_STEP.exec(file) ?? [];
+    const owner = snap.nodes.find((n) => (id ? n.id === id : n.artifact === file));
     const fact = this.facts.file(file);
-    if (!fact && this.facts !== NO_FACTS) return { name, note: 'not there any more', path: null };
-    if (fact?.denied) return { name, note: fact.denied, path: null };
-    const of = whose && owner && owner.id !== this.node.id ? owner.label : '';
-    const lines = fact?.lines ? `+${fact.lines.added} −${fact.lines.removed}` : '';
+    const found = { base: name, owner: owner?.label ?? id ?? null, iter: Number(iter ?? 1), folder: folderOf(file) };
+    if (!fact && this.facts !== NO_FACTS) return { ...found, note: 'not there any more', path: null };
+    if (fact?.denied) return { ...found, note: fact.denied, path: null };
     // First of all, as also a file that is still written may be behind in the viewer: Rex refused to read it again.
-    const what = viewer?.file === file && viewer.behind ? 'changed · open again'
+    const note = viewer?.file === file && viewer.behind ? 'changed · open again'
       : isWritten(snap, file) ? 'writing'
       : name === 'gate.md' ? 'summary'
       : name === 'prompt.md' ? 'its task'
-      : lines || (of ? '' : fact ? sizeOf(fact.size) : '');
-    return { name, note: [of, what].filter(Boolean).join('  '), path: file };
+      : fact?.lines ? `+${fact.lines.added} −${fact.lines.removed}` : '';
+    return { ...found, note, whose: whose && !!owner && owner.id !== this.node.id, size: fact ? sizeOf(fact.size) : '', path: file };
   }
 
   /** What the gate is to show, but no step has made yet. */
-  private missing(there: ReadonlySet<string>): StepFile[] {
-    const out: StepFile[] = [];
+  private missing(there: ReadonlySet<string>): Found[] {
+    const out: Found[] = [];
     const def = this.facts.step(this.node.id);
-    if (def && ![...there].some((f) => base(f) === 'gate.md')) out.push({ name: 'gate.md', note: 'not written yet', path: null });
+    if (def && ![...there].some((f) => base(f) === 'gate.md')) out.push(unwritten('gate.md', null, 'not written yet'));
     for (const s of def?.show ?? []) {
       const n = typeof s === 'string' ? null : this.o.snap.nodes.find((x) => x.id === s.node);
       const what = typeof s === 'string' ? 'diff' : (s.artifact ?? 'output');
-      const file = typeof s === 'string' ? 'integration.diff' : what === 'diff' ? 'diff.patch' : what === 'log' ? 'shell.log' : (SHOWN[n?.type ?? ''] ?? 'output.md');
+      const file = typeof s === 'string' ? 'integration.diff' : shownBase(n?.type, what);
       if ([...there].some((f) => base(f) === file && (!n || f.includes(`/nodes/${n.id}/`)))) continue;
-      const note = n?.iter ? 'none' : 'not run yet';
-      out.push({ name: file, note: [n?.label, note].filter(Boolean).join('  '), path: null });
+      const it = { ...unwritten(file, n, n?.iter ? 'none' : 'not run yet'), whose: true };
+      if (!out.some((x) => x.base === it.base && x.folder === it.folder)) out.push(it);
     }
     return out;
   }
@@ -446,8 +441,8 @@ export class StepInspectorModel {
   }
 }
 
-/** What `show` means by the output of a step, as the daemon has it (engine/render.ts, `nodeInfo`): of a script not its log. */
-const SHOWN: Record<string, string> = { report: 'report.md', gate: 'feedback.md' };
+/** A file that is not there, of step `n`. */
+const unwritten = (name: string, n: NodeView | null | undefined, note: string): Found => ({ ...(n ? stepFile(n.id, n.label, n.iter, name) : { base: name, owner: null, iter: 1, folder: '' }), note, path: null });
 /** `<step>` and `<iteration>` of a file that a step left. */
 const IN_STEP = /\/nodes\/([^/]+)\/iter-(\d+)\/[^/]+$/;
 /** The path of the file that an item stands for. */

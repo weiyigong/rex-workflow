@@ -91,12 +91,52 @@ describe('the workflow that a run froze', () => {
   it('names what a gate is to show as the daemon does: a script by its output or its log, a gate by its feedback', () => {
     freeze({ nodes: Object.entries(NODES).map(([id, n]) => ({ id, ...n })) });
     const files = () => page(run(), 'review_gate').files.map((f) => `${f.name}: ${f.note}`);
-    expect(files()).toEqual(['gate.md: not written yet', 'integration.diff: not run yet', 'output.md: script  not run yet', 'shell.log: script  not run yet', 'feedback.md: plan_gate  none', 'report.md: report  not run yet', 'diff.patch: coder_1  none', 'output.md: coder_2  none']);
+    expect(files()).toEqual(['gate.md: not written yet', 'integration.diff: not run yet', 'script · output.md: not run yet', 'shell.log: script  not run yet', 'feedback.md: plan_gate  none', 'report.md: report  not run yet', 'diff.patch: coder_1  none', 'coder_2 · i4 · output.md: none']);
     const r = run();
     Object.assign(r.node('review_gate'), { artifacts: [put('nodes/script/iter-1/output.md', 'x'), put('nodes/plan_gate/iter-1/feedback.md', 'y'), put('integration.diff', PATCH)] });
     const now = page(r, 'review_gate').files;
-    expect(now.filter((f) => f.path).map((f) => f.name)).toEqual(['output.md', 'feedback.md', 'integration.diff']);
-    expect(now.filter((f) => !f.path).map((f) => f.name)).toEqual(['gate.md', 'shell.log', 'report.md', 'diff.patch', 'output.md']);
+    expect(now.filter((f) => f.path).map((f) => f.name)).toEqual(['script · output.md', 'feedback.md', 'integration.diff']);
+    expect(now.filter((f) => !f.path).map((f) => f.name)).toEqual(['gate.md', 'shell.log', 'report.md', 'diff.patch', 'coder_2 · i4 · output.md']);
+  });
+
+  it('tells files of one name apart by whose they are, also those that are refused, gone or not written yet, and under the same names for the viewer', () => {
+    const show = ['coder_1', 'coder_2', 'coder_3', 'script', 'script'].map((node) => ({ node, artifact: node === 'script' ? 'output' : 'diff' }));
+    freeze({ nodes: [{ id: 'review_gate', type: 'gate', show: [...show, { node: 'plan_gate' }] }] });
+    const r = run();
+    r.snap.nodes.push({ id: 'coder_3', type: 'agent', label: 'coder_3', status: 'not reached', iter: 0 } as never);
+    const [one, two] = [put('nodes/coder_1/iter-4/diff.patch', PATCH), put('nodes/coder_2/iter-4/diff.patch', PATCH)];
+    const out = put('nodes/coder_1/iter-4/output.md', 'x'.repeat(2100));
+    Object.assign(r.node('review_gate'), { artifacts: [one, two, out, put('nodes/plan_gate/iter-1/feedback.md', 'y')] });
+    const told = () => page(r, 'review_gate').files.map((f) => `${f.name}: ${f.note}`);
+    expect(told()).toEqual([
+      'coder_1 · i4 · diff.patch: +2 −1', 'coder_2 · i4 · diff.patch: +2 −1', 'coder_1 · i4 · output.md: 2.1k', 'feedback.md: plan_gate',
+      'gate.md: not written yet', 'coder_3 · diff.patch: not run yet', 'script · output.md: not run yet',
+    ]);
+    const model = page(r, 'review_gate');
+    expect(model.pickOf(null).files).toEqual(model.files.slice(0, 4));
+    // Whatever takes the place of one, the name of the other stays.
+    fs.rmSync(one);
+    fs.rmSync(two);
+    link('nodes/coder_2/iter-4/diff.patch', '/etc/hosts');
+    expect(told().slice(0, 2)).toEqual(['coder_1 · i4 · diff.patch: not there any more', `coder_2 · i4 · diff.patch: ${OUTSIDE}`]);
+  });
+
+  it('goes by the folder where two steps have one label, and never cuts a name in a narrow Inspector', () => {
+    freeze({ nodes: [{ id: 'review_gate', type: 'gate', show: [{ node: 'planner', artifact: 'diff' }] }] });
+    const r = run();
+    const long = 'The coder who writes the whole of the';
+    for (const [id, label] of [['coder_1', 'Coder'], ['coder_2', ' Coder\n'], ['planner', `${long} front`], ['reviewer', `${long} back`]] as const) r.node(id).label = label;
+    const files = ['coder_1/iter-4', 'coder_2/iter-4', 'reviewer/iter-4'].map((f) => put(`nodes/${f}/diff.patch`, PATCH));
+    Object.assign(r.node('review_gate'), { artifact: put('nodes/review_gate/iter-1/gate.md', ''), artifacts: files });
+    const model = page(r, 'review_gate');
+    expect(model.files.map((f) => f.name)).toEqual(['gate.md', 'coder_1/iter-4 · diff.patch', 'coder_2/iter-4 · diff.patch', `${long} back · i4 · diff.patch`, `${long} front · diff.patch`]);
+    const rows = model.rows(36);
+    const text = (ps: { text: string }[] = []) => ps.map((p) => p.text).join('');
+    const of = rows.filter((x) => x.id === `see:${files[2]}`);
+    expect(of.map((x) => text(x.l)).join(' ').replace(/\s+/g, ' ').trim()).toBe(`${long} back · i4 · diff.patch`);
+    expect(of.every((x) => x.l.every((p) => p.text.length <= 36))).toBe(true);
+    expect(text(of.at(-1)!.r)).toBe('+2 −1');
+    expect(rows.filter((x) => text(x.l).includes('front'))[0]!.id).toBeUndefined();
   });
 });
 

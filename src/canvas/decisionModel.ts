@@ -5,6 +5,7 @@
  * (node, iter) it was opened on, of the one run: another run may get the same id once the first is deleted.
  */
 import { attentionNode } from '../schema/attention.ts';
+import { wordOf } from '../schema/fileNames.ts';
 import { roundLimit } from '../schema/rounds.ts';
 import { type AuditRoute, type ConfirmInfo, type DiffStatus, type EdgeDelivery, type FocusTarget, type IpcMethods, type NodeView, type RunSnapshot, orderedArtifacts } from '../schema/ipc.ts';
 
@@ -269,8 +270,7 @@ export class DecisionModel {
     if (base === 'gate.md') return 'Review file';
     if (base === 'integration.diff') return 'Integration diff';
     const at = /\/nodes\/([^/]+)\/iter-(\d+)\/[^/]+$/.exec(file);
-    const what = { 'output.md': 'output', 'diff.patch': 'diff', 'shell.log': 'log', 'report.md': 'report', 'feedback.md': 'feedback' }[base] ?? base;
-    return at ? `${this.labelOf(at[1]!)} ${what}${at[2] === '1' ? '' : ` · iter ${at[2]}`}` : base;
+    return at ? `${this.labelOf(at[1]!)} ${wordOf(base)}${at[2] === '1' ? '' : ` · iter ${at[2]}`}` : base;
   }
 
   get summary(): string[] {

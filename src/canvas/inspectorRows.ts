@@ -42,8 +42,12 @@ export interface StepFile {
   path: string | null;
 }
 
-export const fileRow = <Id extends string>(f: StepFile, w: number, id: Id): Row<Id>[] =>
-  pair([piece(`  ${clip(f.name, w - 2)}`, f.path === null ? 'dim' : 'fg')], f.note ? [piece(clip(f.note, w - 2), 'dim')] : [], w, f.path === null ? undefined : id);
+/** The whole name, on as many rows as it takes: cut, two files of steps with long names would look the same. */
+export function fileRow<Id extends string>(f: StepFile, w: number, id: Id): Row<Id>[] {
+  const of = f.path === null ? undefined : id;
+  const all = linesOf(f.name, w - 2).map((t) => piece(`  ${t}`, f.path === null ? 'dim' : 'fg'));
+  return [...all.slice(0, -1).map((p): Row<Id> => ({ l: [p], ...(of === undefined ? {} : { id: of }) })), ...pair([all.at(-1) ?? piece('')], f.note ? [piece(clip(f.note, w - 2), 'dim')] : [], w, of)];
+}
 
 /** Blank rows only where there is room for all of them. */
 export function squeeze<R extends Row>(rows: readonly R[], h: number): R[] {

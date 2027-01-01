@@ -330,5 +330,5 @@ it('the model reads nothing but the schema, so it runs in any host', () => {
     expect(fs.readFileSync(file, 'utf8')).not.toMatch(/\b(process|require|globalThis)\b\.?|import\(/);
   };
   check(path.resolve('src/canvas/decisionModel.ts'));
-  expect(checked.size).toBe(4);
+  expect(checked.size).toBe(5);
 });
