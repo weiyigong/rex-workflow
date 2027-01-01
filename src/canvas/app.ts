@@ -560,8 +560,7 @@ export class CanvasApp {
   /** The user, or somebody for them, picked one of the files of the step in use. */
   openFile(file: string): Promise<Opened> {
     const n = this.selected();
-    if (n && isWithheld(n, file)) return Promise.resolve(this.refuse(n.label, file, WITHHELD));
-    return n ? this.pickFile(n.label, this.inspect(n).pickOf(null).files, file) : Promise.resolve(this.fail('pick a step first'));
+    return n ? this.pickFile(n, this.inspect(n).pickOf(null).files, file) : Promise.resolve(this.fail('pick a step first'));
   }
 
   /** Somebody asked for a file that is not to be opened. Said where any other refusal is, and no earlier pick may say something else later. */
@@ -2102,8 +2101,7 @@ export class CanvasApp {
     if (!n || !this.snap) return { status: 'failed', message: 'no step is selected' };
     this.facts.refresh(); // what is there now, not at the last frame
     const { files, wanted } = this.inspect(n, this.runNow(), decision).pickOf(item);
-    if (wanted && isWithheld(n, wanted)) return this.refuse(n.label, wanted, WITHHELD);
-    return this.pickFile(n.label, files, wanted, alone);
+    return this.pickFile(n, files, wanted, alone);
   }
 
   /** Rex's own file viewer, beside this canvas. The sample has none: what it shows is gone with it. */
@@ -2132,21 +2130,23 @@ export class CanvasApp {
   }
 
   /** The user picked the file at `wanted`, to read it among `files`. If that is gone, or not to be read, no other one takes its place. */
-  private async pickFile(step: string, files: readonly StepFile[], wanted: string | null, alone?: string): Promise<Opened> {
+  private async pickFile(n: NodeView, files: readonly StepFile[], wanted: string | null, alone?: string): Promise<Opened> {
+    const step = n.label;
+    const check = this.checkOf(n);
     const turn = ++this.picks;
     const from = this.mode;
     if (wanted === null) return this.fail('nothing to view yet');
     const name = `${path.basename(wanted)} of ${step}`;
     const merged: Opened = { status: 'merged', message: `${name}: something else was opened meanwhile` };
-    const no = this.denied(wanted);
+    const no = this.denied(wanted, false, check);
     if (no) return this.refuse(step, wanted, no);
-    const items = files.flatMap((f) => (f.path !== null && !this.denied(f.path) ? [{ name: f.name, path: f.path }] : []));
+    const items = files.flatMap((f) => (f.path !== null && !this.denied(f.path, false, check) ? [{ name: f.name, path: f.path }] : []));
     const at = items.findIndex((f) => f.path === wanted);
     if (at < 0) return this.refuse(step, wanted, GONE);
     const viewer = this.fileViewer();
     let why = '';
     if (viewer) {
-      const r = await viewer.pick({ step, items, index: at });
+      const r = await viewer.pick({ step, items, index: at, check });
       if (this.closed) return merged;
       if (r.status === 'shown' && turn === this.picks) this.message = null;
       if (r.status !== 'unavailable') {
@@ -2157,7 +2157,7 @@ export class CanvasApp {
       if (turn !== this.picks) return merged; // another file was asked for meanwhile
       why = r.why;
     }
-    const opened = await this.openFiles(step, alone ?? step, alone === undefined ? [...items.slice(at), ...items.slice(0, at)].map((f) => f.path) : [wanted], from, turn);
+    const opened = await this.openFiles(step, alone ?? step, alone === undefined ? [...items.slice(at), ...items.slice(0, at)].map((f) => f.path) : [wanted], from, turn, check);
     if (why && !this.closed && !this.message && turn === this.picks) this.flash(`no file viewer: ${why}`, true);
     return opened ?? merged;
   }
@@ -2175,17 +2175,27 @@ export class CanvasApp {
     return checkFile(file, runRoot(this.snap!, this.simulated));
   }
 
+  /** The same for a file that is opened as one of `n`, which the daemon may withhold there. As of the moment of each look: Rex takes its time to open one. */
+  private checkOf(n: NodeView): (file: string) => FileCheck {
+    return (file) => (isWithheld(this.node(n.id) ?? n, file) ? { status: 'denied', why: WITHHELD } : this.check(file));
+  }
+
   /** Why a file is not to be opened; null if it can be. `self`: by a program of this user, not by Rex, which says itself what it cannot read. */
-  private denied(file: string, self = false): string | null {
-    const at = this.check(file);
+  private denied(file: string, self = false, check = (f: string) => this.check(f)): string | null {
+    const at = check(file);
     if (at.status === 'ok') return self && !canRead(at.real) ? NOT_READABLE : null;
     return at.status === 'gone' ? GONE : at.why;
   }
 
   /** Without a file viewer: `wanted`, the picked one first, in a pager or in the canvas. Null: that is not wanted any more. */
-  private async openFiles(step: string, label: string, wanted: string[], from: Mode, turn: number): Promise<Opened | null> {
+  private async openFiles(step: string, label: string, wanted: string[], from: Mode, turn: number, check: (file: string) => FileCheck): Promise<Opened | null> {
     const picked = wanted[0]!;
-    const no = this.denied(picked, true);
+    /** Of the others, what is not to be read says so in its place. Only what is withheld has nothing to say. */
+    const given = () => wanted.filter((f) => {
+      const at = check(f);
+      return at.status !== 'denied' || at.why !== WITHHELD;
+    });
+    const no = this.denied(picked, true, check);
     if (no) return this.refuse(step, picked, no);
     const { self } = this;
     const shown: Opened = { status: 'shown', message: `${path.basename(picked)} of ${step}` };
@@ -2200,10 +2210,10 @@ export class CanvasApp {
         await openFloatingPane(this.rex, self, () => {
           // Rex took its time, and the files may be others by now.
           if (over()) throw new Error('something else was opened meanwhile');
-          const late = this.denied(picked, true);
+          const late = this.denied(picked, true, check);
           if (late) throw new Error(late);
           // Copies: the pager opens them later, and follows whatever is there by then. Each is in its place, or why it is not.
-          copy = copyForPager(wanted, runRoot(this.snap!, this.simulated));
+          copy = copyForPager(given(), runRoot(this.snap!, this.simulated));
           return { label: `view ${label}`, argv: ['/bin/sh', '-c', PAGER_COPY_SH, 'sh', copy.dir, ...copy.names], ...(env ? { env } : {}), cwd: copy.dir };
         });
         return shown;
@@ -2213,10 +2223,10 @@ export class CanvasApp {
       }
     }
     if (over()) return null;
-    const late = this.denied(picked, true);
+    const late = this.denied(picked, true, check);
     if (late) return this.refuse(step, picked, late);
     if (this.mode !== from) return null;
-    this.cover({ kind: 'file', view: new FileView(label, wanted, runRoot(this.snap!, this.simulated)), back: from });
+    this.cover({ kind: 'file', view: new FileView(label, given(), runRoot(this.snap!, this.simulated)), back: from });
     if (why) this.flash(`no pane for the files: ${why}`, true);
     else this.render();
     return shown;

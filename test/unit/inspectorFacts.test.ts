@@ -359,6 +359,54 @@ describe('how often it reads', () => {
     expect(view).not.toHaveBeenCalled();
   });
 
+  it.each(['a new viewer', 'a viewer that is open', 'a pager', 'the canvas'])('opens no integration diff that is withheld while Rex makes room for it: %s', async (how) => {
+    const r = gatedRun();
+    const diff = put('integration.diff', PATCH);
+    const md = put('nodes/review_gate/iter-1/gate.md', 'x');
+    const shown = { artifact: md, artifacts: [md, diff], refused_artifacts: undefined };
+    Object.assign(r.node('review_gate'), shown);
+    const t = open(r);
+    t.a.select('review_gate');
+    /** The daemon says so just then. */
+    const withhold = () => {
+      Object.assign(r.node('review_gate'), { artifacts: [md], refused_artifacts: [{ file: diff, why: 'unavailable', at: 1 }] });
+      at(r);
+      t.update(r);
+    };
+    let late = withhold;
+    const opened: string[][] = [];
+    const closed: string[] = [];
+    Object.defineProperty(t.a, 'self', { value: 'block:me' });
+    t.a.live = true;
+    t.a.rex = {
+      openBlocks: async () => new Set(), offers: async () => how.includes('viewer'),
+      newFileViewer: async () => { if (how === 'a new viewer') late(); return 'block:v'; },
+      viewerOpen: async (_: string, items: { path: string }[], i: number) => {
+        if (how === 'a viewer that is open' && items[i]!.path === diff) late();
+        opened.push([items[i]!.path, ...items.map((x) => x.path)]);
+        return { status: 'ok' };
+      },
+      closeBlock: async (id: string) => void closed.push(id),
+      sessionOf: async () => { late(); if (how === 'the canvas') throw new Error('no tab'); return 's'; },
+      listBlocks: async () => [{ block_id: 'block:me', window_id: 'w' }],
+      newFloating: async (_s: string, _w: string, spec: { argv: string[] }) => void opened.push(spec.argv),
+    };
+    expect(await t.a.openFile(diff)).toEqual({ status: 'refused', message: expect.stringMatching(/integration\.diff .*unavailable$/) });
+    // One that Rex had opened by then is closed again.
+    if (how === 'a viewer that is open') expect(closed).toEqual(['block:v']);
+    else expect(opened).toEqual([]);
+    expect(t.a.mode.kind).not.toBe('file');
+
+    // Another file of the gate is opened, without the one that is withheld.
+    opened.length = 0;
+    Object.assign(r.node('review_gate'), shown);
+    t.update(r);
+    late = withhold;
+    expect(await t.a.openFile(md)).toMatchObject({ status: 'shown' });
+    if (how !== 'a viewer that is open') expect(JSON.stringify(opened)).not.toContain('integration.diff');
+    if (how === 'the canvas') expect(t.screen().join('\n')).not.toContain('▸ integration.diff');
+  });
+
   it('goes by the folder also where that is what another step is called', () => {
     const three = [['left', 'Coder'], ['right', '\x1b[1mCoder\x1b[0m'], ['third', 'left/iter-1']] as const;
     expect(namesOf(three.map(([id, label]) => stepFile(id, label, 1, 'diff.patch')))).toEqual(['left/iter-1 · diff.patch', 'right/iter-1 · diff.patch', 'third/iter-1 · diff.patch']);

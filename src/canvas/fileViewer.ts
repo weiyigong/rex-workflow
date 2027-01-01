@@ -18,6 +18,8 @@ export interface FilePick {
   step: string;
   items: readonly ViewerItem[];
   index: number;
+  /** Instead of `check` of the viewer, until it is open: what the step itself says of its files may change meanwhile. */
+  check?: (file: string) => FileCheck;
 }
 
 /** What the viewer refused, and what is on screen instead. */
@@ -200,7 +202,7 @@ export class FileViewerCoordinator {
     // It may have been closed since: then there is a new one, once.
     for (let again = false; ; again = true) {
       // The files may be others than when they were picked.
-      const why = this.denies(asked.items[asked.index]!.path);
+      const why = this.denies(asked.items[asked.index]!.path, asked);
       if (why !== null) return this.no(asked, why, turn);
       if (!this.id) {
         const made = await this.o.rex.newFileViewer(this.o.beside);
@@ -212,18 +214,18 @@ export class FileViewerCoordinator {
       if (this.over(life)) return merged;
       const id = this.id!;
       const { path: file } = asked.items[asked.index]!;
-      const now = this.denies(file);
+      const now = this.denies(file, asked);
       if (now !== null) return this.no(asked, now, turn);
-      const items = asked.items.filter((i) => this.denies(i.path) === null);
+      const items = asked.items.filter((i) => this.denies(i.path, asked) === null);
       const pick = { step: asked.step, items, index: items.findIndex((i) => i.path === file) };
-      if (pick.index < 0) return this.no(asked, this.denies(file) ?? GONE, turn); // it changed between the two looks: no other one is opened for it
+      if (pick.index < 0) return this.no(asked, this.denies(file, asked) ?? GONE, turn); // it changed between the two looks: no other one is opened for it
       const stamp = this.stamp(file);
       const at = this.now();
       const r = await this.o.rex.viewerOpen(id, pick.items, pick.index);
       if (r.status === 'ok' && this.unused === id) this.unused = null; // it is the user's now, whatever happens here
       if (life !== this.life) return merged;
       // Rex opened the path a moment after it was checked. If something else is there now, that may be what is on screen.
-      const swapped = r.status === 'ok' ? this.o.check?.(file) : null;
+      const swapped = r.status === 'ok' ? (asked.check ?? this.o.check)?.(file) : null;
       if (swapped?.status === 'denied') {
         this.unused = id;
         this.shown = null;
@@ -253,9 +255,9 @@ export class FileViewerCoordinator {
     return { status: 'refused' };
   }
 
-  /** Why this file is not to be read now; null if it can be. */
-  private denies(file: string): string | null {
-    const at = this.o.check?.(file);
+  /** Why this file is not to be read now; null if it can be. `asked`: the pick that it would be opened for. */
+  private denies(file: string, asked?: FilePick): string | null {
+    const at = (asked?.check ?? this.o.check)?.(file);
     return !at || at.status === 'ok' ? null : at.status === 'gone' ? GONE : at.why;
   }
 
