@@ -447,11 +447,15 @@ in a pager.
 
 - There is one viewer for each canvas. The next file that you pick takes its place, together with the other files of that step
   (`[` and `]` in the viewer). Selecting another step changes nothing in it.
-- `gate.md` is the review file of a gate. It has, in this order: the commit to land with its tests and overrides, how the
-  discussion ended, what the steps before the gate said, what you decided at this gate before, the choices, and at the
-  end the exact paths of all files.
-- Where two files have the same name, the step comes first: `coder_1 · diff.patch`, and `coder_1 · i2 · diff.patch` from
-  its second iteration. The Inspector, the viewer and `gate.md` use the same names.
+- `gate.md` is the review file of a gate. It has, in this order: the integration commit with its tests, the overrides, how
+  the discussion ended, what the steps before the gate said, what you decided at this gate before, the choices, and at the
+  end the exact paths of the files that the gate is about. A part that has nothing to say is left out. A file that the
+  gate is to show but that cannot be opened is named with the reason, without its path.
+- The Inspector and the viewer offer the same files as `gate.md`. The changes of the agents before the gate are among
+  them only where the gate has no file of its own to show. Where a text was cut, `gate.md` also names the file that has
+  all of it, which may be the event log of the run.
+- Where two files have the same name, the step comes first in all three: `coder_1 · diff.patch`, and
+  `coder_1 · i2 · diff.patch` from its second iteration.
 - A file that a step is writing is read again about once a second, until the step ends. If it grew after that,
   or Rex could not read it again, the Inspector says `changed · open again`.
 - While the viewer is open, the Inspector needs a pane of 100 columns. In a narrower one it makes room, and comes back
