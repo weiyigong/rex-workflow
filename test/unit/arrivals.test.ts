@@ -247,8 +247,15 @@ describe('discussion termination', () => {
     await r.finish('synthesize');
     for (let i = 0; i < 50 && r.host.core.node('gate').phase !== 'active'; i++) await r.host.kick();
     const line = 'round limit reached; consensus: unresolved; completed exchanges: 4';
-    expect(fs.readFileSync(r.file('gate', 1, 'gate.md'), 'utf8')).toContain(`Discussion: ${line}`);
-    expect(r.host.snapshot().nodes.find((n) => n.id === 'gate')!.detail).toBe(`discussion: ${line}`);
+    const review = fs.readFileSync(r.file('gate', 1, 'gate.md'), 'utf8');
+    expect(review).toContain('\n\nDiscussion: round limit reached\n  consensus: unresolved\n  completed exchanges: 4\n\n');
+    const snap = r.host.snapshot();
+    expect(snap.nodes.find((n) => n.id === 'gate')!.detail).toBe(`discussion: ${line}`);
+    // The card has both, and says it once.
+    const card = new DecisionModel(snap, { node_id: 'gate', iter: 1 });
+    card.review = review;
+    expect(card.summary.slice(0, 3)).toEqual(['Discussion: round limit reached', '  consensus: unresolved', '  completed exchanges: 4']);
+    expect(card.summary.join('\n')).not.toMatch(/discussion: |## |output\.md/);
     await r.host.gateDecide('gate', 1, 'approve', null);
     for (let i = 0; i < 50 && !r.host.ended; i++) await r.host.kick();
     const report = fs.readFileSync(r.file('report', 1, 'report.md'), 'utf8');

@@ -203,7 +203,7 @@ describe.skipIf(!ok)('M2b acceptance (isolated Rex server)', () => {
     const c = decideLanding(e, runId, 'land_gate', 'land');
     expect(c.text).toContain('tests: failed');
     expect(c.text).toContain(`overrides: test_override test_gate @ ${ov1.sha.slice(0, 10)}: flaky CI, verified by hand`);
-    expect(fs.readFileSync(path.join(runDir(e, runId), 'nodes', 'land_gate', 'iter-1', 'gate.md'), 'utf8')).toMatch(/Override: test_override test_gate/);
+    expect(fs.readFileSync(path.join(runDir(e, runId), 'nodes', 'land_gate', 'iter-1', 'gate.md'), 'utf8')).toContain(`\nOverride: test_override test_gate @ ${ov1.sha.slice(0, 10)}\n  flaky CI, verified by hand\n`);
     await ended(e, runId);
     expect(git(e, 'rev-parse', 'main')).toBe(c.sha);
     expect(fs.readFileSync(path.join(runDir(e, runId), 'engine', 'summary.md'), 'utf8')).toMatch(/test_override test_gate/);

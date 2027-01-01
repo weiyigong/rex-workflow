@@ -100,7 +100,7 @@ describe('a run of it, by the engine', () => {
     expect(JSON.parse(fs.readFileSync(path.join(dir, 'shell-result.json'), 'utf8'))).toEqual({ verdict: 'pass', data: { artifact: 'output.md', lines }, summary: `wrote output.md, ${lines} lines` });
     const gate = h.snapshot().nodes.find((n) => n.id === 'review')!;
     expect(gate).toMatchObject({ status: 'waiting on you', artifacts: expect.arrayContaining([path.join(dir, 'output.md'), path.join(dir, 'shell.log')]) });
-    expect(fs.readFileSync(gate.artifact!, 'utf8')).toContain(`smoke output: ${path.join(dir, 'output.md')}`);
+    expect(fs.readFileSync(gate.artifact!, 'utf8')).toContain(`\n- Write a result (iter 1) output:\n  ${path.join(dir, 'output.md')}\n`);
 
     expect(await h.gateDecide('review', 1, 'finish', null)).toEqual({ ok: true }); // nothing to land, so nothing to confirm
     await until(h, 'the end', () => !!h.core.state.ended);

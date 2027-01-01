@@ -250,7 +250,7 @@ describe('the diff that is reviewed', () => {
     const view = host.snapshot().nodes.find((x) => x.id === 'land_gate')!;
     expect(view.diff_status).toMatchObject({ status: 'failed', error: expect.stringMatching(/\S/) });
     expect(fs.existsSync(host.paths.integrationDiff)).toBe(false);
-    expect(fs.readFileSync(path.join(host.paths.iterDir('land_gate', 1), 'gate.md'), 'utf8')).toContain('Integration diff: FAILED');
+    expect(fs.readFileSync(path.join(host.paths.iterDir('land_gate', 1), 'gate.md'), 'utf8')).toMatch(/^Integration diff: FAILED, \S.*\n {2}\S/m);
     await expect(host.gateDecide('land_gate', 1, 'approved', null)).rejects.toThrow(/integration diff could not be generated \(.+\)\. \S/);
     await expect(host.gateDecide('land_gate', 1, 'approved', null, { confirm_sha: view.diff_status!.head_sha, audit_version: 'x', ack_untested: null })).rejects.toThrow('could not be generated');
     expect([pending(host, 'land_gate'), decided(host)]).toEqual([true, []]);
@@ -345,7 +345,7 @@ describe('the diff that is reviewed', () => {
     const diff = host.paths.integrationDiff;
     const view = host.snapshot().nodes.find((x) => x.id === 'second')!;
     expect(view.artifacts).toContain(diff);
-    expect(fs.readFileSync(path.join(host.paths.iterDir('second', 1), 'gate.md'), 'utf8')).toContain(`- integration diff: ${diff}`);
+    expect(fs.readFileSync(path.join(host.paths.iterDir('second', 1), 'gate.md'), 'utf8')).toContain(`\n- integration diff:\n  ${diff}\n`);
     const other = asked(await host.gateDecide('second', 1, 'approved', null));
     const mine = await ask(host);
     expect(other.diff_status).toEqual(mine.diff_status);

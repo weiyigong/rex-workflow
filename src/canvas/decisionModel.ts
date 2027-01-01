@@ -278,7 +278,9 @@ export class DecisionModel {
     const told = this.review === null
       ? this.before().map((n) => `${n.label}: ${[n.status, n.detail?.split('\n')[0]].filter(Boolean).join(' · ')}`)
       : excerpt(this.review);
-    return detail && !this.review?.includes(detail.replace(/^discussion: /, '')) ? [detail, ...told] : told;
+    // The review has it on lines of its own.
+    const words = (t: string) => t.replace(/[;\s]+/g, ' ');
+    return detail && !words(this.review ?? '').includes(words(detail.replace(/^discussion: /, ''))) ? [detail, ...told] : told;
   }
 
   /** Why somebody has to decide: what the steps before the gate said, and which ways back ran out. */
@@ -466,7 +468,7 @@ function excerpt(review: string): string[] {
   const out: string[] = [];
   let skip = false;
   for (const line of review.split('\n')) {
-    if (line.startsWith('## ')) skip = /^## (Review|Choices)\b/.test(line);
+    if (line.startsWith('## ')) skip = /^## (Review|Choices|Previous decision|Files)\b/.test(line);
     if (skip || /^#{1,2} /.test(line) || /^ +- (output|diff|log|human note): \//.test(line) || line.trim() === 'handoff:') continue;
     const text = line.replace(/\*\*|`/g, '').replace(/\b([0-9a-f]{10})[0-9a-f]{30}\b/g, '$1').replace(/^ {4}/, '  ').trimEnd();
     if (text) out.push(text);

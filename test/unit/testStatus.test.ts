@@ -204,7 +204,7 @@ describe('a no-op test command records SKIPPED', () => {
     const done = events(host).find((e) => e.t === 'node_completed' && e.node === 'test');
     expect(done).toMatchObject({ verdicts: ['ok'], test_status: 'skipped', test_sha: head, summary: 'skipped: no test command' });
     const gateMd = fs.readFileSync(path.join(host.paths.iterDir('land_gate', 1), 'gate.md'), 'utf8');
-    expect(gateMd).toContain('Tests at this SHA: SKIPPED (no test command ran at this commit)');
+    expect(gateMd).toContain('\nTests at this SHA: skipped\n  no test command ran at this commit\n');
   });
 
   it('a real command records passed / failed with test_status on the event', async () => {

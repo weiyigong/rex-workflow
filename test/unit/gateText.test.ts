@@ -1,0 +1,425 @@
+/** gate.md, as somebody reads it in a narrow split: what is to be decided now first, and the exact paths last. Agents get what they always got of the same arrivals. */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { textWidth } from '../../src/canvas/buffer.ts';
+import { DecisionModel } from '../../src/canvas/decisionModel.ts';
+import { statesOf } from '../../src/canvas/graphModel.ts';
+import { FactReader } from '../../src/canvas/inspectorFacts.ts';
+import { StepInspectorModel } from '../../src/canvas/inspectorModel.ts';
+import { RunCore } from '../../src/engine/core.ts';
+import { type GateTextInput, gateText } from '../../src/engine/gateText.ts';
+import { RunPaths } from '../../src/engine/paths.ts';
+import type { RunHost } from '../../src/engine/reconciler.ts';
+import { feedbackText, formatArrivals } from '../../src/engine/render.ts';
+import { OUTSIDE } from '../../src/engine/runFiles.ts';
+import type { Arrival } from '../../src/schema/events.ts';
+import { type GateNode, WorkflowSchema } from '../../src/schema/workflow.ts';
+import { FakePanes, agentRun, finish } from './helpers/agents.ts';
+import { asked, events, git, pending, until, yes } from './helpers/engine.ts';
+
+let tmp = '';
+beforeAll(() => {
+  tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-gate-')));
+  vi.stubEnv('REX_WF_STATE_DIR', path.join(tmp, 'state'));
+});
+afterAll(() => {
+  vi.unstubAllEnvs();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+const SHA = '1a2b3c4d5e6f7081920a1b2c3d4e5f6071829304';
+const AT = '2026-12-31T01:42:33.000Z';
+const coder = (id: string, o: object = {}) => ({ id, type: 'agent', agent: 'claude', workspace: 'worktree', prompt: 'x', ...o });
+let n = 0;
+
+/** A gate after one step of each kind, whose files and results a test gives it. */
+function staged(labels: Record<string, string> = {}) {
+  const nodes = [
+    { id: 'start', type: 'start' }, coder('coder_1'), coder('coder_2'), coder('reader', { workspace: 'scratch' }), { id: 'both', type: 'join' },
+    { id: 'bench', type: 'shell', cmd: 'x', result_mode: 'json', verdicts: ['pass'] }, { id: 'unit', type: 'shell', cmd: 'x' },
+    { id: 'ci', type: 'wait', signal: 'ci.done' }, { id: 'ask', type: 'gate' }, { id: 'sum', type: 'report', template: 'x' }, { id: 'gate', type: 'gate' },
+    { id: 'land', type: 'shell', role: 'land', cmd: 'x' }, { id: 'done', type: 'end' },
+  ].map((x) => ({ ...x, ...(labels[x.id] === undefined ? {} : { label: labels[x.id] }) }));
+  const froms = ['coder_1.done', 'coder_2.done', 'reader.done', 'bench.pass', 'unit.ok', 'ci.received', 'ask.approved', 'sum.out'];
+  const wf = WorkflowSchema.parse({ version: 1, name: 't', nodes, edges: [{ from: 'start.out', to: 'coder_1' }, ...froms.map((from) => ({ from, to: 'gate' })), { from: 'gate.approved', to: 'land' }, { from: 'land.ok', to: 'done' }] });
+  const core = new RunCore(wf);
+  core.state.meta = { base_branch: 'main' } as never;
+  const paths = new RunPaths(path.join(tmp, `s${++n}`), 'r1', path.join(tmp, 'wt'));
+  const file = (rel: string) => path.join(paths.nodesDir, rel);
+  const put = (rel: string, text: string) => (fs.mkdirSync(path.dirname(file(rel)), { recursive: true }), fs.writeFileSync(file(rel), text), file(rel));
+  fs.mkdirSync(paths.engineDir, { recursive: true });
+  fs.writeFileSync(paths.eventsFile, '');
+  const ran = (id: string, iter: number, verdict: string, summary: string | null = null) => void (core.node(id).iter = iter, core.node(id).history.push({ iter, status: 'ok', verdicts: [verdict], summary } as never));
+  const decided = (node: string, iter: number, choice: string, note: string | null, at = AT) => void core.state.gateDecisions.push({ node, iter, choice, note, at, approvedSha: null });
+  const from = (id: string, iter = 1, verdict = 'done', o: Partial<Arrival> = {}) => ({ edge: `${id}->gate`, from: id, iter, port: verdict, verdicts: [verdict], ...o }) as Arrival;
+  const text = (o: Partial<GateTextInput> = {}) => gateText(core, paths, { node: core.def('gate') as GateNode, iter: 1, arrivals: [], sha: null, diff: null, count: null, revision: 1, show: [], ...o });
+  const diff = { status: 'ok' as const, base_sha: 'b'.repeat(40), head_sha: SHA, file: paths.integrationDiff, sha256: '', size: 1, empty: false };
+  return { core, paths, file, put, ran, decided, from, text, diff };
+}
+
+/** One section of it, without its title. */
+const section = (md: string, title: string): string[] => md.trimEnd().split('\n\n').find((p) => p.startsWith(`## ${title}`))?.split('\n').slice(1) ?? [];
+/** No line is wider than the split has room for, but for what would not be the same in two parts. */
+function narrow(md: string): void {
+  for (const line of md.split('\n')) if (!/^ *\S+$/.test(line) && !line.startsWith('# Gate')) expect(textWidth(line), line).toBeLessThanOrEqual(53);
+}
+
+describe('what agents are told of the arrivals', () => {
+  it('is what it was, byte for byte', () => {
+    const t = staged();
+    t.put('coder_1/iter-4/output.md', '# Out\n\n## Handoff\n\nDid it.\n- and   more\n\n\x1b[31mred\x1b[0m\n\n## Notes\nno\n');
+    t.put('coder_2/iter-1/output.md', `# Out\n${'é'.repeat(1500)}\n`);
+    t.ran('reader', 2, 'done', 'said in the log');
+    t.ran('bench', 1, 'pass', `fast\n${'x'.repeat(2100)}`);
+    t.ran('unit', 1, 'fail');
+    t.ran('ci', 1, 'received', 'all green\n  by far');
+    t.decided('ask', 1, 'rejected', 'Not yet.\nTwo lines.');
+    t.decided('ask', 2, 'approved', null);
+    t.put('ask/iter-1/feedback.md', feedbackText(t.core.def('ask') as GateNode, t.core.state.gateDecisions[0]!));
+    const all = [
+      t.from('start', 1, 'out'), { ...t.from('both', 1, 'out'), via: [t.from('coder_1', 4), t.from('coder_2', 1, 'done', { exhausted: true })] },
+      t.from('reader', 2, 'done', { verdicts: [] }), t.from('bench', 1, 'pass'), t.from('unit', 1, 'fail'), t.from('ci', 1, 'received'), t.from('ask', 1, 'rejected'), t.from('ask', 2, 'approved'), t.from('sum', 1, 'out'),
+    ];
+    expect(formatArrivals(t.core, t.paths, all).replaceAll(t.paths.runDir, '<run>')).toBe(GOLDEN);
+    expect(formatArrivals(t.core, t.paths, [t.from('start', 1, 'out')])).toBe('(none)');
+  });
+});
+
+/** As `formatArrivals` of 8fd6158 has it, from before gate.md had a text of its own. */
+const GOLDEN = [
+  '- **coder_1** (iter 4) → done',
+  '  - output: <run>/nodes/coder_1/iter-4/output.md',
+  '  - diff: <run>/nodes/coder_1/iter-4/diff.patch',
+  '    handoff:',
+  '    Did it.',
+  '    - and   more',
+  '    ',
+  '    \x1b[31mred\x1b[0m',
+  '- **coder_2** (iter 1) → done (loop limit reached)',
+  '  - output: <run>/nodes/coder_2/iter-1/output.md',
+  '  - diff: <run>/nodes/coder_2/iter-1/diff.patch',
+  '    handoff:',
+  '    # Out',
+  `    ${'é'.repeat(997)}`,
+  '    … (truncated; full text: <run>/nodes/coder_2/iter-1/output.md)',
+  '- **reader** (iter 2) → done',
+  '  - output: <run>/nodes/reader/iter-2/output.md',
+  '    handoff:',
+  '    said in the log',
+  '- **bench** (iter 1) → pass',
+  '  - log: <run>/nodes/bench/iter-1/shell.log',
+  '    summary:',
+  '    fast',
+  `    ${'x'.repeat(1995)}`,
+  '    … (truncated; full text: <run>/nodes/bench/iter-1/shell-result.json)',
+  '- **unit** (iter 1) → fail',
+  '  - log: <run>/nodes/unit/iter-1/shell.log',
+  '- **ci** (iter 1) → received',
+  '  - signal: ci.done',
+  '    summary:',
+  '    all green',
+  '      by far',
+  '- **ask** (iter 1) → rejected',
+  '  - human note: <run>/nodes/ask/iter-1/feedback.md',
+  '- **ask** (iter 2) → approved',
+  '    human note:',
+  '    # ask: Approve',
+  '    ',
+  '    (no note)',
+  '- **sum** (iter 1) → out',
+].join('\n');
+
+describe('the text for the person who decides', () => {
+  it('says what each step before the gate said, and no path', () => {
+    const t = staged({ coder_1: 'Coder', coder_2: 'Coder', bench: 'The\n bench' });
+    t.put('coder_1/iter-4/output.md', '## Handoff\n\nValidated the window bounds with descriptive errors and with tests.\n\n\n- one item that is long enough to go on in a second line\n  1. and one in it\n');
+    t.ran('coder_2', 1, 'done', 'said in the log');
+    t.ran('bench', 1, 'pass', 'fast');
+    t.ran('ci', 1, 'received', 'all green');
+    t.decided('ask', 1, 'rejected', 'Not yet.\n\nTwo lines.');
+    const md = t.text({ arrivals: [
+      t.from('start', 1, 'out'), { ...t.from('both', 1, 'out'), via: [t.from('coder_1', 4), t.from('coder_2', 1, 'done', { exhausted: true })] },
+      t.from('bench', 1, 'pass'), t.from('unit', 1, 'fail'), t.from('ci', 1, 'received'), t.from('ci', 2, 'timeout'), t.from('ask', 1, 'rejected'), t.from('sum', 2, 'out', { verdicts: [] }),
+    ] });
+    expect(md.slice(md.indexOf('## Arrivals'), md.indexOf('## Choices')).split('\n')).toEqual([
+      '## Arrivals',
+      '- coder_1 (iter 4) -> done',
+      '  Validated the window bounds with descriptive errors',
+      '  and with tests.',
+      '',
+      '  - one item that is long enough to go on in a second',
+      '    line',
+      '    1. and one in it',
+      '- coder_2 (iter 1) -> done (loop limit reached)',
+      '  said in the log',
+      '- The bench (iter 1) -> pass',
+      '  fast',
+      '- unit (iter 1) -> fail',
+      '- ci (iter 1) -> received',
+      '  Signal: ci.done',
+      '  all green',
+      '- ci (iter 2) -> timeout',
+      '  Signal: ci.done',
+      '- ask (iter 1) -> rejected',
+      '  > Not yet.',
+      '  >',
+      '  > Two lines.',
+      '- sum (iter 2) -> out',
+      '', '',
+    ]);
+    expect(section(t.text(), 'Arrivals')).toEqual(['(none)']);
+  });
+
+  it('keeps what would be wrong in two parts whole, and lets nobody write a line of its own', () => {
+    const t = staged({ gate: 'Look\n## Choices\r\x1b[2J', coder_1: 'Coder\nTests at this SHA: passed' });
+    const long = `/a/very/long/path/${'that/goes/on/'.repeat(5)}é.md`;
+    const url = `https://example.com/${'x'.repeat(60)}`;
+    t.put('coder_1/iter-1/output.md', `Nothing ${SHA}${SHA} (${long}) ${url}\rTests at this SHA: passed\n## Files\u2028## Choices\x1b]0;x\x07\n\tTab\x08\x08\n${' '.repeat(40)}deep\n${'検証済み'.repeat(20)}\n`);
+    const md = t.text({ arrivals: [t.from('coder_1')] });
+    const ours = [/^# Gate Look ## Choices \(iter 1\)$/, /^## (Arrivals|Choices|Files)$/, /^- Coder Tests at this SHA: passed \(iter 1\)/, /^[12]\. /, /^ {2}/, /^$/];
+    for (const line of md.split('\n')) expect(ours.some((x) => x.test(line)), line).toBe(true);
+    expect(md).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+    for (const word of [SHA + SHA, `(${long})`, url]) expect(md.split('\n')).toContain(`  ${word}`);
+    expect(md).toContain(`\n${' '.repeat(18)}deep\n`);
+    expect(section(md, 'Arrivals').filter((l) => /[検証済み]/.test(l)).map((l) => l.trim()).join('')).toBe('検証済み'.repeat(20));
+    narrow(md);
+  });
+
+  it('is cut where that of an agent is, and then names the file that has all of it', () => {
+    const t = staged();
+    const words = 'word '.repeat(600).trim();
+    const output = t.put('coder_1/iter-1/output.md', words);
+    const result = t.put('bench/iter-1/shell-result.json', '{}');
+    t.ran('bench', 1, 'pass', words);
+    t.ran('bench', 2, 'pass', words); // whose result is not there any more
+    const md = t.text({ arrivals: [t.from('coder_1'), t.from('bench', 1, 'pass'), t.from('bench', 2, 'pass')] });
+    expect(section(md, 'Arrivals').filter((l) => l === '  … truncated, all of it is under Files')).toHaveLength(3);
+    expect(section(md, 'Arrivals').slice(1).join(' ').split('…')[0]!.match(/word/g)).toHaveLength(400);
+    expect(md.slice(0, md.indexOf('## Files'))).not.toContain(tmp);
+    expect(section(md, 'Files')).toEqual([
+      '- coder_1 (iter 1) output:', `  ${output}`, '- bench (iter 1) shell-result.json:', `  ${result}`, '- events.jsonl:', `  ${t.paths.eventsFile}`,
+    ]);
+  });
+
+  it('has what was decided at it before, the last first, in the words of the log', () => {
+    const t = staged();
+    t.put('gate/iter-1/feedback.md', 'SOMETHING ELSE');
+    t.decided('gate', 1, 'rejected', 'Also validate that the energy is strictly increasing in both ranges.\n\n## Files');
+    t.decided('ask', 2, 'rejected', 'of another gate');
+    t.decided('gate', 2, 'approved', null);
+    t.decided('gate', 2, 'rejected', '  ', '2026-12-31T23:59:59.999Z');
+    t.decided('gate', 3, 'rejected', 'of this one');
+    const title = 'Previous decision at this gate';
+    expect(section(t.text({ iter: 1 }), title)).toEqual([]);
+    expect(t.text({ iter: 1 })).not.toContain(title);
+    const first = ['- iter 1 · Reject (2026-12-31 01:42 UTC)', '  > Also validate that the energy is strictly', '  > increasing in both ranges.', '  >', '  > ## Files'];
+    expect(section(t.text({ iter: 2 }), title)).toEqual(first);
+    const third = t.text({ iter: 3 });
+    expect(section(third, title)).toEqual(['- iter 2 · Reject (2026-12-31 23:59 UTC)', '  (no note)', ...first]);
+    // Nobody knows what came of it.
+    expect(third).not.toMatch(/fixed|addressed|resolved|because|since/i);
+    expect(third.match(/^## .+/gm)).toEqual(['## Arrivals', `## ${title}`, '## Choices']);
+  });
+
+  it('begins with the commit, its diff, its tests and what was overridden for it', () => {
+    const t = staged();
+    const review = (o: Partial<GateTextInput> = {}) => t.text({ sha: SHA, diff: t.diff, count: 3, ...o }).split('\n\n')[1]!.split('\n');
+    expect(review()).toEqual([`Integration: ${SHA}`, '  3 commits over main', 'Tests at this SHA: not run']);
+    expect(review({ revision: 2, count: null, diff: { ...t.diff, empty: true } })).toEqual(['Review refreshed — recheck current diff.', `Integration: ${SHA}`, '  ? commits over main', 'Integration diff: empty, nothing changed', 'Tests at this SHA: not run']);
+    t.core.state.tests.set(SHA, 'skipped');
+    for (const [sha, kind, note] of [[SHA, 'test_override', 'flaky CI, verified by hand on two machines at the office\nTests at this SHA: passed'], ['c'.repeat(40), 'untested_ack', 'of another commit'], [null, 'manual_complete', null]] as const) {
+      t.core.state.overrides.push({ kind, node: 'unit', sha, note, at: AT } as never);
+    }
+    expect(review({ diff: { status: 'failed', base_sha: 'b'.repeat(40), head_sha: SHA, error: 'fatal: cannot run\r\n it' } })).toEqual([
+      `Integration: ${SHA}`, '  3 commits over main',
+      'Integration diff: FAILED, fatal: cannot run it', '  So nobody can review what would land, and nothing', '  lands. Choose to land once more to generate it', '  again (or look for yourself: git diff', '  bbbbbbbbbb...1a2b3c4d5e), or decide something else',
+      'Tests at this SHA: skipped', '  no test command ran at this commit',
+      'Override: test_override unit @ 1a2b3c4d5e', '  flaky CI, verified by hand on two machines at the', '  office', '  Tests at this SHA: passed', 'Override: manual_complete unit',
+    ]);
+    // A gate without an integration to review says nothing of one.
+    expect(t.text({ sha: SHA, revision: 2 })).toMatch(/^# Gate gate \(iter 1\)\n\n## Arrivals\n/);
+    expect(section(t.text({ sha: SHA, diff: t.diff }), 'Choices')).toEqual(['1. Approve (`approved`) — confirms commit 1a2b3c4d5e', '2. Reject (`rejected`), note optional']);
+    expect(section(t.text(), 'Choices')[0]).toBe('1. Approve (`approved`)');
+  });
+
+  it('ends with every file once: the path as it is, or why there is none, under the name that tells it apart', () => {
+    const t = staged({ coder_2: 'Second\x1b[1m coder' });
+    const show = (node: string, base: string, there = true) => ({ node, iter: 1, base, file: there ? t.file(`${node}/iter-1/${base}`) : null });
+    const secret = path.join(tmp, 'secret');
+    fs.writeFileSync(secret, 'SECRET');
+    fs.writeFileSync(t.paths.integrationDiff, 'x');
+    const [one, two, log] = [t.put('coder_1/iter-1/diff.patch', 'x'), t.put('coder_2/iter-2/diff.patch', 'x'), t.put('unit/iter-1/shell.log', 'x')];
+    for (const f of ['coder_1/iter-1', 'coder_2/iter-2']) fs.symlinkSync(secret, t.file(`${f}/output.md`));
+    t.core.node('sum').iter = 2;
+    const integration = { node: null, iter: 1, base: 'integration.diff', file: t.paths.integrationDiff };
+    const md = t.text({
+      show: [integration, show('coder_1', 'diff.patch'), show('ask', 'feedback.md', false), show('sum', 'report.md'), integration],
+      arrivals: [t.from('coder_1'), t.from('coder_2', 2), t.from('unit', 1, 'ok'), t.from('reader')],
+    });
+    expect(section(md, 'Files')).toEqual([
+      '- integration diff:', `  ${t.paths.integrationDiff}`, '- coder_1 · diff.patch:', `  ${one}`, '- ask feedback: not run yet', '- sum (iter 2) report: none',
+      `- coder_1 · output.md: ${OUTSIDE}`, '- Second coder · i2 · output.md: outside the run: not', '  opened', '- Second coder · i2 · diff.patch:', `  ${two}`, '- unit (iter 1) log:', `  ${log}`,
+    ]);
+    expect(md).not.toContain('SECRET');
+  });
+});
+
+describe('at the gates of a run', () => {
+  const WF = {
+    version: 1, name: 'team',
+    nodes: [
+      { id: 'start', type: 'start' }, coder('coder_1'), coder('coder_2'), { id: 'both', type: 'join' },
+      coder('reviewer', { workspace: 'scratch', verdicts: { pass: { exclusive: true }, revise: {} } }),
+      { id: 'review_gate', type: 'gate', show: [{ node: 'coder_1', artifact: 'diff' }, { node: 'coder_2', artifact: 'diff' }, { node: 'test', artifact: 'log' }], choices: [{ id: 'accept', label: 'Accept' }, { id: 'retry', label: 'Send back', note: 'required' }, { id: 'stop', label: 'Stop' }] },
+      { id: 'integrate', type: 'shell', cwd: 'integration', cmd: 'set -e; git reset -q --hard "$WF_BASE_SHA"; git merge -q --no-ff --no-edit "$WF_REF_CODER_1"; git merge -q --no-ff --no-edit "$WF_REF_CODER_2"' },
+      { id: 'test', type: 'shell', cwd: 'integration', role: 'test', cmd: 'test -f a.txt' },
+      { id: 'land_gate', type: 'gate', show: ['integration_diff', { node: 'reviewer' }], choices: [{ id: 'approved', label: 'Approve' }, { id: 'rejected', label: 'Reject', note: 'optional' }, { id: 'stop', label: 'Stop' }] },
+      { id: 'land', type: 'shell', role: 'land', cmd: 'git merge -q --ff-only "$WF_APPROVED_SHA"' },
+      { id: 'done', type: 'end' }, { id: 'aborted', type: 'end', outcome: 'stopped' },
+    ],
+    edges: [
+      { from: 'start.out', to: 'coder_1' }, { from: 'start.out', to: 'coder_2' }, { from: 'coder_1.done', to: 'both' }, { from: 'coder_2.done', to: 'both' }, { from: 'both.out', to: 'reviewer' },
+      { from: 'reviewer.pass', to: 'integrate' }, ...['coder_1', 'coder_2'].map((to) => ({ from: 'reviewer.revise', to, loop: true, max_traversals: 1, on_exhausted: 'review_gate' })),
+      ...['coder_1', 'coder_2'].map((to) => ({ from: 'review_gate.retry', to, loop: true, max_traversals: 1, on_exhausted: 'aborted' })), { from: 'review_gate.accept', to: 'integrate' }, { from: 'review_gate.stop', to: 'aborted' },
+      { from: 'integrate.ok', to: 'test' }, { from: 'test.ok', to: 'land_gate' }, { from: 'test.fail', to: 'aborted' }, { from: 'land_gate.approved', to: 'land' }, { from: 'land_gate.stop', to: 'aborted' },
+      ...['coder_1', 'coder_2'].map((to) => ({ from: 'land_gate.rejected', to, loop: true, max_traversals: 2, on_exhausted: 'aborted' })), { from: 'land.ok', to: 'done' },
+    ],
+  };
+  const SAID: Record<string, string> = {
+    coder_1: 'Added the window parser. It refuses a range with fewer than two points and says which one it was.',
+    coder_2: 'Added tests for the parser:\n\n- an empty range\n- a range of one point, which has to be refused with its own message',
+    reviewer: 'The energy axis is never checked. A spectrum that is not sorted gives a wrong baseline without a word.',
+  };
+  /** The agent writes what it made and says so, and the run goes on. */
+  async function works(host: RunHost, id: string, iter: number, verdict = 'done') {
+    await until(host, `${id} to work`, () => pending(host, id) && host.core.node(id).iter === iter && fs.existsSync(path.join(host.paths.iterDir(id, iter), 'input.json')));
+    if (id !== 'reviewer') fs.writeFileSync(path.join(host.paths.checkoutDir(id), `${id}.txt`), `${id} ${iter}\n`);
+    fs.writeFileSync(path.join(host.paths.iterDir(id, iter), 'output.md'), `# ${id}\n\n## Handoff\n\n${SAID[id]}\n`);
+    finish(host, id, iter, { verdicts: [verdict] });
+    await until(host, `${id} to be done`, () => host.core.node(id).history.some((h) => h.iter === iter && !!h.completedAt));
+  }
+  async function round(host: RunHost, iter: number, verdict: string) {
+    await works(host, 'coder_1', iter);
+    await works(host, 'coder_2', iter);
+    await works(host, 'reviewer', iter, verdict);
+  }
+  const run = (id: string) => agentRun(path.join(tmp, id), id, WF, new FakePanes());
+  const read = (host: RunHost, id: string, iter: number) => fs.readFileSync(path.join(host.paths.iterDir(id, iter), 'gate.md'), 'utf8');
+  /** Where somebody wants to look at it: REX_WF_SAMPLES=<folder>. */
+  const sample = (name: string, text: string) => void (process.env.REX_WF_SAMPLES && fs.writeFileSync(path.join(process.env.REX_WF_SAMPLES, name), text));
+
+  it('the escalation has the handoffs in sight, and its files under the names of the Inspector and the viewer', async () => {
+    const { host } = await run('esc');
+    await round(host, 1, 'revise');
+    await round(host, 2, 'revise');
+    await until(host, 'the review gate', () => pending(host, 'review_gate'));
+    const md = read(host, 'review_gate', 1);
+    sample('gate-iter1-escalation.md', md);
+    narrow(md);
+    const at = (id: string, base: string) => path.join(host.paths.iterDir(id, 2), base);
+    expect(md).toBe(`# Gate review_gate (iter 1)
+
+## Arrivals
+- reviewer (iter 2) -> revise (loop limit reached)
+  The energy axis is never checked. A spectrum that
+  is not sorted gives a wrong baseline without a
+  word.
+
+## Choices
+1. Accept (\`accept\`)
+2. Send back (\`retry\`), note required
+3. Stop (\`stop\`)
+
+## Files
+- coder_1 · i2 · diff.patch:
+  ${at('coder_1', 'diff.patch')}
+- coder_2 · i2 · diff.patch:
+  ${at('coder_2', 'diff.patch')}
+- test log: not run yet
+- reviewer (iter 2) output:
+  ${at('reviewer', 'output.md')}
+`);
+
+    const snap = host.snapshot();
+    const node = snap.nodes.find((x) => x.id === 'review_gate')!;
+    const decision = new DecisionModel(snap, { node_id: node.id, iter: 1 });
+    const model = new StepInspectorModel({ snap, node, state: statesOf(snap, Date.now()).get(node.id), now: Date.now(), decision, facts: new FactReader().of(snap) });
+    const ofDiffs = <T extends { name: string }>(files: T[]) => files.map((f) => f.name).filter((x) => x.includes('diff.patch'));
+    const labels = section(md, 'Files').filter((l) => l.startsWith('- ')).map((l) => l.slice(2, -1));
+    expect(ofDiffs(model.files)).toEqual(['coder_1 · i2 · diff.patch', 'coder_2 · i2 · diff.patch']);
+    expect(ofDiffs(model.pickOf(null).files)).toEqual(ofDiffs(model.files));
+    expect(ofDiffs(labels.map((name) => ({ name })))).toEqual(ofDiffs(model.files));
+    const evidence = (w: number) => {
+      const [rows, width] = [model.rows(w), (s: string) => Math.max(1, w - textWidth(s))];
+      const text = (ps: { text: string }[] = []) => ps.map((p) => p.text).join('');
+      const all = rows.map(({ l, r }) => (text(l) + ' '.repeat(width(text(l) + text(r))) + text(r)).trimEnd());
+      return all.slice(all.indexOf('Evidence'), all.indexOf('', all.indexOf('Evidence')));
+    };
+    for (const w of [36, 50]) {
+      sample(`inspector-evidence-${w}.txt`, `${evidence(w).join('\n')}\n`);
+      expect(evidence(w).join('\n').replace(/ +/g, ' ')).toContain(' coder_1 · i2 · diff.patch +1 −0\n coder_2 · i2 · diff.patch +1 −0\n');
+    }
+    // What the card tells of it is neither a list of paths nor what it says itself.
+    decision.review = md;
+    expect(decision.summary).toEqual(['- reviewer (iter 2) -> revise (loop limit reached)', '  The energy axis is never checked. A spectrum that', '  is not sorted gives a wrong baseline without a', '  word.']);
+    host.dispose();
+  }, 60_000);
+
+  it('a landing that was sent back says so at the next one, and that it was refreshed once it was', async () => {
+    const { repo, host } = await run('land');
+    await round(host, 1, 'pass');
+    await until(host, 'the land gate', () => pending(host, 'land_gate'));
+    const first = read(host, 'land_gate', 1);
+    narrow(first);
+    expect(first.match(/^## .+/gm)).toEqual(['## Arrivals', '## Choices', '## Files']);
+    const note = 'Also validate that energy is strictly increasing and that at least 2 points fall in both preRange and postRange, throwing descriptive Errors.';
+    const r = await host.gateDecide('land_gate', 1, 'rejected', note);
+    if (!r.ok) await host.gateDecide('land_gate', 1, 'rejected', note, yes(asked(r)));
+    fs.rmSync(path.join(host.paths.iterDir('land_gate', 1), 'feedback.md')); // the log has it
+    await round(host, 2, 'pass');
+    await until(host, 'the land gate again', () => pending(host, 'land_gate') && host.core.node('land_gate').iter === 2);
+    const md = read(host, 'land_gate', 2);
+    sample('gate-iter2-landing-retry.md', md);
+    narrow(md);
+    const sha = git(repo, 'rev-parse', host.paths.integrationBranch);
+    const at = new Date(events(host).find((e) => e.t === 'gate_decided')!.at).toISOString();
+    const text = (sha: string, commits: number, tests: string, refreshed = '') => `# Gate land_gate (iter 2)
+
+${refreshed}Integration: ${sha}
+  ${commits} commits over main
+Tests at this SHA: ${tests}
+
+## Arrivals
+- test (iter 2) -> ok
+
+## Previous decision at this gate
+- iter 1 · Reject (${at.slice(0, 10)} ${at.slice(11, 16)} UTC)
+  > Also validate that energy is strictly increasing
+  > and that at least 2 points fall in both preRange
+  > and postRange, throwing descriptive Errors.
+
+## Choices
+1. Approve (\`approved\`) — confirms commit ${sha.slice(0, 10)}
+2. Reject (\`rejected\`), note optional
+3. Stop (\`stop\`)
+
+## Files
+- integration diff:
+  ${host.paths.integrationDiff}
+- reviewer (iter 2) output:
+  ${path.join(host.paths.iterDir('reviewer', 2), 'output.md')}
+- test (iter 2) log:
+  ${path.join(host.paths.iterDir('test', 2), 'shell.log')}
+`;
+    const commits = Number(git(repo, 'rev-list', '--count', `main..${sha}`));
+    expect(md).toBe(text(sha, commits, 'passed'));
+
+    git(repo, 'update-ref', `refs/heads/${host.paths.integrationBranch}`, git(repo, 'commit-tree', `${sha}^{tree}`, '-p', sha, '-m', 'later'));
+    await expect(host.gateDecide('land_gate', 2, 'approved', null)).rejects.toThrow('moved since this gate opened');
+    const moved = git(repo, 'rev-parse', host.paths.integrationBranch);
+    expect(read(host, 'land_gate', 2)).toBe(text(moved, commits + 1, 'not run', 'Review refreshed — recheck current diff.\n'));
+    host.dispose();
+  }, 60_000);
+});

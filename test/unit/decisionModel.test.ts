@@ -99,6 +99,16 @@ describe('what there is to read', () => {
       'Integration: 1a2b3c4d5e (3 commits over main)', 'Tests at this SHA: passed', 'Discussion: agreed; consensus: yes; completed exchanges: 2',
       '- coder (iter 2) → done', '  Renamed the inbox.', '  ## Choices', '- test (iter 1) → ok',
     ]);
+    // As it is written now; the one above is of an older engine.
+    m.review = [
+      '# Gate Land gate (iter 2)', '', `Integration: ${SHA}`, '  3 commits over main', 'Tests at this SHA: passed', '', 'Discussion: agreed', '  consensus: yes', '  completed exchanges: 2', '',
+      '## Arrivals', '- coder (iter 2) -> done', '  Renamed the inbox.', '  ## Choices', '', '## Previous decision at this gate', '- iter 1 · Reject (2026-12-31 01:42 UTC)', '  > Rename it', '',
+      '## Choices', '1. Approve (`approved`)', '', '## Files', '- coder (iter 2) output:', '  /x/output.md', '',
+    ].join('\n');
+    expect(m.summary).toEqual([
+      'Integration: 1a2b3c4d5e', '  3 commits over main', 'Tests at this SHA: passed', 'Discussion: agreed', '  consensus: yes', '  completed exchanges: 2',
+      '- coder (iter 2) -> done', '  Renamed the inbox.', '  ## Choices',
+    ]);
   });
 });
 

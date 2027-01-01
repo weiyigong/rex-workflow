@@ -52,7 +52,7 @@ export function feedbackText(def: GateNode, d: RunState['gateDecisions'][number]
  * What was said at an iteration of a gate: its feedback.md, but only while that says what was decided. Where it cannot be
  * written, or something else is in its place, whoever comes next is given the words themselves, as the log has them.
  */
-function gateFeedback(core: RunCore, paths: RunPaths, def: GateNode, iter: number): { file: string } | { text: string } | null {
+export function gateFeedback(core: RunCore, paths: RunPaths, def: GateNode, iter: number): { file: string } | { text: string } | null {
   const d = core.state.gateDecisions.findLast((x) => x.node === def.id && x.iter === iter);
   if (!d) return null;
   const file = path.join(paths.iterDir(def.id, iter), ITER_FILES.feedback);
@@ -95,17 +95,21 @@ export function handoffOf(file: string, runDir: string, maxBytes = 2000): string
   return bounded(body.trim(), maxBytes, file) || null;
 }
 
+/** As much of `text` as `maxBytes` have room for. */
+export const cutTo = (text: string, maxBytes: number): string =>
+  Buffer.byteLength(text) <= maxBytes ? text : Buffer.from(text).subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/, '');
+
 /** `text`, cut to `maxBytes` where it is longer, with the file that has all of it. */
 function bounded(text: string, maxBytes: number, file: string): string {
-  if (Buffer.byteLength(text) <= maxBytes) return text;
-  return Buffer.from(text).subarray(0, maxBytes).toString('utf8').replace(/\uFFFD$/, '') + `\n… (truncated; full text: ${file})`;
+  const cut = cutTo(text, maxBytes);
+  return cut === text ? text : `${cut}\n… (truncated; full text: ${file})`;
 }
 
 /**
  * What a command said of itself in the iteration that arrived, as the log has it. Never from its result file:
  * one that failed or timed out may have written a summary too, and that counts for nothing.
  */
-function shellSummary(core: RunCore, a: Arrival): string | null {
+export function shellSummary(core: RunCore, a: Arrival): string | null {
   if (!isJsonShell(core.def(a.from))) return null;
   const rec = core.node(a.from).history.find((h) => h.iter === a.iter);
   if (!rec?.verdicts || rec.status !== 'ok' || rec.manual || rec.verdicts.includes(FAILURE_PORT.shell!)) return null;
@@ -113,7 +117,7 @@ function shellSummary(core: RunCore, a: Arrival): string | null {
 }
 
 /** What came with the signal that ended the wait of the iteration that arrived; null: none did (it timed out, or was completed by hand). */
-function signalSummary(core: RunCore, a: Arrival): string | null {
+export function signalSummary(core: RunCore, a: Arrival): string | null {
   const rec = core.node(a.from).history.find((h) => h.iter === a.iter);
   return rec && !rec.manual && rec.verdicts?.includes('received') ? (rec.summary ?? null) : null;
 }

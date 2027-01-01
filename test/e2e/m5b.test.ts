@@ -147,7 +147,7 @@ describe.skipIf(!ok)('M5b acceptance (isolated Rex)', () => {
     const frozen = JSON.parse(fs.readFileSync(path.join(e.repo, '.rex-wf', 'runs', runId, 'engine', 'workflow.json'), 'utf8')) as { workflow: { agents: Record<string, { provider: string }> } };
     expect(Object.values(frozen.workflow.agents).map((a) => a.provider)).toEqual(['codex']);
     const gateMd = path.join(e.repo, '.rex-wf', 'runs', runId, 'nodes', 'land_gate', 'iter-1', 'gate.md');
-    expect(await waitFor('gate.md', () => fs.existsSync(gateMd) && fs.readFileSync(gateMd, 'utf8'))).toContain('Tests at this SHA: SKIPPED');
+    expect(await waitFor('gate.md', () => fs.existsSync(gateMd) && fs.readFileSync(gateMd, 'utf8'))).toContain('\nTests at this SHA: skipped\n  no test command ran at this commit\n');
     expect(execFileSync('git', ['rev-parse', 'main'], { cwd: e.repo, env: e.env, encoding: 'utf8' }).trim()).toBe(head); // nothing landed
 
     // The choice is remembered for this repo, without any pane ids.

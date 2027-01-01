@@ -35,9 +35,9 @@ describe.skipIf(!ok)('M2a acceptance (isolated Rex server)', () => {
     const stale = ipc<{ ok: boolean }>(e, 'gate_decide', { run_id: runId, node: 'land_gate', iter: 1, choice: 'approved', note: null, confirm_sha: 'deadbeef' });
     expect(stale.ok).toBe(false);
     const gateMd = fs.readFileSync(path.join(runDir(e, runId), 'nodes', 'land_gate', 'iter-1', 'gate.md'), 'utf8');
-    expect(gateMd).toMatch(/Integration: `[0-9a-f]{40}` \(2 commits over main\)/);
+    expect(gateMd).toMatch(/^Integration: [0-9a-f]{40}\n {2}2 commits over main$/m);
     // The solo default test_cmd "true" runs no tests: SKIPPED, and landing needs the untested acknowledgment.
-    expect(gateMd).toContain('Tests at this SHA: SKIPPED (no test command ran at this commit)');
+    expect(gateMd).toContain('\nTests at this SHA: skipped\n  no test command ran at this commit\n');
     const c = decideLanding(e, runId, 'land_gate', 'approved');
     expect(c.requires_ack).toBe(true);
     expect(c.text).toMatch(/^Land changes onto main\?: [0-9a-f]{10} \(2 commits over main\); tests: SKIPPED \(no test command ran\); press A to land untested code$/);

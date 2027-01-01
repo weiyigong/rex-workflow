@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { type AgentDefinition, resolveAgent } from '../schema/agents.ts';
 import type { Arrival, HoldReason, NewEvent, OverrideRecord, RunEvent, TestStatus, Usage, WorkspaceKind } from '../schema/events.ts';
+import { shownBase } from '../schema/fileNames.ts';
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, checkSignalData, formatTicket } from '../schema/io.ts';
 import { type ConfirmInfo, type DiffStatus, type GateAnswer, type IpcMethods, type NodeView, type RunSnapshot, WHOLE_DECISIONS } from '../schema/ipc.ts';
@@ -24,6 +25,7 @@ import { type Hold, ROUTING_HOLDS, RunCore, deliveryOf, settleLog } from './core
 import { discussionText } from './discussion.ts';
 import { EventLog, readEvents, startedAtOf } from './eventLog.ts';
 import { exists, nowIso, readJson, sha256, syncDir, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
+import { type GateFile, diffRefusal, gateText } from './gateText.ts';
 import { type GateReview, diffProblem, loadReview, makeRoom, saveDiff, saveReview } from './gateReview.ts';
 import { HookRunner, createDeliveryFile } from './hooks.ts';
 import { commitCount, currentBranch, diffRange, git, gitOut, headSha, revParse, snapshot, workingTree } from './git.ts';
@@ -36,7 +38,7 @@ import { findAgyConversations } from './providers/agy.ts';
 import { findCodexThreads } from './providers/codex.ts';
 import { absolutePath } from './providers/detect.ts';
 import { adapterFor } from './providers/index.ts';
-import { approvedTestStatus, commitsOver, landingText, feedbackText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
+import { approvedTestStatus, landingText, feedbackText, flattenArrivals, formatArrivals, nodeInfo, render } from './render.ts';
 import { type ProgramRecord, RexClient, equalSplit, shellBlock } from './rexClient.ts';
 import { checkFile, placeInside, readText, readTextChecked, realDir } from './runFiles.ts';
 import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunInputs } from './runInputs.ts';
@@ -2120,20 +2122,17 @@ export class RunHost {
     this.emit({ t: 'node_completed', node: nodeId, iter, generation: n.activeGen ?? this.core.state.generation, status: 'ok', verdicts: ['out'], data: {}, summary: path.join(iterDir, ITER_FILES.report) });
   }
 
-  /** Files a gate's `show` list points at (SPEC §2.3), resolved against the latest iterations. */
-  private gateShowFiles(node: GateNode): { label: string; file: string }[] {
-    const out: { label: string; file: string }[] = [];
-    for (const item of node.show) {
-      if (item === 'integration_diff') {
-        out.push({ label: 'integration diff', file: this.paths.integrationDiff });
-        continue;
-      }
+  /** What a gate's `show` list points at (SPEC §2.3), resolved against the latest iterations: also what is not there. */
+  private gateShowFiles(node: GateNode): GateFile[] {
+    const integration: GateFile = { node: null, iter: 1, base: path.basename(this.paths.integrationDiff), file: this.paths.integrationDiff };
+    const out = node.show.map((item): GateFile => {
+      if (item === 'integration_diff') return integration;
       const info = nodeInfo(this.core, this.paths, item.node);
       const file = !info ? null : item.artifact === 'diff' ? info.diff : item.artifact === 'log' ? info.log : info.path;
-      if (file) out.push({ label: `${item.node} ${item.artifact}`, file });
-    }
+      return { node: item.node, iter: file ? info!.iter : this.core.node(item.node).iter, base: shownBase(this.core.def(item.node).type, item.artifact), file };
+    });
     // Whatever the workflow has it show: what somebody lands here, they can read here.
-    if (this.core.graph.landingChoices(node).length && !node.show.includes('integration_diff')) out.unshift({ label: 'integration diff', file: this.paths.integrationDiff });
+    if (this.core.graph.landingChoices(node).length && !out.includes(integration)) out.unshift(integration);
     return out;
   }
 
@@ -2171,30 +2170,17 @@ export class RunHost {
   private async prepareGate(node: GateNode, iter: number, arrivals: Arrival[]): Promise<void> {
     const iterDir = this.paths.iterDir(node.id, iter);
     fs.mkdirSync(iterDir, { recursive: true });
-    const lines = [`# Gate ${node.label ?? node.id} (iter ${iter})`, ''];
     const sha = await revParse(this.paths.repo, this.paths.integrationBranch).catch(() => null);
     const base = this.baseSha();
     const landing = this.core.graph.landingChoices(node).length > 0;
     let diff: DiffStatus | null = null;
+    let count: number | null = null;
     if (sha && (landing || node.show.includes('integration_diff'))) {
       diff = await this.makeDiff(base, sha);
-      const count = await commitCount(this.paths.repo, base, sha).catch(() => null);
-      lines.push(`Integration: \`${sha}\` (${commitsOver(count, this.meta().base_branch)})`);
-      if (diff.status === 'failed') lines.push(`Integration diff: FAILED, ${diff.error}`, `  ${diffRefusal(diff)}`);
-      else if (diff.empty) lines.push('Integration diff: empty, nothing changed');
-      const t = this.core.state.tests.get(sha);
-      lines.push(`Tests at this SHA: ${t === 'skipped' ? 'SKIPPED (no test command ran at this commit)' : (t ?? 'not run')}`);
-      for (const o of this.core.state.overrides) lines.push(`Override: ${o.kind} ${o.node}${o.sha ? ` @ ${o.sha.slice(0, 10)}` : ''}${o.note ? ` (${o.note})` : ''}`);
-      lines.push('');
+      count = await commitCount(this.paths.repo, base, sha).catch(() => null);
     }
-    const discussion = discussionText(this.core);
-    if (discussion) lines.push(`Discussion: ${discussion}`, '');
-    const show = this.gateShowFiles(node);
-    if (show.length) lines.push('## Review', '', ...show.map((x) => `- ${x.label}: ${x.file}`), '');
-    lines.push('## Arrivals', '', formatArrivals(this.core, this.paths, arrivals), '');
-    lines.push('## Choices', '', ...gateChoices(node).map((c, i) => `${i + 1}. ${c.label} (\`${c.id}\`)${c.note !== 'none' ? `, note ${c.note}` : ''}`), '');
-    writeFileAtomic(path.join(iterDir, 'gate.md'), lines.join('\n'));
     const review: GateReview = { sha, base_sha: base, revision: (this.reviewOf(node.id, iter)?.revision ?? 0) + 1, diff };
+    writeFileAtomic(path.join(iterDir, 'gate.md'), gateText(this.core, this.paths, { node, iter, arrivals, sha, diff, count, revision: review.revision, show: this.gateShowFiles(node) }));
     saveReview(iterDir, review);
     this.reviews.set(`${node.id}:${iter}`, review);
   }
@@ -3334,7 +3320,7 @@ export class RunHost {
     const artifact = main ? path.join(dir, main) : null;
     const extra = [
       ...(isJsonShell(def) ? [ITER_FILES.shellResult] : []), ITER_FILES.diff, ITER_FILES.prompt, 'gate.md',
-    ].map((f) => path.join(dir, f)).concat(def.type === 'gate' ? this.gateShowFiles(def).map((x) => x.file) : []);
+    ].map((f) => path.join(dir, f)).concat(def.type === 'gate' ? this.gateShowFiles(def).flatMap((x) => x.file ?? []) : []);
     // Whatever a step left there: only a file of the run is named as one to open. What is refused keeps its place.
     const all = [...new Set(artifact ? [artifact, ...extra] : extra)].map((file) => ({ file, is: checkFile(file, root) })).filter((x) => x.is.status !== 'gone');
     const ok = new Set(all.filter((x) => x.is.status === 'ok').map((x) => x.file));
@@ -3421,10 +3407,6 @@ function subfolder(base: string, sub: string): string {
 }
 
 const diffOf = (r: GateReview | null): { diff_status?: DiffStatus } => (r?.diff ? { diff_status: r.diff } : {});
-
-/** What to do about a diff that could not be made. */
-const diffRefusal = (d: DiffStatus | null | undefined): string =>
-  `So nobody can review what would land, and nothing lands. Choose to land once more to generate it again${d ? ` (or look for yourself: git diff ${d.base_sha.slice(0, 10)}...${d.head_sha.slice(0, 10)})` : ''}, or decide something else`;
 
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
