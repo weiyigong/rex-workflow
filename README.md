@@ -451,9 +451,9 @@ in a pager.
   the discussion ended, what the steps before the gate said, what you decided at this gate before, the choices, and at the
   end the exact paths of the files that the gate is about. A part that has nothing to say is left out. A file that the
   gate is to show but that cannot be opened is named with the reason, without its path.
-- The Inspector and the viewer offer the same files as `gate.md`. The changes of the agents before the gate are among
-  them only where the gate has no file of its own to show. Where a text was cut, `gate.md` also names the file that has
-  all of it, which may be the event log of the run.
+- The Inspector and the viewer offer the same files as `gate.md`. What the workflow has the gate show is always among
+  them, also the changes of one agent. Changes that it does not select are added only where the gate has nothing of its
+  own to show. Where a text was cut, `gate.md` also names the file that has all of it, which may be the event log.
 - Where two files have the same name, the step comes first in all three: `coder_1 · diff.patch`, and
   `coder_1 · i2 · diff.patch` from its second iteration.
 - A file that a step is writing is read again about once a second, until the step ends. If it grew after that,
