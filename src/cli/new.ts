@@ -626,7 +626,9 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
     });
   });
   const reviseFlags = revises.map((v) => `--verdict ${v}`).join(' / ');
-  const checks = 'Keep to the limits on testing that the task or the plan sets. Run the relevant checks that the plan names, and explain any other focused probe that you run. Run a full test suite only where that is asked for explicitly: otherwise name the risk that remains. The tests configured for the integration run after you and stay authoritative.';
+  // It works on the base: the work of the coders is merged only after it.
+  const snapshots = `Coder snapshots:\n${coderIds.map((c) => `- ${c}: {{nodes.${c}.ref}}`).join('\n')}`;
+  const checks = 'Keep to the limits on testing that the task or the plan sets. Your checkout starts at the base commit, without the work of any coder. Run a check that depends on the changes of a coder only at the snapshot of that coder: in your own checkout, `git checkout --detach <snapshot>`. Leave the worktrees of the coders as they are. A check that needs the work of several coders together is for the integration: run none of these here, and say in output.md what remains unverified. Within this, run the relevant checks that the plan names, and explain any other focused probe that you run. Run a full test suite only where that is asked for explicitly: otherwise name the risk that remains. The tests configured for the integration run after you and stay authoritative.';
   nodes.push(
     { id: 'join_coders', type: 'join' },
     {
@@ -636,8 +638,8 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
       workspace: 'scratch',
       verdicts: { pass: { exclusive: true }, ...Object.fromEntries(revises.map((v) => [v, {}])) },
       prompt: gated
-        ? `Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nInspect all diffs. ${checks}\n\nWrite review to output.md and emit --verdict pass or ${reviseFlags}.`
-        : `Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nInspect all diffs for correctness, edge cases, and cross-subtask consistency. ${checks}\n\nWrite notes to output.md. Emit --verdict pass, or ${reviseFlags}${n === 2 ? ' (or both)' : n > 2 ? ' (or several)' : ''}.`,
+        ? `Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n${snapshots}\n\nInspect all diffs. ${checks}\n\nWrite review to output.md and emit --verdict pass or ${reviseFlags}.`
+        : `Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n${snapshots}\n\nInspect all diffs for correctness, edge cases, and cross-subtask consistency. ${checks}\n\nWrite notes to output.md. Emit --verdict pass, or ${reviseFlags}${n === 2 ? ' (or both)' : n > 2 ? ' (or several)' : ''}.`,
     },
     {
       id: 'integrate',

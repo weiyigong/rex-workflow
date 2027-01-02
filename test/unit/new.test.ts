@@ -119,6 +119,14 @@ describe('generateWorkflow — --coders', () => {
     expect(errorsOf(wf)).toEqual([]);
   });
 
+  it.each(['team', 'gated'] as const)('%s: the reviewer, whose checkout is the base, is told so and given the snapshot of each coder', (name) => {
+    const coders = ['coder_1', 'coder_2', 'coder_3'];
+    const { prompt, at } = node(generateWorkflow(name, { coders: ['claude', 'agy', 'codex'] }) as Raw, 'reviewer')!;
+    expect(at ?? 'base').toBe('base');
+    expect(prompt.match(/^- coder_\d+: .*$/gm)).toEqual(coders.map((c) => `- ${c}: {{nodes.${c}.ref}}`));
+    for (const said of ['starts at the base commit', 'only at the snapshot of that coder', 'say in output.md what remains unverified', 'stay authoritative']) expect(prompt).toContain(said);
+  });
+
   it('team with one coder', () => {
     const wf = generateWorkflow('team', { coders: ['agy'] }) as Raw;
     expect(nodeIds(wf).filter((id) => id.startsWith('coder_'))).toEqual(['coder_1']);

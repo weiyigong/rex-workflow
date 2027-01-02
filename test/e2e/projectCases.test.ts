@@ -297,6 +297,12 @@ describe.skipIf(!isolatedServerOk())('Workflow behavioral cases', { timeout: 150
     expect(coders.map(spawns)).toEqual([1, 2]);
     expect(t.artifact('coder_2', 3)).toContain('## Original task');
     expect(t.artifact('reviewer', 2)).toContain('nodes/planner/iter-2/output.md');
+    // The checkout of the reviewer has nothing of the coders. The snapshots that it is given have: each that of its coder.
+    const base = git(t.e, 'rev-parse', 'main');
+    for (const iter of [1, 2]) {
+      const files = coders.map((c) => git(t.e, 'diff', '--name-only', base, new RegExp(`^- ${c}: ([0-9a-f]{40})$`, 'm').exec(taskOf('reviewer', iter))![1]!));
+      expect(files).toEqual(['api.txt', 'ui.txt']);
+    }
     expect((await status(t.e, t.id)).nodes.filter((n) => n.detail?.startsWith('agent reported'))).toEqual([]);
     t.choose('land_gate', 'stop');
     await t.ended('stopped');

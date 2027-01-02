@@ -3470,12 +3470,17 @@ function subfolder(base: string, sub: string): string {
 
 /** How much of what an agent reported is shown, with the words before it. */
 const MAX_REPORT = 200;
+/** How much of it is looked through for secrets. The time for that grows with the third power of a word, and the daemon does nothing else meanwhile. */
+const MAX_REPORT_SCAN = 2048;
 
 /** Why an agent gave up, as one line that is safe to show. Null: it did not say. */
 function reported(error: string | null): string | null {
   // All of it first becomes one line: `plainLine` takes what a `\r` leads to for the whole line, and a `\n` for nothing.
-  const line = plainLine((error ?? '').replace(/\s+/g, ' ')).replace(/\s+/g, ' ').trim();
+  // Other space stays until then, as a `\b` takes one of it along.
+  const line = plainLine((error ?? '').replace(/\r\n|[\n\v\f\r\u2028\u2029]/g, ' ')).replace(/\s+/g, ' ').trim();
   if (!line) return null;
+  // Not the start of it: a secret that is cut may no longer look like one.
+  if (line.length > MAX_REPORT_SCAN) return `${AGENT_REPORTED}error too long to show here; inspect the step's output or result`;
   const text = redactSecrets(line).toWellFormed();
   const room = MAX_REPORT - AGENT_REPORTED.length;
   if (text.length <= room) return `${AGENT_REPORTED}${text}`;

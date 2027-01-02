@@ -83,6 +83,8 @@ describe('what is shown of it', () => {
 
   it.each<[string, string, string]>([
     ['line ends of every kind are spaces', 'first line\r\nsecond\rthird\nfourth\n', 'first line second third fourth'],
+    ['what a backspace takes along is the space that was there', 'test 42    \b\b\b\b failed', 'test 42 failed'],
+    ['form feeds and line separators are spaces', 'a\fb\vc\u2028d\u2029e', 'a b c d e'],
     ['colours and titles of a terminal go', '\x1b[31mno\x1b[0m \x1b]0;title\x07data\x1b[2K', 'no data'],
     ['controls and what reorders text go', 'a\u202eb\u2066c\x00\x9bd\ttab', 'abc tab'],
     ['secrets go, also where a line end or a colour is beside them', 'curl said 401\r\nAPI_TOKEN=\x1b[1mhunter2hunter2\x1b[0m\nis ghp_abcdefghijklmnopqrstuvwxyz0123 valid?', 'curl said 401 API_TOKEN=*** is *** valid?'],
@@ -193,8 +195,8 @@ describe('only as long as it holds the run', () => {
   });
 
   it('a long one is worked through once, and its hold is still looked at each time', async () => {
-    const LONG = 'a1b2'.repeat(8 * 1024);
-    const NEXT = 'c3d4'.repeat(8 * 1024);
+    const LONG = 'a1b2'.repeat(512);
+    const NEXT = 'c3d4'.repeat(512);
     const times = (said: string) => vi.mocked(redactSecrets).mock.calls.filter(([t]) => t === said).length;
     const shown = (said: string) => `agent reported: ${said.slice(0, 183)}…`;
     const h = await held(LONG);
@@ -208,6 +210,23 @@ describe('only as long as it holds the run', () => {
     end(h, { error: NEXT });
     for (let i = 0; i < 20; i++) expect(detail(h)).toBe(shown(NEXT));
     expect([times(LONG), times(NEXT)]).toEqual([1, 1]);
+  });
+
+  it.each([
+    ['one long word', 'a1b2'.repeat(24 * 1024)],
+    ['one that names secrets', 'token'.repeat(20 * 1024)],
+    ['words with a secret', `PASSWORD=hunter2hunter2 ${'word '.repeat(20 * 1024)}`],
+    ['just more than is looked through', 'x'.repeat(2049)],
+  ])('one that is too long to look through is not shown, and holds nobody up: %s', async (_what, said) => {
+    const h = await held(said);
+    vi.mocked(redactSecrets).mockClear();
+    const from = performance.now();
+    const n = view(h);
+    expect(performance.now() - from).toBeLessThan(500);
+    expect(redactSecrets).not.toHaveBeenCalled();
+    expect(n.detail).toBe("agent reported: error too long to show here; inspect the step's output or result");
+    expect(reportedError(n)).toBe(n.detail);
+    expect(attentionReason(n)).toBe(`${n.detail} · ${ROUTE}`);
   });
 
   it('goes with a round that a loop begins anew', async () => {
