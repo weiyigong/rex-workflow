@@ -23,7 +23,7 @@ import { SHELL_RESULT_VAR, type ShellRunVar, parseTemplate } from '../schema/tem
 import { type AgentNode, type GateNode, type ShellNode, type WaitNode, type Workflow, type WorkflowNode, agentVerdicts, agentWorkspace, copiedPaths, gateChoices, isJsonShell, parseCwd, parseFrozenWorkflow, parseSession, portPriority } from '../schema/workflow.ts';
 import { CONSUMED_MARKER } from '../cli/done.ts';
 import { buildPack, loadSeen, saveSeen, selectWarm } from './contextPack.ts';
-import { type Hold, ROUTING_HOLDS, RunCore, deliveryOf, settleLog } from './core.ts';
+import { type Completion, type Hold, ROUTING_HOLDS, RunCore, deliveryOf, settleLog } from './core.ts';
 import { discussionText } from './discussion.ts';
 import { EventLog, readEvents, startedAtOf } from './eventLog.ts';
 import { exists, nowIso, readJson, sha256, syncDir, writeFileAtomic, writeJsonAtomic } from './fsutil.ts';
@@ -47,7 +47,7 @@ import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunI
 import { type RunIndexEntry, entryPaths, readRunsIndex, reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { type HostCheck, checkHost } from './sameHost.ts';
 import { type ScriptDigest, hookKey, hookOfKey, hookScriptsAsync, scriptDigests, scriptDrift, stepScripts } from './scriptFiles.ts';
-import { plainLine } from './shellLog.ts';
+import { graphemes, plainLine } from './shellLog.ts';
 import { readShellResult } from './shellResult.ts';
 import { type ShellCommandSpec, groupAlive, groupGone, killGroup, readShellExit, readShellPid, recordTimeout, shellToken, startShell, voidShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
@@ -3290,8 +3290,13 @@ export class RunHost {
       } else if (queued.includes(def.id)) status = 'queued';
       else if (n.phase === 'done') status = n.completed?.status === 'error' ? 'error' : (n.completed?.verdicts.join(', ') ?? 'done');
       else if (n.phase === 'idle') status = n.history.length ? 'idle' : 'not reached';
+      let summary = n.phase === 'done' ? (n.completed?.summary ?? null) : null;
       // Only as long as it holds the run: a connected error, or one that was cleared, needs nobody.
-      if (def.type === 'agent' && n.phase === 'done' && n.completed?.status === 'error' && !n.completed.manual && heldByError(def.id, n.iter, holds)) detail = reported(n.completed.error);
+      if (def.type === 'agent' && n.phase === 'done' && n.completed && heldByError(def.id, n.iter, holds)) {
+        if (n.completed.status === 'error' && !n.completed.manual) detail = reportOf(n.completed);
+        // A summary is shown as it is written, so one that begins like a report must not be taken for one.
+        if (summary?.trimStart().startsWith(AGENT_REPORTED)) summary = `summary: ${summary.trimStart()}`;
+      }
       const record = n.history.at(-1);
       const lastUsage = record?.usage ?? null;
       return {
@@ -3307,7 +3312,7 @@ export class RunHost {
         // An attached agent that still waits for its task (busy, or asking for permission) is already in its slot's pane.
         block_id: (n.phase === 'active' && def.type === 'agent' && this.isAttach(def) ? this.core.state.bindings.get(this.slotOf(def)) : null) ?? n.blockId,
         session_id: n.sessionId,
-        detail: detail ?? (n.phase === 'done' ? n.completed?.summary : null) ?? null,
+        detail: detail ?? summary,
         holds,
         manual_ports: n.phase === 'active' && !s.ended ? this.core.manualPorts(def.id) : [],
         rerunnable: !s.ended && n.phase === 'done' && (def.type === 'agent' || def.type === 'shell' || def.type === 'wait') && n.completed?.delivered === false && !n.completed.invalidated,
@@ -3471,9 +3476,23 @@ function reported(error: string | null): string | null {
   // All of it first becomes one line: `plainLine` takes what a `\r` leads to for the whole line, and a `\n` for nothing.
   const line = plainLine((error ?? '').replace(/\s+/g, ' ')).replace(/\s+/g, ' ').trim();
   if (!line) return null;
-  const text = `${AGENT_REPORTED}${redactSecrets(line)}`;
-  // Not in the middle of a character that takes two.
-  return text.length <= MAX_REPORT ? text : `${text.slice(0, MAX_REPORT - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…`;
+  const text = redactSecrets(line).toWellFormed();
+  const room = MAX_REPORT - AGENT_REPORTED.length;
+  if (text.length <= room) return `${AGENT_REPORTED}${text}`;
+  let start = '';
+  for (const c of graphemes(text)) {
+    if (start.length + c.length > room - 1) break;
+    start += c;
+  }
+  return `${AGENT_REPORTED}${start.trimEnd()}…`;
+}
+
+/** What `reported` made of the error of each completion: a long one takes a while, and a snapshot is taken every few seconds. */
+const reports = new WeakMap<Completion, string | null>();
+function reportOf(c: Completion): string | null {
+  let r = reports.get(c);
+  if (r === undefined) reports.set(c, (r = reported(c.error)));
+  return r;
 }
 
 const diffOf = (r: GateReview | null): { diff_status?: DiffStatus } => (r?.diff ? { diff_status: r.diff } : {});

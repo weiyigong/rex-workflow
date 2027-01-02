@@ -13,11 +13,18 @@ import { drawRunList } from '../../src/canvas/listView.ts';
 import { palette } from '../../src/canvas/renderer.ts';
 import { noticesOf } from '../../src/engine/notify.ts';
 import { RunHost } from '../../src/engine/reconciler.ts';
-import { attentionReason } from '../../src/schema/attention.ts';
+import { attentionReason, reportedError } from '../../src/schema/attention.ts';
 import type { NewEvent } from '../../src/schema/events.ts';
 import type { NodeView, RunSnapshot } from '../../src/schema/ipc.ts';
+import { redactSecrets } from '../../src/schema/redact.ts';
 import { fakeRex, newRun, recover } from './helpers/engine.ts';
 import { setupBlocks } from './helpers/plugin.ts';
+
+// As it is, but counted.
+vi.mock(import('../../src/schema/redact.ts'), async (original) => {
+  const real = await original();
+  return { ...real, redactSecrets: vi.fn(real.redactSecrets) };
+});
 
 /** What two agents said in the pilot. */
 const ARCHIVES = "Blocked: the gate's 9 remaining failures are phase2_summarizer tests that need gitignored runs/phase2_* archives, absent here and failing before any edit; all 138 new tests pass. Need the data supplied, a narrower gate, or approval for skip guards. See iter-2/output.md";
@@ -86,6 +93,39 @@ describe('what is shown of it', () => {
     expect(detail(await held(said))).toBe(`agent reported: ${shown}`);
   });
 
+  it.each([
+    ['an emoji of several parts', `${'x'.repeat(164)}👩‍💻X`.padEnd(185, 'y'), `${'x'.repeat(164)}👩‍💻X${'y'.repeat(13)}…`],
+    ['one that does not fit', `${'x'.repeat(180)}👩‍💻X`, `${'x'.repeat(180)}…`],
+    ['a letter with an accent of its own', `${'x'.repeat(182)}e\u0301 and more`, `${'x'.repeat(182)}…`],
+    ['one that just fits', `${'x'.repeat(181)}e\u0301 and more`, `${'x'.repeat(181)}e\u0301…`],
+    ['one that is longer than all there is room for', `a${'\u0301'.repeat(300)}`, '…'],
+  ])('is cut between characters as they are seen: %s', async (_what, said, shown) => {
+    const h = await held(said);
+    const text = detail(h)!;
+    expect(text).toBe(`agent reported: ${shown}`);
+    expect(text.length).toBeLessThanOrEqual(200);
+    expect(text.isWellFormed()).toBe(true);
+    expect(reportedError(view(h))).toBe(text);
+  });
+
+  // 180 and 182 characters with the words before them, as they were found in review.
+  it.each([['👩‍💻X', 180], ['e\u0301 and more', 182]])('leaves no part of %j behind', async (tail, before) => {
+    const text = detail(await held(`${'x'.repeat(before)}${tail}`.padEnd(200, 'z')))!;
+    expect(text).toBe(`agent reported: ${'x'.repeat(before)}…`);
+  });
+
+  it.each([
+    ['an emoji', '🎨\bRedraw', 'Redraw'],
+    ['an emoji of several parts', 'no 👩‍💻\bRedraw', 'no Redraw'],
+    ['a letter with an accent of its own', 'cafe\u0301\be', 'cafe'],
+    ['half a character', 'a\ud83cb\udfa8', 'a\ufffdb\ufffd'],
+    ['half a character at the cut', `${'x'.repeat(182)}\ud83c and more`, `${'x'.repeat(182)}\ufffd…`],
+  ])('is well-formed, also after a backspace: %s', async (_what, said, shown) => {
+    const text = detail(await held(said))!;
+    expect(text).toBe(`agent reported: ${shown}`);
+    expect(text.isWellFormed()).toBe(true);
+  });
+
   it('a secret behind the cut, or across it, is not shown in part', async () => {
     const text = detail(await held(`${'word '.repeat(34)}PASSWORD=${'s3cr3t'.repeat(10)}`))!;
     expect(text).toContain('PASSWORD=***');
@@ -102,6 +142,30 @@ describe('what is shown of it', () => {
     begin(h);
     end(h, { summary: 'half of it is done' });
     expect([detail(h), attentionReason(view(h))]).toEqual(['half of it is done', `${ROUTE} · half of it is done`]);
+  });
+
+  const LIKE = `agent reported: the first line\n${'of a summary that is long '.repeat(12)}\nits end`;
+  it.each<[string, Partial<Extract<NewEvent, { t: 'node_completed' }>>]>([
+    ['the error is a space', { error: ' ', summary: LIKE }],
+    ['a log from before', { summary: LIKE }],
+    ['with space before it', { error: ' ', summary: `\n  ${LIKE}` }],
+    ['completed by hand', { error: 'by hand', manual: true, summary: LIKE }],
+  ])('a summary that begins like a report is not taken for one: %s', async (_what, o) => {
+    expect(LIKE.length).toBeGreaterThan(300);
+    const h = await open();
+    begin(h);
+    end(h, o);
+    const n = view(h);
+    expect([n.detail, reportedError(n)]).toEqual([`summary: ${LIKE}`, null]);
+    expect(attentionReason(n)).toBe(`${ROUTE} · summary: agent reported: the first line`);
+    expect(h.core.node('coder').completed!.summary).toBe(o.summary);
+    const page = new StepInspectorModel({ snap: h.snapshot(), node: n, state: statesOf(h.snapshot(), Date.now()).get('coder'), now: Date.now() }).rows(40).map((r) => r.l.map((p) => p.text).join('')).join('\n');
+    const top = page.slice(0, page.indexOf('Unconnected port.'));
+    expect(page).toContain('Unconnected port.');
+    expect(top).not.toContain('agent reported');
+    // Nobody takes it for one where nothing holds the run.
+    await recover(h, 'coder', 'clear');
+    expect(detail(h)).toBe(o.summary);
   });
 });
 
@@ -126,6 +190,24 @@ describe('only as long as it holds the run', () => {
     expect([view(h).iter, detail(h)]).toEqual([2, null]);
     end(h, { error: 'still no data' });
     expect([detail(h), holds(h)]).toEqual(['agent reported: still no data', ['coder:2:unconnected:error']]);
+  });
+
+  it('a long one is worked through once, and its hold is still looked at each time', async () => {
+    const LONG = 'a1b2'.repeat(8 * 1024);
+    const NEXT = 'c3d4'.repeat(8 * 1024);
+    const times = (said: string) => vi.mocked(redactSecrets).mock.calls.filter(([t]) => t === said).length;
+    const shown = (said: string) => `agent reported: ${said.slice(0, 183)}…`;
+    const h = await held(LONG);
+    for (let i = 0; i < 20; i++) expect(detail(h)).toBe(shown(LONG));
+    expect(times(LONG)).toBe(1);
+    h.emit({ t: 'hold_cleared', id: 'coder:1:unconnected:error', action: 'retry' });
+    expect(detail(h)).toBeNull();
+    h.emit({ t: 'node_reactivate', node: 'coder', reason: 'retry' });
+    begin(h);
+    expect(detail(h)).toBeNull();
+    end(h, { error: NEXT });
+    for (let i = 0; i < 20; i++) expect(detail(h)).toBe(shown(NEXT));
+    expect([times(LONG), times(NEXT)]).toEqual([1, 1]);
   });
 
   it('goes with a round that a loop begins anew', async () => {

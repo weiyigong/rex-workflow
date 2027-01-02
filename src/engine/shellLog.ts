@@ -24,11 +24,27 @@ const ESC = /\x1b[ -/]*[0-~]?/g;
 /** What is left that must never reach a terminal: controls, and marks that reorder the text after them. */
 const UNSAFE = /[\x00-\x1f\x7f-\x9f]|\p{Bidi_Control}/gu;
 
+const SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+/** The characters of `s` as they are seen: an emoji of several parts is one, and so is a letter with its accents. */
+export function* graphemes(s: string): Generator<string> {
+  for (const { segment } of SEGMENTER.segment(s)) yield segment;
+}
+
+/** Each `\b` takes the character before it along. */
+function backspaced(s: string): string {
+  const kept: string[] = [];
+  for (const c of graphemes(s)) {
+    if (c === '\b') kept.pop();
+    else kept.push(c);
+  }
+  return kept.join('');
+}
+
 /** One line of terminal output as plain text; a `\r` overwrites what was before it. */
 export function plainLine(raw: string): string {
   let s = raw.replace(OSC_ETC, '').replace(CSI, '').replace(ESC, '').replace(/\r+$/, '');
   s = s.slice(s.lastIndexOf('\r') + 1);
-  while (/[^\x08]\x08/.test(s)) s = s.replace(/[^\x08]\x08/g, '');
+  if (s.includes('\b')) s = backspaced(s);
   if (s.includes('\t')) s = s.split('\t').reduce((a, b) => a + ' '.repeat(8 - (a.length % 8)) + b);
   return s.replace(UNSAFE, '');
 }
