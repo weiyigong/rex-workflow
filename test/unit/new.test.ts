@@ -105,6 +105,20 @@ describe('generateWorkflow — --coders', () => {
     expect(node(wf, 'report')!.template).toContain('`{{nodes.coder_3.branch}}`');
   });
 
+  it.each([['team', {}], ['team', { gates: ['land'] }], ['gated', {}]] as const)('%s %o: a coder that goes on is given the plan and the subtask of its own, as at the start', (name, o) => {
+    const coders = ['coder_1', 'coder_2', 'coder_3'];
+    const wf = generateWorkflow(name, { coders: ['claude', 'agy', 'codex'], ...o } as never) as Raw;
+    const refs = (text: string) => text.match(/\{\{nodes\.planner\.[^}]+\}\}\S*/g);
+    for (const c of coders) {
+      const { prompt, reentry_prompt } = node(wf, c)!;
+      expect(refs(reentry_prompt)).toEqual(['{{nodes.planner.path}}', `{{nodes.planner.dir}}/subtasks/${c}.md`]);
+      expect(refs(prompt)).toEqual(refs(reentry_prompt));
+      for (const given of ['{{arrivals}}', '{{feedback}}']) expect(reentry_prompt).toContain(given);
+    }
+    for (const file of ['output.md', 'brief.md', ...coders.map((c) => `subtasks/${c}.md`)]) expect(node(wf, 'planner')!.reentry_prompt).toContain(file);
+    expect(errorsOf(wf)).toEqual([]);
+  });
+
   it('team with one coder', () => {
     const wf = generateWorkflow('team', { coders: ['agy'] }) as Raw;
     expect(nodeIds(wf).filter((id) => id.startsWith('coder_'))).toEqual(['coder_1']);

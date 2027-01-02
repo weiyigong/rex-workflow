@@ -17,8 +17,8 @@
       "workspace": "scratch",
       "writes_brief": true,
       "requires_files": ["subtasks/coder_1.md", "subtasks/coder_2.md"],
-      "prompt": "Task: {{run.input}}\n\nWrite output.md (plan), brief.md (Context for implementers), and subtasks/coder_1.md + subtasks/coder_2.md.",
-      "reentry_prompt": "Human requested plan revisions.\nFeedback: {{feedback}}\n\nUpdate output.md, brief.md, and subtask files."
+      "prompt": "Task: {{run.input}}\n\nWrite output.md (plan), brief.md (Context for implementers), and subtasks/coder_1.md + subtasks/coder_2.md.\n\nWhere it matters to more than one subtask, the plan says which signatures are shared, how a failure is reported, whether an index counts from 0 or from 1, and which subtask owns which file. Name the relevant checks in output.md, and copy into it all that the task says about testing, limits as well as a full run that it asks for: the reviewer reads the plan, not the task.",
+      "reentry_prompt": "Human requested plan revisions.\nFeedback: {{feedback}}\n\nWrite output.md, brief.md, and subtasks/coder_1.md + subtasks/coder_2.md anew, each of them complete and in line with the others: the coders go by these files and no longer by the earlier ones. Where it matters to more than one subtask, the plan says which signatures are shared, how a failure is reported, whether an index counts from 0 or from 1, and which subtask owns which file. Name the relevant checks in output.md, and copy into it all that the task says about testing, limits as well as a full run that it asks for: the reviewer reads the plan, not the task."
     },
     {
       "id": "plan_gate",
@@ -38,7 +38,7 @@
       "on_reentry": "continue",
       "notes": true,
       "prompt": "Plan: {{nodes.planner.path}}\nSubtask: {{nodes.planner.dir}}/subtasks/coder_1.md\n\nImplement cleanly in this worktree and summarize in output.md.",
-      "reentry_prompt": "Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate your implementation and output.md."
+      "reentry_prompt": "Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nPlan: {{nodes.planner.path}}\nSubtask: {{nodes.planner.dir}}/subtasks/coder_1.md\n\nRead both again: the latest plan and your assigned subtask are authoritative over earlier notes. Update your implementation and output.md."
     },
     {
       "id": "coder_2",
@@ -48,7 +48,7 @@
       "on_reentry": "continue",
       "notes": true,
       "prompt": "Plan: {{nodes.planner.path}}\nSubtask: {{nodes.planner.dir}}/subtasks/coder_2.md\n\nImplement cleanly in this worktree and summarize in output.md.",
-      "reentry_prompt": "Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate your implementation and output.md."
+      "reentry_prompt": "Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nPlan: {{nodes.planner.path}}\nSubtask: {{nodes.planner.dir}}/subtasks/coder_2.md\n\nRead both again: the latest plan and your assigned subtask are authoritative over earlier notes. Update your implementation and output.md."
     },
     { "id": "join_coders", "type": "join" },
     {
@@ -61,7 +61,7 @@
         "revise_1": {},
         "revise_2": {}
       },
-      "prompt": "Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nReview all diffs. Write review to output.md and emit --verdict pass or --verdict revise_1 / --verdict revise_2."
+      "prompt": "Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nInspect all diffs. Keep to the limits on testing that the task or the plan sets. Run the relevant checks that the plan names, and explain any other focused probe that you run. Run a full test suite only where that is asked for explicitly: otherwise name the risk that remains. The tests configured for the integration run after you and stay authoritative.\n\nWrite review to output.md and emit --verdict pass or --verdict revise_1 / --verdict revise_2."
     },
     {
       "id": "integrate",
@@ -110,8 +110,8 @@
       "show": ["integration_diff", { "node": "reviewer" }, { "node": "test", "artifact": "log" }],
       "choices": [
         { "id": "land",   "label": "Land it" },
-        { "id": "revise", "label": "Send back to coders", "note": "required" },
-        { "id": "replan", "label": "Back to planner", "note": "required" },
+        { "id": "revise", "label": "Revise within plan", "note": "required" },
+        { "id": "replan", "label": "Replan shared changes", "note": "required" },
         { "id": "stop",   "label": "Stop" }
       ],
       "confirm_label": "Land integrated commits onto {{run.base_branch}}?"

@@ -569,6 +569,11 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
   const revises = ids('revise', n);
   const subtasks = coderIds.map((c) => `subtasks/${c}.md`);
 
+  // The coders and the reviewer are given the plan, and not the task.
+  const agreed = 'Where it matters to more than one subtask, the plan says which signatures are shared, how a failure is reported, whether an index counts from 0 or from 1, and which subtask owns which file. Name the relevant checks in output.md, and copy into it all that the task says about testing, limits as well as a full run that it asks for: the reviewer reads the plan, not the task.';
+  const renew = `Write output.md, brief.md, and ${subtasks.join(' + ')} anew, each of them complete and in line with the others: the coders go by these files and no longer by the earlier ones. ${agreed}`;
+  const planNow = (id: string) => `Plan: {{nodes.planner.path}}\nSubtask: {{nodes.planner.dir}}/subtasks/${id}.md`;
+
   const r = new Roster(pk);
   const plannerAgent = r.role('planner', pk.role('planner', 'claude'));
   const coderAgents = list.map((c, i) => r.role(coderIds[i]!, c));
@@ -587,11 +592,11 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
       writes_brief: true,
       requires_files: subtasks,
       prompt: gated
-        ? `Task: {{run.input}}\n\nWrite output.md (plan), brief.md (Context for implementers), and ${subtasks.join(' + ')}.`
-        : `Task: {{run.input}}\n\nWrite:\n1. output.md (overall plan)\n2. brief.md (Context for implementers: path + symbol, invariants, build/test commands, ruled-out approaches)\n3. ${andList(subtasks)} (${n === 1 ? 'the implementation subtask' : 'independent, non-overlapping subtasks'}).`,
+        ? `Task: {{run.input}}\n\nWrite output.md (plan), brief.md (Context for implementers), and ${subtasks.join(' + ')}.\n\n${agreed}`
+        : `Task: {{run.input}}\n\nWrite:\n1. output.md (overall plan)\n2. brief.md (Context for implementers: path + symbol, invariants, build/test commands, ruled-out approaches)\n3. ${andList(subtasks)} (${n === 1 ? 'the implementation subtask' : 'independent, non-overlapping subtasks'}).\n\n${agreed}`,
       reentry_prompt: gated
-        ? 'Human requested plan revisions.\nFeedback: {{feedback}}\n\nUpdate output.md, brief.md, and subtask files.'
-        : `Human requested a revised plan.\nFeedback: {{feedback}}\n\nUpdate output.md, brief.md, and ${subtasks.join(' + ')}.`,
+        ? `Human requested plan revisions.\nFeedback: {{feedback}}\n\n${renew}`
+        : `Human requested a revised plan.\nFeedback: {{feedback}}\n\n${renew}`,
     },
   ];
   if (planGate) {
@@ -615,12 +620,13 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
       on_reentry: 'continue',
       notes: true,
       prompt: gated
-        ? `Plan: {{nodes.planner.path}}\nSubtask: {{nodes.planner.dir}}/subtasks/${id}.md\n\nImplement cleanly in this worktree and summarize in output.md.`
+        ? `${planNow(id)}\n\nImplement cleanly in this worktree and summarize in output.md.`
         : `Plan: {{nodes.planner.path}}\nYour subtask: {{nodes.planner.dir}}/subtasks/${id}.md\n\nImplement your subtask cleanly in this worktree and summarize in output.md.`,
-      reentry_prompt: 'Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\nUpdate your implementation and output.md.',
+      reentry_prompt: `Revision requested:\n{{arrivals}}\nFeedback: {{feedback}}\n\n${planNow(id)}\n\nRead both again: the latest plan and your assigned subtask are authoritative over earlier notes. Update your implementation and output.md.`,
     });
   });
   const reviseFlags = revises.map((v) => `--verdict ${v}`).join(' / ');
+  const checks = 'Keep to the limits on testing that the task or the plan sets. Run the relevant checks that the plan names, and explain any other focused probe that you run. Run a full test suite only where that is asked for explicitly: otherwise name the risk that remains. The tests configured for the integration run after you and stay authoritative.';
   nodes.push(
     { id: 'join_coders', type: 'join' },
     {
@@ -630,8 +636,8 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
       workspace: 'scratch',
       verdicts: { pass: { exclusive: true }, ...Object.fromEntries(revises.map((v) => [v, {}])) },
       prompt: gated
-        ? `Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nReview all diffs. Write review to output.md and emit --verdict pass or ${reviseFlags}.`
-        : `Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nReview all diffs for correctness, edge cases, and cross-subtask consistency. Write notes to output.md. Emit --verdict pass, or ${reviseFlags}${n === 2 ? ' (or both)' : n > 2 ? ' (or several)' : ''}.`,
+        ? `Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nInspect all diffs. ${checks}\n\nWrite review to output.md and emit --verdict pass or ${reviseFlags}.`
+        : `Plan: {{nodes.planner.path}}\nCoder arrivals:\n{{arrivals}}\n\nInspect all diffs for correctness, edge cases, and cross-subtask consistency. ${checks}\n\nWrite notes to output.md. Emit --verdict pass, or ${reviseFlags}${n === 2 ? ' (or both)' : n > 2 ? ' (or several)' : ''}.`,
     },
     {
       id: 'integrate',
@@ -684,8 +690,8 @@ function team(coders: string[] | undefined, gates: ReadonlySet<GateName>, pk: Pi
         ? {
             choices: [
               { id: 'land', label: 'Land it' },
-              { id: 'revise', label: 'Send back to coders', note: 'required' },
-              { id: 'replan', label: 'Back to planner', note: 'required' },
+              { id: 'revise', label: 'Revise within plan', note: 'required' },
+              { id: 'replan', label: 'Replan shared changes', note: 'required' },
               { id: 'stop', label: 'Stop' },
             ],
           }

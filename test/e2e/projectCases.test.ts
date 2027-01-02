@@ -241,4 +241,65 @@ describe.skipIf(!isolatedServerOk())('Workflow behavioral cases', { timeout: 150
     expect(['coder_1', 'coder_2', 'land'].map(t.count)).toEqual([1, 1, 0]);
     t.unchanged();
   });
+
+  it('G2 · an approved plan 2 is what both coders are told to do: in their open panes, on a retry and in a fresh session', async () => {
+    const coders = ['coder_1', 'coder_2'] as const;
+    const gaveUp = 'Blocked: fixture two.json is not in this checkout.\r\nSupply it, or drop the check.';
+    const plan = (which: string) => ({
+      output: `# Plan\n\n${which}\n\n## Handoff\n\nRead the plan.\n`,
+      files: { 'brief.md': `brief of ${which}`, ...Object.fromEntries(coders.map((c) => [`subtasks/${c}.md`, `${c} does ${which}`])) },
+    });
+    const [ONE, TWO] = ['CONTRACT-ONE returns a status', 'CONTRACT-TWO raises with the index, from 0'];
+    const t = trial('contract', generateWorkflow('gated'), {
+      'planner@1': plan(ONE), 'planner@2': plan(TWO),
+      coder_1: { edit: 'api.txt' }, coder_2: { edit: 'ui.txt' }, 'coder_1@2': { error: gaveUp }, 'coder_2@2': { error: gaveUp },
+      reviewer: { verdict: 'pass' },
+    });
+    /** What a step is asked to do now, without its original task, its context and the protocol. */
+    const taskOf = (node: string, iter: number) => t.artifact(node, iter).split('\n## Task\n')[1]!.split('\n## Finish protocol')[0]!;
+    /** The files that the task names, as an agent would read them. */
+    const told = (node: string, iter: number) => ['Plan', 'Subtask'].map((what) => fs.readFileSync(new RegExp(`^${what}: (.+)$`, 'm').exec(taskOf(node, iter))![1]!, 'utf8')).join('\n');
+    const spawns = (node: string) => t.log().filter((x) => x.t === 'spawn_done' && x.node === node).length;
+    const over = (node: string, iter: number) => waitFor(`${node}/${iter} over`, () => t.log().some((x) => x.t === 'node_completed' && x.node === node && x.iter === iter), 60_000);
+
+    await t.start('Report a duplicate by its index.', 'test -s api.txt && test -s ui.txt');
+    await t.gate('plan_gate');
+    t.choose('plan_gate', 'approve');
+    await t.gate('land_gate');
+    for (const c of coders) expect(told(c, 1)).toContain(`${c} does ${ONE}`);
+    t.choose('land_gate', 'replan', 'Name the offending index.');
+    await t.gate('plan_gate', 2);
+    t.choose('plan_gate', 'approve');
+
+    // Both go on in the pane that they have, and only then give up.
+    for (const c of coders) {
+      await over(c, 2);
+      expect(spawns(c)).toBe(1);
+      expect(taskOf(c, 2)).not.toContain('nodes/planner/iter-1/');
+      expect(told(c, 2)).toContain(TWO);
+      expect(told(c, 2)).toContain(`${c} does ${TWO}`);
+      expect(told(c, 2)).not.toContain(ONE);
+    }
+    const stuck = (await status(t.e, t.id)).nodes.filter((n) => n.holds?.length);
+    expect(stuck.map((n) => [n.id, n.detail, n.holds!.map((h) => h.reason)])).toEqual(coders.map((c) => [c, 'agent reported: Blocked: fixture two.json is not in this checkout. Supply it, or drop the check.', ['unconnected_port']]));
+
+    for (const [c, action] of [['coder_1', 'retry'], ['coder_2', 'restart']] as const) {
+      const r = await cli(t.e, ['recover', '--run', t.id, c, action]);
+      expect(r.code, r.stderr).toBe(0);
+    }
+    await t.gate('land_gate', 2);
+    for (const c of coders) {
+      expect(taskOf(c, 3)).not.toContain('nodes/planner/iter-1/');
+      expect(told(c, 3)).toContain(TWO);
+      expect(told(c, 3)).toContain(`${c} does ${TWO}`);
+      expect(told(c, 3)).not.toContain(ONE);
+    }
+    expect(coders.map(spawns)).toEqual([1, 2]);
+    expect(t.artifact('coder_2', 3)).toContain('## Original task');
+    expect(t.artifact('reviewer', 2)).toContain('nodes/planner/iter-2/output.md');
+    expect((await status(t.e, t.id)).nodes.filter((n) => n.detail?.startsWith('agent reported'))).toEqual([]);
+    t.choose('land_gate', 'stop');
+    await t.ended('stopped');
+    t.unchanged();
+  });
 });
