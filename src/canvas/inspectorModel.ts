@@ -3,7 +3,7 @@
  * files, and every route. It follows from the run's snapshot and from a few facts on disk (`RunFacts`) alone. No
  * screen, no files and no Rex in here, so every host shows the same.
  */
-import { attentionReason, isQuiet } from '../schema/attention.ts';
+import { attentionReason, isQuiet, reportedError } from '../schema/attention.ts';
 import { type OwnedFile, WITHHELD, folderOf, isWithheld, namesOf as fileNames, shownBase, stepFile } from '../schema/fileNames.ts';
 import { type DeliveryKind, type EdgeDelivery, type NodeView, type RunSnapshot, orderedArtifacts } from '../schema/ipc.ts';
 import { displayCommand } from '../schema/shell.ts';
@@ -166,7 +166,8 @@ export class StepInspectorModel {
   private reason(w: number): Row<never>[] {
     const n = this.node;
     const holds = n.holds ?? [];
-    if (holds.length) return holds.flatMap((h) => [...prose(`${humanize(h.reason)}.`, w, 'fg', true), ...prose(h.detail.trim(), w).slice(0, 6)]);
+    const said = reportedError(n);
+    if (holds.length) return [...(said ? prose(said, w, 'fg') : []), ...holds.flatMap((h) => [...prose(`${humanize(h.reason)}.`, w, 'fg', true), ...prose(h.detail.trim(), w).slice(0, 6)])];
     if (n.wait) return prose(`Waits for signal ${n.wait.signal}.`, w, 'fg', true);
     if (isQuiet(n)) return [...prose('The agent has gone quiet.', w, 'fg', true), ...prose(attentionReason(n), w).slice(0, 4)];
     const told = n.detail?.trim();

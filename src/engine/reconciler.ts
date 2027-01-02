@@ -10,11 +10,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { type AgentDefinition, resolveAgent } from '../schema/agents.ts';
+import { AGENT_REPORTED, heldByError } from '../schema/attention.ts';
 import type { Arrival, HoldReason, NewEvent, OverrideRecord, RunEvent, TestStatus, Usage, WorkspaceKind } from '../schema/events.ts';
 import { WITHHELD, shownBase } from '../schema/fileNames.ts';
 import { nonGitRefusal } from '../schema/gitNeeds.ts';
 import { type InputJson, ResultJsonSchema, checkSignalData, formatTicket } from '../schema/io.ts';
 import { type ConfirmInfo, type DiffStatus, type GateAnswer, type IpcMethods, type NodeView, type RunSnapshot, WHOLE_DECISIONS } from '../schema/ipc.ts';
+import { redactSecrets } from '../schema/redact.ts';
 import { displayCommand, runsNothing, testCommand } from '../schema/shell.ts';
 import { isoTime, signalCommand, signalFields, signalIdProblem, waitDeadline } from '../schema/signal.ts';
 import { SHELL_RESULT_VAR, type ShellRunVar, parseTemplate } from '../schema/template.ts';
@@ -45,6 +47,7 @@ import { type RunInput, replySources, runInputText, sourcePaneRefusal, writeRunI
 import { type RunIndexEntry, entryPaths, readRunsIndex, reserveRunId, runPathsOf, sameDir, updateRunsIndex } from './runsIndex.ts';
 import { type HostCheck, checkHost } from './sameHost.ts';
 import { type ScriptDigest, hookKey, hookOfKey, hookScriptsAsync, scriptDigests, scriptDrift, stepScripts } from './scriptFiles.ts';
+import { plainLine } from './shellLog.ts';
 import { readShellResult } from './shellResult.ts';
 import { type ShellCommandSpec, groupAlive, groupGone, killGroup, readShellExit, readShellPid, recordTimeout, shellToken, startShell, voidShell } from './shellRunner.ts';
 import { prepareIntegration, prepareScratch, prepareWorktree, refreshFromIntegration } from './workspace.ts';
@@ -3287,6 +3290,8 @@ export class RunHost {
       } else if (queued.includes(def.id)) status = 'queued';
       else if (n.phase === 'done') status = n.completed?.status === 'error' ? 'error' : (n.completed?.verdicts.join(', ') ?? 'done');
       else if (n.phase === 'idle') status = n.history.length ? 'idle' : 'not reached';
+      // Only as long as it holds the run: a connected error, or one that was cleared, needs nobody.
+      if (def.type === 'agent' && n.phase === 'done' && n.completed?.status === 'error' && !n.completed.manual && heldByError(def.id, n.iter, holds)) detail = reported(n.completed.error);
       const record = n.history.at(-1);
       const lastUsage = record?.usage ?? null;
       return {
@@ -3456,6 +3461,19 @@ function subfolder(base: string, sub: string): string {
   if (real !== root && !real.startsWith(root + path.sep)) throw new Error(`subdir "${sub}" leads out of ${base} (to ${real}, through a symbolic link): nothing was run`);
   if (!fs.statSync(real).isDirectory()) throw new Error(`subdir "${sub}" of ${base} is not a folder`);
   return real;
+}
+
+/** How much of what an agent reported is shown, with the words before it. */
+const MAX_REPORT = 200;
+
+/** Why an agent gave up, as one line that is safe to show. Null: it did not say. */
+function reported(error: string | null): string | null {
+  // All of it first becomes one line: `plainLine` takes what a `\r` leads to for the whole line, and a `\n` for nothing.
+  const line = plainLine((error ?? '').replace(/\s+/g, ' ')).replace(/\s+/g, ' ').trim();
+  if (!line) return null;
+  const text = `${AGENT_REPORTED}${redactSecrets(line)}`;
+  // Not in the middle of a character that takes two.
+  return text.length <= MAX_REPORT ? text : `${text.slice(0, MAX_REPORT - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…`;
 }
 
 const diffOf = (r: GateReview | null): { diff_status?: DiffStatus } => (r?.diff ? { diff_status: r.diff } : {});

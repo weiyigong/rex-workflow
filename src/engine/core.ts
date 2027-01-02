@@ -23,6 +23,8 @@ export interface Completion {
   verdicts: string[];
   data: Record<string, string>;
   summary: string | null;
+  /** Why an agent gave up, in its own words. Null in a log that does not say it. */
+  error: string | null;
   at: string;
   manual: boolean;
   snapshot: { sha: string; ref: string } | null;
@@ -351,7 +353,7 @@ export class RunCore {
           s.generation++;
           n.iter = 1;
           n.history.push({ iter: 1, generation: s.generation, activatedAt: ev.at, completedAt: ev.at, verdicts: ['out'], status: 'ok', arrivals: [], usage: null });
-          this.complete(start.id, { iter: 1, generation: s.generation, status: 'ok', verdicts: ['out'], data: {}, summary: null, at: ev.at, manual: false, snapshot: null });
+          this.complete(start.id, { iter: 1, generation: s.generation, status: 'ok', verdicts: ['out'], data: {}, summary: null, error: null, at: ev.at, manual: false, snapshot: null });
         }
         return;
       }
@@ -581,6 +583,7 @@ export class RunCore {
       verdicts: ev.verdicts,
       data: ev.data,
       summary: ev.summary ?? null,
+      error: ev.error ?? null,
       at: ev.at,
       manual: !!ev.manual,
       snapshot: ev.snapshot ?? null,
@@ -817,7 +820,7 @@ export class RunCore {
     n.history.push({ iter: n.iter, generation: s.generation, activatedAt: this.now, completedAt: this.now, verdicts: ['out'], status: 'ok', arrivals: fire, usage: null });
     n.phase = 'active';
     n.activeGen = s.generation;
-    this.complete(jid, { iter: n.iter, generation: s.generation, status: 'ok', verdicts: ['out'], data: {}, summary: null, at: this.now, manual: false, snapshot: null });
+    this.complete(jid, { iter: n.iter, generation: s.generation, status: 'ok', verdicts: ['out'], data: {}, summary: null, error: null, at: this.now, manual: false, snapshot: null });
   }
 
   // ---------------------------------------------------------------------------

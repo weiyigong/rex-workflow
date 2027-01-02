@@ -67,6 +67,17 @@ export function attentionNode(s: RunSnapshot | null, target: FocusTarget): NodeV
     (target.pending_gate ? n.type === 'gate' && n.status === 'waiting on you' : target.any_state || needsAttention(n)));
 }
 
+/** How the detail of an agent begins that gave up where no edge leads on: what follows are its own words. */
+export const AGENT_REPORTED = 'agent reported: ';
+
+/** Whether the run is held because step `id` failed in iteration `iter` and nothing is connected to its `error`. */
+export const heldByError = (id: string, iter: number, holds: NodeView['holds']): boolean =>
+  !!holds?.some((h) => h.reason === 'unconnected_port' && h.id === `${id}:${iter}:unconnected:error`);
+
+/** What an agent said of the error that holds the run. Null: no agent did. */
+export const reportedError = (n: NodeView): string | null =>
+  (n.type === 'agent' && n.detail?.startsWith(AGENT_REPORTED) && heldByError(n.id, n.iter, n.holds) ? n.detail : null);
+
 export function attentionReason(n: NodeView): string {
   const detail = (n.detail ?? '').split('\n')[0]!.trim();
   const holds = n.holds?.map((h) => {
@@ -74,7 +85,8 @@ export function attentionReason(n: NodeView): string {
     const info = h.detail.split('\n')[0]!.trim();
     return info ? `${reason}: ${info}` : reason;
   }).join(' · ');
-  if (holds) return [holds, detail].filter(Boolean).join(' · ');
+  // What the agent said tells more than that its error leads nowhere, and a row is cut at its end.
+  if (holds) return (reportedError(n) ? [detail, holds] : [holds, detail]).filter(Boolean).join(' · ');
   // What the decision is about comes first: a row is cut at its end, and the choices are on the card anyway.
   if (n.status === 'waiting on you') return [detail, n.choices?.map((c) => c.label).join(' / ')].filter(Boolean).join(' · ') || 'your decision';
   return detail || (needsAttention(n) ? n.status : '');
