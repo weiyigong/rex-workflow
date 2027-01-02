@@ -3470,7 +3470,7 @@ function subfolder(base: string, sub: string): string {
 
 /** How much of what an agent reported is shown, with the words before it. */
 const MAX_REPORT = 200;
-/** How much of it is looked through for secrets. The time for that grows with the third power of a word, and the daemon does nothing else meanwhile. */
+/** How much of it is looked through for secrets: the daemon does nothing else meanwhile. */
 const MAX_REPORT_SCAN = 2048;
 
 /** Why an agent gave up, as one line that is safe to show. Null: it did not say. */

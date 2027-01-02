@@ -11,6 +11,8 @@ import { statesOf } from '../../src/canvas/graphModel.ts';
 import { StepInspectorModel } from '../../src/canvas/inspectorModel.ts';
 import { drawRunList } from '../../src/canvas/listView.ts';
 import { palette } from '../../src/canvas/renderer.ts';
+import { generateWorkflow } from '../../src/cli/new.ts';
+import { Daemon } from '../../src/engine/daemon.ts';
 import { noticesOf } from '../../src/engine/notify.ts';
 import { RunHost } from '../../src/engine/reconciler.ts';
 import { attentionReason, reportedError } from '../../src/schema/attention.ts';
@@ -227,6 +229,27 @@ describe('only as long as it holds the run', () => {
     expect(n.detail).toBe("agent reported: error too long to show here; inspect the step's output or result");
     expect(reportedError(n)).toBe(n.detail);
     expect(attentionReason(n)).toBe(`${n.detail} · ${ROUTE}`);
+  });
+
+  it.each([['a long word that names secrets', 'pwd'.repeat(682)], ['one with a quote before it', `"${'pwd'.repeat(682)}`]])('eight at once hold nobody up when the daemon starts again: %s', async (_what, said) => {
+    const coders = Array.from({ length: 8 }, (_, i) => `coder_${i + 1}`);
+    const h = await open(generateWorkflow('team', { coders: coders.map(() => 'claude') }));
+    begin(h, 'planner');
+    end(h, { status: 'ok', verdicts: ['done'] }, 'planner');
+    for (const c of coders) begin(h, c);
+    for (const c of coders) end(h, { error: said }, c);
+    h.dispose();
+    const again = RunHost.open(h.paths.repo, 'r1', { rex: fakeRex });
+    hosts.push(again);
+    const daemon = new Daemon({ idleExitMs: 0 }) as any;
+    daemon.hosts.set('r1', again);
+    vi.mocked(redactSecrets).mockClear();
+    const from = performance.now();
+    const { runs } = await daemon.handle('status', {}, null);
+    expect(performance.now() - from).toBeLessThan(200);
+    expect(redactSecrets).toHaveBeenCalledTimes(8);
+    const held = runs[0].nodes.filter((n: NodeView) => n.holds!.length);
+    expect(held.map((n: NodeView) => [n.id, n.detail])).toEqual(coders.map((c) => [c, `agent reported: ${said.slice(0, 183)}…`]));
   });
 
   it('goes with a round that a loop begins anew', async () => {

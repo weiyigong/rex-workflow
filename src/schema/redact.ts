@@ -5,8 +5,12 @@ export const MASK = '***';
 /** What names something secret, as a part of the name of a param, a flag, a variable, a header or a query. */
 const SECRET = 'token(?!iz)|secret|password|passwd|passphrase|pwd|api[_-]?key|access[_-]?key|private[_-]?key|auth(?!or(?:s|ed|ity)?(?![a-z]))|credential|cookie|bearer|signature|(?<![a-z])sig(?![a-z])';
 const SECRET_NAME = new RegExp(SECRET, 'i');
-/** A name with such a part. */
-const NAMED = `[\\w.-]*(?:${SECRET})[\\w.-]*`;
+/**
+ * A name with such a part, where a name begins: after what cannot be in one, or where the pattern has passed what is before
+ * it. The part is looked for once and the name is then taken as a whole, so that a long word takes no longer than it has
+ * characters: with the part between two `*`, the time grew with the third power of them.
+ */
+const NAMED = `(?=[\\w.-]*?(?:${SECRET}))[\\w.-]+`;
 /** These say where a secret is or how it is given, and not what it is. */
 const ABOUT = /[_-](?:file|path|dir|stdin|type)$/i;
 
@@ -96,7 +100,7 @@ function wordsIn(text: string): { words: Word[]; end: string } {
 
 const HEADER = new RegExp(`^((?:--?[\\w-]+=)?(${NAMED})\\s*:(?!//)\\s*)([^\\n]*)([^]*)$`, 'i');
 const ASSIGNED = new RegExp(`^(${NAMED})=([^]*)$`, 'i');
-const ASSIGNED_WITHIN = new RegExp(`(${NAMED}=)([^\\s&,;"'{}$*]+)`, 'gi');
+const ASSIGNED_WITHIN = new RegExp(`(?<![\\w.-])(${NAMED}=)([^\\s&,;"'{}$*]+)`, 'gi');
 const FLAG = new RegExp(`^--?${NAMED}$`, 'i');
 
 /** What each word may show; null: nothing, since it goes on with a value that is masked before it. */
