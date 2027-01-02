@@ -319,7 +319,7 @@ describe.skipIf(!ok)('UX.7 acceptance (isolated Rex with its file viewer)', () =
     }
     await sleep(2100);
     p.key('enter');
-    await p.shows('opened by itself');
+    await p.shows('Press Enter again to continue');
     await none('the first key that would go on');
     expect(p.text()).toMatch(/Enter · \S/);
     expect(p.text()).not.toContain('step 2 of 2');

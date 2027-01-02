@@ -451,7 +451,7 @@ describe('canvas_focus', () => {
       await t.key(k);
       expect(submit).not.toHaveBeenCalled();
     }
-    expect(t.b.screen()).toContain('This card opened by itself');
+    expect(t.b.screen()).toContain('Press Enter again to continue');
   });
 
   it('refuses a step that has moved on, and puts no other one in its place', async () => {
@@ -1355,7 +1355,7 @@ describe('canvas_focus and what is known already', () => {
       expect(t.app().card().model).toBe(model);
       await t.b.press('y');
       expect(submit).toHaveBeenCalledTimes(1);
-      expect(t.b.screen().replace(/\s+/g, ' ')).toContain('This card opened by itself');
+      expect(t.b.screen().replace(/\s+/g, ' ')).toContain('Press y again to continue');
     }
     expect(model.phase.kind).toBe('confirming');
   });

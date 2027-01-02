@@ -634,7 +634,7 @@ describe('CanvasApp', () => {
     later();
     await a.onKey(ch(' '));
     expect(calls).toEqual([]);
-    expect(shown(a)).toContain('This card opened by itself; press Space again');
+    expect(shown(a)).toContain('Press Space again to continue');
     const { card } = a.mode;
     expect(a.focusTarget({ node_id: 'a', iter: 1 }, s)).toBe(false);
     expect(a.mode.card).toBe(card);
@@ -664,7 +664,7 @@ describe('CanvasApp', () => {
     later();
     await a.onKey(named('enter'));
     expect(calls).toEqual([]);
-    expect(shown(a)).toContain('press Enter again');
+    expect(shown(a)).toContain('Press Enter again to continue');
     later();
     await a.onKey(named('enter'));
     expect(calls).toMatchObject([{ method: 'gate_decide', params: { node: 'review', iter: 1 } }]);
@@ -678,7 +678,7 @@ describe('CanvasApp', () => {
     await a.onKey(ch('y'));
     later();
     await a.onKey(named('enter'));
-    expect(shown(a)).toContain('press Enter again');
+    expect(shown(a)).toContain('Press Enter again to continue');
 
     const next = snap([gate({ id: 'review', iter: 2 })]);
     if (event === 'focus') {
@@ -739,7 +739,7 @@ describe('CanvasApp', () => {
     // Whoever asked for it may have done so between two keys of the user: the next one that gives consent is taken twice.
     await a.onKey(ch('s', { ctrl: true }));
     expect(calls).toEqual([]);
-    expect(shown(a)).toContain('This card opened by itself; press');
+    expect(shown(a)).toContain('Press Ctrl-S again to continue');
     later();
     await a.onKey(ch('s', { ctrl: true }));
     expect(calls).toMatchObject([{ method: 'gate_decide', params: { note: '19ynA', iter: 1 } }]);
@@ -757,7 +757,7 @@ describe('CanvasApp', () => {
     later();
     await a.onKey(named('enter'));
     expect(calls).toEqual([]);
-    expect(shown(a)).toContain('This card opened by itself; press Enter again');
+    expect(shown(a)).toContain('Press Enter again to continue');
   });
 
   it('drops the advice to press again once the card goes on', async () => {
@@ -771,11 +771,11 @@ describe('CanvasApp', () => {
       await a.onKey(ch(key));
       later();
       await a.onKey(named('enter'));
-      expect(shown(a)).toContain('press Enter again');
+      expect(shown(a)).toContain('Press Enter again to continue');
       later();
       await a.onKey(named('enter'));
       expect(shown(a)).toContain(step);
-      expect(shown(a)).not.toContain('press Enter again');
+      expect(shown(a)).not.toContain('Press Enter again to continue');
       later();
     }
   });

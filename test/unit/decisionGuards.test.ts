@@ -61,7 +61,7 @@ describe('a decision that opened by itself', () => {
     wait(1000);
     await t.press(k);
     expect(t.sent).toEqual([]);
-    expect(t.screen().join('\n')).toMatch(/opened by itself/);
+    expect(t.screen().join('\n')).toContain(`Press ${k === SPACE ? 'Space' : 'Enter'} again to continue`);
   });
 
   it.each(SIZES)('a first key in %s is no first key of the other presentation in %s', async (a, b) => {

@@ -377,7 +377,7 @@ describe('keys', () => {
       expect(sent).toEqual([]);
       await b.type(up!);
     }
-    expect(b.screen()).toContain('This card opened by itself; press Enter again');
+    expect(b.screen()).toContain('Press Enter again to continue');
     await b.type('\r');
     expect(sent).toEqual([asks()]);
   });
@@ -514,7 +514,7 @@ describe('a decision under way whose card was closed', () => {
     const { b, submit } = await reopened(answer as never);
     await b.press(k);
     expect(submit).toHaveBeenCalledTimes(1);
-    expect(b.screen()).toContain(`press ${k === 'y' ? 'y' : 'Enter'} again`);
+    expect(b.screen()).toContain(`Press ${k === 'y' ? 'y' : 'Enter'} again to continue`);
     await b.press(k);
     expect(submit).toHaveBeenCalledTimes(2);
   });
@@ -621,7 +621,7 @@ describe('a caller of the methods', () => {
       await b.press(k);
       expect(sent).toEqual([]);
     }
-    expect(b.screen()).toContain('opened by itself');
+    expect(b.screen()).toContain('Press Enter again to continue');
     expect(t.went).toEqual([]);
   });
 

@@ -188,7 +188,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await press(b, s, letter('y')); // selects it
     await shows(b, 'Enter · ');
     await press(b, s, letter('y'), ENTER);
-    await shows(b, 'This card opened by itself; press Enter again');
+    await shows(b, 'Press Enter again to continue');
     await press(b, s, ESC);
     // And by a program that types into the block: Rex says nothing of a key then.
     await type(b, 'd');
@@ -197,7 +197,7 @@ describe.skipIf(!ok)('UX.4b: decisions and Home in the blocks', { timeout: 120_0
     await shows(b, 'Enter · ');
     await sleep(2100); // pressed again, not held down
     await type(b, '\r');
-    await shows(b, 'This card opened by itself; press Enter again');
+    await shows(b, 'Press Enter again to continue');
     await press(b, s, ESC);
     await sleep(1500);
     expect(recordOf('signing')).toBe(before);

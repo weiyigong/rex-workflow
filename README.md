@@ -423,8 +423,8 @@ the state is its glyph alone and the provider is left out. Use the wheel, arrow 
 
 Open a **Needs you** row in Home to jump to the exact node iteration, or use
 `rex-wf canvas --run <id> --node <id> --iter <n>`. A stale target shows a notice. After an exact
-jump to a gate its decision card is open. That card opened by itself, so it asks you to press the
-first key that goes on, such as `Enter`, again. A canvas in a terminal also shows pending gates and holds in Rex’s Activity sidebar (OSC 7501).
+jump to a gate its decision card is open. It asks you to press the first key that goes on, such as
+`Enter`, again. A canvas in a terminal also shows pending gates and holds in Rex’s Activity sidebar (OSC 7501).
 A [Canvas block](#optional-blocks-for-rex-11) cannot: see [Notifications](#notifications).
 
 ### The Inspector

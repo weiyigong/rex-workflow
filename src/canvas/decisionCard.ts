@@ -182,7 +182,7 @@ export class DecisionCard {
     const key = keyId(k);
     if (!this.guard || this.guard.key === key) return false;
     this.guard.key = key;
-    this.say(`This card opened by itself; press ${KEY_NAMES[key] ?? key} again`);
+    this.say(`Press ${KEY_NAMES[key] ?? key} again to continue`);
     return true;
   }
 

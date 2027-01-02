@@ -163,7 +163,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await p.shows('Enter · Approve');
     p.press('y');
     p.go();
-    await p.shows('This card opened by itself; press Space again');
+    await p.shows('Press Space again to continue');
     // The same from the command line, in a canvas of its own.
     const q = open(e, ['canvas', '--run', run, '--node', 'sign', '--iter', '1', '--pending-gate']);
     await q.shows(CARD);
@@ -171,7 +171,7 @@ describe.skipIf(!ok)('UX.3a acceptance (isolated Rex)', () => {
     await q.shows('Enter · Approve');
     q.press('1');
     q.go();
-    await q.shows('This card opened by itself; press Space again');
+    await q.shows('Press Space again to continue');
     await quiet();
     expect(decided(e, run)).toEqual([]);
 

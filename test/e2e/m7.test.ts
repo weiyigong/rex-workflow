@@ -130,7 +130,7 @@ load().setup({ bin = ${lua(BIN)}, node = ${lua(process.execPath)}, state_dir = $
     send(block, 'y');
     await shows(block, 'Enter · '); // selected, which decides nothing
     send(block, ' ');
-    await shows(block, 'This card opened by itself; press Space again');
+    await shows(block, 'Press Space again to continue');
     expect(events(e, 'm7-b').filter((ev) => ev.t === 'gate_decided')).toEqual([]);
     key(block, 'esc');
     await waitFor('card closed', () => selected(block).startsWith('Second Gate') && !capture(block).includes('Your decision'));

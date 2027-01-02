@@ -280,7 +280,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     expect(await focusedBlock(s)).toBe(b);
     expect((await list(b)).deciding).toBe(key);
     await press(b, s, letter('y'), letter('y'), ENTER);
-    await shows(b, 'This card opened by itself');
+    await shows(b, 'Press Enter again to continue');
     await press(b, s, ESC);
     await until(b, 'no card', (l) => l.deciding === null);
 
@@ -299,7 +299,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     expect((await list(made.block_id)).deciding).toBe(key);
     await size(made.block_id);
     await press(made.block_id, s, letter('y'), letter('y'), ENTER);
-    await shows(made.block_id, 'This card opened by itself');
+    await shows(made.block_id, 'Press Enter again to continue');
     await sleep(6000); // the daemon looks for the canvas every 3 s, and this one is enough for it
     expect((await blocksOf(s)).filter((x) => x.flavor === CANVAS).map((x) => x.block_id)).toEqual([made.block_id]);
     expect(recordOf('signing')).toBe(before);
@@ -400,7 +400,7 @@ describe.skipIf(!ok)('UX.8: the canvas block in Rex 1.1', { timeout: 150_000 }, 
     await shows(b, 'Enter · ');
     await sleep(2100); // pressed again, not held down
     await type(b, '\r'); // this is the guarded first key, and no other comes
-    await shows(b, 'This card opened by itself');
+    await shows(b, 'Press Enter again to continue');
     await idle(b);
     await type(b, 'p');
     await shows(b, 'only a key press changes the run');

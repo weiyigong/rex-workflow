@@ -174,7 +174,7 @@ describe('a card that opened by itself', () => {
     c.wait();
     c.press('enter');
     expect(c.sent).toEqual([]);
-    expect(c.text()).toContain('This card opened by itself; press Enter again');
+    expect(c.text()).toContain('Press Enter again to continue');
     c.wait();
     c.press('enter');
     expect(c.sent).toEqual([approved]);
