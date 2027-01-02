@@ -213,6 +213,51 @@ describe('only what is in the run is read', () => {
   });
 });
 
+describe('a snapshot that does not say which run it is', () => {
+  const NAMELESS: [string, object][] = [['no repo', { repo: undefined }], ['an empty repo', { repo: '' }], ['no id', { run_id: undefined }], ['an empty id', { run_id: '' }], ['neither', { repo: undefined, run_id: undefined }]];
+  const cases = [false, true].flatMap((set) => NAMELESS.map(([what, over]) => [what, set ? 'with' : 'without', set, over] as const));
+
+  it.each(cases)('%s, %s REX_WF_WORKTREES: no files, not those of another run either, also after a refresh', (_what, _word, set, over) => {
+    vi.stubEnv('REX_WF_WORKTREES', set ? path.join(base, 'wt') : undefined);
+    // Where the files of a run with an empty id would be.
+    const summary = put('../engine/summary.md', 'of no run');
+    put('../engine/events.jsonl', started());
+    put('../engine/workflow.json', JSON.stringify({ workflow: templateOf('team') }));
+    const run = teamRun();
+    Object.assign(run.snap, { repo }, over);
+    const facts = new FactReader();
+    const look = () => {
+      facts.begin();
+      const f = facts.of(run.snap);
+      return [f.summary, f.params, f.step('planner'), f.file(summary)];
+    };
+    const nothing = [null, {}, undefined, { size: 0, lines: null, denied: OUTSIDE }];
+    expect(look()).toEqual(nothing);
+    expect(facts.refresh()).toBe(false);
+    expect(look()).toEqual(nothing);
+    const node = run.node('coder_2');
+    const rows = new StepInspectorModel({ snap: run.snap, node, state: statesOf(run.snap, NOW).get(node.id), now: NOW, facts: facts.of(run.snap) }).rows(40);
+    expect(rows.flatMap((r) => r.l.map((p) => p.text))).toContain(node.label);
+    // The header of a canvas names the run, so there it has an id, if only an empty one.
+    if (typeof run.snap.run_id === 'string') expect(openRun(run, 140, 40, { inspector: true }).screen().join('\n')).toContain(node.label);
+  });
+
+  it.each([['with', true], ['without', false]])('%s REX_WF_WORKTREES a run that says it has its files, and a sample needs only its folder', (_word, set) => {
+    vi.stubEnv('REX_WF_WORKTREES', set ? path.join(base, 'wt') : undefined);
+    const summary = put('engine/summary.md', 'of r1');
+    put('engine/events.jsonl', started());
+    const facts = new FactReader();
+    const named = facts.of(at(teamRun()));
+    expect([named.summary, named.params]).toEqual([summary, { what: 'title spec' }]);
+    for (const run_id of ['demo', '', undefined]) {
+      const sample = new FactReader();
+      const bare = Object.assign(teamRun().snap, { repo: dir, run_id }) as RunSnapshot;
+      expect([sample.of(bare, true).file(summary), sample.refresh()]).toEqual([{ size: 5, lines: null }, false]);
+      expect(sample.of(bare, true).file(summary)).toEqual({ size: 5, lines: null });
+    }
+  });
+});
+
 describe('how often it reads', () => {
   const disk = () => ['statSync', 'lstatSync', 'existsSync', 'readFileSync', 'openSync', 'realpathSync'].map((m) => vi.spyOn(fs, m as 'statSync'));
   const calls = (spies: ReturnType<typeof disk>) => spies.reduce((n, s) => n + s.mock.calls.length, 0);

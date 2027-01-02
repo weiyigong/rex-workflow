@@ -187,13 +187,15 @@ export class FactReader {
     const id = JSON.stringify([run.repo, run.run_id, run.started_at, bare]);
     if (this.run?.id === id) return;
     for (const k of [this.files, this.steps, this.texts]) k.clear();
+    // Without both of them a path is that of no run, or of something else.
+    const named = [run.repo, run.run_id].every((x: unknown) => typeof x === 'string' && x !== '');
     let paths: RunPaths | null = null;
     try {
-      if (!bare) paths = runPathsOf(run.repo, run.run_id);
+      if (!bare && named) paths = runPathsOf(run.repo, run.run_id);
     } catch {
       // Where its files are cannot be told.
     }
-    const find = () => runRoot(run, bare);
+    const find = () => (bare || named ? runRoot(run, bare) : null);
     this.run = { id, root: find(), paths, find, stamp: null };
     this.readParams();
   }

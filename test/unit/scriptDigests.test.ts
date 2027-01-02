@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { previewLines } from '../../src/canvas/launchBox.ts';
 import { buildPreview, formatPreview, planSha } from '../../src/cli/preview.ts';
 import { listScripts, runsItself, scriptDigests, scriptDrift } from '../../src/engine/scriptFiles.ts';
@@ -18,6 +18,7 @@ let tmp = '';
 beforeAll(() => {
   tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rexwf-scripts-')));
 });
+afterEach(() => void vi.unstubAllEnvs());
 afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -157,6 +158,16 @@ describe('what is known of a script file', () => {
   });
 });
 
+/** `rex-wf run` with the plan of a preview, after the script of it changed. */
+function runDrifted(dir: string, more: Record<string, string> = {}) {
+  const env: NodeJS.ProcessEnv = { ...process.env, REX_WF_STATE_DIR: path.join(tmp, 'state'), REX_WF_REX_BIN: '/nonexistent/rex', REX_WF_REX_SERVER: '/nonexistent/rex.sock' };
+  delete env.REX_WF_NODE; // also where a step of a workflow runs these tests
+  const cli = (...a: string[]) => spawnSync(BIN, a, { cwd: dir, env: { ...env, ...more }, encoding: 'utf8', timeout: 30_000 });
+  const plan = JSON.parse(cli('preview', 'w', '--json').stdout) as { plan_sha: string };
+  fs.appendFileSync(path.join(dir, 'scripts/x.sh'), '; rm -rf build');
+  return cli('run', 'w', '--expect-plan', plan.plan_sha);
+}
+
 describe('the plan', () => {
   it('its hash follows the content and the target of a script, and nothing else changes it', async () => {
     const dir = repo({ 'scripts/x.sh': 'one' });
@@ -193,12 +204,20 @@ describe('the plan', () => {
   ])('run --expect-plan refuses with exit 3 once a script changed: %s', async (_, sh) => {
     const dir = repo({ 'scripts/x.sh': 'echo one' });
     expect((await preview(dir, sh)).script_digests).toEqual({ s: [{ path: 'scripts/x.sh', status: 'file', sha256: sha('echo one') }] });
-    const env = { ...process.env, REX_WF_STATE_DIR: path.join(tmp, 'state'), REX_WF_REX_BIN: '/nonexistent/rex', REX_WF_REX_SERVER: '/nonexistent/rex.sock' };
-    const cli = (...a: string[]) => spawnSync(BIN, a, { cwd: dir, env, encoding: 'utf8', timeout: 30_000 });
-    const plan = JSON.parse(cli('preview', 'w', '--json').stdout) as { plan_sha: string };
-    fs.appendFileSync(path.join(dir, 'scripts/x.sh'), '; rm -rf build');
-    const r = cli('run', 'w', '--expect-plan', plan.plan_sha);
+    const r = runDrifted(dir);
     expect(r.status, r.stderr).toBe(3);
+    expect(fs.existsSync(path.join(dir, '.rex-wf', 'runs'))).toBe(false);
+  });
+
+  it('a workflow step that runs these tests gets the refusal of the plan, and its own run is refused before that', async () => {
+    const dir = repo({ 'scripts/x.sh': 'echo one' });
+    await preview(dir, { argv: ['bash', 'scripts/x.sh'] });
+    vi.stubEnv('REX_WF_NODE', 'reviewer');
+    const drifted = runDrifted(dir);
+    expect(drifted.status, drifted.stderr).toBe(3);
+    const nested = runDrifted(dir, { REX_WF_NODE: 'reviewer' });
+    expect(nested.status, nested.stderr).toBe(2);
+    expect(nested.stderr).toContain('from inside a workflow node');
     expect(fs.existsSync(path.join(dir, '.rex-wf', 'runs'))).toBe(false);
   });
 });
