@@ -43,6 +43,9 @@ function exactTarget(node: string | undefined, iter: string | undefined, pending
   return { node_id: node, iter: n, ...(pendingGate ? { pending_gate: true } : {}), ...(anyState ? { any_state: true } : {}) };
 }
 
+/** `RUN_ID_RE`, in words. */
+const RUN_ID_RULE = '3 to 41 characters: a lowercase letter (a-z) or a digit, then lowercase letters, digits or hyphens';
+
 const USAGE = `rex-wf — visual multi-agent workflows in Rex
 
   rex-wf                     Home: what needs you, runs, workflows, templates (in a terminal)
@@ -58,6 +61,7 @@ const USAGE = `rex-wf — visual multi-agent workflows in Rex
                               --model agent_a=opus (--effort, --profile too): one setting for one role; to keep settings, write
                               .rex-wf/agents/<name>.json and pass --role agent_a=<name>;
                               --include file (repeatable): give the agents a frozen copy of a text file;
+                              --run-id: ${RUN_ID_RULE};
                               --expect-plan: preview's whole plan_sha; exit 3 and start nothing if the plan changed;
                               outside Git only report workflows between open agents run: discuss --attach, panel --attach, synthesize --attach)
   rex-wf replies --out <folder> <block>...   (copy what open agents already answered, sending them nothing; then
@@ -289,7 +293,7 @@ async function main(argv: string[]): Promise<number> {
       if (!preview.ok || !wf) throw new CliError(`not starting ${preview.workflow.name}: fix the error(s) above`, refusalCode(preview));
       const input = a.inputFile ? fs.readFileSync(a.inputFile, 'utf8') : (a.input ?? '');
       const runId = a.runId ?? newRunId(wf.name);
-      if (!RUN_ID_RE.test(runId)) throw new CliError(`invalid run id "${runId}"`, 2);
+      if (!RUN_ID_RE.test(runId)) throw new CliError(`invalid run id "${runId}": --run-id takes ${RUN_ID_RULE}`, 2);
       // Reach a compatible daemon before registering the run: a refused (e.g. older-protocol) daemon
       // holds the lock, so a run registered first could not be stopped and would be replayed later.
       let c: Awaited<ReturnType<typeof connectDaemon>>;

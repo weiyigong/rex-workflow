@@ -729,6 +729,12 @@ describe('codex launchArgv', () => {
 });
 
 describe('agy launchArgv', () => {
+  it('says what it asks Agy for, and does not promise that Agy goes along', () => {
+    const says = agyAdapter.grants({ bin: 'rex-wf', nodesDir: 'N', cwd: 'C', agent: AgentDefinitionSchema.parse({ provider: 'agy', mode: 'manual' }) }).map((g) => g.says);
+    expect(says).toContain('is set to trust its checkout and to allow the command rex-wf; Agy may still ask about that command, or refuse it');
+    expect(says.join()).not.toMatch(/without asking/);
+  });
+
   it('fresh auto: --settings trusts cwd and allows command(<bin>); -i pointer last', () => {
     const c = ctx({ agent: agent({ provider: 'agy', native: 'coder', model: 'gem', effort: 'high', extra_args: ['--x'] }) });
     const argv = agyAdapter.launchArgv(c);

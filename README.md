@@ -226,6 +226,34 @@ says that the tests were SKIPPED. If a checkout needs files that are not committ
 warning. Nothing is removed for a copy: where the new checkout has a file and yours a folder, or the other way round, the step stops.
 It copies files whether or not Git ignores them, and only warns when it does not: an agent could then commit them. Agents can read what you list, so think twice about secrets such as `.env`.
 
+**In a clean clone** the files that Git ignores are not there to be copied either: a path in `copy_untracked` that your own
+checkout lacks is only a warning, and the agent starts without it. So install for each checkout, and fail early:
+
+1. Put the ignored files that the task needs into your own checkout, and only those that the agents may read.
+2. List them in `copy_untracked`. They are copied before the `commands` run.
+3. Let the first command check each path that has to be there, and the next ones install:
+
+```json
+"workspace_setup": {
+  "copy_untracked": ["data/cases.tar"],
+  "commands": [
+    "test -s data/cases.tar || { echo 'missing: data/cases.tar' >&2; exit 1; }",
+    "python3 -m venv .venv && .venv/bin/pip install -e '.[test]'"
+  ]
+}
+```
+
+A command that fails stops the step on a hold before its agent starts. The hold shows the command and what it wrote to
+stderr, hence the `>&2`. What the commands install, here `.venv`, belongs in `.gitignore`: agents' new files are committed otherwise. Do not link one installation into all
+checkouts, as an agent that changes it changes it for the others.
+
+A Command step with `"cwd": "repo"` runs in your own checkout, where no setup runs and nothing is copied. Put a step before it
+that checks what it needs, and connect only the `ok` of that one to it:
+
+```json
+{ "id": "ready", "type": "shell", "cwd": "repo", "cmd": "test -s data/cases.tar && test -x .venv/bin/python" }
+```
+
 `run` freezes a copy of the workflow and creates a Rex session for the run, with the canvas in the
 first tab. Then it starts scheduling. It prints the run id, the Rex session's name and id, and how
 to open the canvas:
@@ -963,6 +991,10 @@ one other agent combine them. The tabs are only read: nothing is typed into them
 
 A full-screen agent such as Claude Code keeps only its visible screen in Rex, so only that can be copied.
 The copy, the preview and the prompt then say that the reply **may be cut off**.
+
+What is copied is text selected from the terminal, not a file that the agent wrote: an answer that only sums up a longer one
+is copied as the summary. So read each copy before you combine it. Where several agents are to do work that others build on,
+start a [`panel`](#templates) instead: each panelist writes an `output.md` in the results of the run, and the synthesis is given those files.
 
 The last answer is found by the marks Claude Code, Codex and Agy draw around prompts and the input box.
 If its start is not recognised, everything before it is kept and the copy says so: read it before you

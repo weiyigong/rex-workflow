@@ -141,10 +141,14 @@ export function lsofOpenFiles(pids: readonly number[]): Promise<string[]> {
 }
 
 const profile = (a: LaunchContext['agent']): Grant[] => (a.native ? [{ args: ['--agent', a.native], says: `works as your Agy agent ${a.native}, with what that one may do` }] : []);
-/** Per-session settings, never saved: trust the fresh worktree (M0-6c) and pre-allow the finish command. */
+/**
+ * Settings of this session, never saved: they ask Agy to trust the checkout (M0-6c), and name the launcher of rex-wf, which
+ * runs the finish command, as allowed. That is all they do. What Agy's sandbox or policy refuses or asks about stays so,
+ * and that can be the launcher itself, which is outside the checkout.
+ */
 const settings = (ctx: GrantContext): Grant => ({
   args: ['--settings', JSON.stringify({ trustedWorkspaces: [ctx.cwd], permissions: { allow: [`command(${ctx.bin})`] } })],
-  says: 'trusts its checkout without asking you, may run rex-wf without asking',
+  says: 'is set to trust its checkout and to allow the command rex-wf; Agy may still ask about that command, or refuse it',
 });
 const nodesDir = (ctx: GrantContext): Grant => ({ args: ['--add-dir', ctx.nodesDir], says: "may write in the run's folder of steps" });
 

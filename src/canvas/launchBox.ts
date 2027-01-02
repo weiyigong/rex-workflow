@@ -3,7 +3,7 @@
  * plus the small rules both share: which errors stop a launch before any pane is picked and which
  * attach slots still need a pane. The run flags come from previewArgs (src/cli/preview.ts).
  */
-import { type LaunchPreview, PLAN_NOTE, effectLines, discussionLines, hookPreviewLines, roleSettings, scriptLines, testCmdParam } from '../cli/preview.ts';
+import { ATTACH_NOTICE, type LaunchPreview, PLAN_NOTE, effectLines, discussionLines, hookPreviewLines, roleSettings, scriptLines, testCmdParam } from '../cli/preview.ts';
 import { inputLine } from '../engine/runInputs.ts';
 import type { Diagnostic } from '../schema/validate.ts';
 import { type Screen, textWidth, wrap } from './buffer.ts';
@@ -42,9 +42,6 @@ export function slotsToPick(p: LaunchPreview): { slot: string; error: string | n
 export function diagnosticLine(d: Diagnostic): string {
   return `${d.level === 'error' ? '✗' : '!'} ${d.at ? `${d.at}: ` : ''}${d.message}`;
 }
-
-/** That an agent waits does not say that nothing is typed in its pane, and nobody here reads or clears that. */
-export const ATTACH_NOTICE = 'Use empty prompts. These panes will receive tasks.';
 
 /** Narrower than this, words of the notice are broken up. */
 const NOTICE_MIN_W = Math.max(...ATTACH_NOTICE.split(' ').map(textWidth));

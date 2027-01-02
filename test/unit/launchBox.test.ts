@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { LaunchPreview } from '../../src/cli/preview.ts';
+import { ATTACH_NOTICE, type LaunchPreview } from '../../src/cli/preview.ts';
 import { Screen, wrap } from '../../src/canvas/buffer.ts';
-import { ATTACH_NOTICE, ConfirmBox } from '../../src/canvas/launchBox.ts';
+import { ConfirmBox } from '../../src/canvas/launchBox.ts';
 import { palette } from '../../src/canvas/renderer.ts';
 import { boxWidth } from '../../src/canvas/widgets.ts';
 

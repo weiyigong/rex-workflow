@@ -1081,6 +1081,9 @@ export function scriptLines(p: Pick<LaunchPreview, 'workflow_json'> & Partial<Pi
   return Object.entries(p.script_digests ?? {}).flatMap(([node, ds]) => ds.map((d) => scriptLine(node, d)));
 }
 
+/** That an agent waits does not say that nothing is typed in its pane, and nobody here reads or clears that. */
+export const ATTACH_NOTICE = 'Use empty prompts. These panes will receive tasks.';
+
 /** Human-readable preview (summary, roles, tests, attach slots, diagnostics). */
 export function formatPreview(p: LaunchPreview): string {
   const lines = [`${p.workflow.name} (${p.source.kind === 'template' ? 'template' : p.source.file}) in ${p.location}`, `  ${p.summary}`];
@@ -1098,6 +1101,7 @@ export function formatPreview(p: LaunchPreview): string {
   }
   for (const x of discussionLines(p)) lines.push(`discussion: ${x}`);
   for (const a of p.attach) lines.push(`attach ${a.slot} (${a.nodes.join(', ')}): ${a.status}${a.block_id ? ` ${a.block_id}` : ''}${a.foreground ? ` (${a.foreground})` : ''}`);
+  if (p.attach.length) lines.push(ATTACH_NOTICE);
   for (const s of effectLines(p)) lines.push(`${s.title.toLowerCase()}:`, ...s.lines.map((x) => `  ${x}`));
   const scripts = scriptLines(p);
   if (scripts.length) lines.push('scripts:', ...scripts.map((x) => `  ${x}`));

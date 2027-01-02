@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ATTACH_NOTICE } from '../../src/canvas/launchBox.ts';
 import { runInitLua } from '../../src/cli/initLua.ts';
 import { launcherArgv } from '../../src/cli/launch.ts';
+import { ATTACH_NOTICE } from '../../src/cli/preview.ts';
 
 /**
  * The Lua module is checked with Rex's own Lua 5.1: `rex config check <file>` loads a config file

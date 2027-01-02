@@ -68,6 +68,14 @@ describe('the settings of each role before it starts', () => {
     for (const s of Object.values(said(p))) expect(s).toBe('model, effort and profile as its pane was started, not set by rex-wf');
   });
 
+  it.each([['as long as no pane is picked', {}], ['once they are', { agent_a: 'b1', agent_b: 'b2' }]])('a task for open panes comes with what to know about them, %s, and one for new panes does not', async (_when, bindings) => {
+    const NOTICE = '\nUse empty prompts. These panes will receive tasks.\n';
+    const p = await buildPreview({ repo, source: { kind: 'template', name: 'discuss', opts: { attach: true } }, bindings, detect, rex });
+    expect(formatPreview(p).split(NOTICE)).toHaveLength(2);
+    expect(JSON.stringify(p)).not.toContain('Use empty prompts');
+    expect(formatPreview(await preview('discuss'))).not.toContain('Use empty prompts');
+  });
+
   it('are words only: the plan is the same without them, and a preview of an older rex-wf still shows', async () => {
     const p = await preview('pair');
     expect(p.plan_sha).toBe(planSha(JSON.parse(JSON.stringify(p))));
@@ -366,6 +374,16 @@ describe('the command line', () => {
       const r = cli([cmd, source, ...(cmd === 'new' ? [] : ['--input', 'x']), flag, '__proto__=x'], repo);
       expect([r.status, r.stdout], cmd).toEqual([2, '']);
       expect(r.stderr).toContain('"__proto__" cannot be the name of a role');
+    }
+    expect(fs.existsSync(path.join(repo, '.rex-wf', 'runs'))).toBe(false);
+  });
+
+  it('says what a run id may be, in the help and where it refuses one', () => {
+    const rule = '3 to 41 characters: a lowercase letter (a-z) or a digit, then lowercase letters, digits or hyphens';
+    expect(cli(['run', '--help']).stdout).toContain(`--run-id: ${rule}`);
+    for (const id of ['ab', 'a'.repeat(42), 'Fix-1', '-fix', 'fix_1', 'é12']) {
+      const r = cli(['run', 'template:discuss', '--input', 'x', `--run-id=${id}`], repo);
+      expect([r.status, r.stderr.trim().split('\n').at(-1)]).toEqual([2, `rex-wf: invalid run id "${id}": --run-id takes ${rule}`]);
     }
     expect(fs.existsSync(path.join(repo, '.rex-wf', 'runs'))).toBe(false);
   });
